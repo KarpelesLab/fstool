@@ -156,6 +156,12 @@ fn roundtrip(opts: &SevenZWriteOpts, files: &[FileSpec]) -> Option<String> {
     let img = tmp.path().join("t.7z");
     build(&img, opts, files);
 
+    // The next header is a kEncodedHeader (0x17) unless disabled.
+    let raw = fs::read(&img).unwrap();
+    let next = u64::from_le_bytes(raw[12..20].try_into().unwrap()) as usize;
+    let encoded = raw[32 + next] == 0x17;
+    assert_eq!(encoded, opts.header_compression);
+
     let out = run(Command::new(&sz).arg("t").arg(&img));
     assert!(out.contains("Everything is Ok"), "{out}");
 
