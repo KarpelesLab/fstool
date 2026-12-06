@@ -6,7 +6,8 @@
 //! parses the 7z container — the 32-byte signature header, the (optionally
 //! packed `kEncodedHeader`) end header, `StreamsInfo` (pack info,
 //! folders/coders, substreams) and `FilesInfo` (UTF-16 names, empty-stream /
-//! empty-file vectors) — and maps every file to its folder substream.
+//! empty-file vectors, times, attributes) — and maps every file to its folder
+//! substream.
 //!
 //! A folder is a graph of coders: bind pairs connect coder outputs to coder
 //! inputs, the remaining inputs read packed streams, and the one unbound
@@ -42,6 +43,18 @@
 //! when its last byte is read. A mismatch is `InvalidImage` (headers) or an
 //! `InvalidData` read error (files). Whole-folder CRCs of multi-file folders
 //! are not checked (7-Zip records per-file CRCs for those).
+//!
+//! **Metadata**: kMTime / kATime / kCTime become the entries' times
+//! (FILETIME → Unix seconds; before 1970 reads as the epoch, an absent
+//! atime / ctime falls back to mtime). kWinAttributes with the `0x8000`
+//! Unix extension gives the permission bits and marks symlinks (`S_IFLNK`),
+//! whose data stream is the target: `read_symlink` decodes it on demand
+//! (at most 64 KiB, through the same folder path as file data, so solid,
+//! compressed and encrypted targets work) and `read_file` refuses it as
+//! not a regular file, like the other archive readers. Without the Unix
+//! bits, modes are 0o755 / 0o644, minus the write bits for read-only.
+//! Directories are what the empty-stream / empty-file vectors say, as in
+//! 7-Zip. 7z carries no uid / gid or device numbers.
 //!
 //! Without the `sevenz` feature this stays a detection-only scaffold.
 
@@ -210,6 +223,12 @@ impl Filesystem for SevenZFs {
         dev: &mut dyn BlockDevice,
         path: &Path,
     ) -> Result<std::path::PathBuf> {
+        // A symlink's target is its data stream, decoded on demand (it may
+        // sit compressed or encrypted inside a solid folder).
+        #[cfg(feature = "sevenz")]
+        if let Some(target) = self.inner.read_symlink(dev, path)? {
+            return Ok(target);
+        }
         self.fs.read_symlink(dev, path)
     }
 
@@ -254,6 +273,10 @@ mod imp {
     const K_EMPTY_STREAM: u8 = 0x0E;
     const K_EMPTY_FILE: u8 = 0x0F;
     const K_NAME: u8 = 0x11;
+    const K_CTIME: u8 = 0x12;
+    const K_ATIME: u8 = 0x13;
+    const K_MTIME: u8 = 0x14;
+    const K_WIN_ATTRIBUTES: u8 = 0x15;
     const K_ENCODED_HEADER: u8 = 0x17;
 
     /// Most coders a folder may declare. 7-Zip itself refuses more than 64;
@@ -262,6 +285,22 @@ mod imp {
     /// Most input (packed-side) or output streams a folder may declare in
     /// total, and per coder. Same bound as [`MAX_CODERS`].
     const MAX_FOLDER_STREAMS: u64 = 64;
+
+    /// Longest symlink target read back from a symlink's data stream
+    /// (the same 64 KiB cap the cramfs / UDF readers use).
+    const MAX_SYMLINK_TARGET: u64 = 64 << 10;
+
+    /// Seconds between 1601-01-01 (the FILETIME epoch) and 1970-01-01.
+    const FILETIME_UNIX_OFFSET: u64 = 11_644_473_600;
+
+    // Windows attribute bits (kWinAttributes).
+    const ATTR_READONLY: u32 = 0x01;
+    /// p7zip / 7-Zip extension: the high 16 bits hold a Unix `st_mode`.
+    const ATTR_UNIX_EXTENSION: u32 = 0x8000;
+
+    // Unix file-type bits of that `st_mode`.
+    const S_IFMT: u32 = 0o170_000;
+    const S_IFLNK: u32 = 0o120_000;
 
     /// An encrypted folder read without a password. `InvalidArgument`,
     /// like zip's "pass the passphrase" error: the caller can fix it.
@@ -523,6 +562,9 @@ mod imp {
     pub enum Entry {
         File(FileLoc),
         Unsupported(String),
+        /// A symlink: its data stream is the target (or why that stream
+        /// cannot be decoded).
+        Symlink(std::result::Result<FileLoc, String>),
     }
 
     pub enum Lookup {
@@ -1497,8 +1539,41 @@ mod imp {
             Ok(match self.files.get(&key) {
                 Some(Entry::File(loc)) => Lookup::File(loc.clone()),
                 Some(Entry::Unsupported(r)) => Lookup::Unsupported(r.clone()),
-                None => Lookup::NotRegular,
+                Some(Entry::Symlink(_)) | None => Lookup::NotRegular,
             })
+        }
+
+        /// The target of the symlink at `path`, decoded from its data
+        /// stream; `None` when `path` is not a symlink with a stream.
+        pub fn read_symlink(
+            &self,
+            dev: &mut dyn BlockDevice,
+            path: &Path,
+        ) -> Result<Option<std::path::PathBuf>> {
+            let Some(key) = path.to_str().map(crate::fs::archive::tree::normalise_path) else {
+                return Ok(None);
+            };
+            let loc = match self.files.get(&key) {
+                Some(Entry::Symlink(Ok(loc))) => loc.clone(),
+                Some(Entry::Symlink(Err(reason))) => {
+                    return Err(Error::Unsupported(reason.clone()));
+                }
+                _ => return Ok(None),
+            };
+            if loc.len > MAX_SYMLINK_TARGET {
+                return Err(Error::InvalidImage(format!(
+                    "7z: symlink {key:?} target is {} bytes (max {MAX_SYMLINK_TARGET})",
+                    loc.len
+                )));
+            }
+            let mut raw = Vec::with_capacity(loc.len as usize);
+            self.open_file(dev, &loc)?
+                .read_to_end(&mut raw)
+                .map_err(Error::Io)?;
+            let target = String::from_utf8(raw).map_err(|_| {
+                Error::InvalidImage(format!("7z: symlink {key:?} target is not UTF-8"))
+            })?;
+            Ok(Some(target.into()))
         }
 
         pub fn open_file<'a>(
@@ -1804,6 +1879,12 @@ mod imp {
         let mut empty_stream = vec![false; num_files];
         let mut empty_file: Vec<bool> = Vec::new();
         let mut names: Vec<String> = Vec::new();
+        let mut meta = FilesMeta {
+            mtime: vec![None; num_files],
+            atime: vec![None; num_files],
+            ctime: vec![None; num_files],
+            attrs: vec![None; num_files],
+        };
 
         loop {
             let prop = c.byte()?;
@@ -1840,8 +1921,23 @@ mod imp {
                     let raw = c.bytes(n)?;
                     names = decode_names(raw, num_files)?;
                 }
+                K_CTIME | K_ATIME | K_MTIME => {
+                    if let Some(v) = per_file_values(c, num_files, end, 8)? {
+                        let slot = match prop {
+                            K_CTIME => &mut meta.ctime,
+                            K_ATIME => &mut meta.atime,
+                            _ => &mut meta.mtime,
+                        };
+                        *slot = v.into_iter().map(|t| t.map(filetime_to_unix)).collect();
+                    }
+                }
+                K_WIN_ATTRIBUTES => {
+                    if let Some(v) = per_file_values(c, num_files, end, 4)? {
+                        meta.attrs = v.into_iter().map(|a| a.map(|a| a as u32)).collect();
+                    }
+                }
                 _ => {
-                    // kMTime / kWinAttributes / kCTime / kATime / kDummy / …
+                    // kDummy / kStartPos / …
                     c.bytes(end - c.p)?;
                 }
             }
@@ -1879,78 +1975,176 @@ mod imp {
         let mut sub_idx = 0usize;
         for i in 0..num_files {
             let path = crate::fs::archive::tree::normalise_path(&names[i]);
-            if empty_stream[i] {
+            // Whether this is a directory, its size, and where its bytes
+            // are (or why they cannot be decoded).
+            let (is_dir, size, loc) = if empty_stream[i] {
                 let is_empty_file = empty_file.get(empty_idx).copied().unwrap_or(false);
                 empty_idx += 1;
-                if is_empty_file {
-                    if path != "/" {
-                        let mut e = ArchiveEntry::regular(
-                            path.clone(),
-                            crate::fs::archive::DataLocator {
-                                offset: 0,
-                                compressed_len: 0,
-                                uncompressed_len: 0,
-                                method: crate::fs::archive::Method::Stored,
-                                crypto: crate::fs::archive::Crypto::None,
-                                crc32: None,
-                            },
-                        );
-                        e.kind = EntryKind::Regular;
-                        index.push(e);
-                        // Empty file: a zero-length stored member.
-                        files.insert(
-                            path,
-                            Entry::File(FileLoc {
-                                folder: usize::MAX,
-                                off: 0,
-                                len: 0,
-                                crc: None,
-                            }),
-                        );
-                    }
-                } else if path != "/" {
-                    index.push(ArchiveEntry::dir(path));
-                }
+                let loc = FileLoc {
+                    folder: usize::MAX, // never indexed: `len == 0`
+                    off: 0,
+                    len: 0,
+                    crc: None,
+                };
+                (!is_empty_file, 0, Ok(loc))
             } else {
                 let sub = subs
                     .get(sub_idx)
                     .ok_or_else(|| Error::InvalidImage("7z: more files than substreams".into()))?;
                 sub_idx += 1;
-                if path != "/" {
-                    let mut e = ArchiveEntry::regular(
-                        path.clone(),
-                        crate::fs::archive::DataLocator {
-                            offset: 0,
-                            compressed_len: 0,
-                            uncompressed_len: sub.len,
-                            method: crate::fs::archive::Method::Stored,
-                            crypto: crate::fs::archive::Crypto::None,
-                            crc32: None,
-                        },
-                    );
-                    e.kind = EntryKind::Regular;
-                    index.push(e);
+                let loc = match &runs[sub.folder].decodable {
+                    Decodable::No(reason) => Err(reason.clone()),
+                    // Decodable, or needs a password: `open_file` reports
+                    // the latter per read.
+                    _ => Ok(FileLoc {
+                        folder: sub.folder,
+                        off: sub.off,
+                        len: sub.len,
+                        crc: sub.crc,
+                    }),
+                };
+                (false, sub.len, loc)
+            };
+            if path == "/" {
+                continue;
+            }
 
-                    let run = &runs[sub.folder];
-                    if let Decodable::No(reason) = &run.decodable {
-                        files.insert(path, Entry::Unsupported(reason.clone()));
-                    } else {
-                        // Decodable, or needs a password: `open_file`
-                        // reports the latter per read.
-                        files.insert(
-                            path,
-                            Entry::File(FileLoc {
-                                folder: sub.folder,
-                                off: sub.off,
-                                len: sub.len,
-                                crc: sub.crc,
-                            }),
-                        );
-                    }
+            let unix = meta.attrs[i]
+                .filter(|a| a & ATTR_UNIX_EXTENSION != 0)
+                .map(|a| a >> 16);
+            // The empty-stream / empty-file vectors decide what is a
+            // directory (as 7-Zip does); the Unix type bits only single out
+            // symlinks, whose data stream holds the target.
+            let kind = if is_dir {
+                EntryKind::Dir
+            } else if !empty_stream[i] && unix.is_some_and(|m| m & S_IFMT == S_IFLNK) {
+                EntryKind::Symlink
+            } else {
+                EntryKind::Regular
+            };
+            let mut e = if kind == EntryKind::Dir {
+                ArchiveEntry::dir(path.clone())
+            } else {
+                ArchiveEntry::regular(
+                    path.clone(),
+                    crate::fs::archive::DataLocator {
+                        offset: 0,
+                        compressed_len: 0,
+                        uncompressed_len: size,
+                        method: crate::fs::archive::Method::Stored,
+                        crypto: crate::fs::archive::Crypto::None,
+                        crc32: None,
+                    },
+                )
+            };
+            e.kind = kind;
+            e.mode = entry_mode(kind, meta.attrs[i], unix);
+            e.mtime = meta.mtime[i].unwrap_or(0);
+            e.atime = meta.atime[i].unwrap_or(0);
+            e.ctime = meta.ctime[i].unwrap_or(0);
+            match kind {
+                EntryKind::Dir => {}
+                EntryKind::Symlink => {
+                    e.data = None;
+                    files.insert(path, Entry::Symlink(loc));
+                }
+                _ => {
+                    let entry = match loc {
+                        Ok(loc) => Entry::File(loc),
+                        Err(reason) => Entry::Unsupported(reason),
+                    };
+                    files.insert(path, entry);
                 }
             }
+            index.push(e);
         }
         Ok(())
+    }
+
+    /// Per-file metadata from the FilesInfo time / attribute properties,
+    /// one slot per file (`None` = not recorded).
+    struct FilesMeta {
+        /// Unix seconds.
+        mtime: Vec<Option<u64>>,
+        atime: Vec<Option<u64>>,
+        ctime: Vec<Option<u64>>,
+        /// kWinAttributes: Windows bits low, Unix `st_mode` high (0x8000).
+        attrs: Vec<Option<u32>>,
+    }
+
+    /// A FilesInfo "defined" vector: an all-defined byte, else one bit per
+    /// file.
+    fn defined_vector(c: &mut Cur, n: usize) -> Result<Vec<bool>> {
+        if c.byte()? != 0 {
+            Ok(vec![true; n])
+        } else {
+            c.bits(n)
+        }
+    }
+
+    /// The per-file values of a kCTime / kATime / kMTime (`width` 8) or
+    /// kWinAttributes (`width` 4) property ending at `end`: a defined
+    /// vector, the External byte, then one little-endian value per defined
+    /// file. `None` when the values live in an additional stream (External),
+    /// which no archiver writes; the property is then ignored.
+    fn per_file_values(
+        c: &mut Cur,
+        n: usize,
+        end: usize,
+        width: usize,
+    ) -> Result<Option<Vec<Option<u64>>>> {
+        let defined = defined_vector(c, n)?;
+        if c.byte()? != 0 {
+            return Ok(None);
+        }
+        let count = defined.iter().filter(|&&d| d).count();
+        if count
+            .checked_mul(width)
+            .is_none_or(|b| b > end.saturating_sub(c.p))
+        {
+            return Err(Error::InvalidImage(
+                "7z: time / attribute values exceed their property".into(),
+            ));
+        }
+        let mut out = Vec::with_capacity(n);
+        for d in defined {
+            out.push(if d {
+                let mut v = [0u8; 8];
+                v[..width].copy_from_slice(c.bytes(width)?);
+                Some(u64::from_le_bytes(v))
+            } else {
+                None
+            });
+        }
+        Ok(Some(out))
+    }
+
+    /// FILETIME (100 ns ticks since 1601-01-01) → Unix seconds, clamped to
+    /// what `FileAttrs` holds: times before 1970 read as the epoch, times
+    /// past 2106 as `u32::MAX`.
+    fn filetime_to_unix(ft: u64) -> u64 {
+        (ft / 10_000_000)
+            .saturating_sub(FILETIME_UNIX_OFFSET)
+            .min(u64::from(u32::MAX))
+    }
+
+    /// Permission bits for an entry: the Unix mode when the attributes carry
+    /// one (and it has any permission bits), else 0o755 / 0o644 like zip's
+    /// MS-DOS entries, without the write bits when read-only is set.
+    fn entry_mode(kind: EntryKind, attrs: Option<u32>, unix: Option<u32>) -> u16 {
+        if let Some(m) = unix.map(|m| m & 0o7777).filter(|&m| m != 0) {
+            return m as u16;
+        }
+        let base = match kind {
+            EntryKind::Dir => 0o755,
+            EntryKind::Symlink => 0o777,
+            _ => 0o644,
+        };
+        if attrs.is_some_and(|a| a & ATTR_READONLY != 0) {
+            base & !0o222
+        } else {
+            base
+        }
     }
 
     /// UTF-16LE, NUL-terminated, back-slash separated names → forward-slash
@@ -2685,6 +2879,281 @@ mod tests {
         folder.extend(std::iter::repeat_n([0x01, 0x00], 65).flatten());
         let mut header = one_folder_header(&folder, 1, &[0x01; 65]);
         header.extend_from_slice(&[0u8; 64]);
+        let arc = with_header(&header);
+        let mut dev = dev_from(&arc);
+        assert!(matches!(
+            SevenZFs::open(&mut dev),
+            Err(crate::Error::InvalidImage(_))
+        ));
+    }
+
+    // ─── metadata: times, modes, symlinks ───────────────────────────────
+
+    fn attrs(arc: &[u8], password: Option<&str>, path: &str) -> FileAttrs {
+        let mut dev = dev_from(arc);
+        let mut fs = SevenZFs::open_with_password(&mut dev, password).unwrap();
+        fs.getattr(&mut dev, Path::new(path)).unwrap()
+    }
+
+    fn kinds(arc: &[u8], dir: &str) -> Vec<(String, crate::fs::EntryKind)> {
+        let mut dev = dev_from(arc);
+        let mut fs = SevenZFs::open(&mut dev).unwrap();
+        let mut v: Vec<_> = fs
+            .list(&mut dev, Path::new(dir))
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.name, e.kind))
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    /// An archive from the repo's own writer: a directory with its own
+    /// mode and times, a 0600 file, a read-only file, an empty file, an
+    /// empty directory and a symlink.
+    #[cfg(feature = "sevenz-write")]
+    fn written(opts: crate::fs::archive::sevenz_write::SevenZWriteOpts) -> Vec<u8> {
+        use crate::fs::FileMeta;
+        use crate::fs::archive::ArchiveBuilder;
+        use crate::fs::archive::sevenz_write::SevenZWriter;
+
+        let meta = |mode, mtime, atime, ctime| FileMeta {
+            mode,
+            mtime,
+            atime,
+            ctime,
+            ..FileMeta::default()
+        };
+        let mut dev = MemoryBackend::growable();
+        let mut w = SevenZWriter::new(opts);
+        w.add_dir(
+            &mut dev,
+            "/d",
+            meta(0o750, 1_000_000_000, 1_100_000_000, 1_200_000_000),
+        )
+        .unwrap();
+        let body = hello();
+        w.add_file_streaming(
+            &mut dev,
+            "/d/f.txt",
+            &mut &body[..],
+            body.len() as u64,
+            meta(0o600, 1_700_000_000, 0, 0),
+        )
+        .unwrap();
+        w.add_file_streaming(
+            &mut dev,
+            "/ro.txt",
+            &mut &b"ro"[..],
+            2,
+            meta(0o444, 5, 0, 0),
+        )
+        .unwrap();
+        w.add_file_streaming(
+            &mut dev,
+            "/empty.txt",
+            &mut &b""[..],
+            0,
+            meta(0o640, 6, 0, 0),
+        )
+        .unwrap();
+        w.add_dir(&mut dev, "/void", meta(0o700, 7, 0, 0)).unwrap();
+        w.add_symlink(&mut dev, "/link", "d/f.txt", meta(0o777, 8, 0, 0))
+            .unwrap();
+        w.finish(&mut dev).unwrap();
+        let len = w.position() as usize;
+        let mut v = dev.into_bytes();
+        v.truncate(len);
+        v
+    }
+
+    #[cfg(feature = "sevenz-write")]
+    fn check_written(arc: &[u8], password: Option<&str>) {
+        use crate::fs::EntryKind as K;
+
+        let a = attrs(arc, password, "/d");
+        assert_eq!((a.kind, a.mode), (K::Dir, 0o750));
+        assert_eq!(
+            (a.mtime, a.atime, a.ctime),
+            (1_000_000_000, 1_100_000_000, 1_200_000_000)
+        );
+        let a = attrs(arc, password, "/d/f.txt");
+        assert_eq!((a.kind, a.mode, a.size), (K::Regular, 0o600, 54));
+        // No atime / ctime recorded: both fall back to mtime.
+        assert_eq!(
+            (a.mtime, a.atime, a.ctime),
+            (1_700_000_000, 1_700_000_000, 1_700_000_000)
+        );
+        let a = attrs(arc, password, "/ro.txt");
+        assert_eq!((a.kind, a.mode, a.mtime), (K::Regular, 0o444, 5));
+        let a = attrs(arc, password, "/empty.txt");
+        assert_eq!((a.kind, a.mode, a.size, a.mtime), (K::Regular, 0o640, 0, 6));
+        let a = attrs(arc, password, "/void");
+        assert_eq!((a.kind, a.mode, a.mtime), (K::Dir, 0o700, 7));
+        let a = attrs(arc, password, "/link");
+        assert_eq!((a.kind, a.mode, a.mtime), (K::Symlink, 0o777, 8));
+
+        let mut dev = dev_from(arc);
+        let mut fs = SevenZFs::open_with_password(&mut dev, password).unwrap();
+        assert_eq!(
+            fs.read_symlink(&mut dev, Path::new("/link")).unwrap(),
+            Path::new("d/f.txt")
+        );
+        // A symlink is not a regular file, as with the other archives;
+        // and a regular file is not a symlink.
+        assert!(fs.read_file(&mut dev, Path::new("/link")).is_err());
+        assert!(fs.read_symlink(&mut dev, Path::new("/ro.txt")).is_err());
+        assert!(fs.list(&mut dev, Path::new("/void")).unwrap().is_empty());
+        let mut out = Vec::new();
+        fs.read_file(&mut dev, Path::new("/d/f.txt"))
+            .unwrap()
+            .read_to_end(&mut out)
+            .unwrap();
+        assert_eq!(out, hello());
+    }
+
+    /// Modes, all three times and symlinks written by `sevenz_write` read
+    /// back, through Copy and solid LZMA2 folders.
+    #[cfg(feature = "sevenz-write")]
+    #[test]
+    fn metadata_round_trip() {
+        use crate::fs::EntryKind as K;
+        use crate::fs::archive::sevenz_write::{SevenZCompression, SevenZWriteOpts};
+
+        for compression in [SevenZCompression::Copy, SevenZCompression::Lzma2] {
+            let arc = written(SevenZWriteOpts {
+                compression,
+                ..SevenZWriteOpts::default()
+            });
+            check_written(&arc, None);
+            assert_eq!(
+                kinds(&arc, "/"),
+                vec![
+                    ("d".into(), K::Dir),
+                    ("empty.txt".into(), K::Regular),
+                    ("link".into(), K::Symlink),
+                    ("ro.txt".into(), K::Regular),
+                    ("void".into(), K::Dir),
+                ]
+            );
+        }
+    }
+
+    /// A symlink target inside an encrypted folder decodes with the
+    /// password, and asks for it without.
+    #[cfg(all(feature = "sevenz-write", feature = "sevenz-aes"))]
+    #[test]
+    fn encrypted_symlink_target() {
+        use crate::fs::archive::sevenz_write::SevenZWriteOpts;
+
+        for encrypt_header in [false, true] {
+            let arc = written(SevenZWriteOpts {
+                password: Some("pw".into()),
+                encrypt_header,
+                ..SevenZWriteOpts::default()
+            });
+            check_written(&arc, Some("pw"));
+            if !encrypt_header {
+                let mut dev = dev_from(&arc);
+                let mut fs = SevenZFs::open(&mut dev).unwrap();
+                let err = fs.read_symlink(&mut dev, Path::new("/link")).unwrap_err();
+                assert_needs_password(&err, "file is encrypted");
+            }
+        }
+    }
+
+    /// `7zz a -snl -mtc=on -mta=on` of a tree touched to fixed times: a
+    /// 0640 file, a read-only file, an empty directory and a symlink.
+    #[test]
+    fn metadata_from_7zz() {
+        use crate::fs::EntryKind as K;
+
+        let arc = include_bytes!("testdata/meta_7zz.7z");
+        const T: u32 = 981_173_106; // 2001-02-03 04:05:06 UTC
+        let a = attrs(arc, None, "/dir");
+        assert_eq!(
+            (a.kind, a.mode, a.mtime, a.atime),
+            (K::Dir, 0o755, 946_684_798, 946_684_798)
+        );
+        assert!(a.ctime > T, "creation time recorded");
+        let a = attrs(arc, None, "/dir/empty");
+        assert_eq!((a.kind, a.mode, a.mtime), (K::Dir, 0o755, T));
+        let a = attrs(arc, None, "/dir/file.txt");
+        assert_eq!(
+            (a.kind, a.mode, a.size, a.mtime),
+            (K::Regular, 0o640, 15, T)
+        );
+        let a = attrs(arc, None, "/ro.txt");
+        assert_eq!((a.kind, a.mode, a.mtime), (K::Regular, 0o444, T));
+        let a = attrs(arc, None, "/link");
+        assert_eq!((a.kind, a.mode, a.mtime), (K::Symlink, 0o777, T));
+
+        let mut dev = dev_from(arc);
+        let mut fs = SevenZFs::open(&mut dev).unwrap();
+        assert_eq!(
+            fs.read_symlink(&mut dev, Path::new("/link")).unwrap(),
+            Path::new("dir/file.txt")
+        );
+        assert_eq!(
+            kinds(arc, "/"),
+            vec![
+                ("dir".into(), K::Dir),
+                ("link".into(), K::Symlink),
+                ("ro.txt".into(), K::Regular),
+            ]
+        );
+        assert_eq!(
+            read_file(arc, "/dir/file.txt").unwrap(),
+            b"hello metadata\n"
+        );
+    }
+
+    /// Windows-only attributes (no Unix extension): directory and file
+    /// modes derive from the type, read-only drops the write bits. Times
+    /// defined for some files only; a pre-1970 FILETIME reads as the epoch.
+    #[test]
+    fn dos_attributes_and_partial_times() {
+        use crate::fs::EntryKind as K;
+
+        let ft = |unix: u64| ((unix + 11_644_473_600) * 10_000_000).to_le_bytes();
+        let mut header: Vec<u8> = vec![
+            0x01, // kHeader
+            0x05, // kFilesInfo
+            0x03, // numFiles = 3: dir "d", empty file "r", empty file "w"
+            0x0E, 0x01, 0xE0, // kEmptyStream: [1, 1, 1]
+            0x0F, 0x01, 0x60, // kEmptyFile: [0, 1, 1]
+            0x11, 0x0D, 0x00, b'd', 0, 0, 0, b'r', 0, 0, 0, b'w', 0, 0, 0, // kName
+        ];
+        // kMTime: defined for "d" and "w" only.
+        header.extend_from_slice(&[0x14, 2 + 1 + 16, 0x00, 0xA0, 0x00]);
+        header.extend_from_slice(&ft(1_234_567_890));
+        header.extend_from_slice(&1_000_000_000u64.to_le_bytes()); // 1604: before 1970
+        // kWinAttributes: all defined.
+        header.extend_from_slice(&[0x15, 2 + 12, 0x01, 0x00]);
+        for a in [0x10u32, 0x01 | 0x20, 0x20] {
+            header.extend_from_slice(&a.to_le_bytes());
+        }
+        header.extend_from_slice(&[0x00, 0x00]);
+        let arc = with_header(&header);
+
+        let a = attrs(&arc, None, "/d");
+        assert_eq!((a.kind, a.mode, a.mtime), (K::Dir, 0o755, 1_234_567_890));
+        let a = attrs(&arc, None, "/r");
+        assert_eq!((a.kind, a.mode, a.mtime), (K::Regular, 0o444, 0));
+        let a = attrs(&arc, None, "/w");
+        assert_eq!((a.kind, a.mode, a.mtime), (K::Regular, 0o644, 0));
+    }
+
+    /// A time property declaring more values than it holds is malformed.
+    #[test]
+    fn short_time_property_is_rejected() {
+        let header: Vec<u8> = vec![
+            0x01, 0x05, 0x01, // kHeader, kFilesInfo, numFiles = 1
+            0x0E, 0x01, 0x80, // kEmptyStream: [true]
+            0x11, 0x05, 0x00, b'a', 0x00, 0x00, 0x00, // kName: "a"
+            0x14, 0x06, 0x01, 0x00, 0, 0, 0, 0, // kMTime: all defined, 4 of 8 bytes
+            0x00, 0x00,
+        ];
         let arc = with_header(&header);
         let mut dev = dev_from(&arc);
         assert!(matches!(
