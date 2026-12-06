@@ -1336,7 +1336,6 @@ impl Xfs {
     /// Rewrite a directory inode in EXTENTS format with the given extent
     /// list and metadata. `extents` must be sorted by logical offset.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn rebuild_dir_inode(
         &mut self,
         dev: &mut dyn BlockDevice,

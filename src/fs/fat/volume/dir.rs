@@ -937,8 +937,7 @@ impl<D: SectorDriver, const S: usize> Volume<D, S> {
 
     /// Mark an entry and its long-name run deleted.
     fn delete_entry(&mut self, found: &Found) -> Result<(), Error<D::Error>> {
-        for i in 0..found.slot_count {
-            let loc = found.slots[i];
+        for &loc in found.slots.iter().take(found.slot_count) {
             let mut raw = self.entry_bytes(loc)?;
             raw[0] = DELETED;
             self.set_entry_bytes(loc, &raw)?;

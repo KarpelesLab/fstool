@@ -931,8 +931,13 @@ impl<'a> Ext2FileHandle<'a> {
         let inode = *self.staged_inode();
 
         // 1. Direct pointers.
-        for n in (from as usize)..N_DIRECT {
-            let b = inode.block[n];
+        for (n, &b) in inode
+            .block
+            .iter()
+            .enumerate()
+            .take(N_DIRECT)
+            .skip(from as usize)
+        {
             if b != 0 {
                 self.ext.free_block(b);
                 self.staged_inode_mut().block[n] = 0;

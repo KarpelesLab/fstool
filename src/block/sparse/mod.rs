@@ -235,9 +235,6 @@ fn lock(file: &File, exclusive: bool, what: &Path) -> crate::Result<()> {
 /// True for a symlink, or on Windows any reparse point (junctions,
 /// mount points and the like as well as symlinks).
 fn is_link(meta: &Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -246,7 +243,7 @@ fn is_link(meta: &Metadata) -> bool {
             return true;
         }
     }
-    false
+    meta.file_type().is_symlink()
 }
 
 /// Refuse anything that is not a plain regular file (symlinks and

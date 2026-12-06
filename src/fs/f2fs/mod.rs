@@ -771,13 +771,10 @@ mod tests {
                 && !ino.is_inline_data()
                 && !bytes.is_empty()
             {
-                let n_blocks = bytes.len().div_ceil(F2FS_BLKSIZE);
-                for i in 0..n_blocks {
+                for (i, chunk) in bytes.chunks(F2FS_BLKSIZE).enumerate() {
                     let phys = alloc();
-                    let start = i * F2FS_BLKSIZE;
-                    let end = (start + F2FS_BLKSIZE).min(bytes.len());
                     let mut blk = vec![0u8; F2FS_BLKSIZE];
-                    blk[..end - start].copy_from_slice(&bytes[start..end]);
+                    blk[..chunk.len()].copy_from_slice(chunk);
                     dev.write_at(phys as u64 * bs, &blk).unwrap();
                     if i < super::constants::ADDRS_PER_INODE {
                         ino.i_addr[i] = phys;
