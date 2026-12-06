@@ -1,12 +1,13 @@
 //! 7-Zip (`.7z`) writer.
 //!
 //! Written from the public `7zFormat.txt` description of the container.
-//! The builder streams file bodies through the selected coder straight
-//! onto the device, right after the 32-byte signature header, and keeps
-//! only per-file metadata in memory. On [`finish`](ArchiveBuilder::finish)
-//! it appends the end header (by default LZMA-packed behind a
-//! `kEncodedHeader`, as 7-Zip does) and finally fills in the signature
-//! header, whose CRCs cover the header just written.
+//! The builder streams file bodies through the selected coder chain
+//! straight onto the device, right after the 32-byte signature header,
+//! and keeps only per-file metadata in memory. On
+//! [`finish`](ArchiveBuilder::finish) it appends the end header (by
+//! default LZMA-packed behind a `kEncodedHeader`, as 7-Zip does) and
+//! finally fills in the signature header, whose CRCs cover the header
+//! just written.
 //!
 //! ```text
 //!   0      signature header (32 bytes, written last)
@@ -23,18 +24,36 @@
 //!   per file with `solid=false`.
 //! - **Copy**: same folder layout, bodies stored verbatim (`level=0` also
 //!   selects it, as 7-Zip's `-mx0` does).
+//! - **Filters** ([`SevenZWriteOpts::filter`]): a BCJ branch converter
+//!   (x86, ARM, ARM-Thumb, ARM64, PPC, SPARC, IA-64, RISC-V) or Delta in
+//!   front of the coder, as 7-Zip's `-mf=`.
+//! - **AES-256** ([`SevenZWriteOpts::password`], feature `sevenz-aes`):
+//!   the coder output is encrypted with 7zAES (AES-256-CBC, SHA-256 key
+//!   derivation over 2^19 rounds, no salt, a random IV per folder), as
+//!   7-Zip's `-p`. The key is derived once per archive. With
+//!   [`SevenZWriteOpts::encrypt_header`] (the default when a password is
+//!   set, like `-mhe=on`) the header is encrypted too, so even the file
+//!   names need the password.
+//!
+//! Folders list their coders in 7-Zip's order, packed side first, each
+//! coder's input bound to the previous coder's output:
+//!
+//! ```text
+//!   [7zAES] → LZMA2 | Copy → [BCJ | Delta]  → file data
+//! ```
 //!
 //! ## Entries
 //!
 //! Names are UTF-16LE with `/` separators (as 7-Zip writes them on Unix).
 //! Directories and empty files are `kEmptyStream` entries (`kEmptyFile`
-//! for the latter). Every entry carries `kMTime` and `kAttributes`; the
-//! attributes hold the Windows bits in the low 16 bits and, flagged by
-//! `0x8000`, the full Unix `st_mode` (type + permissions) in the high 16
-//! bits. Symlinks are stored as 7-Zip's `-snl` does: a regular stream
-//! whose data is the link target, with `S_IFLNK` in the Unix mode.
-//! Device nodes, FIFOs and sockets have no 7z representation and are
-//! refused.
+//! for the latter). Every entry carries `kMTime` and `kAttributes`;
+//! `kCTime` / `kATime` are written for entries whose metadata has a
+//! non-zero creation/change or access time. The attributes hold the
+//! Windows bits in the low 16 bits and, flagged by `0x8000`, the full
+//! Unix `st_mode` (type + permissions) in the high 16 bits. Symlinks are
+//! stored as 7-Zip's `-snl` does: a regular stream whose data is the link
+//! target, with `S_IFLNK` in the Unix mode. Device nodes, FIFOs and
+//! sockets have no 7z representation and are refused.
 
 use std::io::Read;
 
@@ -68,6 +87,8 @@ const K_NUM_UNPACK_STREAM: u8 = 0x0D;
 const K_EMPTY_STREAM: u8 = 0x0E;
 const K_EMPTY_FILE: u8 = 0x0F;
 const K_NAME: u8 = 0x11;
+const K_CTIME: u8 = 0x12;
+const K_ATIME: u8 = 0x13;
 const K_MTIME: u8 = 0x14;
 const K_ATTRIBUTES: u8 = 0x15;
 const K_ENCODED_HEADER: u8 = 0x17;
@@ -76,6 +97,16 @@ const K_ENCODED_HEADER: u8 = 0x17;
 const CODER_COPY: &[u8] = &[0x00];
 const CODER_LZMA2: &[u8] = &[0x21];
 const CODER_LZMA: &[u8] = &[0x03, 0x01, 0x01];
+const CODER_AES: &[u8] = &[0x06, 0xF1, 0x07, 0x01];
+const CODER_DELTA: &[u8] = &[0x03];
+const CODER_BCJ_X86: &[u8] = &[0x03, 0x03, 0x01, 0x03];
+const CODER_BCJ_PPC: &[u8] = &[0x03, 0x03, 0x02, 0x05];
+const CODER_BCJ_IA64: &[u8] = &[0x03, 0x03, 0x04, 0x01];
+const CODER_BCJ_ARM: &[u8] = &[0x03, 0x03, 0x05, 0x01];
+const CODER_BCJ_ARMT: &[u8] = &[0x03, 0x03, 0x07, 0x01];
+const CODER_BCJ_SPARC: &[u8] = &[0x03, 0x03, 0x08, 0x05];
+const CODER_BCJ_ARM64: &[u8] = &[0x0A];
+const CODER_BCJ_RISCV: &[u8] = &[0x0B];
 
 // Windows attribute bits.
 const FILE_ATTRIBUTE_READONLY: u32 = 0x01;
@@ -119,8 +150,92 @@ impl SevenZCompression {
     }
 }
 
+/// Filter applied to file data before the coder (7-Zip's `-mf=`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SevenZFilter {
+    /// No filter (default).
+    None,
+    /// BCJ x86 branch converter (`03030103`).
+    X86,
+    /// BCJ ARM (`03030501`).
+    Arm,
+    /// BCJ ARM-Thumb (`03030701`).
+    ArmThumb,
+    /// BCJ ARM64 (`0A`).
+    Arm64,
+    /// BCJ PowerPC, big-endian (`03030205`).
+    Ppc,
+    /// BCJ SPARC (`03030805`).
+    Sparc,
+    /// BCJ IA-64 (`03030401`).
+    Ia64,
+    /// BCJ RISC-V (`0B`).
+    RiscV,
+    /// Delta with the given byte distance, `1..=256` (`03`).
+    Delta(u16),
+}
+
+impl SevenZFilter {
+    /// `none`, `bcj` / `x86`, `arm`, `armt`, `arm64`, `ppc`, `sparc`,
+    /// `ia64`, `riscv`, `delta` (distance 1) or `delta:N`.
+    fn parse(s: &str) -> Option<Self> {
+        let s = s.to_ascii_lowercase();
+        if let Some(n) = s.strip_prefix("delta:") {
+            let d: u16 = n.parse().ok()?;
+            return (1..=256).contains(&d).then_some(Self::Delta(d));
+        }
+        Some(match s.as_str() {
+            "none" | "off" => Self::None,
+            "bcj" | "x86" => Self::X86,
+            "arm" => Self::Arm,
+            "armt" | "armthumb" | "thumb" => Self::ArmThumb,
+            "arm64" | "aarch64" => Self::Arm64,
+            "ppc" | "powerpc" => Self::Ppc,
+            "sparc" => Self::Sparc,
+            "ia64" => Self::Ia64,
+            "riscv" => Self::RiscV,
+            "delta" => Self::Delta(1),
+            _ => return None,
+        })
+    }
+
+    /// Coder id and properties, `None` for no filter.
+    fn coder(self) -> Option<(&'static [u8], Vec<u8>)> {
+        Some(match self {
+            Self::None => return None,
+            Self::X86 => (CODER_BCJ_X86, Vec::new()),
+            Self::Arm => (CODER_BCJ_ARM, Vec::new()),
+            Self::ArmThumb => (CODER_BCJ_ARMT, Vec::new()),
+            Self::Arm64 => (CODER_BCJ_ARM64, Vec::new()),
+            Self::Ppc => (CODER_BCJ_PPC, Vec::new()),
+            Self::Sparc => (CODER_BCJ_SPARC, Vec::new()),
+            Self::Ia64 => (CODER_BCJ_IA64, Vec::new()),
+            Self::RiscV => (CODER_BCJ_RISCV, Vec::new()),
+            Self::Delta(d) => (CODER_DELTA, vec![(d - 1) as u8]),
+        })
+    }
+
+    fn encoder(self) -> Option<Box<dyn compcol::Encoder + Send>> {
+        use compcol::bcj;
+        let cfg = bcj::Config::default();
+        Some(match self {
+            Self::None => return None,
+            Self::X86 => Box::new(bcj::X86Encoder::new(cfg)),
+            Self::Arm => Box::new(bcj::ArmEncoder::new(cfg)),
+            Self::ArmThumb => Box::new(bcj::ArmThumbEncoder::new(cfg)),
+            Self::Arm64 => Box::new(bcj::Arm64Encoder::new(cfg)),
+            Self::Ppc => Box::new(bcj::PpcEncoder::new(cfg)),
+            Self::Sparc => Box::new(bcj::SparcEncoder::new(cfg)),
+            Self::Ia64 => Box::new(bcj::Ia64Encoder::new(cfg)),
+            Self::RiscV => Box::new(bcj::RiscVEncoder::new(cfg)),
+            Self::Delta(d) => Box::new(compcol::delta::Encoder::new(usize::from(d))),
+        })
+    }
+}
+
 /// 7z creation options.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct SevenZWriteOpts {
     /// Coder for file data.
@@ -143,6 +258,33 @@ pub struct SevenZWriteOpts {
     /// Pack the end header with LZMA behind a `kEncodedHeader` (default),
     /// falling back to a plain header when that would not be smaller.
     pub header_compression: bool,
+    /// Filter in front of the coder (none by default).
+    pub filter: SevenZFilter,
+    /// Encrypt file data with 7zAES under this password (UTF-8; 7-Zip
+    /// hashes it as UTF-16LE). Needs the `sevenz-aes` feature — without
+    /// it, a password makes the writer fail with `Unsupported`.
+    pub password: Option<String>,
+    /// With a password, also encrypt the header (file names, sizes,
+    /// times), like 7-Zip's `-mhe=on`. Default `true`; ignored without a
+    /// password.
+    pub encrypt_header: bool,
+}
+
+impl std::fmt::Debug for SevenZWriteOpts {
+    // Never print the password.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SevenZWriteOpts")
+            .field("compression", &self.compression)
+            .field("level", &self.level)
+            .field("solid", &self.solid)
+            .field("solid_size", &self.solid_size)
+            .field("dict_size", &self.dict_size)
+            .field("header_compression", &self.header_compression)
+            .field("filter", &self.filter)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("encrypt_header", &self.encrypt_header)
+            .finish()
+    }
 }
 
 impl Default for SevenZWriteOpts {
@@ -154,6 +296,9 @@ impl Default for SevenZWriteOpts {
             solid_size: None,
             dict_size: LZMA2_MAX_DICT,
             header_compression: true,
+            filter: SevenZFilter::None,
+            password: None,
+            encrypt_header: true,
         }
     }
 }
@@ -161,7 +306,9 @@ impl Default for SevenZWriteOpts {
 impl SevenZWriteOpts {
     /// Consume the 7z keys from `bag`: `compression=lzma2|copy`,
     /// `level=0..9`, `solid=bool`, `solid_size=SIZE`, `dict_size=SIZE`,
-    /// `header_compression=bool`.
+    /// `header_compression=bool`,
+    /// `filter=none|bcj|arm|armt|arm64|ppc|sparc|ia64|riscv|delta[:N]`,
+    /// `password=STRING`, `encrypt_header=bool`.
     pub fn apply_options(&mut self, bag: &mut crate::format_opts::OptionMap) -> Result<()> {
         if let Some(l) = bag.take_u32("level")? {
             if l > 9 {
@@ -206,7 +353,29 @@ impl SevenZWriteOpts {
         if let Some(h) = bag.take_bool("header_compression")? {
             self.header_compression = h;
         }
+        if let Some(f) = bag.take_str("filter") {
+            self.filter = SevenZFilter::parse(&f).ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "7z: unknown filter {f:?} (use none, bcj, arm, armt, arm64, ppc, \
+                     sparc, ia64, riscv or delta:1..256)"
+                ))
+            })?;
+        }
+        if let Some(p) = bag.take_str("password") {
+            if p.is_empty() {
+                return Err(Error::InvalidArgument("7z: empty password".into()));
+            }
+            self.password = Some(p);
+        }
+        if let Some(e) = bag.take_bool("encrypt_header")? {
+            self.encrypt_header = e;
+        }
         Ok(())
+    }
+
+    /// The header is encrypted: a password is set and `encrypt_header`.
+    fn header_encrypted(&self) -> bool {
+        self.password.is_some() && self.encrypt_header
     }
 }
 
@@ -217,6 +386,9 @@ pub struct SevenZWriterFs(pub ArchiveFs);
 
 impl SevenZWriterFs {
     pub fn format(_dev: &mut dyn BlockDevice, opts: &SevenZWriteOpts) -> Result<Self> {
+        if opts.password.is_some() {
+            seal::available()?;
+        }
         Ok(Self(ArchiveFs::writer(
             "7z",
             Box::new(SevenZWriter::new(opts.clone())),
@@ -249,27 +421,272 @@ struct Entry {
     /// Empty-stream entry that is a file (not a directory).
     empty_file: bool,
     mtime: u32,
+    /// Access / creation-change times; 0 = not provided.
+    atime: u32,
+    ctime: u32,
     attrib: u32,
 }
 
-/// A finished folder: one coder, one pack stream.
-struct Folder {
-    method: SevenZCompression,
-    pack_size: u64,
+/// One coder of a finished folder, with the size of its output stream.
+struct CoderRec {
+    id: &'static [u8],
+    props: Vec<u8>,
     unpack_size: u64,
+}
+
+/// A finished folder: a coder chain (packed side first), one pack stream.
+struct Folder {
+    coders: Vec<CoderRec>,
+    pack_size: u64,
     /// Per-file (size, CRC-32) of the substreams, in order.
     substreams: Vec<(u64, u32)>,
 }
 
-/// The folder currently receiving data.
-struct OpenFolder {
-    method: SevenZCompression,
+/// AES glue, real with `sevenz-aes` and an uninhabited stand-in without,
+/// so the writer itself needs no `cfg`.
+#[cfg(feature = "sevenz-aes")]
+mod seal {
+    use crate::Result;
+    use crate::fs::archive::sevenz_aes::{AesCbcEncryptor, AesProps, derive_key};
+
+    pub fn available() -> Result<()> {
+        Ok(())
+    }
+
+    /// The archive key: derived once, shared by every folder and the
+    /// header (same cycles, no salt); each stream gets its own IV.
+    pub struct Key {
+        base: AesProps,
+        key: [u8; 32],
+    }
+
+    impl Key {
+        pub fn derive(password: &str) -> Result<Self> {
+            let base = AesProps::random();
+            let key = derive_key(&base, password)?;
+            Ok(Self { base, key })
+        }
+
+        pub fn stream(&self) -> Stream {
+            let props = self.base.with_random_iv();
+            Stream {
+                enc: AesCbcEncryptor::new(self.key, props.iv()),
+                props,
+            }
+        }
+    }
+
+    pub struct Stream {
+        props: AesProps,
+        enc: AesCbcEncryptor,
+    }
+
+    impl Stream {
+        pub fn update(&mut self, data: &[u8], out: &mut Vec<u8>) {
+            self.enc.update(data, out);
+        }
+        pub fn finish(&mut self, out: &mut Vec<u8>) {
+            self.enc.finish(out);
+        }
+        pub fn props(&self) -> Vec<u8> {
+            self.props.to_bytes()
+        }
+    }
+}
+
+#[cfg(not(feature = "sevenz-aes"))]
+mod seal {
+    use crate::{Error, Result};
+
+    pub fn available() -> Result<()> {
+        Err(Error::Unsupported(
+            "7z: writing encrypted archives needs fstool built with the `sevenz-aes` feature"
+                .into(),
+        ))
+    }
+
+    pub enum Key {}
+
+    impl Key {
+        pub fn derive(_password: &str) -> Result<Self> {
+            available().map(|()| unreachable!())
+        }
+        pub fn stream(&self) -> Stream {
+            match *self {}
+        }
+    }
+
+    pub enum Stream {}
+
+    impl Stream {
+        pub fn update(&mut self, _data: &[u8], _out: &mut Vec<u8>) {
+            match *self {}
+        }
+        pub fn finish(&mut self, _out: &mut Vec<u8>) {
+            match *self {}
+        }
+        pub fn props(&self) -> Vec<u8> {
+            match *self {}
+        }
+    }
+}
+
+/// Last stage of a folder: optional encryption, then the device.
+struct Sink {
+    aes: Option<seal::Stream>,
+    /// Bytes that entered this stage (the AES coder's unpack size).
+    coded: u64,
+    /// Bytes written to the device (the folder's pack size).
+    packed: u64,
+    scratch: Vec<u8>,
+}
+
+impl Sink {
+    fn new(aes: Option<seal::Stream>) -> Self {
+        Self {
+            aes,
+            coded: 0,
+            packed: 0,
+            scratch: Vec::new(),
+        }
+    }
+
+    fn put(&mut self, dev: &mut dyn BlockDevice, pos: &mut u64, data: &[u8]) -> Result<()> {
+        dev.write_at(*pos, data)?;
+        *pos += data.len() as u64;
+        self.packed += data.len() as u64;
+        Ok(())
+    }
+
+    fn write(&mut self, dev: &mut dyn BlockDevice, pos: &mut u64, data: &[u8]) -> Result<()> {
+        self.coded += data.len() as u64;
+        let Some(aes) = self.aes.as_mut() else {
+            return self.put(dev, pos, data);
+        };
+        let mut ct = std::mem::take(&mut self.scratch);
+        ct.clear();
+        aes.update(data, &mut ct);
+        let r = self.put(dev, pos, &ct);
+        self.scratch = ct;
+        r
+    }
+
+    fn finish(&mut self, dev: &mut dyn BlockDevice, pos: &mut u64) -> Result<()> {
+        let Some(aes) = self.aes.as_mut() else {
+            return Ok(());
+        };
+        let mut ct = Vec::new();
+        aes.finish(&mut ct);
+        self.put(dev, pos, &ct)
+    }
+}
+
+/// Middle stage: LZMA2 (with periodic dictionary resets) or Copy.
+struct Compressor {
     lzma2: Option<Box<compcol::lzma2::Encoder>>,
-    pack_size: u64,
-    unpack_size: u64,
+    dict: u64,
     /// Bytes fed since the last LZMA2 dictionary reset.
     since_reset: u64,
+    out: Vec<u8>,
+}
+
+impl Compressor {
+    fn write(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        pos: &mut u64,
+        sink: &mut Sink,
+        mut data: &[u8],
+    ) -> Result<()> {
+        let Some(enc) = self.lzma2.as_mut() else {
+            return sink.write(dev, pos, data);
+        };
+        while !data.is_empty() {
+            // Reset the dictionary every `dict` bytes so no match reaches
+            // further back than the advertised dictionary size.
+            if self.since_reset == self.dict {
+                loop {
+                    let (p, st) = enc.flush(&mut self.out, Flush::Full).map_err(codec_err)?;
+                    sink.write(dev, pos, &self.out[..p.written])?;
+                    if st == Status::InputEmpty {
+                        break;
+                    }
+                }
+                self.since_reset = 0;
+            }
+            let room = (self.dict - self.since_reset).min(data.len() as u64) as usize;
+            let (mut part, rest) = data.split_at(room);
+            data = rest;
+            self.since_reset += part.len() as u64;
+            while !part.is_empty() {
+                let (p, _) = enc.encode(part, &mut self.out).map_err(codec_err)?;
+                sink.write(dev, pos, &self.out[..p.written])?;
+                part = &part[p.consumed..];
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, dev: &mut dyn BlockDevice, pos: &mut u64, sink: &mut Sink) -> Result<()> {
+        let Some(enc) = self.lzma2.as_mut() else {
+            return Ok(());
+        };
+        loop {
+            let (p, st) = enc.finish(&mut self.out).map_err(codec_err)?;
+            sink.write(dev, pos, &self.out[..p.written])?;
+            if st == Status::StreamEnd {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// First stage: a BCJ / Delta filter.
+struct Filter {
+    enc: Box<dyn compcol::Encoder + Send>,
+    out: Vec<u8>,
+}
+
+/// The folder currently receiving data: filter → compressor → sink.
+struct OpenFolder {
+    filter: Option<Filter>,
+    comp: Compressor,
+    sink: Sink,
+    unpack_size: u64,
     substreams: Vec<(u64, u32)>,
+}
+
+impl OpenFolder {
+    fn write(&mut self, dev: &mut dyn BlockDevice, pos: &mut u64, mut data: &[u8]) -> Result<()> {
+        let Some(f) = self.filter.as_mut() else {
+            return self.comp.write(dev, pos, &mut self.sink, data);
+        };
+        while !data.is_empty() {
+            let (p, _) = f.enc.encode(data, &mut f.out).map_err(codec_err)?;
+            if p.consumed == 0 && p.written == 0 {
+                return Err(Error::InvalidImage("7z: filter encoder stalled".into()));
+            }
+            self.comp
+                .write(dev, pos, &mut self.sink, &f.out[..p.written])?;
+            data = &data[p.consumed..];
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, dev: &mut dyn BlockDevice, pos: &mut u64) -> Result<()> {
+        if let Some(f) = self.filter.as_mut() {
+            loop {
+                let (p, st) = f.enc.finish(&mut f.out).map_err(codec_err)?;
+                self.comp
+                    .write(dev, pos, &mut self.sink, &f.out[..p.written])?;
+                if st == Status::StreamEnd {
+                    break;
+                }
+            }
+        }
+        self.comp.finish(dev, pos, &mut self.sink)?;
+        self.sink.finish(dev, pos)
+    }
 }
 
 /// Streaming 7z builder (see the module docs).
@@ -280,8 +697,9 @@ pub struct SevenZWriter {
     entries: Vec<Entry>,
     folders: Vec<Folder>,
     open: Option<OpenFolder>,
+    /// Archive key, derived on first use when a password is set.
+    key: Option<seal::Key>,
     buf: Vec<u8>,
-    out: Vec<u8>,
 }
 
 impl SevenZWriter {
@@ -292,8 +710,8 @@ impl SevenZWriter {
             entries: Vec::new(),
             folders: Vec::new(),
             open: None,
+            key: None,
             buf: vec![0; CHUNK],
-            out: vec![0; CHUNK],
         }
     }
 
@@ -306,26 +724,58 @@ impl SevenZWriter {
         Ok(n.to_string())
     }
 
-    /// Close the open folder: flush the encoder and record the folder.
+    /// A fresh encryption stream (new IV) when a password is set; derives
+    /// the archive key on first use.
+    fn cipher(&mut self) -> Result<Option<seal::Stream>> {
+        let Some(pw) = self.opts.password.as_deref() else {
+            return Ok(None);
+        };
+        if self.key.is_none() {
+            self.key = Some(seal::Key::derive(pw)?);
+        }
+        Ok(self.key.as_ref().map(seal::Key::stream))
+    }
+
+    /// Close the open folder: flush the coder chain and record the folder.
     fn close_folder(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
         let Some(mut f) = self.open.take() else {
             return Ok(());
         };
-        if let Some(enc) = f.lzma2.as_mut() {
-            loop {
-                let (p, st) = enc.finish(&mut self.out).map_err(codec_err)?;
-                dev.write_at(self.pos, &self.out[..p.written])?;
-                self.pos += p.written as u64;
-                f.pack_size += p.written as u64;
-                if st == Status::StreamEnd {
-                    break;
-                }
-            }
+        f.finish(dev, &mut self.pos)?;
+        let mut coders = Vec::with_capacity(3);
+        if let Some(aes) = &f.sink.aes {
+            coders.push(CoderRec {
+                id: CODER_AES,
+                props: aes.props(),
+                unpack_size: f.sink.coded,
+            });
+        }
+        coders.push(match f.comp.lzma2 {
+            None => CoderRec {
+                id: CODER_COPY,
+                props: Vec::new(),
+                unpack_size: f.unpack_size,
+            },
+            // Matches never reach before the folder start or past
+            // `dict_size`, so the smaller of the two suffices.
+            Some(_) => CoderRec {
+                id: CODER_LZMA2,
+                props: vec![lzma2_dict_prop(f.unpack_size.min(self.opts.dict_size))],
+                unpack_size: f.unpack_size,
+            },
+        });
+        if f.filter.is_some()
+            && let Some((id, props)) = self.opts.filter.coder()
+        {
+            coders.push(CoderRec {
+                id,
+                props,
+                unpack_size: f.unpack_size,
+            });
         }
         self.folders.push(Folder {
-            method: f.method,
-            pack_size: f.pack_size,
-            unpack_size: f.unpack_size,
+            coders,
+            pack_size: f.sink.packed,
             substreams: f.substreams,
         });
         Ok(())
@@ -344,56 +794,24 @@ impl SevenZWriter {
             }
             self.close_folder(dev)?;
         }
-        let method = self.opts.compression;
+        let aes = self.cipher()?;
+        let lzma2 = (self.opts.compression == SevenZCompression::Lzma2)
+            .then(|| Box::new(compcol::lzma2::Encoder::new()));
         self.open = Some(OpenFolder {
-            method,
-            lzma2: (method == SevenZCompression::Lzma2)
-                .then(|| Box::new(compcol::lzma2::Encoder::new())),
-            pack_size: 0,
+            filter: self.opts.filter.encoder().map(|enc| Filter {
+                enc,
+                out: vec![0; CHUNK],
+            }),
+            comp: Compressor {
+                lzma2,
+                dict: self.opts.dict_size,
+                since_reset: 0,
+                out: vec![0; CHUNK],
+            },
+            sink: Sink::new(aes),
             unpack_size: 0,
-            since_reset: 0,
             substreams: Vec::new(),
         });
-        Ok(())
-    }
-
-    /// Feed `data` through the open folder's coder onto the device.
-    fn feed(&mut self, dev: &mut dyn BlockDevice, mut data: &[u8]) -> Result<()> {
-        let dict = self.opts.dict_size;
-        let f = self.open.as_mut().expect("folder open");
-        let Some(enc) = f.lzma2.as_mut() else {
-            dev.write_at(self.pos, data)?;
-            self.pos += data.len() as u64;
-            f.pack_size += data.len() as u64;
-            return Ok(());
-        };
-        while !data.is_empty() {
-            // Reset the dictionary every `dict` bytes so no match reaches
-            // further back than the advertised dictionary size.
-            if f.since_reset == dict {
-                loop {
-                    let (p, st) = enc.flush(&mut self.out, Flush::Full).map_err(codec_err)?;
-                    dev.write_at(self.pos, &self.out[..p.written])?;
-                    self.pos += p.written as u64;
-                    f.pack_size += p.written as u64;
-                    if st == Status::InputEmpty {
-                        break;
-                    }
-                }
-                f.since_reset = 0;
-            }
-            let room = (dict - f.since_reset).min(data.len() as u64) as usize;
-            let (mut part, rest) = data.split_at(room);
-            data = rest;
-            f.since_reset += part.len() as u64;
-            while !part.is_empty() {
-                let (p, _) = enc.encode(part, &mut self.out).map_err(codec_err)?;
-                dev.write_at(self.pos, &self.out[..p.written])?;
-                self.pos += p.written as u64;
-                f.pack_size += p.written as u64;
-                part = &part[p.consumed..];
-            }
-        }
         Ok(())
     }
 
@@ -409,11 +827,12 @@ impl SevenZWriter {
         let mut remaining = len;
         let mut buf = std::mem::take(&mut self.buf);
         let res: Result<()> = (|| {
+            let f = self.open.as_mut().expect("folder open");
             while remaining > 0 {
                 let want = remaining.min(buf.len() as u64) as usize;
                 body.read_exact(&mut buf[..want]).map_err(Error::from)?;
                 crc = crate::crc::crc32_append(crc, &buf[..want]);
-                self.feed(dev, &buf[..want])?;
+                f.write(dev, &mut self.pos, &buf[..want])?;
                 remaining -= want as u64;
             }
             Ok(())
@@ -446,9 +865,77 @@ impl SevenZWriter {
             has_stream,
             empty_file: !has_stream && !is_dir,
             mtime: meta.mtime,
+            atime: meta.atime,
+            ctime: meta.ctime,
             attrib: attributes(unix_mode),
         });
         Ok(())
+    }
+
+    /// Write the end header (plain, LZMA-packed or encrypted) after the
+    /// pack streams; returns the bytes of the "next header" record.
+    // Without `sevenz-aes` the encrypted branch is statically dead: the
+    // stand-in cipher stream is uninhabited.
+    #[cfg_attr(
+        not(feature = "sevenz-aes"),
+        allow(unreachable_code, unused_variables, unused_mut, unused_assignments)
+    )]
+    fn write_header(&mut self, dev: &mut dyn BlockDevice) -> Result<Vec<u8>> {
+        let header = build_header(&self.entries, &self.folders);
+        let level = self.opts.level.max(1) as u8;
+        if self.opts.header_encrypted() {
+            // Always a kEncodedHeader: [7zAES, LZMA] or [7zAES] alone.
+            let mut stream = header.clone();
+            let mut lzma = None;
+            if self.opts.header_compression {
+                let (props, packed) = lzma_compress(&header, level)?;
+                lzma = Some(CoderRec {
+                    id: CODER_LZMA,
+                    props: props.to_vec(),
+                    unpack_size: header.len() as u64,
+                });
+                stream = packed;
+            }
+            let mut aes = self.cipher()?.expect("password set");
+            let mut ct = Vec::with_capacity(stream.len() + 16);
+            aes.update(&stream, &mut ct);
+            aes.finish(&mut ct);
+            let mut coders = vec![CoderRec {
+                id: CODER_AES,
+                props: aes.props(),
+                unpack_size: stream.len() as u64,
+            }];
+            coders.extend(lzma);
+            let pack_pos = self.pos - SIGNATURE_HEADER_LEN;
+            dev.write_at(self.pos, &ct)?;
+            self.pos += ct.len() as u64;
+            return Ok(build_encoded_header(
+                pack_pos,
+                ct.len() as u64,
+                &coders,
+                crate::crc::crc32(&header),
+            ));
+        }
+        if self.opts.header_compression {
+            let (props, packed) = lzma_compress(&header, level)?;
+            let coders = [CoderRec {
+                id: CODER_LZMA,
+                props: props.to_vec(),
+                unpack_size: header.len() as u64,
+            }];
+            let enc = build_encoded_header(
+                self.pos - SIGNATURE_HEADER_LEN,
+                packed.len() as u64,
+                &coders,
+                crate::crc::crc32(&header),
+            );
+            if packed.len() + enc.len() < header.len() {
+                dev.write_at(self.pos, &packed)?;
+                self.pos += packed.len() as u64;
+                return Ok(enc);
+            }
+        }
+        Ok(header)
     }
 }
 
@@ -528,24 +1015,7 @@ impl ArchiveBuilder for SevenZWriter {
         start[6..8].copy_from_slice(&VERSION);
 
         if !self.entries.is_empty() {
-            let header = build_header(&self.entries, &self.folders, self.opts.dict_size);
-            let mut next = header.clone();
-            if self.opts.header_compression {
-                let level = self.opts.level.max(1) as u8;
-                let (props, packed) = lzma_compress(&header, level)?;
-                let enc = build_encoded_header(
-                    self.pos - SIGNATURE_HEADER_LEN,
-                    packed.len() as u64,
-                    &props,
-                    header.len() as u64,
-                    crate::crc::crc32(&header),
-                );
-                if packed.len() + enc.len() < header.len() {
-                    dev.write_at(self.pos, &packed)?;
-                    self.pos += packed.len() as u64;
-                    next = enc;
-                }
-            }
+            let next = self.write_header(dev)?;
             let next_off = self.pos - SIGNATURE_HEADER_LEN;
             dev.write_at(self.pos, &next)?;
             self.pos += next.len() as u64;
@@ -613,22 +1083,64 @@ fn lzma2_dict_prop(dict: u64) -> u8 {
         .unwrap_or(40)
 }
 
-/// One single-coder folder record.
-fn put_folder(out: &mut Vec<u8>, id: &[u8], props: &[u8]) {
-    put_num(out, 1); // NumCoders
-    let mut flags = id.len() as u8;
-    if !props.is_empty() {
-        flags |= 0x20;
+/// A folder record for a chain of simple (one-in, one-out) coders,
+/// packed side first: coder `i`'s input is bound to coder `i - 1`'s
+/// output, so coder 0's input is the folder's single pack stream and the
+/// last coder's output is the folder's data.
+fn put_folder(out: &mut Vec<u8>, coders: &[CoderRec]) {
+    put_num(out, coders.len() as u64);
+    for c in coders {
+        let mut flags = c.id.len() as u8;
+        if !c.props.is_empty() {
+            flags |= 0x20;
+        }
+        out.push(flags);
+        out.extend_from_slice(c.id);
+        if !c.props.is_empty() {
+            put_num(out, c.props.len() as u64);
+            out.extend_from_slice(&c.props);
+        }
     }
-    out.push(flags);
-    out.extend_from_slice(id);
-    if !props.is_empty() {
-        put_num(out, props.len() as u64);
-        out.extend_from_slice(props);
+    // Bind pairs (InIndex, OutIndex); one pack stream, so no index list.
+    for i in 1..coders.len() as u64 {
+        put_num(out, i);
+        put_num(out, i - 1);
     }
 }
 
-fn build_header(entries: &[Entry], folders: &[Folder], dict_size: u64) -> Vec<u8> {
+/// Every coder's output size, in folder order.
+fn put_unpack_sizes(out: &mut Vec<u8>, coders: &[CoderRec]) {
+    for c in coders {
+        put_num(out, c.unpack_size);
+    }
+}
+
+/// A `kCTime` / `kATime` record; 0 means "not defined". Omitted when no
+/// entry defines the time.
+fn put_times(out: &mut Vec<u8>, id: u8, entries: &[Entry], time: impl Fn(&Entry) -> u32) {
+    let defined: Vec<bool> = entries.iter().map(|e| time(e) != 0).collect();
+    if !defined.contains(&true) {
+        return;
+    }
+    let mut v = Vec::new();
+    if defined.contains(&false) {
+        v.push(0);
+        put_bits(&mut v, &defined);
+    } else {
+        v.push(1); // AllAreDefined
+    }
+    v.push(0); // External
+    for e in entries {
+        let t = time(e);
+        if t != 0 {
+            let ft = (u64::from(t) + FILETIME_UNIX_OFFSET) * 10_000_000;
+            v.extend_from_slice(&ft.to_le_bytes());
+        }
+    }
+    put_prop(out, id, &v);
+}
+
+fn build_header(entries: &[Entry], folders: &[Folder]) -> Vec<u8> {
     let mut h = vec![K_HEADER];
 
     if !folders.is_empty() {
@@ -648,19 +1160,11 @@ fn build_header(entries: &[Entry], folders: &[Folder], dict_size: u64) -> Vec<u8
         put_num(&mut h, folders.len() as u64);
         h.push(0); // External
         for f in folders {
-            match f.method {
-                SevenZCompression::Copy => put_folder(&mut h, CODER_COPY, &[]),
-                SevenZCompression::Lzma2 => {
-                    // Matches never reach before the folder start or past
-                    // `dict_size`, so the smaller of the two suffices.
-                    let prop = lzma2_dict_prop(f.unpack_size.min(dict_size));
-                    put_folder(&mut h, CODER_LZMA2, &[prop]);
-                }
-            }
+            put_folder(&mut h, &f.coders);
         }
         h.push(K_CODERS_UNPACK_SIZE);
         for f in folders {
-            put_num(&mut h, f.unpack_size);
+            put_unpack_sizes(&mut h, &f.coders);
         }
         h.push(K_END);
 
@@ -721,6 +1225,10 @@ fn build_header(entries: &[Entry], folders: &[Folder], dict_size: u64) -> Vec<u8
     }
     put_prop(&mut h, K_NAME, &names);
 
+    // 7-Zip's order: creation, access, modification.
+    put_times(&mut h, K_CTIME, entries, |e| e.ctime);
+    put_times(&mut h, K_ATIME, entries, |e| e.atime);
+    // kMTime always, all defined (a zero mtime is the Unix epoch).
     let mut times = vec![1u8, 0]; // AllAreDefined, External
     for e in entries {
         let ft = (u64::from(e.mtime) + FILETIME_UNIX_OFFSET) * 10_000_000;
@@ -739,12 +1247,12 @@ fn build_header(entries: &[Entry], folders: &[Folder], dict_size: u64) -> Vec<u8
     h
 }
 
-/// `kEncodedHeader` pointing at an LZMA-packed copy of the real header.
+/// `kEncodedHeader` pointing at a packed (LZMA and/or AES) copy of the
+/// real header, whose CRC is `unpack_crc`.
 fn build_encoded_header(
     pack_pos: u64,
     pack_size: u64,
-    props: &[u8],
-    unpack_size: u64,
+    coders: &[CoderRec],
     unpack_crc: u32,
 ) -> Vec<u8> {
     let mut h = vec![K_ENCODED_HEADER];
@@ -759,9 +1267,9 @@ fn build_encoded_header(
     h.push(K_FOLDER);
     put_num(&mut h, 1);
     h.push(0); // External
-    put_folder(&mut h, CODER_LZMA, props);
+    put_folder(&mut h, coders);
     h.push(K_CODERS_UNPACK_SIZE);
-    put_num(&mut h, unpack_size);
+    put_unpack_sizes(&mut h, coders);
     h.push(K_CRC);
     h.push(1); // AllAreDefined
     h.extend_from_slice(&unpack_crc.to_le_bytes());
@@ -893,6 +1401,157 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn filter_and_password_options() {
+        let mut o = SevenZWriteOpts::default();
+        assert_eq!(o.filter, SevenZFilter::None);
+        assert!(o.password.is_none() && o.encrypt_header);
+        assert!(!o.header_encrypted());
+        let mut bag = crate::format_opts::OptionMap::from_cli(
+            "filter=delta:4,password=hunter2,encrypt_header=off",
+        )
+        .unwrap();
+        o.apply_options(&mut bag).unwrap();
+        assert!(bag.is_empty());
+        assert_eq!(o.filter, SevenZFilter::Delta(4));
+        assert_eq!(o.password.as_deref(), Some("hunter2"));
+        assert!(!o.encrypt_header && !o.header_encrypted());
+        assert!(!format!("{o:?}").contains("hunter2"));
+
+        for (s, f) in [
+            ("bcj", SevenZFilter::X86),
+            ("ARM64", SevenZFilter::Arm64),
+            ("armt", SevenZFilter::ArmThumb),
+            ("riscv", SevenZFilter::RiscV),
+            ("delta", SevenZFilter::Delta(1)),
+            ("delta:256", SevenZFilter::Delta(256)),
+            ("none", SevenZFilter::None),
+        ] {
+            assert_eq!(SevenZFilter::parse(s), Some(f), "{s}");
+        }
+        for bad in [
+            "filter=delta:0",
+            "filter=delta:257",
+            "filter=mips",
+            "password=",
+        ] {
+            let mut bag = crate::format_opts::OptionMap::from_cli(bad).unwrap();
+            assert!(
+                SevenZWriteOpts::default().apply_options(&mut bag).is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            SevenZFilter::Delta(256).coder().unwrap(),
+            (CODER_DELTA, vec![255])
+        );
+    }
+
+    /// The folder record 7zz writes for `-mf=BCJ -p…`: coders packed side
+    /// first, each input bound to the previous coder's output.
+    #[test]
+    fn chained_folder_record() {
+        let rec = |id, props: &[u8], unpack_size| CoderRec {
+            id,
+            props: props.to_vec(),
+            unpack_size,
+        };
+        let coders = [
+            rec(CODER_AES, &[0x53, 0x0F], 9929),
+            rec(CODER_LZMA2, &[0x08], 50_000),
+            rec(CODER_BCJ_X86, &[], 50_000),
+        ];
+        let mut h = Vec::new();
+        put_folder(&mut h, &coders);
+        assert_eq!(
+            h,
+            [
+                0x03, // NumCoders
+                0x24, 0x06, 0xF1, 0x07, 0x01, 0x02, 0x53, 0x0F, // 7zAES
+                0x21, 0x21, 0x01, 0x08, // LZMA2
+                0x04, 0x03, 0x03, 0x01, 0x03, // BCJ
+                0x01, 0x00, 0x02, 0x01, // bind pairs
+            ]
+        );
+        h.clear();
+        put_unpack_sizes(&mut h, &coders);
+        assert_eq!(h, [0xA6, 0xC9, 0xC0, 0x50, 0xC3, 0xC0, 0x50, 0xC3]);
+    }
+
+    #[test]
+    fn times_partly_defined() {
+        let e = |atime| Entry {
+            name: "x".into(),
+            has_stream: false,
+            empty_file: true,
+            mtime: 1,
+            atime,
+            ctime: 0,
+            attrib: 0,
+        };
+        let mut h = Vec::new();
+        put_times(&mut h, K_CTIME, &[e(0), e(0)], |e| e.ctime);
+        assert!(h.is_empty());
+        put_times(&mut h, K_ATIME, &[e(0), e(10)], |e| e.atime);
+        let ft = (10 + FILETIME_UNIX_OFFSET) * 10_000_000;
+        let mut want = vec![K_ATIME, 11, 0, 0x40, 0];
+        want.extend_from_slice(&ft.to_le_bytes());
+        assert_eq!(h, want);
+        h.clear();
+        put_times(&mut h, K_ATIME, &[e(10)], |e| e.atime);
+        assert_eq!(&h[..4], &[K_ATIME, 10, 1, 0]);
+    }
+
+    #[cfg(not(feature = "sevenz-aes"))]
+    #[test]
+    fn password_without_aes_is_unsupported() {
+        let mut dev = MemoryBackend::growable();
+        let mut w = SevenZWriter::new(SevenZWriteOpts {
+            password: Some("pw".into()),
+            ..SevenZWriteOpts::default()
+        });
+        let e = w.add_file_streaming(&mut dev, "f", &mut &b"abc"[..], 3, FileMeta::default());
+        assert!(matches!(e, Err(Error::Unsupported(_))), "{e:?}");
+    }
+
+    /// Encrypted folders: pack size is the coder output padded to a block,
+    /// the AES coder's unpack size the unpadded output; the key is derived
+    /// once and every folder gets its own IV.
+    #[cfg(feature = "sevenz-aes")]
+    #[test]
+    fn encrypted_folder_sizes() {
+        let mut dev = MemoryBackend::growable();
+        let mut w = SevenZWriter::new(SevenZWriteOpts {
+            password: Some("pw".into()),
+            compression: SevenZCompression::Copy,
+            solid: false,
+            ..SevenZWriteOpts::default()
+        });
+        for len in [5usize, 16, 33] {
+            let d = vec![7u8; len];
+            w.add_file_streaming(
+                &mut dev,
+                &format!("f{len}"),
+                &mut &d[..],
+                len as u64,
+                FileMeta::default(),
+            )
+            .unwrap();
+        }
+        w.finish(&mut dev).unwrap();
+        let mut ivs = Vec::new();
+        for (f, len) in w.folders.iter().zip([5u64, 16, 33]) {
+            assert_eq!(f.coders.len(), 2);
+            assert_eq!(f.coders[0].id, CODER_AES);
+            assert_eq!(f.coders[0].unpack_size, len);
+            assert_eq!(f.pack_size, len.div_ceil(16) * 16);
+            assert_eq!(f.coders[1].id, CODER_COPY);
+            ivs.push(f.coders[0].props.clone());
+        }
+        ivs.dedup();
+        assert_eq!(ivs.len(), 3);
     }
 
     fn build(opts: SevenZWriteOpts, files: &[(&str, &[u8])]) -> Vec<u8> {

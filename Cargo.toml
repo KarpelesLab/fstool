@@ -374,8 +374,12 @@ sevenz = [
     "compcol/bcj",
     "compcol/bcj2",
 ]
-# 7-Zip (.7z) writer: LZMA2 (solid or per-file folders) or Copy data, with an
-# LZMA-packed (kEncodedHeader) or plain end header. Builds on the reader.
+# 7-Zip (.7z) writer: LZMA2 (solid or per-file folders) or Copy data, an
+# optional BCJ (x86/ARM/ARMT/ARM64/PPC/SPARC/IA64/RISC-V) or Delta filter,
+# mtime plus atime/ctime when known, and an LZMA-packed (kEncodedHeader) or
+# plain end header. Builds on the reader. Writing encrypted archives
+# (7zAES data and optionally the header, like `7zz -p -mhe=on`) also needs
+# `sevenz-aes`; without it a password is refused as Unsupported.
 sevenz-write = ["sevenz", "compcol/lzma2"]
 # RAR reader (read-only): RAR5 store + compressed via compcol's rar5 decoder,
 # including solid groups (decoded as one continuous stream; a sequential walk
