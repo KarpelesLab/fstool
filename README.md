@@ -89,7 +89,7 @@ See [web/README.md](web/README.md) for the build and local-dev steps.
 | lha        | ✅    | —     | —              | LHA / LZH read-only: walks level-0/1/2 headers (long names + directories). `-lh0-` store decodes + is cross-checked with `lha`; the lh1/4/5/6/7 LZSS+Huffman methods list but read as `Unsupported` pending an `lha` codec in `compcol`. Creation unsupported |
 | arc        | ✅    | —     | —              | SEA ARC read-only: walks the flat header chain. Stored methods (1 old / 2) decode; the compressed methods (RLE90 / squeeze / crunch / squash) list but read as `Unsupported` pending ARC codecs in `compcol`. Creation unsupported |
 | sit        | ✅    | —     | —              | StuffIt read-only: classic `SIT!` container (data-fork indexing, folder markers). Method 0 (store) decodes; compressed methods + StuffIt 5 list/detect but read as `Unsupported` pending StuffIt codecs in `compcol`. Creation unsupported |
-| 7z         | ✅    | —     | —              | 7-Zip read-only: parses the container (incl. LZMA-packed headers + solid folders sliced per substream); single-coder **Copy / LZMA / BZip2 / Deflate** folders decode (cross-checked with `7z`). **LZMA2** (the default), BCJ filters, PPMd, encryption and multi-coder pipelines list but read as `Unsupported` pending raw-LZMA2 + branch-filter codecs in `compcol`. Creation unsupported |
+| 7z         | ✅    | —     | —              | 7-Zip read-only: parses the container (incl. packed headers + solid folders sliced per substream) and runs each folder's coder graph (bind pairs, multiple packed streams), streaming. Decodes **LZMA2** (the default), **LZMA**, **PPMd**, **BZip2**, **Deflate** and **Copy**, through the **BCJ** (x86), **PPC**, **IA64**, **ARM**, **ARMT**, **SPARC**, **ARM64**, **RISC-V** and **Delta** filters and the 4-stream **BCJ2** (cross-checked against archives written by `7zz`). PPMd needs a whole-MiB model of at most 255 MiB and a folder of at most 64 MiB (`compcol` limits; 7-Zip shrinks the model for small inputs, and those read as `Unsupported`). Encrypted (AES) archives list but read as `Unsupported`. Creation unsupported |
 
 `🚧` marks writers / mutation paths with known gaps (see Limitations).
 All writable filesystems — ext2/3/4, FAT12/16/32, exFAT, XFS, HFS+, NTFS,
@@ -779,10 +779,13 @@ compressed methods list but read as `Unsupported` pending ARC codecs in
 `SIT!` container and reads stored members; its compressed methods and the
 whole StuffIt 5 format list/detect but read as `Unsupported` pending StuffIt
 codecs in `compcol`. `7z` (behind the `sevenz` feature) parses the full
-container (LZMA-packed headers, solid folders sliced per substream) and reads
-single-coder Copy / LZMA / BZip2 / Deflate folders; LZMA2 (the default), BCJ
-filters, PPMd, encryption and multi-coder pipelines list but read as
-`Unsupported` pending raw-LZMA2 + branch-filter codecs in `compcol`. Every
+container (packed headers, solid folders sliced per substream) and decodes
+each folder's coder graph as a stream: LZMA2 (the default), LZMA, PPMd, BZip2,
+Deflate and Copy, behind any chain of the x86 / PPC / IA64 / ARM / ARMT /
+SPARC / ARM64 / RISC-V branch filters, Delta, or the 4-stream BCJ2. PPMd
+folders whose model is not a whole number of MiB (7-Zip shrinks the model for
+small inputs) or which exceed 64 MiB read as `Unsupported` (`compcol`
+limits), as do encrypted (AES) folders and headers. Every
 archive format now has a reader — there are no detection-only scaffolds left.
 (`rar` and `sit` are read-only-at-best — their creation is proprietary; RAR4,
 encrypted, stored-in-solid, and filtered-but-unsupported RAR5 streams stay
