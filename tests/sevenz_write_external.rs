@@ -138,6 +138,33 @@ fn build(img: &Path, opts: &SevenZWriteOpts, files: &[FileSpec]) -> u64 {
     len
 }
 
+/// Run a `7z x`. 7-Zip before 24 refuses to create a symlink with an
+/// absolute target ("Dangerous link path was ignored") and exits non-zero;
+/// newer ones re-root it under the output directory. Accept exactly that
+/// refusal, and report whether it happened, so the caller can skip checking
+/// those links; anything else must succeed.
+fn extract(cmd: &mut Command) -> bool {
+    let out = cmd.output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if out.status.success() {
+        return false;
+    }
+    let errors: Vec<&str> = text.lines().filter(|l| l.starts_with("ERROR")).collect();
+    let only_abs_links = !errors.is_empty()
+        && errors.iter().all(|l| {
+            l.contains("Dangerous link path was ignored")
+                && LINKS
+                    .iter()
+                    .any(|(p, t)| t.starts_with('/') && l.contains(p))
+        });
+    assert!(only_abs_links, "{cmd:?} failed:\n{text}");
+    true
+}
+
 fn run(cmd: &mut Command) -> String {
     let out = cmd.output().unwrap();
     let text = format!(
@@ -151,6 +178,15 @@ fn run(cmd: &mut Command) -> String {
 
 /// Build, `7zz t`, `7zz x`, and compare everything with the fixture.
 /// Returns the `7zz l -slt` listing for extra checks.
+/// The installed 7-Zip's major version, from its banner ("7-Zip 23.01 …").
+fn sevenzip_major() -> Option<u32> {
+    let out = Command::new(find_7zz()?).output().ok()?;
+    let banner = String::from_utf8_lossy(&out.stdout);
+    banner
+        .split_whitespace()
+        .find_map(|w| w.split_once('.').and_then(|(m, _)| m.parse().ok()))
+}
+
 fn roundtrip(opts: &SevenZWriteOpts, files: &[FileSpec]) -> Option<String> {
     let Some(sz) = find_7zz() else {
         eprintln!("skipping: 7zz not installed");
@@ -175,12 +211,14 @@ fn roundtrip(opts: &SevenZWriteOpts, files: &[FileSpec]) -> Option<String> {
     assert!(out.contains("Everything is Ok"), "{out}");
 
     let x = tmp.path().join("x");
-    run(Command::new(&sz)
-        .arg("x")
-        .arg("-snl")
-        .arg(&pw)
-        .arg(format!("-o{}", x.display()))
-        .arg(&img));
+    let abs_skipped = extract(
+        Command::new(&sz)
+            .arg("x")
+            .arg("-snl")
+            .arg(&pw)
+            .arg(format!("-o{}", x.display()))
+            .arg(&img),
+    );
 
     for f in files {
         let p = x.join(f.path);
@@ -205,6 +243,9 @@ fn roundtrip(opts: &SevenZWriteOpts, files: &[FileSpec]) -> Option<String> {
     }
     assert_eq!(fs::read_dir(x.join("empty-dir")).unwrap().count(), 0);
     for (p, t) in LINKS {
+        if abs_skipped && t.starts_with('/') {
+            continue;
+        }
         let md = fs::symlink_metadata(x.join(p)).unwrap();
         assert!(md.file_type().is_symlink(), "{p}");
         // 7-Zip re-roots absolute targets under the output directory.
@@ -391,6 +432,11 @@ fn filters_roundtrip() {
         (SevenZFilter::Delta(4), "Delta:4 LZMA2"),
         (SevenZFilter::Delta(256), "Delta:256 LZMA2"),
     ] {
+        // The RISC-V filter arrived in 7-Zip 24.
+        if filter == SevenZFilter::RiscV && sevenzip_major().is_some_and(|v| v < 24) {
+            eprintln!("skipping RISCV: 7-Zip older than 24");
+            continue;
+        }
         let mut opts = SevenZWriteOpts::default();
         opts.filter = filter;
         let Some(list) = roundtrip(&opts, &files) else {
