@@ -353,11 +353,26 @@ arc = ["archive"]
 # method 0 (store) decodes; compressed methods + StuffIt 5 list/detect but
 # read as Unsupported pending StuffIt codecs in compcol.
 sit = ["archive"]
-# 7-Zip (.7z) reader (read-only): parses the container + single-coder folders
-# (Copy / LZMA / BZip2 / Deflate via compcol; solid folders sliced per
-# substream). LZMA2 / BCJ filters / PPMd / multi-coder / encryption list but
-# read as Unsupported pending raw-LZMA2 + branch-filter codecs in compcol.
-sevenz = ["archive", "dep:compcol", "compcol/lzma", "compcol/bzip2", "compcol/deflate"]
+# 7-Zip (.7z) reader (read-only): parses the container and runs each folder's
+# coder graph (bind pairs + packed streams), so multi-coder pipelines such as
+# BCJ+LZMA2, Delta+LZMA2 and the 4-input BCJ2 decode. Coders via compcol:
+# Copy / LZMA / LZMA2 / BZip2 / Deflate / PPMd (variant H) / Delta and the
+# x86, PPC, IA64, ARM, ARMT, SPARC, ARM64 and RISC-V branch filters. BCJ2 is
+# recombined by a streaming decoder in the reader (compcol's bcj2 is
+# slice-only; its encoder/decoder serve as the test oracle). Solid folders are
+# sliced per substream. AES (encrypted) folders list but read as Unsupported.
+sevenz = [
+    "archive",
+    "dep:compcol",
+    "compcol/lzma",
+    "compcol/lzma2",
+    "compcol/bzip2",
+    "compcol/deflate",
+    "compcol/ppmd",
+    "compcol/delta",
+    "compcol/bcj",
+    "compcol/bcj2",
+]
 # RAR reader (read-only): RAR5 store + compressed via compcol's rar5 decoder,
 # including solid groups (decoded as one continuous stream; a sequential walk
 # such as repack decompresses the group once). (RAR4 would add compcol/rar1+

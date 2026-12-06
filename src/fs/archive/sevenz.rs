@@ -2,18 +2,29 @@
 //!
 //! Recognised by `detect_fs` via the `37 7A BC AF 27 1C` signature.
 //!
-//! With the `sevenz` Cargo feature this is a real **read-only** reader for the
-//! common single-coder case. It parses the 7z container — the 32-byte
-//! signature header, the (optionally LZMA-packed `kEncodedHeader`) end header,
-//! `StreamsInfo` (pack info, folders/coders, substreams) and `FilesInfo`
-//! (UTF-16 names, empty-stream / empty-file vectors) — and maps every file to
-//! its folder substream.
+//! With the `sevenz` Cargo feature this is a real **read-only** reader. It
+//! parses the 7z container — the 32-byte signature header, the (optionally
+//! packed `kEncodedHeader`) end header, `StreamsInfo` (pack info,
+//! folders/coders, substreams) and `FilesInfo` (UTF-16 names, empty-stream /
+//! empty-file vectors) — and maps every file to its folder substream.
 //!
-//! Decoding is wired for folders whose single coder is **Copy**, **LZMA**,
-//! **BZip2** or **Deflate** (solid folders are sliced per substream, decoded
-//! once on demand). Folders using **LZMA2**, BCJ/Delta branch filters, PPMd,
-//! AES (encryption) or any multi-coder pipeline list correctly but read as a
-//! clean `Unsupported`, pending raw-LZMA2 + branch-filter codecs in `compcol`.
+//! A folder is a graph of coders: bind pairs connect coder outputs to coder
+//! inputs, the remaining inputs read packed streams, and the one unbound
+//! output is the folder's data. The reader validates that graph and turns it
+//! into a chain of streaming readers, so multi-coder folders (BCJ + LZMA2,
+//! Delta + LZMA2, BCJ2's four inputs, …) decode without buffering whole
+//! streams. Coders: **Copy**, **LZMA**, **LZMA2**, **PPMd** (variant H),
+//! **BZip2**, **Deflate**, **Delta**, the **BCJ** x86 / **PPC** / **IA64** /
+//! **ARM** / **ARMT** / **SPARC** / **ARM64** / **RISC-V** branch filters (all
+//! via `compcol`) and **BCJ2** (recombined here, streaming). Solid folders are
+//! sliced per substream, decoded from the folder start on demand.
+//!
+//! Limits: PPMd needs a model size of whole MiB (1..=255) and a folder of at
+//! most 64 MiB, as `compcol`'s PPMd framing takes; 7-Zip shrinks the model for
+//! small inputs, and such folders read as `Unsupported`. **AES** (encrypted)
+//! folders list but read as `Unsupported("7z: encrypted, password needed")`;
+//! coder construction takes a `DecodeCtx` so a password can reach an AES
+//! coder once one exists. CRCs are not verified.
 //!
 //! Without the `sevenz` feature this stays a detection-only scaffold.
 
@@ -183,16 +194,17 @@ impl Filesystem for SevenZFs {
 
 #[cfg(feature = "sevenz")]
 mod imp {
-    //! 7z container parser + single-coder folder decode.
+    //! 7z container parser + folder coder-graph decode.
 
+    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::io::{self, Read};
     use std::path::Path;
+    use std::rc::Rc;
 
     use compcol::Algorithm;
 
     use crate::block::BlockDevice;
-    use crate::fs::archive::reader::BoundedDevReader;
     use crate::fs::archive::{ArchiveEntry, ArchiveIndex, EntryKind};
     use crate::{Error, Result};
 
@@ -218,7 +230,20 @@ mod imp {
     const K_NAME: u8 = 0x11;
     const K_ENCODED_HEADER: u8 = 0x17;
 
-    /// One coder inside a folder.
+    /// Most coders a folder may declare. 7-Zip itself refuses more than 64;
+    /// real archives use at most four (BCJ2 + three LZMA coders).
+    const MAX_CODERS: usize = 64;
+    /// Most input (packed-side) or output streams a folder may declare in
+    /// total, and per coder. Same bound as [`MAX_CODERS`].
+    const MAX_FOLDER_STREAMS: u64 = 64;
+
+    /// Message for a folder that needs a password (an AES coder).
+    const NEEDS_PASSWORD: &str = "7z: encrypted, password needed";
+
+    /// One coder inside a folder. `n_in` counts the coder's packed-side
+    /// (decoder input) streams, `n_out` its unpacked-side streams — the
+    /// order the 7z header writes them in.
+    #[derive(Clone)]
     struct Coder {
         id: Vec<u8>,
         n_in: u64,
@@ -226,42 +251,143 @@ mod imp {
         attr: Vec<u8>,
     }
 
-    /// A folder = a coder pipeline producing one logical output stream.
+    /// A folder = a graph of coders producing one logical output stream.
+    ///
+    /// Streams are numbered folder-wide: coder `k`'s inputs are
+    /// `in_base(k)..in_base(k) + n_in`, likewise for outputs. A bind pair
+    /// `(in, out)` feeds input stream `in` from output stream `out`; every
+    /// input that is not bound reads a packed stream, listed in `packed` in
+    /// pack-stream order. The one output that is not bound is the folder's
+    /// result.
     struct Folder {
         coders: Vec<Coder>,
-        num_bind_pairs: u64,
+        bind_pairs: Vec<(u64, u64)>,
+        packed: Vec<u64>,
         unpack_sizes: Vec<u64>, // one per coder output stream, in order
+        /// Index of the main (unbound) output stream, or why the coder
+        /// graph cannot be run.
+        graph: std::result::Result<usize, String>,
         num_substreams: u64,
         substream_sizes: Vec<u64>, // length == num_substreams
     }
 
     impl Folder {
-        fn total_in(&self) -> u64 {
-            self.coders.iter().map(|c| c.n_in).sum()
-        }
         fn total_out(&self) -> u64 {
             self.coders.iter().map(|c| c.n_out).sum()
         }
-        fn num_packed_streams(&self) -> u64 {
-            self.total_in() - self.num_bind_pairs
-        }
-        /// The folder's overall uncompressed size = its last coder's output.
+        /// The folder's overall uncompressed size = its main output's size.
+        /// (A folder whose graph is invalid falls back to the last output;
+        /// it is never decoded, this only keeps the listing sane.)
         fn unpack_size(&self) -> u64 {
-            *self.unpack_sizes.last().unwrap_or(&0)
+            let main = match self.graph {
+                Ok(m) => m,
+                Err(_) => self.unpack_sizes.len().saturating_sub(1),
+            };
+            self.unpack_sizes.get(main).copied().unwrap_or(0)
         }
     }
 
-    /// Precomputed decode info for a folder (single-coder only).
+    /// Whether a folder can be decoded.
+    #[derive(Clone)]
+    enum Decodable {
+        Yes,
+        /// The pipeline contains a coder that needs a password (AES).
+        NeedsPassword,
+        No(String),
+    }
+
+    /// Precomputed decode info for a folder: its coder graph plus where on
+    /// the device each of its packed streams lives.
     struct FolderRun {
-        pack_offset: u64,
-        pack_size: u64,
-        unpack_size: u64,
-        coder_id: Vec<u8>,
-        coder_attr: Vec<u8>,
+        coders: Vec<Coder>,
+        /// First folder-wide input-stream index of each coder.
+        in_base: Vec<u64>,
+        bind_pairs: Vec<(u64, u64)>,
+        packed: Vec<u64>,
+        /// `(device offset, length)` of each packed stream, parallel to
+        /// `packed`.
+        packs: Vec<(u64, u64)>,
+        unpack_sizes: Vec<u64>,
+        /// Main output stream index (== its coder's index; every coder has
+        /// exactly one output once the graph is validated).
+        main_out: usize,
         /// Cumulative substream offsets within the decoded folder output
         /// (length == num_substreams + 1).
         sub_offsets: Vec<u64>,
-        decodable: Option<String>, // Some(reason) if the folder can't be decoded
+        decodable: Decodable,
+    }
+
+    /// Per-read decode context: what a coder may need beyond its own
+    /// streams. Only the AES coder will consult it (it is implemented
+    /// separately); with no password an AES folder reads as
+    /// [`NEEDS_PASSWORD`].
+    #[derive(Default)]
+    pub struct DecodeCtx<'p> {
+        pub password: Option<&'p [u8]>,
+    }
+
+    /// The coder methods this reader knows about.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Method {
+        Copy,
+        Lzma,
+        Lzma2,
+        Bzip2,
+        Deflate,
+        Ppmd,
+        Delta,
+        Branch(Branch),
+        Bcj2,
+        Aes,
+    }
+
+    /// Single-stream branch-call filters.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Branch {
+        X86,
+        Ppc,
+        Ia64,
+        Arm,
+        ArmThumb,
+        Sparc,
+        Arm64,
+        RiscV,
+    }
+
+    impl Method {
+        /// Map a 7z coder ID (7-Zip's `Methods.txt`) to a method. The branch
+        /// filters have both the long `03 03 xx yy` IDs 7-Zip writes and the
+        /// short one-byte IDs `Methods.txt` reserves for them.
+        fn from_id(id: &[u8]) -> Option<Method> {
+            Some(match id {
+                [0x00] => Method::Copy,
+                [0x21] => Method::Lzma2,
+                [0x03, 0x01, 0x01] => Method::Lzma,
+                [0x04, 0x02, 0x02] => Method::Bzip2,
+                [0x04, 0x01, 0x08] => Method::Deflate,
+                [0x03, 0x04, 0x01] => Method::Ppmd,
+                [0x03] => Method::Delta,
+                [0x03, 0x03, 0x01, 0x03] | [0x04] => Method::Branch(Branch::X86),
+                [0x03, 0x03, 0x01, 0x1B] => Method::Bcj2,
+                [0x03, 0x03, 0x02, 0x05] | [0x05] => Method::Branch(Branch::Ppc),
+                [0x03, 0x03, 0x04, 0x01] | [0x06] => Method::Branch(Branch::Ia64),
+                [0x03, 0x03, 0x05, 0x01] | [0x07] => Method::Branch(Branch::Arm),
+                [0x03, 0x03, 0x07, 0x01] | [0x08] => Method::Branch(Branch::ArmThumb),
+                [0x03, 0x03, 0x08, 0x05] | [0x09] => Method::Branch(Branch::Sparc),
+                [0x0A] => Method::Branch(Branch::Arm64),
+                [0x0B] => Method::Branch(Branch::RiscV),
+                [0x06, 0xF1, 0x07, 0x01] => Method::Aes,
+                _ => return None,
+            })
+        }
+
+        /// Number of input (packed-side) streams the coder takes.
+        fn num_inputs(self) -> u64 {
+            match self {
+                Method::Bcj2 => 4,
+                _ => 1,
+            }
+        }
     }
 
     /// A file's location: folder + byte slice within the folder output.
@@ -497,6 +623,11 @@ mod imp {
 
     fn parse_folder(c: &mut Cur) -> Result<Folder> {
         let num_coders = c.bounded_count()?;
+        if num_coders == 0 || num_coders > MAX_CODERS {
+            return Err(Error::InvalidImage(format!(
+                "7z: folder declares {num_coders} coders"
+            )));
+        }
         let mut coders = Vec::with_capacity(num_coders);
         for _ in 0..num_coders {
             let flag = c.byte()?;
@@ -507,6 +638,11 @@ mod imp {
             } else {
                 (1, 1)
             };
+            if n_in > MAX_FOLDER_STREAMS || n_out > MAX_FOLDER_STREAMS {
+                return Err(Error::InvalidImage(
+                    "7z: coder declares too many streams".into(),
+                ));
+            }
             let attr = if flag & 0x20 != 0 {
                 let ps = c.usize_num()?;
                 c.bytes(ps)?.to_vec()
@@ -520,8 +656,15 @@ mod imp {
                 attr,
             });
         }
+        // Per-coder counts are capped above, so these sums cannot overflow
+        // (64 coders × 64 streams).
         let total_out: u64 = coders.iter().map(|c| c.n_out).sum();
         let total_in: u64 = coders.iter().map(|c| c.n_in).sum();
+        if total_in > MAX_FOLDER_STREAMS || total_out > MAX_FOLDER_STREAMS {
+            return Err(Error::InvalidImage(
+                "7z: folder declares too many streams".into(),
+            ));
+        }
         // A folder with no output streams is malformed; the bind-pair count
         // is `total_out - 1`, which would underflow (panic in debug) here.
         if total_out == 0 {
@@ -537,25 +680,121 @@ mod imp {
                 "7z: bind-pair count exceeds header size".into(),
             ));
         }
+        let mut bind_pairs = Vec::with_capacity(num_bind_pairs as usize);
         for _ in 0..num_bind_pairs {
-            c.num()?; // in index
-            c.num()?; // out index
+            let in_index = c.num()?;
+            let out_index = c.num()?;
+            bind_pairs.push((in_index, out_index));
         }
         let num_packed = total_in.checked_sub(num_bind_pairs).ok_or_else(|| {
             Error::InvalidImage("7z: bind pairs exceed coder input streams".into())
         })?;
-        if num_packed > 1 {
-            for _ in 0..num_packed {
-                c.num()?; // packed stream index
-            }
+        if num_packed == 0 {
+            return Err(Error::InvalidImage(
+                "7z: folder has no packed stream".into(),
+            ));
         }
+        let packed = if num_packed == 1 {
+            // Implicit: the one input stream no bind pair feeds. (If there
+            // is none, `u64::MAX` keeps the pack accounting right and the
+            // graph check below rejects the folder.)
+            let free = (0..total_in).find(|i| !bind_pairs.iter().any(|bp| bp.0 == *i));
+            vec![free.unwrap_or(u64::MAX)]
+        } else {
+            (0..num_packed).map(|_| c.num()).collect::<Result<_>>()?
+        };
+        let graph = check_graph(&coders, &bind_pairs, &packed);
         Ok(Folder {
             coders,
-            num_bind_pairs,
+            bind_pairs,
+            packed,
             unpack_sizes: Vec::new(),
+            graph,
             num_substreams: 1,
             substream_sizes: Vec::new(),
         })
+    }
+
+    /// First folder-wide input-stream index of each coder.
+    fn in_bases(coders: &[Coder]) -> Vec<u64> {
+        let mut acc = 0u64;
+        coders
+            .iter()
+            .map(|c| {
+                let base = acc;
+                acc += c.n_in;
+                base
+            })
+            .collect()
+    }
+
+    /// Validate a folder's coder graph (7zFormat.txt: coders, bind pairs,
+    /// packed streams) and return its main output stream index.
+    ///
+    /// Requires every coder to have exactly one output (all real 7z coders
+    /// do, and 7-Zip itself refuses anything else), so an output-stream
+    /// index is also a coder index. Then: every bind pair and packed-stream
+    /// index is in range and used once, exactly one output is unbound, and
+    /// following bind pairs from that output reaches every coder without a
+    /// cycle — which also bounds the reader-construction recursion by the
+    /// coder count.
+    fn check_graph(
+        coders: &[Coder],
+        bind_pairs: &[(u64, u64)],
+        packed: &[u64],
+    ) -> std::result::Result<usize, String> {
+        if let Some(c) = coders.iter().find(|c| c.n_out != 1) {
+            return Err(format!(
+                "7z: coder {} with {} output streams not supported",
+                hex(&c.id),
+                c.n_out
+            ));
+        }
+        let total_in: u64 = coders.iter().map(|c| c.n_in).sum();
+        let total_out = coders.len() as u64;
+        let mut in_used = vec![false; total_in as usize];
+        let mut out_used = vec![false; total_out as usize];
+        for &(i, o) in bind_pairs {
+            if i >= total_in || o >= total_out {
+                return Err("7z: bind pair stream index out of range".into());
+            }
+            if in_used[i as usize] || out_used[o as usize] {
+                return Err("7z: stream bound twice in folder".into());
+            }
+            in_used[i as usize] = true;
+            out_used[o as usize] = true;
+        }
+        for &p in packed {
+            if p >= total_in || in_used[p as usize] {
+                return Err("7z: bad packed stream index in folder".into());
+            }
+            in_used[p as usize] = true;
+        }
+        let mut unbound = (0..total_out as usize).filter(|&o| !out_used[o]);
+        let main = match (unbound.next(), unbound.next()) {
+            (Some(m), None) => m,
+            _ => return Err("7z: folder has no single main output stream".into()),
+        };
+        // Walk the graph from the main coder; every coder must be reached
+        // exactly once.
+        let bases = in_bases(coders);
+        let mut seen = vec![false; coders.len()];
+        let mut stack = vec![main];
+        while let Some(ci) = stack.pop() {
+            if std::mem::replace(&mut seen[ci], true) {
+                return Err("7z: folder coder graph has a cycle".into());
+            }
+            for k in 0..coders[ci].n_in {
+                let in_index = bases[ci] + k;
+                if let Some(&(_, o)) = bind_pairs.iter().find(|bp| bp.0 == in_index) {
+                    stack.push(o as usize);
+                }
+            }
+        }
+        if seen.iter().any(|s| !s) {
+            return Err("7z: folder coder graph is disconnected".into());
+        }
+        Ok(main)
     }
 
     fn parse_substreams_info(c: &mut Cur, folders: &mut [Folder]) -> Result<()> {
@@ -590,7 +829,9 @@ mod imp {
             if id == K_SIZE {
                 for _ in 0..n - 1 {
                     let s = c.num()?;
-                    sum += s;
+                    sum = sum.checked_add(s).ok_or_else(|| {
+                        Error::InvalidImage("7z: substream sizes overflow".into())
+                    })?;
                     sizes.push(s);
                 }
             }
@@ -619,47 +860,431 @@ mod imp {
         Ok(())
     }
 
-    // ─── single-coder folder decode ─────────────────────────────────────────
+    // ─── folder decode: coder graph → reader pipeline ───────────────────────
 
-    /// Build a reader over a folder's whole decompressed output. Only
-    /// single-coder Copy / LZMA / BZip2 / Deflate folders are supported.
+    /// The device, shared by the readers of a folder's packed streams (BCJ2
+    /// folders read four packed streams side by side).
+    type SharedDev<'a> = Rc<RefCell<&'a mut dyn BlockDevice>>;
+
+    /// Reads exactly one packed stream: `remaining` bytes at `offset`,
+    /// through `read_at` on the shared device.
+    struct PackReader<'a> {
+        dev: SharedDev<'a>,
+        offset: u64,
+        remaining: u64,
+    }
+
+    impl Read for PackReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.remaining == 0 || buf.is_empty() {
+                return Ok(0);
+            }
+            let want = (buf.len() as u64).min(self.remaining) as usize;
+            self.dev
+                .borrow_mut()
+                .read_at(self.offset, &mut buf[..want])
+                .map_err(io::Error::other)?;
+            self.offset += want as u64;
+            self.remaining -= want as u64;
+            Ok(want)
+        }
+    }
+
+    /// Build a reader over a folder's whole decompressed output (its main
+    /// output stream), streaming: each coder pulls from its inputs on
+    /// demand, nothing is buffered beyond the codecs' own windows.
     fn folder_output_reader<'a>(
         dev: &'a mut dyn BlockDevice,
         run: &FolderRun,
+        ctx: &DecodeCtx,
     ) -> Result<Box<dyn Read + 'a>> {
-        let packed = BoundedDevReader::new(dev, run.pack_offset, run.pack_size);
-        match run.coder_id.as_slice() {
-            // Copy.
-            [0x00] => Ok(Box::new(packed)),
+        match &run.decodable {
+            Decodable::Yes => {}
+            Decodable::NeedsPassword if ctx.password.is_some() => {}
+            Decodable::NeedsPassword => return Err(Error::Unsupported(NEEDS_PASSWORD.into())),
+            Decodable::No(reason) => return Err(Error::Unsupported(reason.clone())),
+        }
+        let dev: SharedDev<'a> = Rc::new(RefCell::new(dev));
+        coder_output(&dev, run, run.main_out, ctx)
+    }
+
+    /// Reader over coder `ci`'s (single) output stream: its inputs are the
+    /// outputs of the coders bound to them, or packed streams. The graph was
+    /// validated acyclic with ≤ [`MAX_CODERS`] coders, so the recursion is
+    /// bounded.
+    fn coder_output<'a>(
+        dev: &SharedDev<'a>,
+        run: &FolderRun,
+        ci: usize,
+        ctx: &DecodeCtx,
+    ) -> Result<Box<dyn Read + 'a>> {
+        let coder = &run.coders[ci];
+        let mut inputs: Vec<Box<dyn Read + 'a>> = Vec::with_capacity(coder.n_in as usize);
+        for k in 0..coder.n_in {
+            let in_index = run.in_base[ci] + k;
+            if let Some(&(_, out)) = run.bind_pairs.iter().find(|bp| bp.0 == in_index) {
+                inputs.push(coder_output(dev, run, out as usize, ctx)?);
+            } else {
+                let j = run
+                    .packed
+                    .iter()
+                    .position(|&p| p == in_index)
+                    .ok_or_else(|| Error::InvalidImage("7z: unbound coder input".into()))?;
+                let (offset, len) = run.packs[j];
+                inputs.push(Box::new(PackReader {
+                    dev: Rc::clone(dev),
+                    offset,
+                    remaining: len,
+                }));
+            }
+        }
+        let out_size = run.unpack_sizes[ci];
+        let r = build_coder(coder, inputs, out_size, ctx)?;
+        // Each coder yields exactly its declared output size: a codec that
+        // runs past it is cut off, one that stops short is an error.
+        Ok(Box::new(LimitReader {
+            inner: r,
+            remaining: out_size,
+        }))
+    }
+
+    /// Wrap a compcol decoder as a reader over `input`.
+    fn dec<'a, D: compcol::Decoder + 'a>(input: Box<dyn Read + 'a>, d: D) -> Box<dyn Read + 'a> {
+        Box::new(compcol::io::DecoderReader::new(input, d))
+    }
+
+    /// Construct one coder's decoder over its input streams.
+    ///
+    /// This is the per-coder hook: anything a coder needs beyond its own
+    /// streams and properties comes from `ctx` (only the AES coder, which
+    /// will want `ctx.password`).
+    fn build_coder<'a>(
+        coder: &Coder,
+        inputs: Vec<Box<dyn Read + 'a>>,
+        out_size: u64,
+        ctx: &DecodeCtx,
+    ) -> Result<Box<dyn Read + 'a>> {
+        let method = Method::from_id(&coder.id).ok_or_else(|| {
+            Error::Unsupported(format!("7z: coder {} not supported", hex(&coder.id)))
+        })?;
+        if inputs.len() as u64 != method.num_inputs() {
+            return Err(Error::InvalidImage(format!(
+                "7z: coder {} has {} inputs",
+                hex(&coder.id),
+                inputs.len()
+            )));
+        }
+        let attr = coder.attr.as_slice();
+        let mut inputs = inputs.into_iter();
+        let input = inputs.next().expect("every coder has an input");
+        Ok(match method {
+            Method::Copy => input,
             // LZMA: synthesize a `.lzma`-alone header (5 props + 8-byte size)
-            // from the coder attributes + folder unpack size, then decode.
-            [0x03, 0x01, 0x01] => {
-                if run.coder_attr.len() < 5 {
+            // from the coder attributes + the coder's unpack size.
+            Method::Lzma => {
+                if attr.len() < 5 {
                     return Err(Error::InvalidImage("7z: LZMA props too short".into()));
                 }
+                // No match can reach before the start of the stream, so a
+                // declared dictionary larger than the output is never used:
+                // clamp it so the decoder's dictionary cap judges the data
+                // actually there.
+                let dict = u32::from_le_bytes(attr[1..5].try_into().unwrap());
+                let dict = clamp_dict(dict as u64, out_size) as u32;
                 let mut header = Vec::with_capacity(13);
-                header.extend_from_slice(&run.coder_attr[..5]);
-                header.extend_from_slice(&run.unpack_size.to_le_bytes());
-                let framed = io::Cursor::new(header).chain(packed);
-                Ok(Box::new(compcol::io::DecoderReader::new(
-                    framed,
-                    compcol::lzma::Lzma::decoder(),
-                )))
+                header.push(attr[0]);
+                header.extend_from_slice(&dict.to_le_bytes());
+                header.extend_from_slice(&out_size.to_le_bytes());
+                let framed = io::Cursor::new(header).chain(input);
+                dec(Box::new(framed), compcol::lzma::Lzma::decoder())
             }
-            // BZip2 (standard .bz2 stream).
-            [0x04, 0x02, 0x02] => Ok(Box::new(compcol::io::DecoderReader::new(
-                packed,
-                compcol::bzip2::Bzip2::decoder(),
+            Method::Lzma2 => {
+                let &[code, ..] = attr else {
+                    return Err(Error::InvalidImage("7z: LZMA2 props missing".into()));
+                };
+                let dict = clamp_dict(lzma2_dict_size(code)?, out_size);
+                let cfg = compcol::lzma2::DecoderConfig::with_dict_size(
+                    usize::try_from(dict).unwrap_or(usize::MAX),
+                );
+                dec(input, compcol::lzma2::Lzma2::decoder_with(cfg))
+            }
+            Method::Bzip2 => dec(input, compcol::bzip2::Bzip2::decoder()),
+            Method::Deflate => dec(input, compcol::deflate::Deflate::decoder()),
+            Method::Ppmd => {
+                if attr.len() < 5 {
+                    return Err(Error::InvalidImage("7z: PPMd props too short".into()));
+                }
+                let order = attr[0];
+                let mem = u32::from_le_bytes(attr[1..5].try_into().unwrap());
+                // compcol's PPMd framing names the model size in whole MiB
+                // (1..=255); 7-Zip shrinks the model for small inputs (to
+                // e.g. 2^17 bytes), which that framing cannot express.
+                let mem_mb = mem >> 20;
+                if mem & 0xF_FFFF != 0 || !(1..=255).contains(&mem_mb) {
+                    return Err(Error::Unsupported(format!(
+                        "7z: PPMd model size of {mem} bytes not supported \
+                         (decoder takes whole MiB, 1..=255)"
+                    )));
+                }
+                // compcol decodes a PPMd stream whole into memory and caps
+                // that at 64 MiB.
+                if out_size > PPMD_MAX_OUTPUT {
+                    return Err(Error::Unsupported(
+                        "7z: PPMd folders over 64 MiB not supported".into(),
+                    ));
+                }
+                let mut header = Vec::with_capacity(11);
+                header.extend_from_slice(&[order, mem_mb as u8, 0]);
+                header.extend_from_slice(&out_size.to_le_bytes());
+                let framed = io::Cursor::new(header).chain(input);
+                dec(Box::new(framed), compcol::ppmd::Ppmd::decoder())
+            }
+            Method::Delta => {
+                let &[d] = attr else {
+                    return Err(Error::InvalidImage("7z: Delta props must be 1 byte".into()));
+                };
+                dec(input, compcol::delta::Decoder::new(d as usize + 1))
+            }
+            Method::Branch(arch) => {
+                use compcol::bcj;
+                let start_offset = match *attr {
+                    [] => 0,
+                    [a, b, c, d] => u32::from_le_bytes([a, b, c, d]),
+                    _ => {
+                        return Err(Error::InvalidImage(
+                            "7z: branch filter props must be 0 or 4 bytes".into(),
+                        ));
+                    }
+                };
+                let cfg = bcj::Config { start_offset };
+                match arch {
+                    Branch::X86 => dec(input, bcj::X86Decoder::new(cfg)),
+                    Branch::Ppc => dec(input, bcj::PpcDecoder::new(cfg)),
+                    Branch::Ia64 => dec(input, bcj::Ia64Decoder::new(cfg)),
+                    Branch::Arm => dec(input, bcj::ArmDecoder::new(cfg)),
+                    Branch::ArmThumb => dec(input, bcj::ArmThumbDecoder::new(cfg)),
+                    Branch::Sparc => dec(input, bcj::SparcDecoder::new(cfg)),
+                    Branch::Arm64 => dec(input, bcj::Arm64Decoder::new(cfg)),
+                    Branch::RiscV => dec(input, bcj::RiscVDecoder::new(cfg)),
+                }
+            }
+            Method::Bcj2 => {
+                let mut next = || inputs.next().expect("BCJ2 has four inputs");
+                let (call, jump, rc) = (next(), next(), next());
+                Box::new(Bcj2Reader::new(input, call, jump, rc, out_size))
+            }
+            Method::Aes => {
+                return Err(Error::Unsupported(match ctx.password {
+                    None => NEEDS_PASSWORD.into(),
+                    Some(_) => "7z: AES decryption is not available in this build".into(),
+                }));
+            }
+        })
+    }
+
+    /// Largest PPMd folder compcol will decode (it buffers the whole output).
+    const PPMD_MAX_OUTPUT: u64 = 64 << 20;
+
+    /// The dictionary size a 7z LZMA2 property byte encodes (the same code
+    /// as xz's LZMA2 filter property): `2^(n/2 + 12)` or `3·2^(n/2 + 11)`,
+    /// 40 meaning 4 GiB − 1.
+    fn lzma2_dict_size(code: u8) -> Result<u64> {
+        match code {
+            0..=39 => Ok((2 | (code as u64 & 1)) << (code / 2 + 11)),
+            40 => Ok(u32::MAX as u64),
+            _ => Err(Error::InvalidImage(format!(
+                "7z: bad LZMA2 dictionary property {code}"
             ))),
-            // Deflate (raw).
-            [0x04, 0x01, 0x08] => Ok(Box::new(compcol::io::DecoderReader::new(
-                packed,
-                compcol::deflate::Deflate::decoder(),
-            ))),
-            other => Err(Error::Unsupported(format!(
-                "7z: coder {} not supported",
-                hex(other)
-            ))),
+        }
+    }
+
+    /// Clamp a declared dictionary size to the stream's output size (never
+    /// below the 4 KiB format minimum).
+    fn clamp_dict(dict: u64, out_size: u64) -> u64 {
+        dict.min(out_size.max(4096))
+    }
+
+    /// One input stream read a byte at a time through a buffer.
+    struct ByteSrc<'a> {
+        inner: Box<dyn Read + 'a>,
+        buf: Box<[u8]>,
+        pos: usize,
+        len: usize,
+        what: &'static str,
+    }
+
+    impl<'a> ByteSrc<'a> {
+        fn new(inner: Box<dyn Read + 'a>, what: &'static str) -> Self {
+            Self {
+                inner,
+                buf: vec![0u8; 16 * 1024].into_boxed_slice(),
+                pos: 0,
+                len: 0,
+                what,
+            }
+        }
+
+        fn byte(&mut self) -> io::Result<u8> {
+            while self.pos == self.len {
+                match self.inner.read(&mut self.buf) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!("7z: BCJ2 {} stream truncated", self.what),
+                        ));
+                    }
+                    Ok(n) => {
+                        self.pos = 0;
+                        self.len = n;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let b = self.buf[self.pos];
+            self.pos += 1;
+            Ok(b)
+        }
+    }
+
+    /// Streaming BCJ2 decoder (7-Zip method `0303011B`): recombines the
+    /// x86 code split across four streams.
+    ///
+    /// * **main** carries every byte except the 4-byte operands of the
+    ///   converted branches;
+    /// * **call** / **jump** carry those operands for `E8` (CALL) and for
+    ///   `E9` / `0F 8x` (JMP / Jcc), as big-endian absolute addresses;
+    /// * **rc** is a range-coded bit per branch candidate saying whether it
+    ///   was converted, with an adaptive probability per opcode kind
+    ///   (`0F 8x`, `E9`, and `E8` keyed by the byte before it).
+    ///
+    /// A converted operand is restored as `absolute − (position after the
+    /// operand)`, little-endian. A candidate that is the very last output
+    /// byte carries no bit. compcol's `bcj2::decode` works on whole slices
+    /// only; this does the same job in O(1) memory per stream.
+    struct Bcj2Reader<'a> {
+        main: ByteSrc<'a>,
+        call: ByteSrc<'a>,
+        jump: ByteSrc<'a>,
+        rc: ByteSrc<'a>,
+        rc_started: bool,
+        range: u32,
+        code: u32,
+        probs: [u16; 2 + 256],
+        prev: u8,
+        pos: u64,
+        out_size: u64,
+        operand: [u8; 4],
+        operand_at: usize,
+    }
+
+    impl<'a> Bcj2Reader<'a> {
+        fn new(
+            main: Box<dyn Read + 'a>,
+            call: Box<dyn Read + 'a>,
+            jump: Box<dyn Read + 'a>,
+            rc: Box<dyn Read + 'a>,
+            out_size: u64,
+        ) -> Self {
+            Self {
+                main: ByteSrc::new(main, "main"),
+                call: ByteSrc::new(call, "call"),
+                jump: ByteSrc::new(jump, "jump"),
+                rc: ByteSrc::new(rc, "rc"),
+                rc_started: false,
+                range: 0,
+                code: 0,
+                probs: [1024; 2 + 256],
+                prev: 0,
+                pos: 0,
+                out_size,
+                operand: [0; 4],
+                operand_at: 4,
+            }
+        }
+
+        /// Decode one bit with the adaptive probability `probs[idx]` (11-bit
+        /// probabilities, shift-5 adaptation, normalised before each bit).
+        fn bit(&mut self, idx: usize) -> io::Result<bool> {
+            if !self.rc_started {
+                // Five priming bytes; the first only fills the coder's
+                // carry slot and is always 0 from a real encoder.
+                self.rc.byte()?;
+                for _ in 0..4 {
+                    self.code = (self.code << 8) | self.rc.byte()? as u32;
+                }
+                self.range = u32::MAX;
+                self.rc_started = true;
+            }
+            if self.range < 1 << 24 {
+                self.range <<= 8;
+                self.code = (self.code << 8) | self.rc.byte()? as u32;
+            }
+            let p = self.probs[idx] as u32;
+            let bound = (self.range >> 11) * p;
+            if self.code < bound {
+                self.range = bound;
+                self.probs[idx] = (p + ((2048 - p) >> 5)) as u16;
+                Ok(false)
+            } else {
+                self.range -= bound;
+                self.code -= bound;
+                self.probs[idx] = (p - (p >> 5)) as u16;
+                Ok(true)
+            }
+        }
+    }
+
+    impl Read for Bcj2Reader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut n = 0;
+            while n < buf.len() {
+                if self.operand_at < 4 {
+                    buf[n] = self.operand[self.operand_at];
+                    self.operand_at += 1;
+                    n += 1;
+                    continue;
+                }
+                if self.pos == self.out_size {
+                    break;
+                }
+                let b = self.main.byte()?;
+                buf[n] = b;
+                n += 1;
+                self.pos += 1;
+                let prev = std::mem::replace(&mut self.prev, b);
+                let idx = match b {
+                    0xE8 => 2 + prev as usize,
+                    0xE9 => 1,
+                    0x80..=0x8F if prev == 0x0F => 0,
+                    _ => continue,
+                };
+                if self.pos == self.out_size || !self.bit(idx)? {
+                    continue;
+                }
+                if self.out_size - self.pos < 4 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "7z: BCJ2 branch operand runs past the end",
+                    ));
+                }
+                let src = if b == 0xE8 {
+                    &mut self.call
+                } else {
+                    &mut self.jump
+                };
+                let mut abs = 0u32;
+                for _ in 0..4 {
+                    abs = (abs << 8) | src.byte()? as u32;
+                }
+                // Positions are modular 32-bit, as the format defines.
+                let dest = abs.wrapping_sub((self.pos as u32).wrapping_add(4));
+                self.operand = dest.to_le_bytes();
+                self.operand_at = 0;
+                self.pos += 4;
+                self.prev = (dest >> 24) as u8;
+            }
+            Ok(n)
         }
     }
 
@@ -667,7 +1292,29 @@ mod imp {
         b.iter().map(|x| format!("{x:02x}")).collect()
     }
 
+    /// A BCJ2 decoder over in-memory streams (tests only).
+    #[cfg(test)]
+    pub fn bcj2_reader_for_test(
+        main: Vec<u8>,
+        call: Vec<u8>,
+        jump: Vec<u8>,
+        rc: Vec<u8>,
+        out_size: u64,
+    ) -> impl Read {
+        let b = |v: Vec<u8>| -> Box<dyn Read> { Box::new(io::Cursor::new(v)) };
+        Bcj2Reader::new(b(main), b(call), b(jump), b(rc), out_size)
+    }
+
     impl Inner {
+        /// Hex coder IDs of every folder, in header order (tests only).
+        #[cfg(test)]
+        pub fn folder_coder_ids(&self) -> Vec<Vec<String>> {
+            self.folders
+                .iter()
+                .map(|f| f.coders.iter().map(|c| hex(&c.id)).collect())
+                .collect()
+        }
+
         pub fn lookup(&self, path: &Path) -> Result<Lookup> {
             let s = path
                 .to_str()
@@ -694,10 +1341,7 @@ mod imp {
                 .folders
                 .get(loc.folder)
                 .ok_or_else(|| Error::InvalidImage("7z: file references missing folder".into()))?;
-            if let Some(reason) = &run.decodable {
-                return Err(Error::Unsupported(reason.clone()));
-            }
-            let mut r = folder_output_reader(dev, run)?;
+            let mut r = folder_output_reader(dev, run, &DecodeCtx::default())?;
             skip_exact(&mut *r, loc.off)?;
             Ok(Box::new(LimitReader {
                 inner: r,
@@ -747,10 +1391,12 @@ mod imp {
                     "7z: multi-folder encoded header not supported".into(),
                 ));
             }
-            if let Some(reason) = &runs[0].decodable {
-                return Err(Error::Unsupported(reason.clone()));
+            if let Decodable::NeedsPassword = runs[0].decodable {
+                return Err(Error::Unsupported(
+                    "7z: encrypted header, password needed".into(),
+                ));
             }
-            let mut r = folder_output_reader(dev, &runs[0])?;
+            let mut r = folder_output_reader(dev, &runs[0], &DecodeCtx::default())?;
             // The folder declares its own unpack size; decoding to that size
             // unbounded is a decompression bomb at open time. Cap the decoded
             // header and reject anything that would exceed the cap.
@@ -811,9 +1457,11 @@ mod imp {
         })
     }
 
-    /// Precompute each folder's pack offset/size + decodability.
+    /// Precompute each folder's packed-stream locations + decodability.
     fn build_runs(si: &StreamsInfo, dev_len: u64) -> Result<Vec<FolderRun>> {
-        let base = 32u64 + si.pack_pos;
+        let base = 32u64
+            .checked_add(si.pack_pos)
+            .ok_or_else(|| Error::InvalidImage("7z: pack position overflow".into()))?;
         // Prefix sums of pack sizes give each pack stream's offset.
         let mut pack_off = Vec::with_capacity(si.pack_sizes.len() + 1);
         let mut acc = base;
@@ -828,13 +1476,16 @@ mod imp {
         let mut runs = Vec::with_capacity(si.folders.len());
         let mut pack_idx = 0usize;
         for f in &si.folders {
-            let num_packed = f.num_packed_streams() as usize;
-            let single = f.coders.len() == 1 && num_packed == 1 && f.num_bind_pairs == 0;
-            let pack_offset = *pack_off.get(pack_idx).unwrap_or(&base);
-            // Sum the sizes of this folder's packed streams.
-            let mut pack_size = 0u64;
-            for k in 0..num_packed {
-                pack_size += *si.pack_sizes.get(pack_idx + k).unwrap_or(&0);
+            // This folder's packed streams are the next `packed.len()` pack
+            // streams, in order.
+            let num_packed = f.packed.len();
+            let mut packs = Vec::with_capacity(num_packed);
+            let mut missing = false;
+            for k in pack_idx..pack_idx + num_packed {
+                match (pack_off.get(k), si.pack_sizes.get(k)) {
+                    (Some(&off), Some(&len)) => packs.push((off, len)),
+                    _ => missing = true,
+                }
             }
             pack_idx += num_packed;
 
@@ -843,33 +1494,59 @@ mod imp {
             let mut o = 0u64;
             sub_offsets.push(0);
             for &s in &f.substream_sizes {
-                o += s;
+                o = o.saturating_add(s);
                 sub_offsets.push(o);
             }
 
-            let decodable = if !single {
-                Some("7z: multi-coder / filtered folder not supported".to_string())
-            } else if pack_offset + pack_size > dev_len {
-                Some("7z: folder pack data past end of file".to_string())
-            } else {
-                let id = f.coders[0].id.as_slice();
-                match id {
-                    [0x00] | [0x03, 0x01, 0x01] | [0x04, 0x02, 0x02] | [0x04, 0x01, 0x08] => None,
-                    _ => Some(format!("7z: coder {} not supported", hex(id))),
+            let decodable = match &f.graph {
+                Err(reason) => Decodable::No(reason.clone()),
+                Ok(_) if missing => Decodable::No("7z: folder pack stream missing".into()),
+                // Pack offsets are prefix sums checked against overflow
+                // above, so `off + len` cannot wrap.
+                Ok(_) if packs.iter().any(|&(off, len)| off + len > dev_len) => {
+                    Decodable::No("7z: folder pack data past end of file".into())
                 }
+                Ok(_) => coders_decodable(&f.coders),
             };
 
             runs.push(FolderRun {
-                pack_offset,
-                pack_size,
-                unpack_size: f.unpack_size(),
-                coder_id: f.coders.first().map(|c| c.id.clone()).unwrap_or_default(),
-                coder_attr: f.coders.first().map(|c| c.attr.clone()).unwrap_or_default(),
+                coders: f.coders.clone(),
+                in_base: in_bases(&f.coders),
+                bind_pairs: f.bind_pairs.clone(),
+                packed: f.packed.clone(),
+                packs,
+                unpack_sizes: f.unpack_sizes.clone(),
+                main_out: *f.graph.as_ref().unwrap_or(&0),
                 sub_offsets,
                 decodable,
             });
         }
         Ok(runs)
+    }
+
+    /// Whether every coder of a (structurally valid) folder is one this
+    /// reader can run with the right number of inputs. Coder properties are
+    /// checked when the decoder is built.
+    fn coders_decodable(coders: &[Coder]) -> Decodable {
+        let mut needs_password = false;
+        for c in coders {
+            let Some(method) = Method::from_id(&c.id) else {
+                return Decodable::No(format!("7z: coder {} not supported", hex(&c.id)));
+            };
+            if c.n_in != method.num_inputs() {
+                return Decodable::No(format!(
+                    "7z: coder {} declares {} input streams",
+                    hex(&c.id),
+                    c.n_in
+                ));
+            }
+            needs_password |= method == Method::Aes;
+        }
+        if needs_password {
+            Decodable::NeedsPassword
+        } else {
+            Decodable::Yes
+        }
     }
 
     /// Parse FilesInfo and map stream-bearing files to folder substreams.
@@ -1009,9 +1686,11 @@ mod imp {
                     index.push(e);
 
                     let run = &runs[sub.folder];
-                    if let Some(reason) = &run.decodable {
+                    if let Decodable::No(reason) = &run.decodable {
                         files.insert(path, Entry::Unsupported(reason.clone()));
                     } else {
+                        // Decodable, or needs a password: `open_file`
+                        // reports the latter per read.
                         files.insert(
                             path,
                             Entry::File(FileLoc {
@@ -1064,7 +1743,8 @@ mod imp {
         Ok(())
     }
 
-    /// Caps an owned boxed reader to `remaining` bytes.
+    /// Caps an owned boxed reader to exactly `remaining` bytes: it stops
+    /// there, and an inner stream that ends sooner is an error.
     pub struct LimitReader<'a> {
         inner: Box<dyn Read + 'a>,
         remaining: u64,
@@ -1074,8 +1754,16 @@ mod imp {
             if self.remaining == 0 {
                 return Ok(0);
             }
-            let want = buf.len().min(self.remaining as usize);
+            let want = (buf.len() as u64).min(self.remaining) as usize;
             let n = self.inner.read(&mut buf[..want])?;
+            if n == 0 && want > 0 {
+                // The stream promised `remaining` more bytes; ending here
+                // is truncation, not a clean EOF.
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "7z: stream ended before its declared size",
+                ));
+            }
             self.remaining -= n as u64;
             Ok(n)
         }
@@ -1165,21 +1853,218 @@ mod tests {
         }
     }
 
-    /// LZMA2 (the 7-Zip default) lists correctly but reads `Unsupported`
-    /// pending a raw-LZMA2 entry point in compcol.
+    /// Deterministic stand-in for machine code, seeded with the branch
+    /// patterns every filter looks for (x86 E8/E9/0F 85 rel32, ARM64 BL,
+    /// ARM BL, PPC bl, SPARC call, RISC-V jal) between filler words. The
+    /// fixtures' `code.bin` was generated with this exact recipe (an LCG,
+    /// first `n` bytes).
+    fn synth_code(n: usize) -> Vec<u8> {
+        let mut s: u32 = 0x1234_5678;
+        let mut next = || {
+            s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            s >> 8
+        };
+        let mut out = Vec::with_capacity(n + 8);
+        while out.len() < n {
+            let r = next() % 10;
+            let v = next();
+            match r {
+                0 => {
+                    out.push(0xE8);
+                    out.extend_from_slice(&(v % 8192).to_le_bytes());
+                }
+                1 => {
+                    out.push(0xE9);
+                    out.extend_from_slice(&(v % 8192).to_le_bytes());
+                }
+                2 => {
+                    out.extend_from_slice(&[0x0F, 0x85]);
+                    out.extend_from_slice(&(v % 8192).to_le_bytes());
+                }
+                3 => out.extend_from_slice(&(0x9400_0000 | (v & 0x3FF)).to_le_bytes()),
+                4 => out.extend_from_slice(&(0xEB00_0000 | (v & 0x3FF)).to_le_bytes()),
+                5 => out.extend_from_slice(&(0x4800_0001 | ((v & 0x3FF) << 2)).to_be_bytes()),
+                6 => out.extend_from_slice(&(0x4000_0000 | (v & 0x3FF)).to_be_bytes()),
+                7 => out.extend_from_slice(&(0x0000_00EF | ((v & 0x3FF) << 21)).to_le_bytes()),
+                _ => out.extend((0..4).map(|i| 0x41 + ((v >> (4 * i)) & 15) as u8)),
+            }
+        }
+        out.truncate(n);
+        out
+    }
+
+    fn code() -> Vec<u8> {
+        synth_code(4096)
+    }
+
+    /// The coder IDs of every folder, in header order.
+    fn folder_coder_ids(arc: &[u8]) -> Vec<Vec<String>> {
+        let mut dev = dev_from(arc);
+        let p = imp::scan(&mut dev).unwrap();
+        p.inner.folder_coder_ids()
+    }
+
+    /// LZMA2 (coder 21, the 7-Zip default), solid with a compressed header.
     #[test]
-    fn lzma2_lists_but_read_is_unsupported() {
+    fn lzma2_solid() {
         let arc = include_bytes!("testdata/lzma2.7z");
-        let n = names(arc);
-        assert!(
-            n.iter().any(|x| x == "hello.txt") && n.iter().any(|x| x == "lorem.txt"),
-            "{n:?}"
+        assert_eq!(folder_coder_ids(arc), vec![vec!["21".to_string()]]);
+        assert_eq!(read_file(arc, "/hello.txt").unwrap(), hello());
+        assert_eq!(read_file(arc, "/lorem.txt").unwrap(), lorem());
+    }
+
+    /// Solid LZMA2 folder with three members, and the same files one folder
+    /// each (`-ms=off`).
+    #[test]
+    fn lzma2_solid_and_non_solid_multi_file() {
+        let solid = include_bytes!("testdata/solid_multi.7z");
+        let split = include_bytes!("testdata/lzma2_nonsolid.7z");
+        assert_eq!(folder_coder_ids(solid).len(), 1);
+        assert_eq!(folder_coder_ids(split).len(), 3);
+        for arc in [&solid[..], &split[..]] {
+            assert_eq!(read_file(arc, "/hello.txt").unwrap(), hello());
+            assert_eq!(read_file(arc, "/lorem.txt").unwrap(), lorem());
+            assert_eq!(read_file(arc, "/code.bin").unwrap(), code());
+        }
+    }
+
+    /// Two-coder pipelines: a branch filter (or Delta) bound to LZMA2. Also
+    /// pins the coder IDs 7-Zip writes for each filter — and that it lists
+    /// the filter *last*, so the main output is not coder 0.
+    #[test]
+    fn filter_plus_lzma2_pipelines() {
+        let cases: [(&[u8], &str); 9] = [
+            (include_bytes!("testdata/bcj_lzma2.7z"), "03030103"),
+            (include_bytes!("testdata/ppc.7z"), "03030205"),
+            (include_bytes!("testdata/ia64.7z"), "03030401"),
+            (include_bytes!("testdata/arm.7z"), "03030501"),
+            (include_bytes!("testdata/armt.7z"), "03030701"),
+            (include_bytes!("testdata/sparc.7z"), "03030805"),
+            (include_bytes!("testdata/arm64.7z"), "0a"),
+            (include_bytes!("testdata/riscv.7z"), "0b"),
+            (include_bytes!("testdata/delta.7z"), "03"),
+        ];
+        for (arc, filter) in cases {
+            assert_eq!(
+                folder_coder_ids(arc),
+                vec![vec!["21".to_string(), filter.to_string()]],
+                "filter {filter}"
+            );
+            assert_eq!(
+                read_file(arc, "/code.bin").unwrap(),
+                code(),
+                "filter {filter}"
+            );
+        }
+        // The BCJ fixture is solid: the second member is sliced from the
+        // filtered folder output.
+        let bcj = include_bytes!("testdata/bcj_lzma2.7z");
+        assert_eq!(read_file(bcj, "/hello.txt").unwrap(), hello());
+    }
+
+    /// BCJ2: a four-input coder fed by three LZMA-family coders and one raw
+    /// packed stream (4 packed streams, 3 bind pairs).
+    #[test]
+    fn bcj2_four_input_graph() {
+        let arc = include_bytes!("testdata/bcj2.7z");
+        assert_eq!(
+            folder_coder_ids(arc),
+            vec![vec![
+                "030101".to_string(),
+                "030101".to_string(),
+                "21".to_string(),
+                "0303011b".to_string(),
+            ]]
         );
+        assert_eq!(read_file(arc, "/code.bin").unwrap(), code());
+        // A branch opcode as the very last byte carries no control bit.
+        let mut tail = code()[..2000].to_vec();
+        tail.push(0xE8);
+        let arc = include_bytes!("testdata/bcj2_tail.7z");
+        assert_eq!(read_file(arc, "/tail.bin").unwrap(), tail);
+    }
+
+    /// The streaming BCJ2 decoder agrees with compcol's slice decoder on
+    /// compcol-encoded streams far larger than its read buffers, read in
+    /// awkward chunk sizes.
+    #[test]
+    fn bcj2_streaming_matches_compcol() {
+        let data = synth_code(300_000);
+        let (main, call, jump, rc) = compcol::bcj2::encode(&data);
+        assert_eq!(
+            compcol::bcj2::decode(&main, &call, &jump, &rc, data.len()).unwrap(),
+            data
+        );
+        for chunk in [1usize, 3, 4096, 100_000] {
+            let mut r = imp::bcj2_reader_for_test(
+                main.clone(),
+                call.clone(),
+                jump.clone(),
+                rc.clone(),
+                data.len() as u64,
+            );
+            let mut out = Vec::new();
+            let mut buf = vec![0u8; chunk];
+            loop {
+                let n = r.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            assert!(out == data, "chunk {chunk}");
+        }
+        // Truncated call stream: an error, not short output.
+        let mut r = imp::bcj2_reader_for_test(
+            main,
+            call[..call.len() - 1].to_vec(),
+            jump,
+            rc,
+            data.len() as u64,
+        );
+        assert!(r.read_to_end(&mut Vec::new()).is_err());
+    }
+
+    /// PPMd (variant H) with a whole-MiB model decodes.
+    #[test]
+    fn ppmd() {
+        let arc = include_bytes!("testdata/ppmd.7z");
+        assert_eq!(folder_coder_ids(arc), vec![vec!["030401".to_string()]]);
+        assert_eq!(read_file(arc, "/code.bin").unwrap(), code());
+    }
+
+    /// 7-Zip shrinks the PPMd model for small inputs (here to 2^17 bytes);
+    /// compcol's PPMd framing only takes whole MiB, so that reads as a
+    /// clean `Unsupported` while listing still works.
+    #[test]
+    fn ppmd_sub_mib_model_is_unsupported() {
+        let arc = include_bytes!("testdata/ppmd_smallmem.7z");
+        assert_eq!(names(arc).len(), 3);
         let err = read_file(arc, "/hello.txt").unwrap_err();
         assert!(
-            matches!(err, crate::Error::Unsupported(_)),
-            "expected Unsupported, got {err:?}"
+            matches!(&err, crate::Error::Unsupported(m) if m.contains("PPMd")),
+            "{err:?}"
         );
+    }
+
+    /// AES folders list, then read as "password needed"; an encrypted
+    /// header fails at open with the same kind of error.
+    #[test]
+    fn aes_is_unsupported_password_needed() {
+        let arc = include_bytes!("testdata/aes_lzma2.7z");
+        assert_eq!(names(arc), vec!["hello.txt".to_string()]);
+        let err = read_file(arc, "/hello.txt").unwrap_err();
+        assert!(
+            matches!(&err, crate::Error::Unsupported(m) if m.contains("password needed")),
+            "{err:?}"
+        );
+        let arc = include_bytes!("testdata/aes_header.7z");
+        let mut dev = dev_from(arc);
+        match SevenZFs::open(&mut dev) {
+            Err(crate::Error::Unsupported(m)) => assert!(m.contains("password needed"), "{m}"),
+            Err(e) => panic!("expected Unsupported, got {e:?}"),
+            Ok(_) => panic!("expected Unsupported, got an open archive"),
+        }
     }
 
     /// Cross-check against the reference `7z` tool when installed.
@@ -1290,5 +2175,69 @@ mod tests {
         let arc = with_header(&header);
         let mut dev = dev_from(&arc);
         assert!(SevenZFs::open(&mut dev).is_err());
+    }
+
+    /// A kHeader with one file `a` in one folder made of `folder` (the
+    /// coder records + bind pairs + packed-stream indices) whose
+    /// `unpack_sizes` are given, reading `n_packs` one-byte pack streams.
+    fn one_folder_header(folder: &[u8], n_packs: u8, unpack_sizes: &[u8]) -> Vec<u8> {
+        let mut h = vec![0x01, 0x04]; // kHeader, kMainStreamsInfo
+        h.extend_from_slice(&[0x06, 0x00, n_packs, 0x09]); // kPackInfo, pos 0, n, kSize
+        h.extend(std::iter::repeat_n(0x01, n_packs as usize));
+        h.push(0x00);
+        h.extend_from_slice(&[0x07, 0x0B, 0x01, 0x00]); // kUnpackInfo, kFolder, 1, inline
+        h.extend_from_slice(folder);
+        h.push(0x0C); // kCodersUnpackSize
+        h.extend_from_slice(unpack_sizes);
+        h.extend_from_slice(&[0x00, 0x00]); // end UnpackInfo, end StreamsInfo
+        h.extend_from_slice(&[0x05, 0x01, 0x11, 0x05, 0x00, b'a', 0x00, 0x00, 0x00, 0x00]);
+        h.push(0x00);
+        h
+    }
+
+    /// A coder graph that does not reach every coder (here a Copy coder
+    /// bound to itself) lists, then reads as `Unsupported` — no recursion,
+    /// no panic.
+    #[test]
+    fn self_bound_coder_graph_is_rejected() {
+        // Two Copy coders; bind pair in0 <- out0 (coder 0 feeds itself);
+        // the implicit packed stream is in1, the main output out1.
+        let folder = [0x02, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00];
+        let arc = with_header(&one_folder_header(&folder, 1, &[0x01, 0x01]));
+        assert_eq!(names(&arc), vec!["a".to_string()]);
+        let err = read_file(&arc, "/a").unwrap_err();
+        assert!(
+            matches!(&err, crate::Error::Unsupported(m) if m.contains("graph")),
+            "{err:?}"
+        );
+    }
+
+    /// A bind pair and a packed-stream index naming input streams that do
+    /// not exist — rejected, never used as indices.
+    #[test]
+    fn bad_bind_and_packed_indices_are_rejected() {
+        // Coder 0: a 2-in/1-out complex record (flag 0x11), coder 1: Copy.
+        // Bind pair in5 <- out1, packed streams in0 and in9 (3 inputs).
+        let folder = [
+            0x02, 0x11, 0x00, 0x02, 0x01, 0x01, 0x00, 0x05, 0x01, 0x00, 0x09,
+        ];
+        let arc = with_header(&one_folder_header(&folder, 2, &[0x01, 0x01]));
+        let err = read_file(&arc, "/a").unwrap_err();
+        assert!(matches!(err, crate::Error::Unsupported(_)), "{err:?}");
+    }
+
+    /// More coders than any real folder has is refused at open.
+    #[test]
+    fn too_many_coders_is_rejected() {
+        let mut folder = vec![65u8];
+        folder.extend(std::iter::repeat_n([0x01, 0x00], 65).flatten());
+        let mut header = one_folder_header(&folder, 1, &[0x01; 65]);
+        header.extend_from_slice(&[0u8; 64]);
+        let arc = with_header(&header);
+        let mut dev = dev_from(&arc);
+        assert!(matches!(
+            SevenZFs::open(&mut dev),
+            Err(crate::Error::InvalidImage(_))
+        ));
     }
 }
