@@ -89,7 +89,7 @@ See [web/README.md](web/README.md) for the build and local-dev steps.
 | lha        | ✅    | —     | —              | LHA / LZH read-only: walks level-0/1/2 headers (long names + directories). `-lh0-` store decodes + is cross-checked with `lha`; the lh1/4/5/6/7 LZSS+Huffman methods list but read as `Unsupported` pending an `lha` codec in `compcol`. Creation unsupported |
 | arc        | ✅    | —     | —              | SEA ARC read-only: walks the flat header chain. Stored methods (1 old / 2) decode; the compressed methods (RLE90 / squeeze / crunch / squash) list but read as `Unsupported` pending ARC codecs in `compcol`. Creation unsupported |
 | sit        | ✅    | —     | —              | StuffIt read-only: classic `SIT!` container (data-fork indexing, folder markers). Method 0 (store) decodes; compressed methods + StuffIt 5 list/detect but read as `Unsupported` pending StuffIt codecs in `compcol`. Creation unsupported |
-| 7z         | ✅    | —     | —              | 7-Zip read-only: parses the container (incl. packed headers + solid folders sliced per substream) and runs each folder's coder graph (bind pairs, multiple packed streams), streaming. Decodes **LZMA2** (the default), **LZMA**, **PPMd**, **BZip2**, **Deflate** and **Copy**, through the **BCJ** (x86), **PPC**, **IA64**, **ARM**, **ARMT**, **SPARC**, **ARM64**, **RISC-V** and **Delta** filters and the 4-stream **BCJ2** (cross-checked against archives written by `7zz`). PPMd needs a whole-MiB model of at most 255 MiB and a folder of at most 64 MiB (`compcol` limits; 7-Zip shrinks the model for small inputs, and those read as `Unsupported`). Encrypted (AES) archives list but read as `Unsupported`. Creation unsupported |
+| 7z         | ✅    | ✅     | —              | 7-Zip read-only: parses the container (incl. packed headers + solid folders sliced per substream) and runs each folder's coder graph (bind pairs, multiple packed streams), streaming. Decodes **LZMA2** (the default), **LZMA**, **PPMd**, **BZip2**, **Deflate** and **Copy**, through the **BCJ** (x86), **PPC**, **IA64**, **ARM**, **ARMT**, **SPARC**, **ARM64**, **RISC-V** and **Delta** filters and the 4-stream **BCJ2** (cross-checked against archives written by `7zz`). PPMd needs a whole-MiB model of at most 255 MiB and a folder of at most 64 MiB (`compcol` limits; 7-Zip shrinks the model for small inputs, and those read as `Unsupported`). Encrypted (AES) archives list but read as `Unsupported`. **Write** (`sevenz-write`): `create -t 7z` / `build` / `repack … out.7z` stream **LZMA2** solid folders (or one per file with `-O solid=false`; `solid_size=` caps a folder) or **Copy** (`compression=copy` / `level=0`), with an LZMA-packed header as 7-Zip writes it (`header_compression=false` for a plain one); `level=0..9`, `dict_size=` up to 4 MiB; Unix modes, mtimes and symlinks kept, device nodes dropped on repack |
 
 `🚧` marks writers / mutation paths with known gaps (see Limitations).
 All writable filesystems — ext2/3/4, FAT12/16/32, exFAT, XFS, HFS+, NTFS,
@@ -130,7 +130,7 @@ through xattrs under `user.ntfs.*` and `system.ntfs_security`.
 
 | Command       | What it does                                                            |
 |---------------|-------------------------------------------------------------------------|
-| `create`      | Build a bare image of any supported FS (`-t ext4` / `fat12` / `fat16` / `fat32` / `xfs` / `hfs+` / `ntfs` / `f2fs` / `littlefs` / `squashfs` / `cramfs` / `iso` / `apfs` / `exfat` / `grf` / `zip` / `cpio` / `ar`) from a host directory tree. FS-specific knobs go through `-O key=val,key=val`. |
+| `create`      | Build a bare image of any supported FS (`-t ext4` / `fat12` / `fat16` / `fat32` / `xfs` / `hfs+` / `ntfs` / `f2fs` / `littlefs` / `squashfs` / `cramfs` / `iso` / `apfs` / `exfat` / `grf` / `zip` / `7z` / `cpio` / `ar`) from a host directory tree. FS-specific knobs go through `-O key=val,key=val`. |
 | `build`       | Build from a TOML spec — bare FS or a partitioned disk image.           |
 | `info`        | Print partition table (whole-disk) or FS summary + root listing.        |
 | `ls`          | List a directory inside an image; `-R` walks subdirectories recursively. |
@@ -200,6 +200,9 @@ fstool create -t grf ./rootfs -o out.grf -O version=0x103,compression_level=9
 
 # littlefs sized to a flash part: 64 KiB erase blocks, 256-byte pages
 fstool create -t littlefs ./rootfs -o out.img -O block_size=65536,prog_size=256
+
+# A 7z archive: LZMA2 level 9, one folder per file
+fstool create -t 7z ./rootfs -o out.7z -O level=9,solid=false
 ```
 
 Each backend's `apply_options` validates keys; unknown keys are rejected
