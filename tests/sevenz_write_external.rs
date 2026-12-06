@@ -178,6 +178,19 @@ fn run(cmd: &mut Command) -> String {
 
 /// Build, `7zz t`, `7zz x`, and compare everything with the fixture.
 /// Returns the `7zz l -slt` listing for extra checks.
+/// Whether `7z l -slt` lists an entry with these attribute letters and
+/// Unix mode string. 7-Zip prints `Attributes = RA -r--r--r--`; p7zip pads
+/// the letters with `_` (`RA_ -r--r--r--`).
+fn has_attributes(list: &str, flags: &str, mode: &str) -> bool {
+    list.lines().any(|l| {
+        let mut it = l
+            .strip_prefix("Attributes = ")
+            .unwrap_or("")
+            .split_whitespace();
+        it.next().map(|f| f.trim_end_matches('_')) == Some(flags) && it.next() == Some(mode)
+    })
+}
+
 /// The installed 7-Zip's major version, from its banner ("7-Zip 23.01 …").
 fn sevenzip_major() -> Option<u32> {
     let out = Command::new(find_7zz()?).output().ok()?;
@@ -282,8 +295,8 @@ fn default_lzma2_solid_encoded_header() {
     assert!(list.contains("Solid = +"), "{list}");
     // One solid block: every stream lives in block 0.
     assert!(!list.contains("Block = 1"), "{list}");
-    assert!(list.contains("Attributes = A lrwxrwxrwx"), "{list}");
-    assert!(list.contains("Attributes = RA -r--r--r--"), "{list}");
+    assert!(has_attributes(&list, "A", "lrwxrwxrwx"), "{list}");
+    assert!(has_attributes(&list, "RA", "-r--r--r--"), "{list}");
     assert!(list.contains("Path = empty-dir"), "{list}");
 }
 
@@ -432,9 +445,14 @@ fn filters_roundtrip() {
         (SevenZFilter::Delta(4), "Delta:4 LZMA2"),
         (SevenZFilter::Delta(256), "Delta:256 LZMA2"),
     ] {
-        // The RISC-V filter arrived in 7-Zip 24.
-        if filter == SevenZFilter::RiscV && sevenzip_major().is_some_and(|v| v < 24) {
-            eprintln!("skipping RISCV: 7-Zip older than 24");
+        // ARM64 arrived in 7-Zip 23, RISC-V in 24 (p7zip 17 has neither).
+        let since = match filter {
+            SevenZFilter::Arm64 => 23,
+            SevenZFilter::RiscV => 24,
+            _ => 0,
+        };
+        if sevenzip_major().is_some_and(|v| v < since) {
+            eprintln!("skipping {filter:?}: 7-Zip older than {since}");
             continue;
         }
         let mut opts = SevenZWriteOpts::default();
