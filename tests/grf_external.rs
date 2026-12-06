@@ -20,28 +20,10 @@ fn which(tool: &str) -> Option<std::path::PathBuf> {
     if p.is_empty() { None } else { Some(p.into()) }
 }
 
+/// The `fstool` binary Cargo built for this test run — under whatever
+/// target directory (`CARGO_TARGET_DIR`) and with the same features.
 fn fstool() -> std::path::PathBuf {
-    let mut p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("target");
-    p.push(if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    });
-    p.push("fstool");
-    p
-}
-
-fn ensure_built() {
-    if fstool().exists() {
-        return;
-    }
-    let status = Command::new("cargo")
-        .args(["build", "--bin", "fstool"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .status()
-        .expect("spawn cargo build");
-    assert!(status.success(), "cargo build fstool failed");
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_fstool"))
 }
 
 #[test]
@@ -50,7 +32,6 @@ fn build_grf_from_tar_and_round_trip() {
         eprintln!("skipping: tar not installed");
         return;
     }
-    ensure_built();
 
     let work = tempfile::tempdir().unwrap();
     let stage = work.path().join("stage");
@@ -151,8 +132,6 @@ fn ustar_one_file(name: &str, body: &[u8]) -> Vec<u8> {
 
 #[test]
 fn cp949_filename_round_trips_through_cli() {
-    ensure_built();
-
     let work = tempfile::tempdir().unwrap();
     let korean_name = "한글.txt";
     let tar_path = work.path().join("src.tar");
@@ -196,7 +175,6 @@ fn grf_round_trip_to_tar_and_back() {
         eprintln!("skipping: tar not installed");
         return;
     }
-    ensure_built();
 
     let work = tempfile::tempdir().unwrap();
     let stage = work.path().join("stage");

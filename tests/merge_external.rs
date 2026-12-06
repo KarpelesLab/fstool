@@ -25,28 +25,10 @@ fn which(tool: &str) -> Option<std::path::PathBuf> {
     if p.is_empty() { None } else { Some(p.into()) }
 }
 
+/// The `fstool` binary Cargo built for this test run — under whatever
+/// target directory (`CARGO_TARGET_DIR`) and with the same features.
 fn fstool() -> std::path::PathBuf {
-    let mut p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("target");
-    p.push(if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    });
-    p.push("fstool");
-    p
-}
-
-fn ensure_built() {
-    if fstool().exists() {
-        return;
-    }
-    let status = Command::new("cargo")
-        .args(["build", "--bin", "fstool"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .status()
-        .expect("spawn cargo build");
-    assert!(status.success(), "cargo build fstool failed");
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_fstool"))
 }
 
 fn make_tar(dir: &std::path::Path, members: &[(&str, &[u8])]) -> std::path::PathBuf {
@@ -120,7 +102,6 @@ fn merge_two_tars_override_and_whiteout() {
         eprintln!("skipping: tar not installed");
         return;
     }
-    ensure_built();
     let work = tempfile::tempdir().unwrap();
 
     // base: etc/conf=v1, etc/keep=k, etc/sub/x=x1
@@ -176,7 +157,6 @@ fn merge_opaque_dir_drops_lower_children() {
         eprintln!("skipping: tar not installed");
         return;
     }
-    ensure_built();
     let work = tempfile::tempdir().unwrap();
 
     // base: etc/a=A, etc/b=B
