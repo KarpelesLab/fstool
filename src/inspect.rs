@@ -534,8 +534,9 @@ impl AnyFs {
     }
 
     /// [`Self::open`] with the passphrase for a format that encrypts
-    /// *members* rather than the whole image — today zip, whose encrypted
-    /// entries list without one and read with it. The container-level
+    /// *members* rather than the whole image — today zip and 7z, whose
+    /// encrypted entries list without one and read with it (a 7z archive
+    /// with encrypted headers needs it to open at all). The container-level
     /// passphrase (LUKS, qcow2) is handled when the device is opened, so
     /// a caller holding one passes it to both without harm.
     pub fn open_with_password(dev: &mut dyn BlockDevice, password: Option<&str>) -> Result<Self> {
@@ -609,7 +610,7 @@ impl AnyFs {
             FsKind::Ar => Ok(Self::Archive(Box::new(ArFs::open(dev)?), FsKind::Ar, "ar")),
             #[cfg(feature = "sevenz")]
             FsKind::SevenZ => Ok(Self::Archive(
-                Box::new(SevenZFs::open(dev)?),
+                Box::new(SevenZFs::open_with_password(dev, password)?),
                 FsKind::SevenZ,
                 "7z",
             )),

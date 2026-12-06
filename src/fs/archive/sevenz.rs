@@ -21,10 +21,27 @@
 //!
 //! Limits: PPMd needs a model size of whole MiB (1..=255) and a folder of at
 //! most 64 MiB, as `compcol`'s PPMd framing takes; 7-Zip shrinks the model for
-//! small inputs, and such folders read as `Unsupported`. **AES** (encrypted)
-//! folders list but read as `Unsupported("7z: encrypted, password needed")`;
-//! coder construction takes a `DecodeCtx` so a password can reach an AES
-//! coder once one exists. CRCs are not verified.
+//! small inputs, and such folders read as `Unsupported`.
+//!
+//! **Encryption** (7zAES, with the `sevenz-aes` feature): open with
+//! [`SevenZFs::open_with_password`] (the CLI's `--password` /
+//! `--password-file`). The AES coder is one more stage of the coder graph,
+//! cut to its unpack size; one key cache per archive means the slow key
+//! derivation runs once for the header and every folder. Encrypted files
+//! list without a password and fail to read with an `InvalidArgument`
+//! "a password is required"; encrypted headers (`-mhe=on`) need it to open
+//! at all ("archive headers are encrypted; a password is required"). AES-CBC
+//! carries no password check, so a wrong password shows up as a decode
+//! failure or a CRC mismatch after decryption, reported as "wrong password"
+//! — at open for headers, at read for files. Without the feature, encrypted
+//! folders and headers read as `Unsupported`, naming the feature.
+//!
+//! **CRCs**: the start header, the end header, a packed header's folder CRC
+//! and each file's CRC (SubStreamsInfo digests, or the folder CRC for a
+//! one-file folder) are verified; a file's CRC is checked as it streams,
+//! when its last byte is read. A mismatch is `InvalidImage` (headers) or an
+//! `InvalidData` read error (files). Whole-folder CRCs of multi-file folders
+//! are not checked (7-Zip records per-file CRCs for those).
 //!
 //! Without the `sevenz` feature this stays a detection-only scaffold.
 
@@ -43,9 +60,18 @@ pub struct SevenZFs {
 }
 
 impl SevenZFs {
-    #[cfg(feature = "sevenz")]
+    /// Open an archive without a password: encrypted files list but fail
+    /// to read, and an archive with encrypted headers fails to open.
     pub fn open(dev: &mut dyn BlockDevice) -> Result<Self> {
-        let p = imp::scan(dev)?;
+        Self::open_with_password(dev, None)
+    }
+
+    /// Open an archive, decrypting AES-encrypted headers and files with
+    /// `password` (needs the `sevenz-aes` feature). A wrong password is
+    /// reported at open for encrypted headers, at read for files.
+    #[cfg(feature = "sevenz")]
+    pub fn open_with_password(dev: &mut dyn BlockDevice, password: Option<&str>) -> Result<Self> {
+        let p = imp::scan(dev, password)?;
         Ok(Self {
             fs: ArchiveFs::from_index(p.index),
             inner: p.inner,
@@ -53,7 +79,7 @@ impl SevenZFs {
     }
 
     #[cfg(not(feature = "sevenz"))]
-    pub fn open(_dev: &mut dyn BlockDevice) -> Result<Self> {
+    pub fn open_with_password(_dev: &mut dyn BlockDevice, _password: Option<&str>) -> Result<Self> {
         Ok(Self {
             fs: ArchiveFs::scaffold("7z"),
         })
@@ -237,8 +263,49 @@ mod imp {
     /// total, and per coder. Same bound as [`MAX_CODERS`].
     const MAX_FOLDER_STREAMS: u64 = 64;
 
-    /// Message for a folder that needs a password (an AES coder).
-    const NEEDS_PASSWORD: &str = "7z: encrypted, password needed";
+    /// An encrypted folder read without a password. `InvalidArgument`,
+    /// like zip's "pass the passphrase" error: the caller can fix it.
+    #[cfg(feature = "sevenz-aes")]
+    fn needs_password() -> Error {
+        Error::InvalidArgument(
+            "7z: file is encrypted; a password is required (`--password` / `--password-file`)"
+                .into(),
+        )
+    }
+
+    /// An archive whose headers (file list included) are encrypted,
+    /// opened without a password.
+    #[cfg(feature = "sevenz-aes")]
+    fn header_needs_password() -> Error {
+        Error::InvalidArgument(
+            "7z: archive headers are encrypted; a password is required \
+             (`--password` / `--password-file`)"
+                .into(),
+        )
+    }
+
+    /// The encrypted header failed to decode or its CRC did not match.
+    #[cfg(feature = "sevenz-aes")]
+    fn header_wrong_password(detail: &str) -> Error {
+        Error::InvalidArgument(format!(
+            "7z: wrong password for encrypted archive headers ({detail})"
+        ))
+    }
+
+    /// An encrypted data folder that failed to decode or check out, as the
+    /// I/O error a read returns. AES-CBC has no password check of its own;
+    /// garbage plaintext shows up as a codec failure or a CRC mismatch.
+    fn data_wrong_password(e: &io::Error) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("7z: wrong password, or corrupt encrypted data ({e})"),
+        )
+    }
+
+    /// Encryption without AES compiled in.
+    #[cfg(not(feature = "sevenz-aes"))]
+    const NO_AES: &str =
+        "7z: encrypted; this build lacks AES decryption (enable the `sevenz-aes` feature)";
 
     /// One coder inside a folder. `n_in` counts the coder's packed-side
     /// (decoder input) streams, `n_out` its unpacked-side streams — the
@@ -267,8 +334,12 @@ mod imp {
         /// Index of the main (unbound) output stream, or why the coder
         /// graph cannot be run.
         graph: std::result::Result<usize, String>,
+        /// CRC-32 of the folder's whole output, when the header gives one.
+        unpack_crc: Option<u32>,
         num_substreams: u64,
         substream_sizes: Vec<u64>, // length == num_substreams
+        /// CRC-32 of each substream, when known (length == num_substreams).
+        substream_crcs: Vec<Option<u32>>,
     }
 
     impl Folder {
@@ -314,16 +385,65 @@ mod imp {
         /// Cumulative substream offsets within the decoded folder output
         /// (length == num_substreams + 1).
         sub_offsets: Vec<u64>,
+        /// CRC-32 of each substream, when known.
+        sub_crcs: Vec<Option<u32>>,
+        /// CRC-32 of the whole folder output, when known.
+        unpack_crc: Option<u32>,
         decodable: Decodable,
     }
 
-    /// Per-read decode context: what a coder may need beyond its own
-    /// streams. Only the AES coder will consult it (it is implemented
-    /// separately); with no password an AES folder reads as
-    /// [`NEEDS_PASSWORD`].
+    impl FolderRun {
+        /// Whether the folder runs through an AES coder: then a decode
+        /// failure or a CRC mismatch most likely means a wrong password.
+        fn encrypted(&self) -> bool {
+            matches!(self.decodable, Decodable::NeedsPassword)
+        }
+    }
+
+    /// Derived AES keys, one cache per open archive (header + folders).
+    #[cfg(feature = "sevenz-aes")]
+    type Keys = RefCell<crate::fs::archive::sevenz_aes::KeyCache>;
+    /// Without AES there is nothing to cache.
+    #[cfg(not(feature = "sevenz-aes"))]
     #[derive(Default)]
+    struct Keys {
+        _none: (),
+    }
+
+    /// Per-read decode context: what a coder may need beyond its own
+    /// streams. Only the AES coder consults it.
     pub struct DecodeCtx<'p> {
-        pub password: Option<&'p [u8]>,
+        #[cfg(feature = "sevenz-aes")]
+        password: Option<&'p str>,
+        #[cfg(feature = "sevenz-aes")]
+        keys: &'p Keys,
+        #[cfg(not(feature = "sevenz-aes"))]
+        _p: std::marker::PhantomData<&'p ()>,
+    }
+
+    impl<'p> DecodeCtx<'p> {
+        fn new(password: Option<&'p str>, keys: &'p Keys) -> Self {
+            #[cfg(feature = "sevenz-aes")]
+            return DecodeCtx { password, keys };
+            #[cfg(not(feature = "sevenz-aes"))]
+            {
+                let _ = (password, keys);
+                DecodeCtx {
+                    _p: std::marker::PhantomData,
+                }
+            }
+        }
+
+        /// Whether an encrypted folder may be decoded with this context.
+        fn check_password(&self) -> Result<()> {
+            #[cfg(feature = "sevenz-aes")]
+            return match self.password {
+                Some(_) => Ok(()),
+                None => Err(needs_password()),
+            };
+            #[cfg(not(feature = "sevenz-aes"))]
+            Err(Error::Unsupported(NO_AES.into()))
+        }
     }
 
     /// The coder methods this reader knows about.
@@ -396,6 +516,8 @@ mod imp {
         pub folder: usize,
         pub off: u64,
         pub len: u64,
+        /// The file's CRC-32, checked once it has been read to the end.
+        pub crc: Option<u32>,
     }
 
     pub enum Entry {
@@ -412,6 +534,9 @@ mod imp {
     pub struct Inner {
         folders: Vec<FolderRun>,
         files: HashMap<String, Entry>,
+        #[cfg(feature = "sevenz-aes")]
+        password: Option<String>,
+        keys: Keys,
     }
 
     pub struct Parsed {
@@ -503,14 +628,6 @@ mod imp {
             }
             Ok(out)
         }
-        /// A bit vector that may be prefixed by an "all defined" byte.
-        fn bits_all_defined(&mut self, n: usize) -> Result<Vec<bool>> {
-            if self.byte()? != 0 {
-                Ok(vec![true; n])
-            } else {
-                self.bits(n)
-            }
-        }
     }
 
     fn read_at(dev: &mut dyn BlockDevice, off: u64, len: usize) -> Result<Vec<u8>> {
@@ -587,9 +704,10 @@ mod imp {
                 if pid == 0 {
                     break;
                 } else if pid == K_CRC {
-                    let defined = c.bits_all_defined(folders.len())?;
-                    let ndef = defined.iter().filter(|&&d| d).count();
-                    c.bytes(ndef * 4)?; // skip CRCs
+                    let crcs = read_digests(c, folders.len())?;
+                    for (f, crc) in folders.iter_mut().zip(crcs) {
+                        f.unpack_crc = crc;
+                    }
                 } else {
                     return Err(Error::InvalidImage(
                         "7z: unexpected unpackinfo property".into(),
@@ -599,10 +717,12 @@ mod imp {
             id = c.byte()?;
         }
 
-        // Default: one substream per folder, sized to the folder's unpack size.
+        // Default: one substream per folder, sized to the folder's unpack
+        // size, its CRC the folder's.
         for f in folders.iter_mut() {
             f.num_substreams = 1;
             f.substream_sizes = vec![f.unpack_size()];
+            f.substream_crcs = vec![f.unpack_crc];
         }
 
         if id == K_SUBSTREAMS_INFO {
@@ -710,8 +830,10 @@ mod imp {
             packed,
             unpack_sizes: Vec::new(),
             graph,
+            unpack_crc: None,
             num_substreams: 1,
             substream_sizes: Vec::new(),
+            substream_crcs: Vec::new(),
         })
     }
 
@@ -822,6 +944,7 @@ mod imp {
             let n = f.num_substreams;
             if n == 0 {
                 f.substream_sizes = Vec::new();
+                f.substream_crcs = Vec::new();
                 continue;
             }
             let mut sizes = Vec::with_capacity(n as usize);
@@ -837,19 +960,35 @@ mod imp {
             }
             sizes.push(total.saturating_sub(sum));
             f.substream_sizes = sizes;
+            // A lone substream is the whole folder: it inherits the folder
+            // CRC, which the digest list below then leaves out.
+            f.substream_crcs = if n == 1 {
+                vec![f.unpack_crc]
+            } else {
+                vec![None; n as usize]
+            };
         }
         if id == K_SIZE {
             id = c.byte()?;
         }
-        // Skip an optional kCRC then kEnd.
+        // An optional kCRC then kEnd. The digests cover, in order, every
+        // substream whose CRC is not already known from its folder.
         loop {
             if id == 0 {
                 break;
             } else if id == K_CRC {
-                let total_streams: usize = folders.iter().map(|f| f.num_substreams as usize).sum();
-                let defined = c.bits_all_defined(total_streams)?;
-                let ndef = defined.iter().filter(|&&d| d).count();
-                c.bytes(ndef * 4)?;
+                let unknown = |f: &Folder| !(f.num_substreams == 1 && f.unpack_crc.is_some());
+                let total: usize = folders
+                    .iter()
+                    .filter(|f| unknown(f))
+                    .map(|f| f.num_substreams as usize)
+                    .sum();
+                let mut crcs = read_digests(c, total)?.into_iter();
+                for f in folders.iter_mut().filter(|f| unknown(f)) {
+                    for slot in f.substream_crcs.iter_mut() {
+                        *slot = crcs.next().flatten();
+                    }
+                }
             } else {
                 return Err(Error::InvalidImage(
                     "7z: unexpected substreams property".into(),
@@ -858,6 +997,32 @@ mod imp {
             id = c.byte()?;
         }
         Ok(())
+    }
+
+    /// A 7z digest list: a "defined" bit vector (or an all-defined byte)
+    /// over `n` streams, then a little-endian CRC-32 per defined stream.
+    fn read_digests(c: &mut Cur, n: usize) -> Result<Vec<Option<u32>>> {
+        // Check the all-defined case before allocating `n` flags: each
+        // defined stream costs four header bytes.
+        let all = c.byte()? != 0;
+        if all && n > c.remaining() / 4 {
+            return Err(Error::InvalidImage("7z: digests exceed header size".into()));
+        }
+        let defined = if all { vec![true; n] } else { c.bits(n)? };
+        let ndef = defined.iter().filter(|&&d| d).count();
+        if ndef > c.remaining() / 4 {
+            return Err(Error::InvalidImage("7z: digests exceed header size".into()));
+        }
+        defined
+            .into_iter()
+            .map(|d| {
+                Ok(if d {
+                    Some(u32::from_le_bytes(c.bytes(4)?.try_into().unwrap()))
+                } else {
+                    None
+                })
+            })
+            .collect()
     }
 
     // ─── folder decode: coder graph → reader pipeline ───────────────────────
@@ -900,8 +1065,7 @@ mod imp {
     ) -> Result<Box<dyn Read + 'a>> {
         match &run.decodable {
             Decodable::Yes => {}
-            Decodable::NeedsPassword if ctx.password.is_some() => {}
-            Decodable::NeedsPassword => return Err(Error::Unsupported(NEEDS_PASSWORD.into())),
+            Decodable::NeedsPassword => ctx.check_password()?,
             Decodable::No(reason) => return Err(Error::Unsupported(reason.clone())),
         }
         let dev: SharedDev<'a> = Rc::new(RefCell::new(dev));
@@ -957,7 +1121,7 @@ mod imp {
     ///
     /// This is the per-coder hook: anything a coder needs beyond its own
     /// streams and properties comes from `ctx` (only the AES coder, which
-    /// will want `ctx.password`).
+    /// wants the password and the archive's key cache).
     fn build_coder<'a>(
         coder: &Coder,
         inputs: Vec<Box<dyn Read + 'a>>,
@@ -1073,11 +1237,21 @@ mod imp {
                 let (call, jump, rc) = (next(), next(), next());
                 Box::new(Bcj2Reader::new(input, call, jump, rc, out_size))
             }
+            // 7zAES: AES-256-CBC over the packed stream. The plaintext is
+            // zero-padded to a whole block; `coder_output` cuts it to the
+            // coder's unpack size.
+            #[cfg(feature = "sevenz-aes")]
             Method::Aes => {
-                return Err(Error::Unsupported(match ctx.password {
-                    None => NEEDS_PASSWORD.into(),
-                    Some(_) => "7z: AES decryption is not available in this build".into(),
-                }));
+                use crate::fs::archive::sevenz_aes;
+                let pw = ctx.password.ok_or_else(needs_password)?;
+                let props = sevenz_aes::AesProps::parse(attr)?;
+                let key = ctx.keys.borrow_mut().key(&props, pw)?;
+                Box::new(sevenz_aes::decrypt_reader(input, key, props.iv()))
+            }
+            #[cfg(not(feature = "sevenz-aes"))]
+            Method::Aes => {
+                let _ = (ctx, input);
+                return Err(Error::Unsupported(NO_AES.into()));
             }
         })
     }
@@ -1341,23 +1515,59 @@ mod imp {
                 .folders
                 .get(loc.folder)
                 .ok_or_else(|| Error::InvalidImage("7z: file references missing folder".into()))?;
-            let mut r = folder_output_reader(dev, run, &DecodeCtx::default())?;
-            skip_exact(&mut *r, loc.off)?;
-            Ok(Box::new(LimitReader {
-                inner: r,
+            #[cfg(feature = "sevenz-aes")]
+            let password = self.password.as_deref();
+            #[cfg(not(feature = "sevenz-aes"))]
+            let password = None;
+            let ctx = DecodeCtx::new(password, &self.keys);
+            let encrypted = run.encrypted();
+            let mut r = folder_output_reader(dev, run, &ctx)?;
+            if let Err(e) = skip_exact(&mut *r, loc.off) {
+                return Err(Error::Io(if encrypted && is_decode_failure(&e) {
+                    data_wrong_password(&e)
+                } else {
+                    e
+                }));
+            }
+            let body = CrcReader {
+                inner: LimitReader {
+                    inner: r,
+                    remaining: loc.len,
+                },
                 remaining: loc.len,
-            }))
+                crc: 0,
+                expect: loc.crc,
+            };
+            Ok(if encrypted {
+                Box::new(PasswordGuard { inner: body })
+            } else {
+                Box::new(body)
+            })
         }
     }
 
     // ─── top-level scan ─────────────────────────────────────────────────────
 
-    pub fn scan(dev: &mut dyn BlockDevice) -> Result<Parsed> {
+    pub fn scan(dev: &mut dyn BlockDevice, password: Option<&str>) -> Result<Parsed> {
         let dev_len = dev.total_size();
         let sig = read_at(dev, 0, 32)?;
         if &sig[0..6] != b"7z\xBC\xAF\x27\x1C" {
             return Err(Error::InvalidImage("7z: bad signature".into()));
         }
+        if crate::crc::crc32(&sig[12..32]) != u32::from_le_bytes(sig[8..12].try_into().unwrap()) {
+            return Err(Error::InvalidImage("7z: start header CRC mismatch".into()));
+        }
+        let keys = Keys::default();
+        let finish = |index: ArchiveIndex, folders, files, keys| Parsed {
+            index,
+            inner: Inner {
+                folders,
+                files,
+                #[cfg(feature = "sevenz-aes")]
+                password: password.map(str::to_owned),
+                keys,
+            },
+        };
         let next_off = u64::from_le_bytes(sig[12..20].try_into().unwrap());
         let next_size = u64::from_le_bytes(sig[20..28].try_into().unwrap());
         let header_at = 32u64
@@ -1365,13 +1575,12 @@ mod imp {
             .ok_or_else(|| Error::InvalidImage("7z: header offset overflow".into()))?;
         if next_size == 0 {
             // Empty archive.
-            return Ok(Parsed {
-                index: ArchiveIndex::new("7z"),
-                inner: Inner {
-                    folders: Vec::new(),
-                    files: HashMap::new(),
-                },
-            });
+            return Ok(finish(
+                ArchiveIndex::new("7z"),
+                Vec::new(),
+                HashMap::new(),
+                keys,
+            ));
         }
         // `header_at + next_size` can wrap on a crafted start header; compare
         // against the space left instead so the check cannot be bypassed.
@@ -1379,9 +1588,12 @@ mod imp {
             return Err(Error::InvalidImage("7z: header past end of file".into()));
         }
         let mut header = read_at(dev, header_at, next_size as usize)?;
+        if crate::crc::crc32(&header) != u32::from_le_bytes(sig[28..32].try_into().unwrap()) {
+            return Err(Error::InvalidImage("7z: end header CRC mismatch".into()));
+        }
 
-        // The end header may be an LZMA-packed `kEncodedHeader`; decode it to
-        // recover the real `kHeader` bytes.
+        // The end header may be a packed (LZMA, and/or AES-encrypted)
+        // `kEncodedHeader`; decode it to recover the real `kHeader` bytes.
         if header.first() == Some(&K_ENCODED_HEADER) {
             let mut c = Cur::new(&header[1..]);
             let si = parse_streams_info(&mut c)?;
@@ -1391,24 +1603,38 @@ mod imp {
                     "7z: multi-folder encoded header not supported".into(),
                 ));
             }
-            if let Decodable::NeedsPassword = runs[0].decodable {
-                return Err(Error::Unsupported(
-                    "7z: encrypted header, password needed".into(),
-                ));
+            let run = &runs[0];
+            let encrypted = run.encrypted();
+            #[cfg(feature = "sevenz-aes")]
+            if encrypted && password.is_none() {
+                return Err(header_needs_password());
             }
-            let mut r = folder_output_reader(dev, &runs[0], &DecodeCtx::default())?;
+            let ctx = DecodeCtx::new(password, &keys);
+            let mut r = folder_output_reader(dev, run, &ctx)?;
             // The folder declares its own unpack size; decoding to that size
             // unbounded is a decompression bomb at open time. Cap the decoded
             // header and reject anything that would exceed the cap.
             let mut decoded = Vec::new();
-            (&mut r)
+            match (&mut r)
                 .take(MAX_DECODED_HEADER + 1)
                 .read_to_end(&mut decoded)
-                .map_err(Error::from)?;
+            {
+                Ok(_) => {}
+                Err(e) if is_decode_failure(&e) => {
+                    return Err(header_failure(encrypted, &e.to_string()));
+                }
+                Err(e) => return Err(Error::Io(e)),
+            }
+            drop(r);
             if decoded.len() as u64 > MAX_DECODED_HEADER {
                 return Err(Error::InvalidImage(
                     "7z: encoded header decodes too large".into(),
                 ));
+            }
+            if let Some(want) = run.unpack_crc
+                && crate::crc::crc32(&decoded) != want
+            {
+                return Err(header_failure(encrypted, "CRC mismatch"));
             }
             header = decoded;
         }
@@ -1448,13 +1674,28 @@ mod imp {
             }
         }
 
-        Ok(Parsed {
-            index,
-            inner: Inner {
-                folders: runs,
-                files,
-            },
-        })
+        Ok(finish(index, runs, files, keys))
+    }
+
+    /// A packed header that would not decode or failed its CRC: with an
+    /// AES coder in the way that is a wrong password, otherwise damage.
+    fn header_failure(encrypted: bool, detail: &str) -> Error {
+        #[cfg(feature = "sevenz-aes")]
+        if encrypted {
+            return header_wrong_password(detail);
+        }
+        let _ = encrypted;
+        Error::InvalidImage(format!("7z: packed header: {detail}"))
+    }
+
+    /// Whether a read error came from decoding (a codec rejecting its
+    /// input, a stream ending short, a CRC mismatch) rather than from the
+    /// device: the failures garbage plaintext produces.
+    fn is_decode_failure(e: &io::Error) -> bool {
+        matches!(
+            e.kind(),
+            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+        ) || e.get_ref().is_some_and(|i| i.is::<compcol::Error>())
     }
 
     /// Precompute each folder's packed-stream locations + decodability.
@@ -1518,6 +1759,8 @@ mod imp {
                 unpack_sizes: f.unpack_sizes.clone(),
                 main_out: *f.graph.as_ref().unwrap_or(&0),
                 sub_offsets,
+                sub_crcs: f.substream_crcs.clone(),
+                unpack_crc: f.unpack_crc,
                 decodable,
             });
         }
@@ -1615,6 +1858,7 @@ mod imp {
             folder: usize,
             off: u64,
             len: u64,
+            crc: Option<u32>,
         }
         let mut subs: Vec<Sub> = Vec::new();
         if let Some(si) = streams {
@@ -1625,6 +1869,7 @@ mod imp {
                         folder: fi,
                         off: run.sub_offsets[si2],
                         len,
+                        crc: run.sub_crcs.get(si2).copied().flatten(),
                     });
                 }
             }
@@ -1659,6 +1904,7 @@ mod imp {
                                 folder: usize::MAX,
                                 off: 0,
                                 len: 0,
+                                crc: None,
                             }),
                         );
                     }
@@ -1697,6 +1943,7 @@ mod imp {
                                 folder: sub.folder,
                                 off: sub.off,
                                 len: sub.len,
+                                crc: sub.crc,
                             }),
                         );
                     }
@@ -1730,17 +1977,73 @@ mod imp {
     }
 
     /// Read and discard exactly `n` bytes.
-    fn skip_exact(r: &mut dyn Read, mut n: u64) -> Result<()> {
+    fn skip_exact(r: &mut dyn Read, mut n: u64) -> io::Result<()> {
         let mut scratch = [0u8; 64 * 1024];
         while n > 0 {
             let want = n.min(scratch.len() as u64) as usize;
-            let got = r.read(&mut scratch[..want]).map_err(Error::from)?;
+            let got = match r.read(&mut scratch[..want]) {
+                Ok(g) => g,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
             if got == 0 {
-                return Err(Error::InvalidImage("7z: folder stream ended early".into()));
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "7z: folder stream ended early",
+                ));
             }
             n -= got as u64;
         }
         Ok(())
+    }
+
+    /// Checks a file's CRC-32 as it streams past: once the last of its
+    /// `remaining` bytes has been read, a mismatch fails that read.
+    struct CrcReader<R> {
+        inner: R,
+        remaining: u64,
+        crc: u32,
+        expect: Option<u32>,
+    }
+    impl<R: Read> Read for CrcReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            let Some(want) = self.expect else {
+                return Ok(n);
+            };
+            if n == 0 {
+                return Ok(0);
+            }
+            self.crc = crate::crc::crc32_append(self.crc, &buf[..n]);
+            self.remaining = self.remaining.saturating_sub(n as u64);
+            if self.remaining == 0 && self.crc != want {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "7z: CRC mismatch (stored {want:08x}, computed {:08x})",
+                        self.crc
+                    ),
+                ));
+            }
+            Ok(n)
+        }
+    }
+
+    /// Wraps the reader of an encrypted file: decode failures and CRC
+    /// mismatches read as a likely wrong password.
+    struct PasswordGuard<R> {
+        inner: R,
+    }
+    impl<R: Read> Read for PasswordGuard<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf).map_err(|e| {
+                if is_decode_failure(&e) {
+                    data_wrong_password(&e)
+                } else {
+                    e
+                }
+            })
+        }
     }
 
     /// Caps an owned boxed reader to exactly `remaining` bytes: it stops
@@ -1900,7 +2203,7 @@ mod tests {
     /// The coder IDs of every folder, in header order.
     fn folder_coder_ids(arc: &[u8]) -> Vec<Vec<String>> {
         let mut dev = dev_from(arc);
-        let p = imp::scan(&mut dev).unwrap();
+        let p = imp::scan(&mut dev, None).unwrap();
         p.inner.folder_coder_ids()
     }
 
@@ -2047,24 +2350,172 @@ mod tests {
         );
     }
 
-    /// AES folders list, then read as "password needed"; an encrypted
-    /// header fails at open with the same kind of error.
+    /// `read_file`, opening the archive with `password`.
+    fn read_file_pw(arc: &[u8], path: &str, password: Option<&str>) -> Result<Vec<u8>> {
+        let mut dev = dev_from(arc);
+        let mut fs = SevenZFs::open_with_password(&mut dev, password)?;
+        let mut r = fs.read_file(&mut dev, Path::new(path))?;
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).map_err(crate::Error::from)?;
+        Ok(out)
+    }
+
+    /// Without the `sevenz-aes` feature, AES folders list, then read as a
+    /// clean `Unsupported` naming the feature; an encrypted header fails
+    /// at open the same way.
+    #[cfg(not(feature = "sevenz-aes"))]
     #[test]
-    fn aes_is_unsupported_password_needed() {
+    fn aes_without_feature_is_unsupported() {
         let arc = include_bytes!("testdata/aes_lzma2.7z");
         assert_eq!(names(arc), vec!["hello.txt".to_string()]);
-        let err = read_file(arc, "/hello.txt").unwrap_err();
+        for pw in [None, Some("secret")] {
+            let err = read_file_pw(arc, "/hello.txt", pw).unwrap_err();
+            assert!(
+                matches!(&err, crate::Error::Unsupported(m) if m.contains("sevenz-aes")),
+                "{err:?}"
+            );
+        }
+        let arc = include_bytes!("testdata/aes_header.7z");
+        let err = read_file_pw(arc, "/hello.txt", Some("secret")).unwrap_err();
         assert!(
-            matches!(&err, crate::Error::Unsupported(m) if m.contains("password needed")),
+            matches!(&err, crate::Error::Unsupported(m) if m.contains("sevenz-aes")),
             "{err:?}"
         );
-        let arc = include_bytes!("testdata/aes_header.7z");
-        let mut dev = dev_from(arc);
-        match SevenZFs::open(&mut dev) {
-            Err(crate::Error::Unsupported(m)) => assert!(m.contains("password needed"), "{m}"),
-            Err(e) => panic!("expected Unsupported, got {e:?}"),
-            Ok(_) => panic!("expected Unsupported, got an open archive"),
+    }
+
+    /// The text of the AES fixtures' `hello.txt` (aes_copy*).
+    #[cfg(feature = "sevenz-aes")]
+    const AES_HELLO: &[u8] = b"Hello, 7zAES world! This is a test of AES-256 in 7z.\n";
+
+    #[cfg(feature = "sevenz-aes")]
+    fn assert_needs_password(err: &crate::Error, what: &str) {
+        assert!(
+            matches!(err, crate::Error::InvalidArgument(m) if m.contains(what)
+                && m.contains("password is required")),
+            "{err:?}"
+        );
+    }
+
+    #[cfg(feature = "sevenz-aes")]
+    fn assert_wrong_password(err: &crate::Error) {
+        let msg = err.to_string();
+        assert!(msg.contains("wrong password"), "{err:?}");
+    }
+
+    /// Encrypted data, plain headers (`-mhe=off`): the file lists without
+    /// a password, reads byte-exact with the right one, reports
+    /// "password is required" without one and "wrong password" (at read)
+    /// with the wrong one. Covers [7zAES, Copy] and [7zAES, LZMA2]
+    /// folders and a non-BMP password.
+    #[cfg(feature = "sevenz-aes")]
+    #[test]
+    fn aes_data_with_password() {
+        let cases: [(&[u8], &str, Vec<u8>); 3] = [
+            (
+                include_bytes!("testdata/aes_copy.7z"),
+                "Secret123",
+                AES_HELLO.to_vec(),
+            ),
+            (
+                include_bytes!("testdata/aes_copy_unicode.7z"),
+                "pä€🔑",
+                AES_HELLO.to_vec(),
+            ),
+            (include_bytes!("testdata/aes_lzma2.7z"), "secret", hello()),
+        ];
+        for (arc, pw, want) in cases {
+            assert_eq!(names(arc), vec!["hello.txt".to_string()]);
+            assert_eq!(
+                read_file_pw(arc, "/hello.txt", Some(pw)).unwrap(),
+                want,
+                "{pw}"
+            );
+            assert_needs_password(
+                &read_file(arc, "/hello.txt").unwrap_err(),
+                "file is encrypted",
+            );
+            // Opening works with a wrong password (the header is plain);
+            // reading fails.
+            let err = read_file_pw(arc, "/hello.txt", Some("not it")).unwrap_err();
+            assert_wrong_password(&err);
         }
+    }
+
+    /// Encrypted headers (`-mhe=on`): opening needs the password, a wrong
+    /// one fails at open, the right one lists and reads.
+    #[cfg(feature = "sevenz-aes")]
+    #[test]
+    fn aes_header_with_password() {
+        let cases: [(&[u8], &str, Vec<u8>); 2] = [
+            // Header folder: a lone 7zAES coder.
+            (
+                include_bytes!("testdata/aes_copy_hdr.7z"),
+                "Secret123",
+                AES_HELLO.to_vec(),
+            ),
+            // Header folder: [7zAES, LZMA].
+            (include_bytes!("testdata/aes_header.7z"), "secret", hello()),
+        ];
+        for (arc, pw, want) in cases {
+            let mut dev = dev_from(arc);
+            match SevenZFs::open(&mut dev) {
+                Err(e) => assert_needs_password(&e, "headers are encrypted"),
+                Ok(_) => panic!("opened an encrypted-header archive without a password"),
+            }
+            match SevenZFs::open_with_password(&mut dev, Some("not it")) {
+                Err(e) => {
+                    assert!(matches!(e, crate::Error::InvalidArgument(_)), "{e:?}");
+                    assert_wrong_password(&e);
+                }
+                Ok(_) => panic!("opened an encrypted-header archive with a wrong password"),
+            }
+            let mut fs = SevenZFs::open_with_password(&mut dev, Some(pw)).unwrap();
+            let listed: Vec<String> = fs
+                .list(&mut dev, Path::new("/"))
+                .unwrap()
+                .into_iter()
+                .map(|e| e.name)
+                .collect();
+            assert_eq!(listed, vec!["hello.txt".to_string()]);
+            let mut out = Vec::new();
+            fs.read_file(&mut dev, Path::new("/hello.txt"))
+                .unwrap()
+                .read_to_end(&mut out)
+                .unwrap();
+            assert_eq!(out, want);
+        }
+    }
+
+    /// A flipped data byte in a Copy folder fails the file's CRC once it
+    /// has been read to the end — an `InvalidData` I/O error.
+    #[test]
+    fn crc_mismatch_is_detected() {
+        let mut arc = include_bytes!("testdata/copy_nohc.7z").to_vec();
+        assert_eq!(&arc[32..37], b"Hello");
+        arc[32] ^= 0x20;
+        let err = read_file(&arc, "/hello.txt").unwrap_err();
+        match &err {
+            crate::Error::Io(e) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
+                assert!(e.to_string().contains("CRC mismatch"), "{e}");
+            }
+            e => panic!("expected a CRC error, got {e:?}"),
+        }
+        // The other member is untouched.
+        assert_eq!(read_file(&arc, "/lorem.txt").unwrap(), lorem());
+    }
+
+    /// A damaged end header fails its start-header CRC.
+    #[test]
+    fn header_crc_mismatch_is_detected() {
+        let mut arc = include_bytes!("testdata/copy_nohc.7z").to_vec();
+        let last = arc.len() - 2;
+        arc[last] ^= 1;
+        let mut dev = dev_from(&arc);
+        assert!(matches!(
+            SevenZFs::open(&mut dev),
+            Err(crate::Error::InvalidImage(m)) if m.contains("CRC")
+        ));
     }
 
     /// Cross-check against the reference `7z` tool when installed.
@@ -2098,18 +2549,19 @@ mod tests {
     }
 
     /// Build a 7z start header pointing at `header` (uncompressed kHeader
-    /// bytes placed right after the 32-byte signature). CRCs are left zero;
-    /// the reader does not verify them.
+    /// bytes placed right after the 32-byte signature), with valid CRCs.
     fn with_header(header: &[u8]) -> Vec<u8> {
         with_header_at(0, header.len() as u64, header)
     }
 
     fn with_header_at(next_off: u64, next_size: u64, header: &[u8]) -> Vec<u8> {
         let mut v = b"7z\xBC\xAF\x27\x1C\x00\x04".to_vec();
-        v.extend_from_slice(&[0u8; 4]); // start header CRC (unchecked)
-        v.extend_from_slice(&next_off.to_le_bytes());
-        v.extend_from_slice(&next_size.to_le_bytes());
-        v.extend_from_slice(&[0u8; 4]); // next header CRC (unchecked)
+        let mut start = Vec::with_capacity(20);
+        start.extend_from_slice(&next_off.to_le_bytes());
+        start.extend_from_slice(&next_size.to_le_bytes());
+        start.extend_from_slice(&crate::crc::crc32(header).to_le_bytes());
+        v.extend_from_slice(&crate::crc::crc32(&start).to_le_bytes());
+        v.extend_from_slice(&start);
         v.extend_from_slice(header);
         v
     }
