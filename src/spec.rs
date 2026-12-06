@@ -281,6 +281,14 @@ fn build_bare_fs(fs: &FilesystemSpec, output: &Path) -> Result<()> {
         "zip" => {
             build_bare_via_trait::<crate::fs::archive::zip::ZipFs>(fs, output, zip_format_opts(fs)?)
         }
+        #[cfg(feature = "sevenz-write")]
+        "7z" | "sevenz" => {
+            build_bare_via_trait::<crate::fs::archive::sevenz_write::SevenZWriterFs>(
+                fs,
+                output,
+                sevenz_format_opts(fs)?,
+            )
+        }
         #[cfg(feature = "archive")]
         "cpio" => build_bare_via_trait::<crate::fs::archive::cpio::CpioFs>(
             fs,
@@ -330,6 +338,8 @@ const COMPILED_OUT_FS: &[(&[&str], &str)] = &[
     (&["grf"], "grf"),
     #[cfg(not(feature = "archive"))]
     (&["zip", "cpio", "ar"], "archive"),
+    #[cfg(not(feature = "sevenz-write"))]
+    (&["7z", "sevenz"], "sevenz-write"),
 ];
 
 /// The error for a `type = "..."` string no build arm matched: a clean
@@ -358,6 +368,18 @@ fn zip_format_opts(fs: &FilesystemSpec) -> Result<crate::fs::archive::zip::ZipFo
     let mut opts = crate::fs::archive::zip::ZipFormatOpts::default();
     opts.apply_options(&mut bag)?;
     bag.check_empty("zip")?;
+    Ok(opts)
+}
+
+#[cfg(all(feature = "spec", feature = "sevenz-write"))]
+fn sevenz_format_opts(
+    fs: &FilesystemSpec,
+) -> Result<crate::fs::archive::sevenz_write::SevenZWriteOpts> {
+    let mut bag = options_bag_for(fs)?;
+    let _ = bag.take_str("volume_label");
+    let mut opts = crate::fs::archive::sevenz_write::SevenZWriteOpts::default();
+    opts.apply_options(&mut bag)?;
+    bag.check_empty("7z")?;
     Ok(opts)
 }
 

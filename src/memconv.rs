@@ -493,6 +493,14 @@ impl MemImage {
                     sz,
                 )
             }
+            #[cfg(feature = "sevenz-write")]
+            "7z" | "sevenz" => {
+                let sz = self.archive_size(16 << 20)?;
+                self.build_generic::<crate::fs::archive::sevenz_write::SevenZWriterFs>(
+                    &crate::fs::archive::sevenz_write::SevenZWriteOpts::default(),
+                    sz,
+                )
+            }
             #[cfg(feature = "archive")]
             "cpio" => {
                 let sz = self.archive_size(16 << 20)?;
@@ -753,6 +761,13 @@ pub fn supported_targets() -> Vec<TargetInfo> {
             ext: "zip",
             streaming: true,
         },
+        #[cfg(feature = "sevenz-write")]
+        TargetInfo {
+            id: "7z",
+            label: "7z (LZMA2)",
+            ext: "7z",
+            streaming: true,
+        },
         #[cfg(feature = "archive")]
         TargetInfo {
             id: "cpio",
@@ -946,6 +961,7 @@ fn target_feature(id: &str) -> Option<&'static str> {
         "udf" => "udf",
         "grf" => "grf",
         "zip" | "cpio" | "ar" => "archive",
+        "7z" | "sevenz" => "sevenz-write",
         _ => return None,
     })
 }
@@ -1126,6 +1142,17 @@ mod tests {
 
         let mut img = MemImage::open(gz).unwrap();
         assert_eq!(img.read_file("/readme.txt").unwrap(), b"hello from fstool");
+    }
+
+    #[test]
+    #[cfg(all(feature = "ramfs", feature = "sevenz-write"))]
+    fn convert_tar_to_7z_roundtrips() {
+        assert!(supported_targets().iter().any(|t| t.id == "7z"));
+        let mut img = MemImage::open(tar_fixture()).unwrap();
+        let out = img.convert("7z").unwrap();
+        assert_eq!(&out[..6], b"7z\xbc\xaf\x27\x1c");
+        let mut re = MemImage::open(out).unwrap();
+        assert_eq!(re.read_file("/readme.txt").unwrap(), b"hello from fstool");
     }
 
     #[test]
