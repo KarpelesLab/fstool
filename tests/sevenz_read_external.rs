@@ -4,7 +4,8 @@
 //! build an archive with `7zz` / `7z` and check that `fstool ls` / `fstool
 //! cat` reproduce every member byte for byte. With `sevenz-aes`, the same
 //! for password-protected archives (`-p`, with and without `-mhe=on`) read
-//! via `fstool --password`.
+//! via `fstool --password`. And metadata: `fstool repack` of a `7zz a -snl`
+//! archive to tar keeps symlinks, modes and mtimes (checked with `tar tvf`).
 //!
 //! Skips (prints `skipping: …` and passes) when 7-Zip is not installed.
 
@@ -265,4 +266,116 @@ fn sevenz_reader_decrypts_7zip_archives() {
         let err = String::from_utf8_lossy(&cat.stderr);
         assert!(err.contains("wrong password"), "{label}: {err}");
     }
+}
+
+/// Metadata survives `fstool repack x.7z out.tar`: a tree with a symlink,
+/// a read-only file, an empty directory and fixed mtimes, archived by
+/// `7zz a -snl`, comes out of the tar (as `tar tvf` lists it) with the
+/// same link target, modes and mtimes.
+#[cfg(unix)]
+#[test]
+fn sevenz_metadata_survives_repack_to_tar() {
+    let Some(tool) = ["7zz", "7z"].into_iter().find(|t| which(t)) else {
+        eprintln!("skipping: 7-Zip not installed");
+        return;
+    };
+    if !which("tar") || !which("touch") {
+        eprintln!("skipping: tar / touch not installed");
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let src = work.path().join("src");
+    std::fs::create_dir_all(src.join("dir/empty")).unwrap();
+    std::fs::write(src.join("dir/file.txt"), b"hello metadata\n").unwrap();
+    std::fs::write(src.join("ro.txt"), b"read only\n").unwrap();
+    std::os::unix::fs::symlink("dir/file.txt", src.join("link")).unwrap();
+    let sh = |script: &str| {
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .current_dir(&src)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{script}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    sh("chmod 0640 dir/file.txt && chmod 0444 ro.txt");
+    sh("touch -h -d '2001-02-03 04:05:06 UTC' dir/file.txt ro.txt link dir/empty");
+    sh("touch -d '1999-12-31 23:59:58 UTC' dir");
+
+    let arc = work.path().join("meta.7z");
+    let out = Command::new(tool)
+        .args(["a", "-t7z", "-bso0", "-bsp0", "-snl"])
+        .arg(&arc)
+        .args(["dir", "ro.txt", "link"])
+        .current_dir(&src)
+        .output()
+        .expect("spawn 7-Zip");
+    assert!(
+        out.status.success(),
+        "7-Zip failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let tar = work.path().join("out.tar");
+    let out = Command::new(FSTOOL)
+        .arg("repack")
+        .arg(&arc)
+        .arg(&tar)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "repack failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = Command::new("tar")
+        .arg("tvf")
+        .arg(&tar)
+        .arg("--full-time")
+        .env("TZ", "UTC")
+        .output()
+        .unwrap();
+    if !out.status.success() {
+        // A tar without `--full-time` (not GNU tar): nothing to compare.
+        eprintln!(
+            "skipping: tar tvf --full-time failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let listing = String::from_utf8_lossy(&out.stdout);
+    let line = |name: &str| {
+        listing
+            .lines()
+            .find(|l| match l.split_once(" -> ") {
+                // A symlink line: match its name, not its target.
+                Some((head, _)) => head.ends_with(&format!(" {name}")),
+                None => l.ends_with(&format!(" {name}")) || l.ends_with(&format!(" {name}/")),
+            })
+            .unwrap_or_else(|| panic!("{name} missing from:\n{listing}"))
+            .to_owned()
+    };
+    const T: &str = "2001-02-03 04:05:06";
+    let l = line("link");
+    assert!(
+        l.starts_with('l') && l.contains("link -> dir/file.txt"),
+        "{l}"
+    );
+    assert!(l.contains(T), "{l}");
+    let l = line("dir/file.txt");
+    assert!(l.starts_with("-rw-r-----") && l.contains(T), "{l}");
+    let l = line("ro.txt");
+    assert!(l.starts_with("-r--r--r--") && l.contains(T), "{l}");
+    let l = line("dir/empty");
+    assert!(l.starts_with('d') && l.contains(T), "{l}");
+    let l = line("dir");
+    assert!(
+        l.starts_with("drwx") && l.contains("1999-12-31 23:59:58"),
+        "{l}"
+    );
 }
