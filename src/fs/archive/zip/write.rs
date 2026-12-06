@@ -1257,12 +1257,21 @@ mod tests {
             // Usually the passphrase check rejects it up front; when a
             // wrong passphrase slips past ZipCrypto's one-byte check (or
             // AES's two-byte one), the CRC / HMAC check at the end does.
-            let err = read_back_pw(&arc, path, Some("wrong")).unwrap_err();
-            assert!(
-                err.to_string().contains("wrong passphrase")
-                    || err.to_string().contains("authentication code mismatch"),
-                "{encryption:?} {path}: {err:?}"
-            );
+            // The one exception is an empty entry under ZipCrypto: when the
+            // header's check byte matches by chance (1 in 256 — the header
+            // is random per run), there is no data for the CRC to catch, and
+            // the read returns the (correct) empty content.
+            match read_back_pw(&arc, path, Some("wrong")) {
+                Ok((got, _)) if want.is_empty() && encryption == Encryption::ZipCrypto => {
+                    assert!(got.is_empty(), "{encryption:?} {path}");
+                }
+                Ok(other) => panic!("{encryption:?} {path}: wrong passphrase accepted: {other:?}"),
+                Err(err) => assert!(
+                    err.to_string().contains("wrong passphrase")
+                        || err.to_string().contains("authentication code mismatch"),
+                    "{encryption:?} {path}: {err:?}"
+                ),
+            }
             assert!(read_back_pw(&arc, path, None).is_err());
         }
         // Directories and symlink targets stay in the clear.
