@@ -131,7 +131,7 @@ alloc = []
 #
 # which drops `clap` and `rustyline` (and their ~30 transitive crates)
 # while keeping every format.
-codecs = ["gzip", "xz", "lzma", "lz4", "zstd", "lzo", "bzip2", "deflate64", "zip-legacy", "zip-aes", "cab", "amiga-lzx", "lha", "arc", "sit", "sevenz", "rar", "dmg-bzip2", "dmg-lzfse", "dmg-write-zlib", "dmg-write-bzip2", "dmg-write-lzma", "dmg-write-lzfse"]
+codecs = ["gzip", "xz", "lzma", "lz4", "zstd", "lzo", "bzip2", "deflate64", "zip-legacy", "zip-aes", "cab", "amiga-lzx", "lha", "arc", "sit", "sevenz", "sevenz-aes", "rar", "dmg-bzip2", "dmg-lzfse", "dmg-write-zlib", "dmg-write-bzip2", "dmg-write-lzma", "dmg-write-lzfse"]
 
 # ---------------------------------------------------------------------
 # Filesystems. One feature per backend, every one on by default through
@@ -378,6 +378,10 @@ zip-legacy = ["archive", "dep:compcol", "compcol/zip_shrink", "compcol/zip_reduc
 # PBKDF2-SHA1 from `purecrypto`. The traditional PKWARE ("ZipCrypto")
 # scheme needs no dependency and is always compiled.
 zip-aes = ["archive", "dep:purecrypto"]
+# 7-Zip AES-256 encryption for 7z folders and encrypted headers
+# (method 06F10701, "7zAES"), read-only — SHA-256 key derivation and
+# AES-256-CBC from `purecrypto`.
+sevenz-aes = ["sevenz", "dep:purecrypto"]
 # DMG chunk codecs beyond the always-available zero / raw / zlib / ADC set,
 # decoded via compcol (bzip2 + lzfse decoders). Gated so a slim build can
 # drop them. (`lzfse_rust` is a dev-dependency used only to generate the

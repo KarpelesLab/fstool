@@ -46,6 +46,8 @@ pub mod lha;
 pub mod lzx;
 pub mod rar;
 pub mod sevenz;
+#[cfg(feature = "sevenz-aes")]
+pub mod sevenz_aes;
 pub mod sit;
 
 use std::collections::HashMap;
