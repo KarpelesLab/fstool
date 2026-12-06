@@ -303,8 +303,10 @@ fn sevenz_metadata_survives_repack_to_tar() {
         );
     };
     sh("chmod 0640 dir/file.txt && chmod 0444 ro.txt");
-    sh("touch -h -d '2001-02-03 04:05:06 UTC' dir/file.txt ro.txt link dir/empty");
-    sh("touch -d '1999-12-31 23:59:58 UTC' dir");
+    // POSIX `touch -t` under TZ=UTC: BSD touch (macOS) rejects GNU's
+    // free-form `-d` dates.
+    sh("TZ=UTC touch -h -t 200102030405.06 dir/file.txt ro.txt link dir/empty");
+    sh("TZ=UTC touch -t 199912312359.58 dir");
 
     let arc = work.path().join("meta.7z");
     let out = Command::new(tool)
