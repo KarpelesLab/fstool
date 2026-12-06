@@ -637,10 +637,13 @@ fn malformed_archive_is_handled_gracefully() {
     // real reader now, so this exercises graceful failure instead.)
     let work = tempfile::tempdir().unwrap();
 
-    // (a) Empty 7z — a valid archive with a zero-length next header.
+    // (a) Empty 7z — a valid archive with a zero-length next header. The
+    // start header's CRC covers the 20 bytes after it (all zero here);
+    // 7-Zip, like fstool, refuses the archive when it doesn't match.
     let f = work.path().join("empty.7z");
     let mut bytes = b"7z\xBC\xAF\x27\x1C\x00\x04".to_vec();
-    bytes.extend(std::iter::repeat_n(0u8, 200));
+    bytes.extend_from_slice(&fstool::crc::crc32(&[0u8; 20]).to_le_bytes());
+    bytes.extend(std::iter::repeat_n(0u8, 196));
     std::fs::write(&f, &bytes).unwrap();
     let (ok, info, _) = run(&["info", f.to_str().unwrap()]);
     assert!(info.contains("7z"), "7z not detected: {info} (ok={ok})");
