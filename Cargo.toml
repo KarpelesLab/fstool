@@ -131,7 +131,7 @@ alloc = []
 #
 # which drops `clap` and `rustyline` (and their ~30 transitive crates)
 # while keeping every format.
-codecs = ["gzip", "xz", "lzma", "lz4", "zstd", "lzo", "bzip2", "deflate64", "zip-legacy", "zip-aes", "cab", "amiga-lzx", "lha", "arc", "sit", "sevenz", "sevenz-aes", "rar", "dmg-bzip2", "dmg-lzfse", "dmg-write-zlib", "dmg-write-bzip2", "dmg-write-lzma", "dmg-write-lzfse"]
+codecs = ["gzip", "xz", "lzma", "lz4", "zstd", "lzo", "bzip2", "deflate64", "zip-legacy", "zip-aes", "cab", "amiga-lzx", "lha", "arc", "sit", "sevenz", "sevenz-aes", "sevenz-write", "rar", "dmg-bzip2", "dmg-lzfse", "dmg-write-zlib", "dmg-write-bzip2", "dmg-write-lzma", "dmg-write-lzfse"]
 
 # ---------------------------------------------------------------------
 # Filesystems. One feature per backend, every one on by default through
@@ -373,6 +373,9 @@ sevenz = [
     "compcol/bcj",
     "compcol/bcj2",
 ]
+# 7-Zip (.7z) writer: LZMA2 (solid or per-file folders) or Copy data, with an
+# LZMA-packed (kEncodedHeader) or plain end header. Builds on the reader.
+sevenz-write = ["sevenz", "compcol/lzma2"]
 # RAR reader (read-only): RAR5 store + compressed via compcol's rar5 decoder,
 # including solid groups (decoded as one continuous stream; a sequential walk
 # such as repack decompresses the group once). (RAR4 would add compcol/rar1+

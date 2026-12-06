@@ -48,6 +48,8 @@ pub mod rar;
 pub mod sevenz;
 #[cfg(feature = "sevenz-aes")]
 pub mod sevenz_aes;
+#[cfg(feature = "sevenz-write")]
+pub mod sevenz_write;
 pub mod sit;
 
 use std::collections::HashMap;
