@@ -361,7 +361,7 @@ sit = ["archive"]
 # x86, PPC, IA64, ARM, ARMT, SPARC, ARM64 and RISC-V branch filters. BCJ2 is
 # recombined by a streaming decoder in the reader (compcol's bcj2 is
 # slice-only; its encoder/decoder serve as the test oracle). Solid folders are
-# sliced per substream. AES (encrypted) folders list but read as Unsupported.
+# sliced per substream. Encrypted (AES) folders and headers need `sevenz-aes`.
 sevenz = [
     "archive",
     "dep:compcol",
@@ -398,8 +398,9 @@ zip-legacy = ["archive", "dep:compcol", "compcol/zip_shrink", "compcol/zip_reduc
 # scheme needs no dependency and is always compiled.
 zip-aes = ["archive", "dep:purecrypto"]
 # 7-Zip AES-256 encryption for 7z folders and encrypted headers
-# (method 06F10701, "7zAES"), read-only — SHA-256 key derivation and
-# AES-256-CBC from `purecrypto`.
+# (method 06F10701, "7zAES"), read-only: the reader decrypts with
+# `--password` / `--password-file`. SHA-256 key derivation and AES-256-CBC
+# from `purecrypto`.
 sevenz-aes = ["sevenz", "dep:purecrypto"]
 # DMG chunk codecs beyond the always-available zero / raw / zlib / ADC set,
 # decoded via compcol (bzip2 + lzfse decoders). Gated so a slim build can
