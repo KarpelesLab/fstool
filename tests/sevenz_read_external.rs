@@ -2,7 +2,9 @@
 //! for each coder setup a real-world `.7z` uses (LZMA2, LZMA, BZip2,
 //! Deflate, PPMd, the branch filters, Delta, BCJ2, solid and non-solid),
 //! build an archive with `7zz` / `7z` and check that `fstool ls` / `fstool
-//! cat` reproduce every member byte for byte.
+//! cat` reproduce every member byte for byte. With `sevenz-aes`, the same
+//! for password-protected archives (`-p`, with and without `-mhe=on`) read
+//! via `fstool --password`.
 //!
 //! Skips (prints `skipping: …` and passes) when 7-Zip is not installed.
 
@@ -166,5 +168,101 @@ fn sevenz_reader_matches_7zip_archives() {
             );
             assert!(cat.stdout == *data, "{label}: {name} differs");
         }
+    }
+}
+
+/// Run `fstool [--password pw] <args>`.
+#[cfg(feature = "sevenz-aes")]
+fn fstool(password: Option<&str>, args: &[&str]) -> std::process::Output {
+    let mut cmd = Command::new(FSTOOL);
+    if let Some(pw) = password {
+        cmd.args(["--password", pw]);
+    }
+    cmd.args(args).output().unwrap()
+}
+
+/// Encrypted archives (`7zz a -p…`), with and without encrypted headers:
+/// the right `--password` reproduces every member, no password and a
+/// wrong one fail with "password is required" / "wrong password".
+#[cfg(feature = "sevenz-aes")]
+#[test]
+fn sevenz_reader_decrypts_7zip_archives() {
+    let Some(tool) = ["7zz", "7z"].into_iter().find(|t| which(t)) else {
+        eprintln!("skipping: 7-Zip not installed");
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let src = work.path().join("src");
+    let files = stage(&src);
+    const PW: &str = "S3cret pass";
+
+    // (label, 7-Zip switches, headers encrypted)
+    let setups: &[(&str, &[&str], bool)] = &[
+        ("aes-lzma2", &["-m0=lzma2", "-ms=off", "-mhe=off"], false),
+        ("aes-lzma2-hdr", &["-m0=lzma2", "-ms=off", "-mhe=on"], true),
+        ("aes-solid-hdr", &["-m0=lzma2", "-ms=on", "-mhe=on"], true),
+        (
+            "aes-bcj-lzma2-hdr",
+            &["-mf=BCJ", "-m0=lzma2", "-mhe=on"],
+            true,
+        ),
+        ("aes-bcj2", &["-mf=BCJ2", "-mhe=off"], false),
+        ("aes-copy-hdr", &["-m0=copy", "-mhe=on"], true),
+    ];
+    for &(label, args, enc_header) in setups {
+        let arc = work.path().join(format!("{label}.7z"));
+        let out = Command::new(tool)
+            .args(["a", "-t7z", "-bso0", "-bsp0"])
+            .arg(format!("-p{PW}"))
+            .args(args)
+            .arg(&arc)
+            .arg(".")
+            .current_dir(&src)
+            .output()
+            .expect("spawn 7-Zip");
+        assert!(
+            out.status.success(),
+            "{label}: 7-Zip failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let arc = arc.to_str().unwrap();
+
+        let ls = fstool(Some(PW), &["ls", arc, "/"]);
+        assert!(
+            ls.status.success(),
+            "{label}: ls failed: {}",
+            String::from_utf8_lossy(&ls.stderr)
+        );
+        for (name, data) in &files {
+            let cat = fstool(Some(PW), &["cat", arc, &format!("/{name}")]);
+            assert!(
+                cat.status.success(),
+                "{label}: cat {name} failed: {}",
+                String::from_utf8_lossy(&cat.stderr)
+            );
+            assert!(cat.stdout == *data, "{label}: {name} differs");
+        }
+
+        // No password: encrypted headers refuse to open; plain headers
+        // list, but the data does not read.
+        let ls = fstool(None, &["ls", arc, "/"]);
+        assert_eq!(
+            ls.status.success(),
+            !enc_header,
+            "{label}: ls without password"
+        );
+        let cat = fstool(None, &["cat", arc, "/hello.txt"]);
+        assert!(!cat.status.success(), "{label}: cat without password");
+        let err = String::from_utf8_lossy(&cat.stderr);
+        assert!(err.contains("password is required"), "{label}: {err}");
+        if enc_header {
+            assert!(err.contains("headers are encrypted"), "{label}: {err}");
+        }
+
+        // Wrong password.
+        let cat = fstool(Some("wrong"), &["cat", arc, "/hello.txt"]);
+        assert!(!cat.status.success(), "{label}: cat with a wrong password");
+        let err = String::from_utf8_lossy(&cat.stderr);
+        assert!(err.contains("wrong password"), "{label}: {err}");
     }
 }
