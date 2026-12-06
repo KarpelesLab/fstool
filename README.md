@@ -859,7 +859,7 @@ Four more features carve up what is left, all on by default:
 | `spec` | the TOML spec engine — `spec::Spec`, `spec::build`, `-O` from a file | `tomlproc`, `serde` |
 | `json` | `Serialize` on the report types, `--json` output, the wasm bridge, and LUKS2 (whose metadata *is* JSON) | `serde`, `serde_json` |
 | `log` | the `log` facade — four call sites, all reporting something recovered from | `log` |
-| `unix-host` | block-device capacity ioctls, `O_EXCL` on a mounted disk, terminal width, the CLI's Ctrl-C | `libc` |
+| `unix-host` | block-device capacity ioctls, `O_EXCL` on a mounted disk, terminal width, the CLI's Ctrl-C | `oscall` |
 
 Dropping one costs only what it names: without `spec` the library is
 driven through its Rust API (`spec::parse_size` and the other pure

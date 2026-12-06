@@ -297,11 +297,12 @@ log = ["dep:log"]
 # Unix host integration: querying a real block device's capacity
 # (`BLKGETSIZE64` / `DKIOCGETBLOCK*`), opening one `O_EXCL` so the kernel
 # refuses a mounted disk, terminal width for the progress line, and the
-# CLI's Ctrl-C handler. Off, these degrade the way they already do on
-# non-Unix: a block device reports no size and is refused, the progress
-# line assumes 80 columns, and Ctrl-C is the default kill. Image *files*
-# are untouched either way.
-unix-host = ["std", "dep:libc"]
+# CLI's Ctrl-C handler — all through `oscall`, which makes the system
+# calls itself on Linux (no libc) and goes through libSystem on macOS.
+# Off, these degrade the way they already do on non-Unix: a block device
+# reports no size and is refused, the progress line assumes 80 columns,
+# and Ctrl-C is the default kill. Image *files* are untouched either way.
+unix-host = ["std", "dep:oscall"]
 
 # The `fstool` binary's argument parsing. On by default so `cargo install
 # fstool` produces a working command; a library consumer turns it off with
@@ -523,11 +524,12 @@ purecrypto = { version = "0.10.3", optional = true, default-features = false, fe
 # libfuse-dev (Linux) or macFUSE (macOS) installed on the host.
 fuser = { version = "0.16", optional = true, features = ["libfuse"] }
 
-# Needed on Unix for the BLKGETSIZE64 / DKIOCGETBLOCKCOUNT ioctls used to
-# query the size of a block device, plus the O_EXCL open flag that refuses
-# devices with a mounted partition.
-[target.'cfg(unix)'.dependencies]
-libc = { version = "0.2", optional = true }
+# Host OS services for `unix-host` (KarpelesLab, MIT): the block-device
+# size ioctls (BLKGETSIZE64 / DKIOCGETBLOCK*), the exclusive open that
+# refuses a mounted device, the terminal size and Ctrl-C. Raw system calls
+# on Linux, so the CLI needs no libc there; libSystem on macOS, kernel32 on
+# Windows.
+oscall = { version = "0.1.4", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

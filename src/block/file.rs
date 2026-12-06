@@ -57,41 +57,34 @@ pub fn is_block_device(path: &Path) -> bool {
 
 /// Total byte size of an opened block device. Errors on platforms without
 /// an ioctl implementation (anything other than Linux/macOS), and in a
-/// build without the `libc` feature, which is what the ioctls need.
+/// build without the `unix-host` feature, which is what the ioctls need.
 #[cfg(all(unix, feature = "unix-host"))]
 fn block_device_size(file: &File) -> io::Result<u64> {
-    use std::os::unix::io::AsRawFd;
-    let fd = file.as_raw_fd();
+    use std::os::fd::AsFd;
+    let fd = oscall::BorrowedHandle::from(file.as_fd());
     #[cfg(target_os = "linux")]
     {
         // `BLKGETSIZE64`: kernel writes the device size in bytes into a u64
         // out-parameter. The constant is the same across Linux archs
         // (0x80081272) — the macro uses sizeof(size_t) = 8 by convention
         // here, regardless of the running arch's actual size_t width.
-        const BLKGETSIZE64: libc::c_ulong = 0x8008_1272;
+        const BLKGETSIZE64: core::ffi::c_ulong = 0x8008_1272;
         let mut size: u64 = 0;
-        let r = unsafe { libc::ioctl(fd, BLKGETSIZE64, &mut size as *mut u64) };
-        if r < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        // SAFETY: the request writes a `u64` through the pointer.
+        unsafe { oscall::io::unix::ioctl(fd, BLKGETSIZE64, (&raw mut size).cast()) }?;
         Ok(size)
     }
     #[cfg(target_os = "macos")]
     {
         // macOS doesn't expose a single "byte size" ioctl — we multiply
         // block count by block size. Constants from <sys/disk.h>.
-        const DKIOCGETBLOCKCOUNT: libc::c_ulong = 0x4008_6419;
-        const DKIOCGETBLOCKSIZE: libc::c_ulong = 0x4004_6418;
+        const DKIOCGETBLOCKCOUNT: core::ffi::c_ulong = 0x4008_6419;
+        const DKIOCGETBLOCKSIZE: core::ffi::c_ulong = 0x4004_6418;
         let mut count: u64 = 0;
         let mut bs: u32 = 0;
-        let r1 = unsafe { libc::ioctl(fd, DKIOCGETBLOCKCOUNT, &mut count) };
-        if r1 < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let r2 = unsafe { libc::ioctl(fd, DKIOCGETBLOCKSIZE, &mut bs) };
-        if r2 < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        // SAFETY: the requests write a `u64` and a `u32` respectively.
+        unsafe { oscall::io::unix::ioctl(fd, DKIOCGETBLOCKCOUNT, (&raw mut count).cast()) }?;
+        unsafe { oscall::io::unix::ioctl(fd, DKIOCGETBLOCKSIZE, (&raw mut bs).cast()) }?;
         Ok(count.saturating_mul(bs as u64))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -262,17 +255,28 @@ impl FileBackend {
 /// mounted). `O_EXCL` on a regular file would prevent re-opening, so it's
 /// only set for block devices.
 fn open_existing_for_write(path: &Path, exclusive: bool) -> io::Result<File> {
+    // Linux: oscall's exclusive open — `O_EXCL` without `O_CREAT`, which
+    // fails with `EBUSY` while the device is mounted or otherwise held.
+    #[cfg(all(target_os = "linux", feature = "unix-host"))]
+    if exclusive {
+        use oscall::fs::linux::OpenOptionsExt as _;
+        let opts = oscall::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .exclusive(true);
+        let handle = oscall::fs::open(path, &opts)?;
+        return Ok(File::from(std::os::fd::OwnedFd::from(handle)));
+    }
     let mut opts = OpenOptions::new();
     opts.read(true).write(true);
-    #[cfg(all(unix, feature = "unix-host"))]
+    // macOS has no exclusive open in oscall; pass `O_EXCL` (0x0800 in
+    // <sys/fcntl.h>) as before.
+    #[cfg(all(target_os = "macos", feature = "unix-host"))]
     if exclusive {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_EXCL);
+        opts.custom_flags(0x0800);
     }
-    #[cfg(not(all(unix, feature = "unix-host")))]
-    {
-        let _ = exclusive;
-    }
+    let _ = exclusive;
     opts.open(path)
 }
 

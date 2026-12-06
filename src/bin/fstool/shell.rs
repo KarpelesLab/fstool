@@ -48,52 +48,14 @@
 use std::io::{BufRead, Write};
 use std::path::Path;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use fstool::Result;
 use fstool::block::BlockDevice;
 use fstool::inspect::{AnyFs, FsKind};
 use fstool::path_style::{self, PathStyle};
 
-/// Raised by the SIGINT handler. Long-running commands (`find` / `grep`) poll
-/// it and stop cleanly, so Ctrl-C cancels the command without killing the
-/// shell. Reset before each command runs.
-static INTERRUPT: AtomicBool = AtomicBool::new(false);
-
-#[cfg(unix)]
-extern "C" fn handle_sigint(_sig: libc::c_int) {
-    INTERRUPT.store(true, Ordering::SeqCst);
-}
-
-/// Install the SIGINT → flag handler exactly once. At the readline prompt
-/// rustyline reads Ctrl-C as a keystroke (raw mode, no signal), so this only
-/// fires while a command is executing. On non-unix it's a no-op — Ctrl-C keeps
-/// its default behaviour there.
-fn install_interrupt_handler() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        #[cfg(unix)]
-        // SAFETY: the handler only performs an atomic store, which is
-        // async-signal-safe.
-        unsafe {
-            libc::signal(
-                libc::SIGINT,
-                handle_sigint as *const () as libc::sighandler_t,
-            );
-        }
-    });
-}
-
-/// True if a Ctrl-C arrived since the last [`clear_interrupt`].
-fn interrupted() -> bool {
-    INTERRUPT.load(Ordering::Relaxed)
-}
-
-/// Clear the interrupt flag (called before each command runs).
-fn clear_interrupt() {
-    INTERRUPT.store(false, Ordering::SeqCst);
-}
+use crate::interrupt::{
+    clear as clear_interrupt, install as install_interrupt_handler, interrupted,
+};
 
 /// Opt-in in-memory metadata cache (`fstool shell --with-cache`). Holds the
 /// per-path directory listings and inode attributes so repeated `ls` / `find` /

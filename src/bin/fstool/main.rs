@@ -20,6 +20,7 @@ mod fscheck;
 #[cfg(feature = "hybrid")]
 mod hybrid;
 mod imgops;
+mod interrupt;
 mod safety;
 mod shell;
 

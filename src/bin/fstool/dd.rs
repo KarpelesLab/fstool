@@ -24,7 +24,7 @@
 use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,36 +33,7 @@ use fstool::block::file::is_block_device;
 use fstool::block::{BlockDevice, FileBackend};
 use fstool::{Error, Result};
 
-/// Set by the SIGINT handler; polled by the reader so Ctrl-C cancels a copy
-/// without killing the process mid-write.
-static INTERRUPT: AtomicBool = AtomicBool::new(false);
-
-#[cfg(unix)]
-extern "C" fn handle_sigint(_sig: libc::c_int) {
-    INTERRUPT.store(true, Ordering::SeqCst);
-}
-
-/// Install the SIGINT → flag handler exactly once (unix only; a no-op
-/// elsewhere, where Ctrl-C keeps its default terminate behaviour).
-fn install_interrupt_handler() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        #[cfg(unix)]
-        // SAFETY: the handler only performs an atomic store, which is
-        // async-signal-safe.
-        unsafe {
-            libc::signal(
-                libc::SIGINT,
-                handle_sigint as *const () as libc::sighandler_t,
-            );
-        }
-    });
-}
-
-fn interrupted() -> bool {
-    INTERRUPT.load(Ordering::Relaxed)
-}
+use crate::interrupt::{install as install_interrupt_handler, interrupted};
 
 /// Parsed `dd` arguments, borrowed from the clap-parsed `Command::Dd`.
 pub struct DdArgs<'a> {

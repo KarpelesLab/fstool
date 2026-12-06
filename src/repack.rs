@@ -260,25 +260,19 @@ impl Progress {
 /// Sample the terminal's column count from stderr (file descriptor 2)
 /// via the `TIOCGWINSZ` ioctl. Returns `None` when stderr isn't a TTY,
 /// the ioctl fails, or the width comes back zero (which some terminals
-/// report transiently during resizes). Unix-only; on other platforms
-/// we just don't truncate — and likewise without the `libc` feature,
-/// which is what the ioctl needs.
-#[cfg(all(unix, feature = "unix-host"))]
+/// report transiently during resizes). Through oscall, so the console
+/// window on Windows too; without the `unix-host` feature we just don't
+/// truncate.
+#[cfg(feature = "unix-host")]
 fn term_cols() -> Option<usize> {
-    use std::os::fd::AsRawFd;
-    let fd = std::io::stderr().as_raw_fd();
-    // SAFETY: `winsize` is a POD layout populated by the kernel; we
-    // pass a valid mutable pointer and check the return code before
-    // reading the fields.
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
-    if rc != 0 || ws.ws_col == 0 {
-        return None;
+    let size = oscall::io::terminal_size(oscall::io::stderr()?).ok()?;
+    match size.columns() {
+        0 => None,
+        cols => Some(usize::from(cols)),
     }
-    Some(ws.ws_col as usize)
 }
 
-#[cfg(not(all(unix, feature = "unix-host")))]
+#[cfg(not(feature = "unix-host"))]
 fn term_cols() -> Option<usize> {
     None
 }

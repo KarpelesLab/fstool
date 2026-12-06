@@ -54,7 +54,18 @@ use fuser::{
     ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow,
 };
 
+use core::ffi::c_int;
+
 use crate::block::BlockDevice;
+
+/// The host's error numbers, for FUSE replies: Linux's are the same on every
+/// architecture, macOS has its own.
+mod errno {
+    #[cfg(target_os = "macos")]
+    pub(super) use oscall::raw::apple::errno::*;
+    #[cfg(target_os = "linux")]
+    pub(super) use oscall::raw::linux::errno::*;
+}
 use crate::fs::{
     DeviceKind, EntryKind, FileAttrs, FileMeta, Filesystem, MutationCapability, OpenFlags, SetAttrs,
 };
@@ -280,11 +291,11 @@ fn time_or_now_secs(t: TimeOrNow) -> u32 {
 
 fn fs_err_to_errno(e: &crate::Error) -> i32 {
     match e {
-        crate::Error::InvalidArgument(_) => libc::ENOENT,
-        crate::Error::Unsupported(_) => libc::ENOSYS,
-        crate::Error::Immutable { .. } => libc::EROFS,
-        crate::Error::Io(_) => libc::EIO,
-        _ => libc::EIO,
+        crate::Error::InvalidArgument(_) => errno::ENOENT,
+        crate::Error::Unsupported(_) => errno::ENOSYS,
+        crate::Error::Immutable { .. } => errno::EROFS,
+        crate::Error::Io(_) => errno::EIO,
+        _ => errno::EIO,
     }
 }
 
@@ -302,7 +313,7 @@ fn entry_kind_to_file_type(k: EntryKind) -> FileType {
 }
 
 impl FuseFilesystem for FstoolFs {
-    fn init(&mut self, _req: &Request<'_>, _config: &mut KernelConfig) -> Result<(), libc::c_int> {
+    fn init(&mut self, _req: &Request<'_>, _config: &mut KernelConfig) -> Result<(), c_int> {
         Ok(())
     }
 
@@ -318,12 +329,12 @@ impl FuseFilesystem for FstoolFs {
     fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let parent_path = match self.path_for(parent) {
             Some(p) => p,
-            None => return reply.error(libc::ENOENT),
+            None => return reply.error(errno::ENOENT),
         };
         let child = Self::child_path(&parent_path, name);
         let attrs = match self.fs.getattr(self.dev.as_mut(), &child) {
             Ok(a) => a,
-            Err(_) => return reply.error(libc::ENOENT),
+            Err(_) => return reply.error(errno::ENOENT),
         };
         let ino = self.ino_for(&child);
         let attr = self.make_attr(ino, &attrs);
@@ -333,14 +344,14 @@ impl FuseFilesystem for FstoolFs {
     fn getattr(&mut self, _req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
         let path = match self.path_for(ino) {
             Some(p) => p,
-            None => return reply.error(libc::ENOENT),
+            None => return reply.error(errno::ENOENT),
         };
         match self.fs.getattr(self.dev.as_mut(), &path) {
             Ok(attrs) => {
                 let attr = self.make_attr(ino, &attrs);
                 reply.attr(&TTL, &attr);
             }
-            Err(_) => reply.error(libc::ENOENT),
+            Err(_) => reply.error(errno::ENOENT),
         }
     }
 
@@ -364,11 +375,11 @@ impl FuseFilesystem for FstoolFs {
         reply: ReplyAttr,
     ) {
         if !self.writable {
-            return reply.error(libc::EROFS);
+            return reply.error(errno::EROFS);
         }
         let path = match self.path_for(ino) {
             Some(p) => p,
-            None => return reply.error(libc::ENOENT),
+            None => return reply.error(errno::ENOENT),
         };
         let attrs = SetAttrs {
             mode: mode.map(|m| (m & 0o7777) as u16),
@@ -404,14 +415,14 @@ impl FuseFilesystem for FstoolFs {
                 let attr = self.make_attr(ino, &a);
                 reply.attr(&TTL, &attr);
             }
-            Err(_) => reply.error(libc::EIO),
+            Err(_) => reply.error(errno::EIO),
         }
     }
 
     fn readlink(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyData) {
         let path = match self.path_for(ino) {
             Some(p) => p,
-            None => return reply.error(libc::ENOENT),
+            None => return reply.error(errno::ENOENT),
         };
         match self.fs.read_symlink(self.dev.as_mut(), &path) {
             Ok(target) => reply.data(target.as_os_str().as_encoded_bytes()),
@@ -430,11 +441,11 @@ impl FuseFilesystem for FstoolFs {
         reply: ReplyEntry,
     ) {
         if !self.writable {
-            return reply.error(libc::EROFS);
+            return reply.error(errno::EROFS);
         }
         let parent_path = match self.path_for(parent) {
             Some(p) => p,
-            None => return reply.error(libc::ENOENT),
+            None => return reply.error(errno::ENOENT),
         };
         let child = Self::child_path(&parent_path, name);
         let mode_type = mode & 0o170000;
@@ -495,7 +506,7 @@ impl FuseFilesystem for FstoolFs {
                 0,
                 meta,
             ),
-            _ => return reply.error(libc::ENOSYS),
+            _ => return reply.error(errno::ENOSYS),
         };
         match res {
             Ok(()) => self.reply_with_new_entry(&child, reply),
@@ -513,11 +524,11 @@ impl FuseFilesystem for FstoolFs {
         reply: ReplyEntry,
     ) {
         if !self.writable {
-            return reply.error(libc::EROFS);
+            return reply.error(errno::EROFS);
         }
         let parent_path = match self.path_for(parent) {
             Some(p) => p,
-            None => return reply.error(libc::ENOENT),
+            None => return reply.error(errno::ENOENT),
         };
         let child = Self::child_path(&parent_path, name);
         let meta = FileMeta {
@@ -536,11 +547,11 @@ impl FuseFilesystem for FstoolFs {
 
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         if !self.writable {
-            return reply.error(libc::EROFS);
+            return reply.error(errno::EROFS);
         }
         let parent_path = match self.path_for(parent) {
             Some(p) => p,
-            None => return reply.error(libc::ENOENT),
+            None => return reply.error(errno::ENOENT),
         };
         let child = Self::child_path(&parent_path, name);
         match self.fs.remove(self.dev.as_mut(), &child) {
@@ -566,11 +577,11 @@ impl FuseFilesystem for FstoolFs {
         reply: ReplyEntry,
     ) {
         if !self.writable {
-            return reply.error(libc::EROFS);
+            return reply.error(errno::EROFS);
         }
         let parent_path = match self.path_for(parent) {
             Some(p) => p,
-            None => return reply.error(libc::ENOENT),
+            None => return reply.error(errno::ENOENT),
         };
         let child = Self::child_path(&parent_path, link_name);
         let meta = FileMeta {
@@ -601,15 +612,15 @@ impl FuseFilesystem for FstoolFs {
         reply: ReplyEmpty,
     ) {
         if !self.writable {
-            return reply.error(libc::EROFS);
+            return reply.error(errno::EROFS);
         }
         let parent_path = match self.path_for(parent) {
             Some(p) => p,
-            None => return reply.error(libc::ENOENT),
+            None => return reply.error(errno::ENOENT),
         };
         let newparent_path = match self.path_for(newparent) {
             Some(p) => p,
-            None => return reply.error(libc::ENOENT),
+            None => return reply.error(errno::ENOENT),
         };
         let old = Self::child_path(&parent_path, name);
         let new = Self::child_path(&newparent_path, newname);
@@ -651,15 +662,15 @@ impl FuseFilesystem for FstoolFs {
         reply: ReplyEntry,
     ) {
         if !self.writable {
-            return reply.error(libc::EROFS);
+            return reply.error(errno::EROFS);
         }
         let target = match self.path_for(ino) {
             Some(p) => p,
-            None => return reply.error(libc::ENOENT),
+            None => return reply.error(errno::ENOENT),
         };
         let newparent_path = match self.path_for(newparent) {
             Some(p) => p,
-            None => return reply.error(libc::ENOENT),
+            None => return reply.error(errno::ENOENT),
         };
         let new = Self::child_path(&newparent_path, newname);
         match self.fs.hardlink(self.dev.as_mut(), &target, &new) {
@@ -685,14 +696,14 @@ impl FuseFilesystem for FstoolFs {
     ) {
         let path = match self.path_for(ino) {
             Some(p) => p,
-            None => return reply.error(libc::ENOENT),
+            None => return reply.error(errno::ENOENT),
         };
         let mut handle = match self.fs.open_file_ro(self.dev.as_mut(), &path) {
             Ok(h) => h,
             Err(e) => return reply.error(fs_err_to_errno(&e)),
         };
         if handle.seek(SeekFrom::Start(offset as u64)).is_err() {
-            return reply.error(libc::EIO);
+            return reply.error(errno::EIO);
         }
         // libfuse treats a short reply as EOF, and a backend reader may
         // legitimately return one block per call — loop until the request
@@ -704,7 +715,7 @@ impl FuseFilesystem for FstoolFs {
                 Ok(0) => break,
                 Ok(k) => n += k,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return reply.error(libc::EIO),
+                Err(_) => return reply.error(errno::EIO),
             }
         }
         buf.truncate(n);
@@ -725,11 +736,11 @@ impl FuseFilesystem for FstoolFs {
         reply: ReplyWrite,
     ) {
         if !self.partial_writable {
-            return reply.error(libc::EROFS);
+            return reply.error(errno::EROFS);
         }
         let path = match self.path_for(ino) {
             Some(p) => p,
-            None => return reply.error(libc::ENOENT),
+            None => return reply.error(errno::ENOENT),
         };
         let res = (|| -> crate::Result<usize> {
             let mut h =
@@ -807,7 +818,7 @@ impl FuseFilesystem for FstoolFs {
     ) {
         let path = match self.path_for(ino) {
             Some(p) => p,
-            None => return reply.error(libc::ENOENT),
+            None => return reply.error(errno::ENOENT),
         };
         let entries = match self.fs.list(self.dev.as_mut(), &path) {
             Ok(v) => v,
@@ -881,11 +892,11 @@ impl FuseFilesystem for FstoolFs {
         reply: ReplyCreate,
     ) {
         if !self.writable {
-            return reply.error(libc::EROFS);
+            return reply.error(errno::EROFS);
         }
         let parent_path = match self.path_for(parent) {
             Some(p) => p,
-            None => return reply.error(libc::ENOENT),
+            None => return reply.error(errno::ENOENT),
         };
         let child = Self::child_path(&parent_path, name);
         let meta = FileMeta {
@@ -909,7 +920,7 @@ impl FuseFilesystem for FstoolFs {
                     let attr = self.make_attr(id, &attrs);
                     reply.created(&TTL, &attr, 0, 0, 0);
                 }
-                Err(_) => reply.error(libc::EIO),
+                Err(_) => reply.error(errno::EIO),
             },
             Err(e) => reply.error(fs_err_to_errno(&e)),
         }
@@ -929,7 +940,7 @@ impl FuseFilesystem for FstoolFs {
     ) {
         let path = match self.path_for(ino) {
             Some(p) => p,
-            None => return reply.error(libc::ENOENT),
+            None => return reply.error(errno::ENOENT),
         };
         let xattrs = match self.fs.list_xattrs(self.dev.as_mut(), &path) {
             Ok(x) => x,
@@ -942,19 +953,19 @@ impl FuseFilesystem for FstoolFs {
                 if size == 0 {
                     reply.size(v.len() as u32);
                 } else if (size as usize) < v.len() {
-                    reply.error(libc::ERANGE);
+                    reply.error(errno::ERANGE);
                 } else {
                     reply.data(&v);
                 }
             }
-            None => reply.error(libc::ENODATA),
+            None => reply.error(errno::ENODATA),
         }
     }
 
     fn listxattr(&mut self, _req: &Request<'_>, ino: u64, size: u32, reply: ReplyXattr) {
         let path = match self.path_for(ino) {
             Some(p) => p,
-            None => return reply.error(libc::ENOENT),
+            None => return reply.error(errno::ENOENT),
         };
         let xattrs = match self.fs.list_xattrs(self.dev.as_mut(), &path) {
             Ok(x) => x,
@@ -968,7 +979,7 @@ impl FuseFilesystem for FstoolFs {
         if size == 0 {
             reply.size(payload.len() as u32);
         } else if (size as usize) < payload.len() {
-            reply.error(libc::ERANGE);
+            reply.error(errno::ERANGE);
         } else {
             reply.data(&payload);
         }
@@ -985,11 +996,11 @@ impl FuseFilesystem for FstoolFs {
         reply: ReplyEmpty,
     ) {
         if !self.writable {
-            return reply.error(libc::EROFS);
+            return reply.error(errno::EROFS);
         }
         let path = match self.path_for(ino) {
             Some(p) => p,
-            None => return reply.error(libc::ENOENT),
+            None => return reply.error(errno::ENOENT),
         };
         let n = name.to_string_lossy();
         match self
@@ -1003,11 +1014,11 @@ impl FuseFilesystem for FstoolFs {
 
     fn removexattr(&mut self, _req: &Request<'_>, ino: u64, name: &OsStr, reply: ReplyEmpty) {
         if !self.writable {
-            return reply.error(libc::EROFS);
+            return reply.error(errno::EROFS);
         }
         let path = match self.path_for(ino) {
             Some(p) => p,
-            None => return reply.error(libc::ENOENT),
+            None => return reply.error(errno::ENOENT),
         };
         let n = name.to_string_lossy();
         match self.fs.remove_xattr(self.dev.as_mut(), &path, n.as_ref()) {
@@ -1028,7 +1039,7 @@ impl FstoolFs {
                 let attr = self.make_attr(id, &attrs);
                 reply.entry(&TTL, &attr, 0);
             }
-            Err(_) => reply.error(libc::EIO),
+            Err(_) => reply.error(errno::EIO),
         }
     }
 }
