@@ -374,3 +374,111 @@ fn spec_builds_7z_with_options() {
     .unwrap();
     assert!(fstool::spec::build(&bad, &work.path().join("bad.7z")).is_err());
 }
+
+/// `fstool --password … ls/cat` reads the staged tree back.
+fn assert_fstool_reads_with(archive: &Path, password: &str) {
+    let a = archive.to_str().unwrap();
+    let ls = fstool_ok(&["--password", password, "ls", a, "/sub"]);
+    assert!(ls.contains("deep.txt") && ls.contains("blob.bin"), "{ls}");
+    assert_eq!(
+        fstool_ok(&["--password", password, "cat", a, "/greeting.txt"]),
+        "hello from 7z\n"
+    );
+    let out = Command::new(FSTOOL)
+        .args(["--password", password, "cat", a, "/sub/blob.bin"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, noise(BLOB_LEN, 7), "blob.bin differs");
+}
+
+#[cfg(feature = "sevenz-aes")]
+#[test]
+fn create_encrypted_7z_with_password() {
+    let work = tempfile::tempdir().unwrap();
+    let src = work.path().join("src");
+    stage_tree(&src);
+    let pw = "s3cr\u{e9}t \u{1f511}";
+
+    // Default: contents and file names encrypted.
+    let out = work.path().join("enc.7z");
+    let (ok, _, err) = fstool(&[
+        "create",
+        "-t",
+        "7z",
+        src.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--password",
+        pw,
+    ]);
+    assert!(ok, "create --password failed: {err}");
+    assert_exact_length(&out);
+    let bytes = std::fs::read(&out).unwrap();
+    let utf16: Vec<u8> = "greeting"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert!(
+        !bytes.windows(utf16.len()).any(|w| w == utf16),
+        "file names visible in an encrypted-header archive"
+    );
+    assert_fstool_reads_with(&out, pw);
+    let o = out.to_str().unwrap();
+    let (ok, _, err) = fstool(&["ls", o, "/"]);
+    assert!(!ok && err.contains("password"), "no password: {err}");
+    let (ok, _, err) = fstool(&["--password", "nope", "ls", o, "/"]);
+    assert!(
+        !ok && err.contains("wrong password"),
+        "wrong password: {err}"
+    );
+
+    // Names in the clear, contents encrypted, behind a BCJ filter.
+    let plain_hdr = work.path().join("enc-names.7z");
+    let (ok, _, err) = fstool(&[
+        "create",
+        "-t",
+        "7z",
+        src.to_str().unwrap(),
+        "-o",
+        plain_hdr.to_str().unwrap(),
+        "--password",
+        pw,
+        "-O",
+        "encrypt_header=false,filter=bcj",
+    ]);
+    assert!(ok, "create encrypt_header=false failed: {err}");
+    let p = plain_hdr.to_str().unwrap();
+    assert!(fstool_ok(&["ls", p, "/"]).contains("greeting.txt"));
+    let (ok, _, err) = fstool(&["cat", p, "/greeting.txt"]);
+    assert!(!ok && err.contains("password"), "no password: {err}");
+    assert_fstool_reads_with(&plain_hdr, pw);
+
+    let Some(sz) = find_7zz() else {
+        eprintln!("skipping 7zz checks: 7zz not installed");
+        return;
+    };
+    for archive in [&out, &plain_hdr] {
+        let dest = tempfile::tempdir().unwrap();
+        let x = Command::new(&sz)
+            .arg("x")
+            .arg("-y")
+            .arg(format!("-p{pw}"))
+            .arg(format!("-o{}", dest.path().display()))
+            .arg(archive)
+            .output()
+            .unwrap();
+        assert!(
+            x.status.success(),
+            "7zz x -p failed: {}",
+            String::from_utf8_lossy(&x.stderr)
+        );
+        for rel in ["greeting.txt", "sub/deep.txt", "sub/blob.bin", "text.log"] {
+            assert_eq!(
+                std::fs::read(dest.path().join(rel)).unwrap(),
+                std::fs::read(src.join(rel)).unwrap(),
+                "{rel} differs after 7zz x"
+            );
+        }
+    }
+}

@@ -3768,7 +3768,7 @@ struct CreateArgs<'a> {
     create_opts: &'a fstool::block::CreateOpts,
     options: &'a [String],
     /// `--password`: encrypts the members of an archive format that
-    /// supports it (zip).
+    /// supports it (zip, 7z).
     #[cfg_attr(not(feature = "archive"), allow(dead_code))]
     password: Option<&'a str>,
 }
@@ -4121,7 +4121,11 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
             is_device,
             create_opts,
             fstool::fs::archive::sevenz_write::SevenZWriteOpts::default(),
-            |o, m| o.apply_options(m),
+            |o, m| {
+                // `-O password=` in the option bag wins over `--password`.
+                o.password = args.password.map(str::to_owned);
+                o.apply_options(m)
+            },
             DEFAULT_MIN_SIZE,
         )?,
         #[cfg(feature = "archive")]

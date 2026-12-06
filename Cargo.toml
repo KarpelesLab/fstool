@@ -402,9 +402,11 @@ zip-legacy = ["archive", "dep:compcol", "compcol/zip_shrink", "compcol/zip_reduc
 # scheme needs no dependency and is always compiled.
 zip-aes = ["archive", "dep:purecrypto"]
 # 7-Zip AES-256 encryption for 7z folders and encrypted headers
-# (method 06F10701, "7zAES"), read-only: the reader decrypts with
-# `--password` / `--password-file`. SHA-256 key derivation and AES-256-CBC
-# from `purecrypto`.
+# (method 06F10701, "7zAES"), read and write: the reader decrypts with
+# `--password` / `--password-file`, and with `sevenz-write` the writer
+# encrypts (`create -t 7z --password`, file names too unless
+# `-O encrypt_header=false`). SHA-256 key derivation and AES-256-CBC from
+# `purecrypto`.
 sevenz-aes = ["sevenz", "dep:purecrypto"]
 # DMG chunk codecs beyond the always-available zero / raw / zlib / ADC set,
 # decoded via compcol (bzip2 + lzfse decoders). Gated so a slim build can
