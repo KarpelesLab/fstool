@@ -595,3 +595,202 @@ mod tests {
         assert_eq!(&data[..HELLO.len()], HELLO);
     }
 }
+
+// ─── encryption (writer side) ──────────────────────────────────────────
+
+/// `NumCyclesPower` 7-Zip writes by default (2^19 SHA-256 rounds).
+pub const DEFAULT_CYCLES_POWER: u8 = 19;
+
+impl AesProps {
+    /// Properties for a new encrypted coder: `cycles_power` KDF rounds
+    /// (≤ [`MAX_CYCLES_POWER`]), `salt` (0–16 bytes; 7-Zip writes none)
+    /// and a 16-byte `iv`.
+    pub fn new(cycles_power: u8, salt: &[u8], iv: [u8; BLOCK]) -> Result<Self> {
+        if cycles_power > MAX_CYCLES_POWER {
+            return Err(Error::InvalidArgument(format!(
+                "7z: AES key-derivation cycle power {cycles_power} exceeds {MAX_CYCLES_POWER}"
+            )));
+        }
+        if salt.len() > 16 {
+            return Err(Error::InvalidArgument(format!(
+                "7z: AES salt of {} bytes (at most 16)",
+                salt.len()
+            )));
+        }
+        Ok(Self {
+            cycles_power,
+            salt: salt.to_vec(),
+            iv,
+        })
+    }
+
+    /// What 7-Zip writes: [`DEFAULT_CYCLES_POWER`], no salt, and a fresh
+    /// random IV from the operating system's CSPRNG.
+    pub fn random() -> Self {
+        Self {
+            cycles_power: DEFAULT_CYCLES_POWER,
+            salt: Vec::new(),
+            iv: random_iv(),
+        }
+    }
+
+    /// The same KDF parameters (cycles and salt, hence the same key) with
+    /// a fresh random IV — one per encrypted folder.
+    pub fn with_random_iv(&self) -> Self {
+        Self {
+            iv: random_iv(),
+            ..self.clone()
+        }
+    }
+
+    /// Serialise as the coder-properties blob [`AesProps::parse`] reads.
+    /// The IV is always written in full (16 bytes), as 7-Zip does.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b0 = self.cycles_power | 0x40;
+        let mut b1 = (BLOCK - 1) as u8;
+        if !self.salt.is_empty() {
+            b0 |= 0x80;
+            b1 |= ((self.salt.len() - 1) as u8) << 4;
+        }
+        let mut v = Vec::with_capacity(2 + self.salt.len() + BLOCK);
+        v.extend_from_slice(&[b0, b1]);
+        v.extend_from_slice(&self.salt);
+        v.extend_from_slice(&self.iv);
+        v
+    }
+}
+
+/// 16 bytes from the operating system's CSPRNG (`purecrypto`'s `OsRng`).
+fn random_iv() -> [u8; BLOCK] {
+    let mut iv = [0u8; BLOCK];
+    purecrypto::rng::RngCore::fill_bytes(&mut purecrypto::rng::OsRng, &mut iv);
+    iv
+}
+
+/// Push-style AES-256-CBC encryptor producing a 7zAES pack stream.
+///
+/// [`update`](Self::update) appends the ciphertext of every completed
+/// 16-byte block; [`finish`](Self::finish) zero-pads the last partial
+/// block. The plaintext length (the coder's unpack size) is the caller's
+/// to record — the ciphertext is that rounded up to a block multiple.
+pub struct AesCbcEncryptor {
+    cbc: Cbc<Aes256>,
+    tail: [u8; BLOCK],
+    tail_len: usize,
+}
+
+impl AesCbcEncryptor {
+    /// Encryptor for `key` (see [`derive_key`]) and `iv`.
+    pub fn new(key: [u8; 32], iv: [u8; BLOCK]) -> Self {
+        Self {
+            cbc: Cbc::new(Aes256::new(&key), &iv),
+            tail: [0; BLOCK],
+            tail_len: 0,
+        }
+    }
+
+    /// Encrypt `data`, appending whole ciphertext blocks to `out`.
+    pub fn update(&mut self, mut data: &[u8], out: &mut Vec<u8>) {
+        if self.tail_len > 0 {
+            let n = (BLOCK - self.tail_len).min(data.len());
+            self.tail[self.tail_len..self.tail_len + n].copy_from_slice(&data[..n]);
+            self.tail_len += n;
+            data = &data[n..];
+            if self.tail_len < BLOCK {
+                return;
+            }
+            let start = out.len();
+            out.extend_from_slice(&self.tail);
+            self.cbc.encrypt(&mut out[start..]).expect("one block");
+            self.tail_len = 0;
+        }
+        let whole = data.len() & !(BLOCK - 1);
+        if whole > 0 {
+            let start = out.len();
+            out.extend_from_slice(&data[..whole]);
+            self.cbc.encrypt(&mut out[start..]).expect("whole blocks");
+        }
+        let rest = &data[whole..];
+        self.tail[..rest.len()].copy_from_slice(rest);
+        self.tail_len = rest.len();
+    }
+
+    /// Zero-pad and encrypt the final partial block, if any.
+    pub fn finish(&mut self, out: &mut Vec<u8>) {
+        if self.tail_len == 0 {
+            return;
+        }
+        self.tail[self.tail_len..].fill(0);
+        let start = out.len();
+        out.extend_from_slice(&self.tail);
+        self.cbc.encrypt(&mut out[start..]).expect("one block");
+        self.tail_len = 0;
+    }
+}
+
+impl std::fmt::Debug for AesCbcEncryptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AesCbcEncryptor")
+            .field("buffered", &self.tail_len)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Encrypt a whole buffer, zero-padded to a block multiple.
+pub fn encrypt_all(data: &[u8], key: [u8; 32], iv: [u8; BLOCK]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + BLOCK);
+    let mut e = AesCbcEncryptor::new(key, iv);
+    e.update(data, &mut out);
+    e.finish(&mut out);
+    out
+}
+
+#[cfg(test)]
+mod encrypt_tests {
+    use super::*;
+
+    #[test]
+    fn props_serialize_roundtrip() {
+        let p = AesProps::random();
+        let b = p.to_bytes();
+        assert_eq!(b.len(), 18);
+        assert_eq!(&b[..2], &[0x53, 0x0F]); // what 7zz writes
+        assert_eq!(AesProps::parse(&b).unwrap(), p);
+        assert_ne!(p.with_random_iv().iv(), p.iv());
+        assert_eq!(p.with_random_iv().cycles_power(), 19);
+
+        let p = AesProps::new(7, &[1, 2, 3], [9; 16]).unwrap();
+        let b = p.to_bytes();
+        assert_eq!(&b[..2], &[0xC7, 0x2F]);
+        assert_eq!(AesProps::parse(&b).unwrap(), p);
+        let p = AesProps::new(0, &[5; 16], [0; 16]).unwrap();
+        assert_eq!(AesProps::parse(&p.to_bytes()).unwrap(), p);
+
+        assert!(AesProps::new(MAX_CYCLES_POWER + 1, &[], [0; 16]).is_err());
+        assert!(AesProps::new(19, &[0; 17], [0; 16]).is_err());
+    }
+
+    #[test]
+    fn encrypt_decrypt_roundtrip() {
+        let props = AesProps::new(4, &[], [0x5A; 16]).unwrap();
+        let key = derive_key(&props, "pä€🔑").unwrap();
+        for len in [0usize, 1, 15, 16, 17, 100, CHUNK * 2 + 5] {
+            let plain: Vec<u8> = (0..len).map(|i| (i * 13 % 251) as u8).collect();
+            // Streamed in uneven pieces.
+            let mut enc = AesCbcEncryptor::new(key, props.iv());
+            let mut ct = Vec::new();
+            for piece in plain.chunks(7) {
+                enc.update(piece, &mut ct);
+            }
+            enc.finish(&mut ct);
+            assert_eq!(ct.len(), len.div_ceil(BLOCK) * BLOCK, "{len}");
+            assert_eq!(ct, encrypt_all(&plain, key, props.iv()), "{len}");
+            let mut out = Vec::new();
+            decrypt_reader(&ct[..], key, props.iv())
+                .read_to_end(&mut out)
+                .unwrap();
+            assert_eq!(&out[..len], &plain[..], "{len}");
+            assert!(out[len..].iter().all(|&b| b == 0));
+        }
+    }
+}
