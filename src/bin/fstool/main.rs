@@ -191,7 +191,8 @@ enum Command {
     Create {
         /// Filesystem type to format: ext2 / ext3 / ext4 / fat12 / fat16 /
         /// fat32 / vfat / exfat / hfs+ / hfsplus / ntfs / f2fs / squashfs /
-        /// cramfs / xfs / iso / iso9660 / udf / grf / apfs.
+        /// cramfs / xfs / iso / iso9660 / udf / grf / apfs / zip / 7z /
+        /// cpio / ar.
         #[arg(short = 't', long = "type", value_name = "TYPE")]
         fs_type: String,
         /// Optional source directory on the host. Omit to create an
@@ -933,6 +934,7 @@ fn missing_fs_feature(name: &str) -> Option<&'static str> {
         "grf" => ("grf", cfg!(feature = "grf")),
         "apfs" => ("apfs", cfg!(feature = "apfs")),
         "zip" | "cpio" | "ar" => ("archive", cfg!(feature = "archive")),
+        "7z" | "sevenz" => ("sevenz-write", cfg!(feature = "sevenz-write")),
         "tar" => ("tar", cfg!(feature = "tar")),
         _ => return None,
     };
@@ -1940,6 +1942,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
                         .map(|_| "tar".to_string())
                 })
                 .or_else(|| tar_output_codec(dst).map(|_| "tar".to_string()))
+                .or_else(|| sevenz_output_type(dst))
                 .unwrap_or_else(|| "ext4".to_string());
             let lower = target_fs.to_ascii_lowercase();
             require_fs_feature("repack", &lower)?;
@@ -2021,6 +2024,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
                     .map(|_| "tar".to_string())
             })
             .or_else(|| dst_tar_codec.map(|_| "tar".to_string()))
+            .or_else(|| sevenz_output_type(dst))
             .unwrap_or_else(|| {
                 // Default destination FS when nothing else specifies one:
                 // preserve the source FS, unless the source is tar (in
@@ -2097,6 +2101,13 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
                     let bytes = sum_source_file_bytes(src_dev, src_fs)?;
                     bytes.saturating_mul(2).saturating_add(16 * 1024 * 1024)
                 }
+                // Streams like the other archive writers (the Copy coder
+                // and incompressible LZMA2 chunks stay near 1:1).
+                #[cfg(feature = "sevenz-write")]
+                "7z" | "sevenz" => {
+                    let bytes = sum_source_file_bytes(src_dev, src_fs)?;
+                    bytes.saturating_mul(2).saturating_add(16 * 1024 * 1024)
+                }
                 other => {
                     return Err(fstool::Error::InvalidArgument(format!(
                         "repack: unknown --fs-type {other:?}"
@@ -2135,6 +2146,11 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
                 }
                 #[cfg(feature = "archive")]
                 "zip" | "cpio" | "ar" => {
+                    let bytes = sum_source_file_bytes(src_dev, src_fs).unwrap_or(0);
+                    bytes.saturating_mul(2).saturating_add(16 * 1024 * 1024)
+                }
+                #[cfg(feature = "sevenz-write")]
+                "7z" | "sevenz" => {
                     let bytes = sum_source_file_bytes(src_dev, src_fs).unwrap_or(0);
                     bytes.saturating_mul(2).saturating_add(16 * 1024 * 1024)
                 }
@@ -2347,6 +2363,16 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
                 src_dev,
                 true,
             )?,
+            #[cfg(feature = "sevenz-write")]
+            "7z" | "sevenz" => {
+                repack_via_trait::<fstool::fs::archive::sevenz_write::SevenZWriterFs>(
+                    dst_dev.as_mut(),
+                    &fstool::fs::archive::sevenz_write::SevenZWriteOpts::default(),
+                    src_fs,
+                    src_dev,
+                    true,
+                )?
+            }
             #[cfg(feature = "archive")]
             "cpio" => repack_via_trait::<fstool::fs::archive::cpio::CpioFs>(
                 dst_dev.as_mut(),
@@ -2552,6 +2578,7 @@ fn repack_layered_to_dst(
                 .map(|_| "tar".to_string())
         })
         .or_else(|| dst_tar_codec.map(|_| "tar".to_string()))
+        .or_else(|| sevenz_output_type(dst))
         .unwrap_or_else(|| "ext4".to_string());
     let lower = target_fs.to_ascii_lowercase();
     require_fs_feature("repack", &lower)?;
@@ -2760,6 +2787,16 @@ fn repack_layered_to_dst(
             &layers,
             true,
         )?,
+        #[cfg(feature = "sevenz-write")]
+        "7z" | "sevenz" => {
+            repack_layered_via_trait::<fstool::fs::archive::sevenz_write::SevenZWriterFs>(
+                dst_dev.as_mut(),
+                &fstool::fs::archive::sevenz_write::SevenZWriteOpts::default(),
+                &model,
+                &layers,
+                true,
+            )?
+        }
         #[cfg(feature = "archive")]
         "cpio" => repack_layered_via_trait::<fstool::fs::archive::cpio::CpioFs>(
             dst_dev.as_mut(),
@@ -3064,6 +3101,16 @@ fn repack_tar_stream_to_fs(
             codec,
             true,
         )?,
+        #[cfg(feature = "sevenz-write")]
+        "7z" | "sevenz" => {
+            repack_stream_via_trait::<fstool::fs::archive::sevenz_write::SevenZWriterFs>(
+                dst_dev.as_mut(),
+                &fstool::fs::archive::sevenz_write::SevenZWriteOpts::default(),
+                tar_path,
+                codec,
+                true,
+            )?
+        }
         #[cfg(feature = "archive")]
         "cpio" => repack_stream_via_trait::<fstool::fs::archive::cpio::CpioFs>(
             dst_dev.as_mut(),
@@ -3130,8 +3177,20 @@ fn is_stream_repack_target(fs: &str) -> bool {
         "grf" => true,
         #[cfg(feature = "archive")]
         "zip" | "cpio" => true,
+        #[cfg(feature = "sevenz-write")]
+        "7z" | "sevenz" => true,
         _ => false,
     }
+}
+
+/// `Some("7z")` when `dst` ends in `.7z` and this build has the 7z
+/// writer: repack then defaults to a 7z archive, as `.tar` defaults to tar.
+fn sevenz_output_type(dst: &std::path::Path) -> Option<String> {
+    let is_7z = dst
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("7z"));
+    (cfg!(feature = "sevenz-write") && is_7z).then(|| "7z".to_string())
 }
 
 /// Repack-source error for the four read-only FSes (xfs/exfat/hfs+/apfs)
@@ -4052,6 +4111,19 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
             },
             DEFAULT_MIN_SIZE,
         )?,
+        #[cfg(feature = "sevenz-write")]
+        "7z" | "sevenz" => create_via_factory::<fstool::fs::archive::sevenz_write::SevenZWriterFs>(
+            "7z",
+            source.as_ref(),
+            args.output,
+            args.size,
+            opts,
+            is_device,
+            create_opts,
+            fstool::fs::archive::sevenz_write::SevenZWriteOpts::default(),
+            |o, m| o.apply_options(m),
+            DEFAULT_MIN_SIZE,
+        )?,
         #[cfg(feature = "archive")]
         "cpio" => create_via_factory::<fstool::fs::archive::cpio::CpioFs>(
             "cpio",
@@ -4082,7 +4154,7 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
         // compile every arm above out, and the code below must stay reachable.
         other => Err(fstool::Error::InvalidArgument(format!(
             "create: unknown --type {other:?} (try ext4, fat32, exfat, hfs+, ntfs, \
-             f2fs, littlefs, squashfs, cramfs, xfs, iso, udf, grf, apfs, zip, cpio, ar)"
+             f2fs, littlefs, squashfs, cramfs, xfs, iso, udf, grf, apfs, zip, 7z, cpio, ar)"
         )))?,
     }
     Ok(())

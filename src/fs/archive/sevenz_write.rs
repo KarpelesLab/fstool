@@ -226,6 +226,21 @@ impl SevenZWriterFs {
 
 crate::impl_archive_fs_filesystem!(SevenZWriterFs);
 
+/// Lets the generic create/repack helpers format a 7z archive. `open` is
+/// refused: this handle only writes — read through
+/// [`SevenZFs`](super::sevenz::SevenZFs).
+impl crate::fs::FilesystemFactory for SevenZWriterFs {
+    type FormatOpts = SevenZWriteOpts;
+    fn format(dev: &mut dyn BlockDevice, opts: &Self::FormatOpts) -> Result<Self> {
+        Self::format(dev, opts)
+    }
+    fn open(_dev: &mut dyn BlockDevice) -> Result<Self> {
+        Err(Error::Unsupported(
+            "7z: the writer handle cannot open an archive (use SevenZFs)".into(),
+        ))
+    }
+}
+
 /// One archive entry's metadata (kept until the header is written).
 struct Entry {
     name: String,
