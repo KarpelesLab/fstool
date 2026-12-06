@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use fstool::block::{BlockDevice, FileBackend};
-use fstool::fs::cramfs::{Cramfs, FormatOpts};
+use fstool::fs::cramfs::{Cramfs, Endian, FormatOpts};
 use fstool::fs::{DeviceKind, EntryKind, FileMeta, FileSource, Filesystem};
 
 fn find_tool(name: &str) -> Option<PathBuf> {
@@ -62,8 +62,12 @@ fn fixture_files() -> Vec<(&'static str, Vec<u8>)> {
 }
 
 fn build_with_fstool(img: &Path, devices: bool) -> u64 {
+    build_with_fstool_opts(img, devices, &FormatOpts::default())
+}
+
+fn build_with_fstool_opts(img: &Path, devices: bool, opts: &FormatOpts) -> u64 {
     let mut dev = FileBackend::create(img, 32 * 1024 * 1024).unwrap();
-    let mut fs = Cramfs::format(&mut dev, &FormatOpts::default()).unwrap();
+    let mut fs = Cramfs::format(&mut dev, opts).unwrap();
     let m = |mode| FileMeta {
         mode,
         uid: 0,
@@ -162,6 +166,46 @@ fn fstool_image_passes_fsck_cramfs() {
 
 #[test]
 fn fstool_image_extracts_with_fsck_cramfs() {
+    extract_case(&FormatOpts::default());
+}
+
+#[test]
+fn fstool_big_endian_image_extracts_with_fsck_cramfs() {
+    let mut opts = FormatOpts::default();
+    opts.endian = Endian::Big;
+    extract_case(&opts);
+}
+
+#[test]
+fn fstool_padded_image_extracts_with_fsck_cramfs() {
+    for endian in [Endian::Little, Endian::Big] {
+        let mut opts = FormatOpts::default();
+        opts.boot_pad = true;
+        opts.endian = endian;
+        extract_case(&opts);
+    }
+}
+
+#[test]
+fn fstool_big_endian_padded_image_with_devices_passes_fsck_cramfs() {
+    let Some(fsck) = find_tool("fsck.cramfs") else {
+        eprintln!("skipping: fsck.cramfs not installed");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let img = tmp.path().join("dev.cramfs");
+    let mut opts = FormatOpts::default();
+    opts.endian = Endian::Big;
+    opts.boot_pad = true;
+    build_with_fstool_opts(&img, true, &opts);
+    run(Command::new(&fsck)
+        .arg("-v")
+        .arg("-b")
+        .arg("4096")
+        .arg(&img));
+}
+
+fn extract_case(opts: &FormatOpts) {
     let Some(fsck) = find_tool("fsck.cramfs") else {
         eprintln!("skipping: fsck.cramfs not installed");
         return;
@@ -169,7 +213,7 @@ fn fstool_image_extracts_with_fsck_cramfs() {
     let tmp = tempfile::tempdir().unwrap();
     let img = tmp.path().join("tree.cramfs");
     // No device nodes: extracting them needs root.
-    build_with_fstool(&img, false);
+    build_with_fstool_opts(&img, false, opts);
     let out = tmp.path().join("out");
     run(Command::new(&fsck)
         .arg("-b")

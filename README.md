@@ -76,7 +76,7 @@ See [web/README.md](web/README.md) for the build and local-dev steps.
 | F2FS       | ✅    | ✅     | —              | CP / NAT / dnodes / inline data + dentries; writer passes `fsck.f2fs`; **build-once** — the writer serializes the whole FS from memory at flush, so a re-opened image is read-only (reports `Immutable`) |
 | littlefs   | ✅    | ✅     | ✅              | The embedded-flash filesystem (`lfs2`, disk versions 2.0 + 2.1): metadata pairs with CRC-committed logs, CTZ skip-list files, inline small files, user attributes (surfaced as `user.littlefs.<type>` xattrs). Every mutation is a real littlefs commit, so `create` / `repack` / `add` / `rm` / `open_file_rw` all write images the reference C implementation mounts and keeps writing to — cross-validated both directions against `littlefs-python` (upstream `lfs.c`), including block-for-block agreement on which blocks are live. No symlinks, device nodes or POSIX metadata: the format has none |
 | SquashFS   | ✅    | ✅     | —              | gzip / xz / lz4 / zstd / lzo / lzma via Cargo features; writer round-trips via `unsquashfs`; repack-only           |
-| cramfs     | ✅    | ✅     | —              | Linux compressed ROM FS: zlib blocks, either byte order on read, superblock at byte 0 or 512; `create -t cramfs` / `repack` write little-endian v2 images (sorted dirs, CRC). Format limits: 16 MiB per file, every file must start within the first 256 MiB, uid 16-bit / gid 8-bit (truncated like `mkfs.cramfs`), device major/minor ≤ 255, no timestamps; repack-only |
+| cramfs     | ✅    | ✅     | —              | Linux compressed ROM FS: zlib blocks, either byte order on read, superblock at byte 0 or 512; `create -t cramfs` / `repack` write v2 images (sorted dirs, CRC) in either byte order (`-O endian=big`), optionally behind a 512-byte boot pad (`-O boot_pad=true`), and pass `fsck.cramfs`; `info` checks the CRC. Format limits: 16 MiB per file, every file must start within the first 256 MiB, uid 16-bit / gid 8-bit (truncated like `mkfs.cramfs`), device major/minor ≤ 255, no timestamps; repack-only |
 | ISO 9660   | ✅    | ✅     | —              | PVD + Joliet (UCS-2) + Rock Ridge (PX/NM/SL/TF) + El Torito boot catalog; repack-only                              |
 | UDF        | ✅    | ✅     | —              | **Read**: UDF 1.02–2.60 on 512/1024/2048/4096-byte blocks — physical, sparable, virtual (VAT, write-once media) and metadata (2.50+, mirror fallback) partitions; FE/EFE, ICB strategy 4/4096, short/long/extended/embedded ADs + AED chains, sparse extents, CS0 8/16-bit names, symlinks, hard links, devices, permissions, timestamps; every tag checksum + CRC verified, hostile input bounded. **Write**: 1.02 / 1.50 / 2.01 / 2.50 (metadata partition + duplicated mirror), each validated with `fsck_udf` and a macOS kernel mount; >4 GiB and sparse files, labels; xattrs are reported as unsupported. `fstool::fs::udf::layout` records a UDF view over payload a hybrid-image planner already placed; repack-only |
 | GRF        | ✅    | ✅     | ✅              | Gravity Ragnarok Online archive — v0x102 / v0x103 / v0x200; permutation cipher (`MIXCRYPT` / `DES`); CP949 filenames |
@@ -191,6 +191,9 @@ fstool create -t ext4 ./rootfs -o out.img -O block_size=4096,volume_label=ROOT
 # Pick a SquashFS codec and tighten the block size
 fstool create -t squashfs ./rootfs -o out.sqsh \
        -O compression=zstd,block_size=128KiB
+
+# A big-endian cramfs for an old MIPS board, with a volume name
+fstool create -t cramfs ./rootfs -o out.cramfs -O endian=big,name=rootfs
 
 # Force a v0x103 GRF with deflate level 9
 fstool create -t grf ./rootfs -o out.grf -O version=0x103,compression_level=9

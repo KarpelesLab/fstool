@@ -8,13 +8,17 @@
 //! moving them last-first (each one back to front) never overwrites bytes
 //! that haven't moved yet. Nothing is spooled in memory beyond the tree and
 //! each file's list of compressed block lengths.
+//!
+//! With `boot_pad`, everything after the 512-byte pad sits where it would
+//! in an unpadded image, shifted by 512; the CRC still runs from the
+//! superblock on, as in `mkfs.cramfs -p`.
 
 use std::collections::BTreeMap;
 use std::io::Read;
 
 use super::{
     CRAMFS_MAGIC, CRAMFS_SIGNATURE, FLAG_FSID_VERSION_2, FLAG_SORTED_DIRS, FormatOpts, INODE_SIZE,
-    MAX_FILE_SIZE, MAX_NAME_LEN, MAX_OFFSET, RawInode, SUPER_SIZE,
+    MAX_FILE_SIZE, MAX_NAME_LEN, MAX_OFFSET, PAD_SIZE, RawInode, SUPER_SIZE,
 };
 use crate::Result;
 use crate::block::BlockDevice;
@@ -400,6 +404,8 @@ impl WriteState {
 
     /// Lay the image out and write it.
     pub(super) fn flush(mut self, dev: &mut dyn BlockDevice) -> Result<()> {
+        let endian = self.opts.endian;
+        let base = if self.opts.boot_pad { PAD_SIZE } else { 0 };
         // 1. Directory area, breadth-first: the root's children right after
         //    the superblock, then each directory's children in turn.
         //    `entry_pos[i]` is where node i's inode header goes;
@@ -407,7 +413,7 @@ impl WriteState {
         let n = self.nodes.len();
         let mut entry_pos = vec![0u64; n];
         let mut dir_data = vec![(0u64, 0u64); n];
-        let mut at = SUPER_SIZE;
+        let mut at = base + SUPER_SIZE;
         let mut queue = std::collections::VecDeque::from([0usize]);
         while let Some(d) = queue.pop_front() {
             let Body::Dir(children) = &self.nodes[d].body else {
@@ -485,7 +491,7 @@ impl WriteState {
             let mut table = Vec::with_capacity(4 * b.block_lens.len());
             for &l in &b.block_lens {
                 end += u64::from(l);
-                table.extend_from_slice(&(end as u32).to_le_bytes());
+                table.extend_from_slice(&endian.put_u32(end as u32));
             }
             dev.write_at(b.final_start, &table)?;
             let padded = pad4(end);
@@ -520,21 +526,24 @@ impl WriteState {
                 offset: (offset >> 2) as u32,
             })
         };
-        let mut dir_buf = Vec::with_capacity((dir_end - SUPER_SIZE) as usize);
+        let mut dir_buf = Vec::with_capacity((dir_end - base - SUPER_SIZE) as usize);
         let mut queue = std::collections::VecDeque::from([0usize]);
         while let Some(d) = queue.pop_front() {
             let Body::Dir(children) = &self.nodes[d].body else {
                 continue;
             };
             for (name, &c) in children {
-                debug_assert_eq!(SUPER_SIZE + dir_buf.len() as u64, entry_pos[c]);
-                dir_buf.extend_from_slice(&inode_for(&self, c, name.len())?.encode_le());
+                debug_assert_eq!(base + SUPER_SIZE + dir_buf.len() as u64, entry_pos[c]);
+                dir_buf.extend_from_slice(&inode_for(&self, c, name.len())?.encode(endian));
                 dir_buf.extend_from_slice(name);
                 dir_buf.resize(pad4(dir_buf.len() as u64) as usize, 0);
                 queue.push_back(c);
             }
         }
-        dev.write_at(SUPER_SIZE, &dir_buf)?;
+        dev.write_at(base + SUPER_SIZE, &dir_buf)?;
+        if base > 0 {
+            dev.zero_range(0, base)?;
+        }
 
         // 6. Superblock, then the CRC over the whole image.
         // No FLAG_HOLES even when there are holes: the kernel reads any
@@ -542,27 +551,21 @@ impl WriteState {
         // every flag outside the low byte.
         let flags = FLAG_FSID_VERSION_2 | FLAG_SORTED_DIRS;
         let mut sb = [0u8; SUPER_SIZE as usize];
-        sb[0..4].copy_from_slice(&CRAMFS_MAGIC.to_le_bytes());
-        sb[4..8].copy_from_slice(&(image_end as u32).to_le_bytes());
-        sb[8..12].copy_from_slice(&flags.to_le_bytes());
+        sb[0..4].copy_from_slice(&endian.put_u32(CRAMFS_MAGIC));
+        // The size counts the boot pad: it's where the image ends.
+        sb[4..8].copy_from_slice(&endian.put_u32(image_end as u32));
+        sb[8..12].copy_from_slice(&endian.put_u32(flags));
         sb[16..32].copy_from_slice(CRAMFS_SIGNATURE);
-        sb[36..40].copy_from_slice(&self.opts.edition.to_le_bytes());
-        sb[40..44].copy_from_slice(&total_blocks.to_le_bytes());
-        sb[44..48].copy_from_slice(&(n as u32).to_le_bytes());
+        sb[36..40].copy_from_slice(&endian.put_u32(self.opts.edition));
+        sb[40..44].copy_from_slice(&endian.put_u32(total_blocks));
+        sb[44..48].copy_from_slice(&endian.put_u32(n as u32));
         let name = self.opts.name.as_bytes();
         sb[48..48 + name.len()].copy_from_slice(name);
-        sb[64..76].copy_from_slice(&inode_for(&self, 0, 0)?.encode_le());
-        dev.write_at(0, &sb)?;
+        sb[64..76].copy_from_slice(&inode_for(&self, 0, 0)?.encode(endian));
+        dev.write_at(base, &sb)?;
 
-        let mut crc = 0u32;
-        let mut pos = 0u64;
-        while pos < image_end {
-            let k = (image_end - pos).min(chunk.len() as u64) as usize;
-            dev.read_at(pos, &mut chunk[..k])?;
-            crc = crate::crc::crc32_append(crc, &chunk[..k]);
-            pos += k as u64;
-        }
-        dev.write_at(32, &crc.to_le_bytes())?;
+        let crc = super::image_crc(dev, base, image_end)?;
+        dev.write_at(base + 32, &endian.put_u32(crc))?;
         Ok(())
     }
 }

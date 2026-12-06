@@ -88,10 +88,14 @@ const BLOCK_SIZE_CANDIDATES: [u32; 5] = [4096, 8192, 16384, 32768, 65536];
 /// Default block size: the page size of nearly every kernel that runs cramfs.
 pub const DEFAULT_BLOCK_SIZE: u32 = 4096;
 
-/// Byte order of an image.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Endian {
+/// Byte order of an image. cramfs is host-endian: the kernel only mounts
+/// an image built in its own byte order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Endian {
+    /// Little-endian (x86, ARM, most MIPS boards running `mipsel`).
+    #[default]
     Little,
+    /// Big-endian (PowerPC, big-endian MIPS, m68k, …).
     Big,
 }
 
@@ -109,6 +113,22 @@ impl Endian {
         match self {
             Self::Little => u16::from_le_bytes(a),
             Self::Big => u16::from_be_bytes(a),
+        }
+    }
+
+    fn put_u32(self, v: u32) -> [u8; 4] {
+        match self {
+            Self::Little => v.to_le_bytes(),
+            Self::Big => v.to_be_bytes(),
+        }
+    }
+
+    /// The byte order of the machine running this code.
+    pub fn host() -> Self {
+        if cfg!(target_endian = "big") {
+            Self::Big
+        } else {
+            Self::Little
         }
     }
 }
@@ -153,15 +173,24 @@ impl RawInode {
         }
     }
 
-    /// Pack as little-endian (the only order the writer emits).
-    fn encode_le(&self) -> [u8; 12] {
-        let w0 = u32::from(self.mode) | (u32::from(self.uid) << 16);
-        let w1 = (self.size & 0x00FF_FFFF) | (u32::from(self.gid) << 24);
-        let w2 = u32::from(self.namelen & 0x3F) | (self.offset << 6);
+    /// Pack in byte order `e`, mirroring [`decode`](Self::decode).
+    fn encode(&self, e: Endian) -> [u8; 12] {
+        let (mode, uid, gid) = (
+            u32::from(self.mode),
+            u32::from(self.uid),
+            u32::from(self.gid),
+        );
+        let size = self.size & 0x00FF_FFFF;
+        let namelen = u32::from(self.namelen & 0x3F);
+        let offset = self.offset & 0x03FF_FFFF;
+        let (w0, w1, w2) = match e {
+            Endian::Little => (mode | uid << 16, size | gid << 24, namelen | offset << 6),
+            Endian::Big => (mode << 16 | uid, size << 8 | gid, namelen << 26 | offset),
+        };
         let mut out = [0u8; 12];
-        out[0..4].copy_from_slice(&w0.to_le_bytes());
-        out[4..8].copy_from_slice(&w1.to_le_bytes());
-        out[8..12].copy_from_slice(&w2.to_le_bytes());
+        out[0..4].copy_from_slice(&e.put_u32(w0));
+        out[4..8].copy_from_slice(&e.put_u32(w1));
+        out[8..12].copy_from_slice(&e.put_u32(w2));
         out
     }
 
@@ -212,9 +241,13 @@ pub fn probe(dev: &mut dyn BlockDevice) -> Result<bool> {
     Ok(find_super(dev)?.is_some())
 }
 
+/// Bytes of boot-code room in front of a padded image's superblock
+/// (`mkfs.cramfs -p`).
+const PAD_SIZE: u64 = 512;
+
 /// Locate the superblock: `(base, endian)` where `base` is its offset.
 fn find_super(dev: &mut dyn BlockDevice) -> Result<Option<(u64, Endian)>> {
-    for base in [0u64, 512] {
+    for base in [0u64, PAD_SIZE] {
         if dev.total_size() < base + SUPER_SIZE {
             continue;
         }
@@ -245,6 +278,13 @@ pub struct FormatOpts {
     pub name: String,
     /// `fsid.edition` value.
     pub edition: u32,
+    /// Byte order to write. The kernel only mounts an image in its own
+    /// order, so this must match the target machine; little-endian by
+    /// default.
+    pub endian: Endian,
+    /// Leave 512 zero bytes in front of the superblock for boot code
+    /// (`mkfs.cramfs -p`).
+    pub boot_pad: bool,
 }
 
 impl Default for FormatOpts {
@@ -253,25 +293,46 @@ impl Default for FormatOpts {
             block_size: DEFAULT_BLOCK_SIZE,
             name: "Compressed".into(),
             edition: 0,
+            endian: Endian::Little,
+            boot_pad: false,
         }
     }
 }
 
 impl FormatOpts {
     /// Apply a generic option bag (CLI `-O key=val` / TOML
-    /// `[filesystem.options]`): `block_size`, `name`, `edition`. Unknown
-    /// keys stay in the map for the caller to flag.
+    /// `[filesystem.options]`): `block_size`, `name` (or `volume_label`),
+    /// `edition`, `endian` (`little` / `big` / `host`) and `boot_pad`.
+    /// Unknown keys stay in the map for the caller to flag.
     pub fn apply_options(&mut self, map: &mut crate::format_opts::OptionMap) -> Result<()> {
         if let Some(sz) = map.take_size("block_size")? {
             self.block_size = u32::try_from(sz).map_err(|_| {
                 crate::Error::InvalidArgument(format!("cramfs: block_size {sz} too large"))
             })?;
         }
-        if let Some(name) = map.take_str("name") {
+        if let Some(name) = map
+            .take_str("name")
+            .or_else(|| map.take_str("volume_label"))
+        {
             self.name = name;
         }
         if let Some(ed) = map.take_u32("edition")? {
             self.edition = ed;
+        }
+        if let Some(e) = map.take_str("endian") {
+            self.endian = match e.to_ascii_lowercase().as_str() {
+                "little" | "le" => Endian::Little,
+                "big" | "be" => Endian::Big,
+                "host" => Endian::host(),
+                other => {
+                    return Err(crate::Error::InvalidArgument(format!(
+                        "cramfs: unknown endian {other:?} (expected little, big or host)"
+                    )));
+                }
+            };
+        }
+        if let Some(b) = map.take_bool("boot_pad")? {
+            self.boot_pad = b;
         }
         Ok(())
     }
@@ -389,7 +450,7 @@ impl Cramfs {
         if root_off != 0
             && flags & FLAG_SHIFTED_ROOT_OFFSET == 0
             && root_off != SUPER_SIZE
-            && root_off != 512 + SUPER_SIZE
+            && root_off != PAD_SIZE + SUPER_SIZE
         {
             return Err(crate::Error::InvalidImage(format!(
                 "cramfs: bad root offset {root_off}"
@@ -422,8 +483,8 @@ impl Cramfs {
                 files: 0,
                 name: opts.name.as_bytes().to_vec(),
             },
-            endian: Endian::Little,
-            base: 0,
+            endian: opts.endian,
+            base: if opts.boot_pad { PAD_SIZE } else { 0 },
             root: RawInode {
                 mode: 0o040755,
                 uid: 0,
@@ -482,6 +543,28 @@ impl Cramfs {
     /// True when the image is big-endian (built on a big-endian host).
     pub fn big_endian(&self) -> bool {
         self.endian == Endian::Big
+    }
+
+    /// Byte order of the image.
+    pub fn endian(&self) -> Endian {
+        self.endian
+    }
+
+    /// Byte offset of the superblock: 512 when the image carries a boot
+    /// pad, 0 otherwise.
+    pub fn superblock_offset(&self) -> u64 {
+        self.base
+    }
+
+    /// Recompute the `fsid` CRC and compare it with the stored one.
+    /// `None` when the image predates the CRC (no `FSID_VERSION_2` flag).
+    pub fn verify_crc(&self, dev: &mut dyn BlockDevice) -> Result<Option<bool>> {
+        self.check_read_mode()?;
+        if self.sb.flags & FLAG_FSID_VERSION_2 == 0 {
+            return Ok(None);
+        }
+        let crc = image_crc(dev, self.base, self.image_size)?;
+        Ok(Some(crc == self.sb.crc))
     }
 
     fn check_read_mode(&self) -> Result<()> {
@@ -971,6 +1054,28 @@ impl crate::fs::FileReadHandle for FileReader<'_> {
 // Trait impls. cramfs is build-once: the `create_*` calls only work
 // between `format()` and `flush()`, and nothing can be removed.
 // ----------------------------------------------------------------------
+
+/// CRC-32 of `[start, end)` — the superblock at `start` to the image end,
+/// boot pad excluded — with the CRC field (`start + 32`) read as zero.
+/// This is the `fsid.crc` definition `mkfs.cramfs` and `fsck.cramfs` use.
+fn image_crc(dev: &mut dyn BlockDevice, start: u64, end: u64) -> Result<u32> {
+    let field = start + 32..start + 36;
+    let mut crc = 0u32;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut pos = start;
+    while pos < end {
+        let n = (end - pos).min(buf.len() as u64) as usize;
+        dev.read_at(pos, &mut buf[..n])?;
+        for (i, b) in buf[..n].iter_mut().enumerate() {
+            if field.contains(&(pos + i as u64)) {
+                *b = 0;
+            }
+        }
+        crc = crate::crc::crc32_append(crc, &buf[..n]);
+        pos += n as u64;
+    }
+    Ok(crc)
+}
 
 fn path_str(path: &std::path::Path) -> Result<&str> {
     path.to_str()

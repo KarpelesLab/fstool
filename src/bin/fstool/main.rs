@@ -226,7 +226,7 @@ enum Command {
         /// Examples: `-O block_size=4096,sparse=true` (ext),
         /// `-O volume_id=0xCAFEBABE,root_entries=512` (fat),
         /// `-O compression=zstd,block_size=128KiB` (squashfs),
-        /// `-O name=rootfs,edition=1` (cramfs).
+        /// `-O name=rootfs,endian=big,boot_pad=true` (cramfs).
         #[arg(short = 'O', long = "options", value_name = "KEY=VAL", action = clap::ArgAction::Append)]
         options: Vec<String>,
         /// Compress the qcow2 output. `--compress` = zlib level 6;
@@ -5150,7 +5150,7 @@ fn print_fs_info(dev: &mut dyn fstool::block::BlockDevice, fs: &mut fstool::insp
         #[cfg(feature = "f2fs")]
         fstool::inspect::AnyFs::F2fs(f2) => print_f2fs_info(f2),
         #[cfg(feature = "cramfs")]
-        fstool::inspect::AnyFs::Cramfs(cr) => print_cramfs_info(cr),
+        fstool::inspect::AnyFs::Cramfs(cr) => print_cramfs_info(dev, cr),
         #[cfg(feature = "squashfs")]
         fstool::inspect::AnyFs::Squashfs(sq) => print_squashfs_info(sq),
         #[cfg(feature = "iso9660")]
@@ -5373,8 +5373,11 @@ fn print_squashfs_info(sq: &fstool::fs::squashfs::Squashfs) {
 }
 
 #[cfg(feature = "cramfs")]
-fn print_cramfs_info(cr: &fstool::fs::cramfs::Cramfs) {
+fn print_cramfs_info(dev: &mut dyn fstool::block::BlockDevice, cr: &fstool::fs::cramfs::Cramfs) {
     println!("total bytes:       {}", cr.total_bytes());
+    if cr.superblock_offset() != 0 {
+        println!("superblock at:     {} (boot pad)", cr.superblock_offset());
+    }
     println!("block size:        {}", cr.block_size());
     println!("volume name:       {}", cr.volume_name());
     println!("edition:           {}", cr.edition());
@@ -5387,6 +5390,15 @@ fn print_cramfs_info(cr: &fstool::fs::cramfs::Cramfs) {
             "little-endian"
         }
     );
+    match cr.verify_crc(dev) {
+        Ok(Some(true)) => println!("crc:               {:#010x} (ok)", cr.superblock().crc),
+        Ok(Some(false)) => println!(
+            "crc:               {:#010x} (MISMATCH)",
+            cr.superblock().crc
+        ),
+        Ok(None) => println!("crc:               none (version-1 image)"),
+        Err(e) => println!("crc:               unreadable: {e}"),
+    }
     println!("note:              write via `create` / `repack` only (no in-place mutation)");
 }
 

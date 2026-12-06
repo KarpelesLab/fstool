@@ -462,3 +462,85 @@ fn corrupt_images_error_cleanly() {
         }
     }
 }
+
+fn opts_with(f: impl FnOnce(&mut FormatOpts)) -> FormatOpts {
+    let mut o = FormatOpts::default();
+    f(&mut o);
+    o
+}
+
+#[test]
+fn big_endian_write_matches_a_big_endian_host() {
+    // The writer's big-endian output is the little-endian image with every
+    // word swapped and every inode repacked — bar the CRC, which covers
+    // the swapped bytes.
+    let le = build(&FormatOpts::default());
+    let mut be = build(&opts_with(|o| o.endian = Endian::Big));
+    let mut fs = Cramfs::open(&mut be.dev).unwrap();
+    assert!(fs.big_endian());
+    assert_eq!(fs.endian(), Endian::Big);
+    assert_eq!(fs.verify_crc(&mut be.dev).unwrap(), Some(true));
+    let len = fs.total_bytes() as usize;
+    let mut want = to_big_endian(&le.dev.as_slice()[..len]);
+    let mut got = be.dev.as_slice()[..len].to_vec();
+    want[32..36].fill(0);
+    got[32..36].fill(0);
+    assert!(want == got, "big-endian image differs from the swapped one");
+    let mut dev = MemoryBackend::from_bytes(be.dev.as_slice().to_vec());
+    check_tree(&mut fs, &mut dev, &be);
+}
+
+#[test]
+fn boot_pad_write_round_trips() {
+    for endian in [Endian::Little, Endian::Big] {
+        let mut fx = build(&opts_with(|o| {
+            o.boot_pad = true;
+            o.endian = endian;
+        }));
+        let img = fx.dev.as_slice();
+        assert!(img[..512].iter().all(|&b| b == 0), "boot pad not zeroed");
+        let mut fs = Cramfs::open(&mut fx.dev).unwrap();
+        assert_eq!(fs.superblock_offset(), 512);
+        assert_eq!(fs.endian(), endian);
+        // The size counts the pad, the CRC doesn't.
+        assert_eq!(u64::from(fs.superblock().size), fs.total_bytes());
+        assert_eq!(fs.verify_crc(&mut fx.dev).unwrap(), Some(true));
+        let mut dev = MemoryBackend::from_bytes(fx.dev.as_slice().to_vec());
+        check_tree(&mut fs, &mut dev, &fx);
+    }
+}
+
+#[test]
+fn verify_crc_catches_corruption() {
+    let fx = build(&FormatOpts::default());
+    let mut dev = MemoryBackend::from_bytes(fx.dev.as_slice().to_vec());
+    let fs = Cramfs::open(&mut dev).unwrap();
+    assert_eq!(fs.superblock_offset(), 0);
+    assert_eq!(fs.verify_crc(&mut dev).unwrap(), Some(true));
+    let mut img = fx.dev.as_slice().to_vec();
+    let last = fs.total_bytes() as usize - 1;
+    img[last] ^= 0xFF;
+    let mut dev = MemoryBackend::from_bytes(img);
+    let fs = Cramfs::open(&mut dev).unwrap();
+    assert_eq!(fs.verify_crc(&mut dev).unwrap(), Some(false));
+}
+
+#[test]
+fn endian_and_boot_pad_options_parse() {
+    let mut o = FormatOpts::default();
+    let mut m =
+        crate::format_opts::OptionMap::from_cli("endian=BE,boot_pad=true,volume_label=rootfs")
+            .unwrap();
+    o.apply_options(&mut m).unwrap();
+    m.check_empty("cramfs").unwrap();
+    assert_eq!(o.endian, Endian::Big);
+    assert!(o.boot_pad);
+    assert_eq!(o.name, "rootfs");
+
+    let mut m = crate::format_opts::OptionMap::from_cli("endian=host").unwrap();
+    o.apply_options(&mut m).unwrap();
+    assert_eq!(o.endian, Endian::host());
+
+    let mut m = crate::format_opts::OptionMap::from_cli("endian=middle").unwrap();
+    assert!(o.apply_options(&mut m).is_err());
+}
