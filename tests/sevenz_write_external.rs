@@ -355,12 +355,11 @@ fn lzma2_beyond_dictionary() {
     roundtrip(&SevenZWriteOpts::default(), &files);
 }
 
-/// A small dictionary resets the window every `dict_size` bytes and is
-/// advertised as such.
+/// A small dictionary is advertised as such, and 7-Zip decodes with it.
 #[test]
 fn lzma2_small_dictionary() {
     let mut opts = SevenZWriteOpts::default();
-    opts.dict_size = 64 << 10;
+    opts.dict_size = Some(64 << 10);
     let mut data = noise(100_000, 3);
     data.extend_from_within(..100_000);
     let mut files = fixture();
@@ -374,6 +373,31 @@ fn lzma2_small_dictionary() {
     };
     // 7-Zip prints the dictionary as log2: 64 KiB is `16`.
     assert!(list.contains("Method = LZMA2:16"), "{list}");
+}
+
+/// A dictionary over 4 MiB finds a repeat 5 MiB back: the second copy
+/// costs next to nothing, and 7-Zip decodes it.
+#[test]
+fn lzma2_large_dictionary() {
+    let mut opts = SevenZWriteOpts::default();
+    opts.dict_size = Some(8 << 20);
+    let mut data = noise(5 << 20, 7);
+    data.extend_from_within(..5 << 20);
+    let files = vec![FileSpec {
+        path: "repeat",
+        data,
+        mode: 0o644,
+    }];
+    let Some(list) = roundtrip(&opts, &files) else {
+        return;
+    };
+    assert!(list.contains("Method = LZMA2:23"), "{list}");
+    let packed: u64 = list
+        .lines()
+        .find_map(|l| l.strip_prefix("Packed Size = "))
+        .and_then(|v| v.trim().parse().ok())
+        .expect("packed size listed");
+    assert!(packed < 6 << 20, "packed {packed}");
 }
 
 /// Only empty-stream entries: no MainStreamsInfo at all.

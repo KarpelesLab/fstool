@@ -16,13 +16,9 @@
 //! Delta + LZMA2, BCJ2's four inputs, …) decode without buffering whole
 //! streams. Coders: **Copy**, **LZMA**, **LZMA2**, **PPMd** (variant H),
 //! **BZip2**, **Deflate**, **Delta**, the **BCJ** x86 / **PPC** / **IA64** /
-//! **ARM** / **ARMT** / **SPARC** / **ARM64** / **RISC-V** branch filters (all
-//! via `compcol`) and **BCJ2** (recombined here, streaming). Solid folders are
+//! **ARM** / **ARMT** / **SPARC** / **ARM64** / **RISC-V** branch filters and
+//! **BCJ2** (all via `compcol`, streaming). Solid folders are
 //! sliced per substream, decoded from the folder start on demand.
-//!
-//! Limits: PPMd needs a model size of whole MiB (1..=255) and a folder of at
-//! most 64 MiB, as `compcol`'s PPMd framing takes; 7-Zip shrinks the model for
-//! small inputs, and such folders read as `Unsupported`.
 //!
 //! **Encryption** (7zAES, with the `sevenz-aes` feature): open with
 //! [`SevenZFs::open_with_password`] (the CLI's `--password` /
@@ -1216,34 +1212,14 @@ mod imp {
             }
             Method::Bzip2 => dec(input, compcol::bzip2::Bzip2::decoder()),
             Method::Deflate => dec(input, compcol::deflate::Deflate::decoder()),
+            // 7z PPMd (variant H): the coder props are the order and the
+            // model size in bytes; the stream has no end marker, so the
+            // coder's unpack size bounds it.
             Method::Ppmd => {
-                if attr.len() < 5 {
-                    return Err(Error::InvalidImage("7z: PPMd props too short".into()));
-                }
-                let order = attr[0];
-                let mem = u32::from_le_bytes(attr[1..5].try_into().unwrap());
-                // compcol's PPMd framing names the model size in whole MiB
-                // (1..=255); 7-Zip shrinks the model for small inputs (to
-                // e.g. 2^17 bytes), which that framing cannot express.
-                let mem_mb = mem >> 20;
-                if mem & 0xF_FFFF != 0 || !(1..=255).contains(&mem_mb) {
-                    return Err(Error::Unsupported(format!(
-                        "7z: PPMd model size of {mem} bytes not supported \
-                         (decoder takes whole MiB, 1..=255)"
-                    )));
-                }
-                // compcol decodes a PPMd stream whole into memory and caps
-                // that at 64 MiB.
-                if out_size > PPMD_MAX_OUTPUT {
-                    return Err(Error::Unsupported(
-                        "7z: PPMd folders over 64 MiB not supported".into(),
-                    ));
-                }
-                let mut header = Vec::with_capacity(11);
-                header.extend_from_slice(&[order, mem_mb as u8, 0]);
-                header.extend_from_slice(&out_size.to_le_bytes());
-                let framed = io::Cursor::new(header).chain(input);
-                dec(Box::new(framed), compcol::ppmd::Ppmd::decoder())
+                let d = compcol::ppmd::SevenZDecoder::new(attr, out_size).map_err(|e| {
+                    Error::InvalidImage(format!("7z: bad PPMd props {}: {e}", hex(attr)))
+                })?;
+                dec(input, d)
             }
             Method::Delta => {
                 let &[d] = attr else {
@@ -1277,7 +1253,9 @@ mod imp {
             Method::Bcj2 => {
                 let mut next = || inputs.next().expect("BCJ2 has four inputs");
                 let (call, jump, rc) = (next(), next(), next());
-                Box::new(Bcj2Reader::new(input, call, jump, rc, out_size))
+                Box::new(compcol::bcj2::Bcj2Reader::new(
+                    input, call, jump, rc, out_size,
+                ))
             }
             // 7zAES: AES-256-CBC over the packed stream. The plaintext is
             // zero-padded to a whole block; `coder_output` cuts it to the
@@ -1298,9 +1276,6 @@ mod imp {
         })
     }
 
-    /// Largest PPMd folder compcol will decode (it buffers the whole output).
-    const PPMD_MAX_OUTPUT: u64 = 64 << 20;
-
     /// The dictionary size a 7z LZMA2 property byte encodes (the same code
     /// as xz's LZMA2 filter property): `2^(n/2 + 12)` or `3·2^(n/2 + 11)`,
     /// 40 meaning 4 GiB − 1.
@@ -1320,205 +1295,8 @@ mod imp {
         dict.min(out_size.max(4096))
     }
 
-    /// One input stream read a byte at a time through a buffer.
-    struct ByteSrc<'a> {
-        inner: Box<dyn Read + 'a>,
-        buf: Box<[u8]>,
-        pos: usize,
-        len: usize,
-        what: &'static str,
-    }
-
-    impl<'a> ByteSrc<'a> {
-        fn new(inner: Box<dyn Read + 'a>, what: &'static str) -> Self {
-            Self {
-                inner,
-                buf: vec![0u8; 16 * 1024].into_boxed_slice(),
-                pos: 0,
-                len: 0,
-                what,
-            }
-        }
-
-        fn byte(&mut self) -> io::Result<u8> {
-            while self.pos == self.len {
-                match self.inner.read(&mut self.buf) {
-                    Ok(0) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            format!("7z: BCJ2 {} stream truncated", self.what),
-                        ));
-                    }
-                    Ok(n) => {
-                        self.pos = 0;
-                        self.len = n;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            let b = self.buf[self.pos];
-            self.pos += 1;
-            Ok(b)
-        }
-    }
-
-    /// Streaming BCJ2 decoder (7-Zip method `0303011B`): recombines the
-    /// x86 code split across four streams.
-    ///
-    /// * **main** carries every byte except the 4-byte operands of the
-    ///   converted branches;
-    /// * **call** / **jump** carry those operands for `E8` (CALL) and for
-    ///   `E9` / `0F 8x` (JMP / Jcc), as big-endian absolute addresses;
-    /// * **rc** is a range-coded bit per branch candidate saying whether it
-    ///   was converted, with an adaptive probability per opcode kind
-    ///   (`0F 8x`, `E9`, and `E8` keyed by the byte before it).
-    ///
-    /// A converted operand is restored as `absolute − (position after the
-    /// operand)`, little-endian. A candidate that is the very last output
-    /// byte carries no bit. compcol's `bcj2::decode` works on whole slices
-    /// only; this does the same job in O(1) memory per stream.
-    struct Bcj2Reader<'a> {
-        main: ByteSrc<'a>,
-        call: ByteSrc<'a>,
-        jump: ByteSrc<'a>,
-        rc: ByteSrc<'a>,
-        rc_started: bool,
-        range: u32,
-        code: u32,
-        probs: [u16; 2 + 256],
-        prev: u8,
-        pos: u64,
-        out_size: u64,
-        operand: [u8; 4],
-        operand_at: usize,
-    }
-
-    impl<'a> Bcj2Reader<'a> {
-        fn new(
-            main: Box<dyn Read + 'a>,
-            call: Box<dyn Read + 'a>,
-            jump: Box<dyn Read + 'a>,
-            rc: Box<dyn Read + 'a>,
-            out_size: u64,
-        ) -> Self {
-            Self {
-                main: ByteSrc::new(main, "main"),
-                call: ByteSrc::new(call, "call"),
-                jump: ByteSrc::new(jump, "jump"),
-                rc: ByteSrc::new(rc, "rc"),
-                rc_started: false,
-                range: 0,
-                code: 0,
-                probs: [1024; 2 + 256],
-                prev: 0,
-                pos: 0,
-                out_size,
-                operand: [0; 4],
-                operand_at: 4,
-            }
-        }
-
-        /// Decode one bit with the adaptive probability `probs[idx]` (11-bit
-        /// probabilities, shift-5 adaptation, normalised before each bit).
-        fn bit(&mut self, idx: usize) -> io::Result<bool> {
-            if !self.rc_started {
-                // Five priming bytes; the first only fills the coder's
-                // carry slot and is always 0 from a real encoder.
-                self.rc.byte()?;
-                for _ in 0..4 {
-                    self.code = (self.code << 8) | self.rc.byte()? as u32;
-                }
-                self.range = u32::MAX;
-                self.rc_started = true;
-            }
-            if self.range < 1 << 24 {
-                self.range <<= 8;
-                self.code = (self.code << 8) | self.rc.byte()? as u32;
-            }
-            let p = self.probs[idx] as u32;
-            let bound = (self.range >> 11) * p;
-            if self.code < bound {
-                self.range = bound;
-                self.probs[idx] = (p + ((2048 - p) >> 5)) as u16;
-                Ok(false)
-            } else {
-                self.range -= bound;
-                self.code -= bound;
-                self.probs[idx] = (p - (p >> 5)) as u16;
-                Ok(true)
-            }
-        }
-    }
-
-    impl Read for Bcj2Reader<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let mut n = 0;
-            while n < buf.len() {
-                if self.operand_at < 4 {
-                    buf[n] = self.operand[self.operand_at];
-                    self.operand_at += 1;
-                    n += 1;
-                    continue;
-                }
-                if self.pos == self.out_size {
-                    break;
-                }
-                let b = self.main.byte()?;
-                buf[n] = b;
-                n += 1;
-                self.pos += 1;
-                let prev = std::mem::replace(&mut self.prev, b);
-                let idx = match b {
-                    0xE8 => 2 + prev as usize,
-                    0xE9 => 1,
-                    0x80..=0x8F if prev == 0x0F => 0,
-                    _ => continue,
-                };
-                if self.pos == self.out_size || !self.bit(idx)? {
-                    continue;
-                }
-                if self.out_size - self.pos < 4 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "7z: BCJ2 branch operand runs past the end",
-                    ));
-                }
-                let src = if b == 0xE8 {
-                    &mut self.call
-                } else {
-                    &mut self.jump
-                };
-                let mut abs = 0u32;
-                for _ in 0..4 {
-                    abs = (abs << 8) | src.byte()? as u32;
-                }
-                // Positions are modular 32-bit, as the format defines.
-                let dest = abs.wrapping_sub((self.pos as u32).wrapping_add(4));
-                self.operand = dest.to_le_bytes();
-                self.operand_at = 0;
-                self.pos += 4;
-                self.prev = (dest >> 24) as u8;
-            }
-            Ok(n)
-        }
-    }
-
     fn hex(b: &[u8]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
-    }
-
-    /// A BCJ2 decoder over in-memory streams (tests only).
-    #[cfg(test)]
-    pub fn bcj2_reader_for_test(
-        main: Vec<u8>,
-        call: Vec<u8>,
-        jump: Vec<u8>,
-        rc: Vec<u8>,
-        out_size: u64,
-    ) -> impl Read {
-        let b = |v: Vec<u8>| -> Box<dyn Read> { Box::new(io::Cursor::new(v)) };
-        Bcj2Reader::new(b(main), b(call), b(jump), b(rc), out_size)
     }
 
     impl Inner {
@@ -2481,47 +2259,6 @@ mod tests {
         assert_eq!(read_file(arc, "/tail.bin").unwrap(), tail);
     }
 
-    /// The streaming BCJ2 decoder agrees with compcol's slice decoder on
-    /// compcol-encoded streams far larger than its read buffers, read in
-    /// awkward chunk sizes.
-    #[test]
-    fn bcj2_streaming_matches_compcol() {
-        let data = synth_code(300_000);
-        let (main, call, jump, rc) = compcol::bcj2::encode(&data);
-        assert_eq!(
-            compcol::bcj2::decode(&main, &call, &jump, &rc, data.len()).unwrap(),
-            data
-        );
-        for chunk in [1usize, 3, 4096, 100_000] {
-            let mut r = imp::bcj2_reader_for_test(
-                main.clone(),
-                call.clone(),
-                jump.clone(),
-                rc.clone(),
-                data.len() as u64,
-            );
-            let mut out = Vec::new();
-            let mut buf = vec![0u8; chunk];
-            loop {
-                let n = r.read(&mut buf).unwrap();
-                if n == 0 {
-                    break;
-                }
-                out.extend_from_slice(&buf[..n]);
-            }
-            assert!(out == data, "chunk {chunk}");
-        }
-        // Truncated call stream: an error, not short output.
-        let mut r = imp::bcj2_reader_for_test(
-            main,
-            call[..call.len() - 1].to_vec(),
-            jump,
-            rc,
-            data.len() as u64,
-        );
-        assert!(r.read_to_end(&mut Vec::new()).is_err());
-    }
-
     /// PPMd (variant H) with a whole-MiB model decodes.
     #[test]
     fn ppmd() {
@@ -2530,18 +2267,15 @@ mod tests {
         assert_eq!(read_file(arc, "/code.bin").unwrap(), code());
     }
 
-    /// 7-Zip shrinks the PPMd model for small inputs (here to 2^17 bytes);
-    /// compcol's PPMd framing only takes whole MiB, so that reads as a
-    /// clean `Unsupported` while listing still works.
+    /// 7-Zip shrinks the PPMd model for small inputs (here to 2^17 bytes,
+    /// `PPMD:o6:mem17`); such solid folders decode too.
     #[test]
-    fn ppmd_sub_mib_model_is_unsupported() {
+    fn ppmd_sub_mib_model() {
         let arc = include_bytes!("testdata/ppmd_smallmem.7z");
         assert_eq!(names(arc).len(), 3);
-        let err = read_file(arc, "/hello.txt").unwrap_err();
-        assert!(
-            matches!(&err, crate::Error::Unsupported(m) if m.contains("PPMd")),
-            "{err:?}"
-        );
+        assert_eq!(read_file(arc, "/code.bin").unwrap(), code());
+        assert_eq!(read_file(arc, "/hello.txt").unwrap(), hello());
+        assert!(!read_file(arc, "/lorem.txt").unwrap().is_empty());
     }
 
     /// `read_file`, opening the archive with `password`.

@@ -356,12 +356,10 @@ arc = ["archive"]
 sit = ["archive"]
 # 7-Zip (.7z) reader (read-only): parses the container and runs each folder's
 # coder graph (bind pairs + packed streams), so multi-coder pipelines such as
-# BCJ+LZMA2, Delta+LZMA2 and the 4-input BCJ2 decode. Coders via compcol:
-# Copy / LZMA / LZMA2 / BZip2 / Deflate / PPMd (variant H) / Delta and the
-# x86, PPC, IA64, ARM, ARMT, SPARC, ARM64 and RISC-V branch filters. BCJ2 is
-# recombined by a streaming decoder in the reader (compcol's bcj2 is
-# slice-only; its encoder/decoder serve as the test oracle). Solid folders are
-# sliced per substream. Encrypted (AES) folders and headers need `sevenz-aes`.
+# BCJ+LZMA2, Delta+LZMA2 and the 4-input BCJ2 decode. Coders via compcol, all
+# streaming: Copy / LZMA / LZMA2 / BZip2 / Deflate / PPMd (variant H) / Delta,
+# the x86, PPC, IA64, ARM, ARMT, SPARC, ARM64 and RISC-V branch filters and
+# BCJ2. Solid folders are sliced per substream. Encrypted (AES) folders and headers need `sevenz-aes`.
 sevenz = [
     "archive",
     "dep:compcol",
@@ -508,7 +506,7 @@ charcode = { version = "0.1.3", optional = true, default-features = false, featu
 # compcol: uniform no_std codec collection serving gzip/zlib/deflate/xz/zstd
 # /lz4/lzo plus the CAB codecs. `std` is always on (for the `io` Read/Write
 # adapters); per-algorithm features are added by fstool's feature flags.
-compcol = { version = "0.8.1", optional = true, default-features = false, features = ["std", "checksum"] }
+compcol = { version = "0.8.2", optional = true, default-features = false, features = ["std", "checksum"] }
 
 # Line editing + persistent history for the interactive shell. Optional, behind
 # the `readline` feature; the bin enables it by default. Pure-Rust line editor.

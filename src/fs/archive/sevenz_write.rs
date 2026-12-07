@@ -57,7 +57,7 @@
 
 use std::io::Read;
 
-use compcol::{Encoder as _, Flush, Status};
+use compcol::{Encoder as _, Status};
 
 use crate::block::BlockDevice;
 use crate::fs::archive::ArchiveBuilder;
@@ -122,10 +122,25 @@ const S_IFLNK: u32 = 0o120000;
 /// Seconds between 1601-01-01 (FILETIME epoch) and 1970-01-01.
 const FILETIME_UNIX_OFFSET: u64 = 11_644_473_600;
 
-/// Largest dictionary compcol's LZMA2 encoder searches (fixed 4 MiB).
-const LZMA2_MAX_DICT: u64 = 4 << 20;
+/// Largest dictionary compcol's LZMA2 encoder takes (1.5 GiB on 64-bit
+/// hosts, 128 MiB on smaller ones).
+const LZMA2_MAX_DICT: u64 = compcol::lzma2::MAX_ENCODER_DICT_SIZE as u64;
 /// Smallest dictionary LZMA2 can advertise.
 const LZMA2_MIN_DICT: u64 = 4 << 10;
+
+/// Default LZMA2 dictionary per level 0..=9 (the xz presets).
+const LEVEL_DICT: [u64; 10] = [
+    256 << 10,
+    1 << 20,
+    2 << 20,
+    4 << 20,
+    4 << 20,
+    4 << 20,
+    8 << 20,
+    16 << 20,
+    32 << 20,
+    64 << 20,
+];
 
 /// I/O chunk used when streaming bodies and draining the encoder.
 const CHUNK: usize = 64 * 1024;
@@ -240,10 +255,10 @@ impl SevenZFilter {
 pub struct SevenZWriteOpts {
     /// Coder for file data.
     pub compression: SevenZCompression,
-    /// Compression level 0..=9. `0` selects [`SevenZCompression::Copy`]
-    /// (as 7-Zip's `-mx0`); otherwise it sets the LZMA level of the packed
-    /// header. compcol's LZMA2 encoder has a single fixed tuning, so the
-    /// level does not change file-data compression.
+    /// Compression level 0..=9 (default 6). `0` selects
+    /// [`SevenZCompression::Copy`] (as 7-Zip's `-mx0`); otherwise it sets
+    /// the LZMA2 encoder's effort, the default dictionary size and the
+    /// LZMA level of the packed header.
     pub level: u32,
     /// Pack files together into solid folders (`true`, default) or give
     /// every file its own folder.
@@ -251,10 +266,12 @@ pub struct SevenZWriteOpts {
     /// Start a new solid folder once the current one holds at least this
     /// many uncompressed bytes. `None` = unlimited (one folder).
     pub solid_size: Option<u64>,
-    /// LZMA2 dictionary size in bytes, `4 KiB..=4 MiB` (4 MiB, compcol's
-    /// encoder window, by default). A smaller value resets the dictionary
-    /// every `dict_size` bytes so decoders need only that much memory.
-    pub dict_size: u64,
+    /// LZMA2 dictionary size in bytes, from 4 KiB up to 1.5 GiB (128 MiB
+    /// on 32-bit hosts). `None` (default) picks it from the level, as xz's
+    /// presets do: 8 MiB at level 6, 64 MiB at level 9. Decoders need
+    /// this much memory (less for a smaller folder); the encoder about
+    /// eight times as much.
+    pub dict_size: Option<u64>,
     /// Pack the end header with LZMA behind a `kEncodedHeader` (default),
     /// falling back to a plain header when that would not be smaller.
     pub header_compression: bool,
@@ -294,7 +311,7 @@ impl Default for SevenZWriteOpts {
             level: 6,
             solid: true,
             solid_size: None,
-            dict_size: LZMA2_MAX_DICT,
+            dict_size: None,
             header_compression: true,
             filter: SevenZFilter::None,
             password: None,
@@ -344,11 +361,11 @@ impl SevenZWriteOpts {
         if let Some(d) = bag.take_size("dict_size")? {
             if !(LZMA2_MIN_DICT..=LZMA2_MAX_DICT).contains(&d) {
                 return Err(Error::InvalidArgument(format!(
-                    "7z: dict_size {d} out of range (4KiB..=4MiB — compcol's LZMA2 \
-                     encoder window is 4 MiB)"
+                    "7z: dict_size {d} out of range (4KiB..={}MiB)",
+                    LZMA2_MAX_DICT >> 20
                 )));
             }
-            self.dict_size = d;
+            self.dict_size = Some(d);
         }
         if let Some(h) = bag.take_bool("header_compression")? {
             self.header_compression = h;
@@ -581,12 +598,9 @@ impl Sink {
     }
 }
 
-/// Middle stage: LZMA2 (with periodic dictionary resets) or Copy.
+/// Middle stage: LZMA2 or Copy.
 struct Compressor {
     lzma2: Option<Box<compcol::lzma2::Encoder>>,
-    dict: u64,
-    /// Bytes fed since the last LZMA2 dictionary reset.
-    since_reset: u64,
     out: Vec<u8>,
 }
 
@@ -602,27 +616,9 @@ impl Compressor {
             return sink.write(dev, pos, data);
         };
         while !data.is_empty() {
-            // Reset the dictionary every `dict` bytes so no match reaches
-            // further back than the advertised dictionary size.
-            if self.since_reset == self.dict {
-                loop {
-                    let (p, st) = enc.flush(&mut self.out, Flush::Full).map_err(codec_err)?;
-                    sink.write(dev, pos, &self.out[..p.written])?;
-                    if st == Status::InputEmpty {
-                        break;
-                    }
-                }
-                self.since_reset = 0;
-            }
-            let room = (self.dict - self.since_reset).min(data.len() as u64) as usize;
-            let (mut part, rest) = data.split_at(room);
-            data = rest;
-            self.since_reset += part.len() as u64;
-            while !part.is_empty() {
-                let (p, _) = enc.encode(part, &mut self.out).map_err(codec_err)?;
-                sink.write(dev, pos, &self.out[..p.written])?;
-                part = &part[p.consumed..];
-            }
+            let (p, _) = enc.encode(data, &mut self.out).map_err(codec_err)?;
+            sink.write(dev, pos, &self.out[..p.written])?;
+            data = &data[p.consumed..];
         }
         Ok(())
     }
@@ -750,17 +746,19 @@ impl SevenZWriter {
                 unpack_size: f.sink.coded,
             });
         }
-        coders.push(match f.comp.lzma2 {
+        coders.push(match &f.comp.lzma2 {
             None => CoderRec {
                 id: CODER_COPY,
                 props: Vec::new(),
                 unpack_size: f.unpack_size,
             },
-            // Matches never reach before the folder start or past
-            // `dict_size`, so the smaller of the two suffices.
-            Some(_) => CoderRec {
+            // Matches never reach before the folder start or past the
+            // encoder's dictionary, so the smaller of the two suffices.
+            Some(enc) => CoderRec {
                 id: CODER_LZMA2,
-                props: vec![lzma2_dict_prop(f.unpack_size.min(self.opts.dict_size))],
+                props: vec![lzma2_dict_prop(
+                    f.unpack_size.min(u64::from(enc.dict_size())),
+                )],
                 unpack_size: f.unpack_size,
             },
         });
@@ -795,8 +793,13 @@ impl SevenZWriter {
             self.close_folder(dev)?;
         }
         let aes = self.cipher()?;
-        let lzma2 = (self.opts.compression == SevenZCompression::Lzma2)
-            .then(|| Box::new(compcol::lzma2::Encoder::new()));
+        let lzma2 = (self.opts.compression == SevenZCompression::Lzma2).then(|| {
+            let level = self.opts.level.min(9);
+            let dict = self.opts.dict_size.unwrap_or(LEVEL_DICT[level as usize]);
+            let cfg = compcol::lzma2::EncoderConfig::with_level(level as u8)
+                .with_dict_size(dict.min(LZMA2_MAX_DICT) as u32);
+            Box::new(compcol::lzma2::Encoder::with_config(cfg))
+        });
         self.open = Some(OpenFolder {
             filter: self.opts.filter.encoder().map(|enc| Filter {
                 enc,
@@ -804,8 +807,6 @@ impl SevenZWriter {
             }),
             comp: Compressor {
                 lzma2,
-                dict: self.opts.dict_size,
-                since_reset: 0,
                 out: vec![0; CHUNK],
             },
             sink: Sink::new(aes),
@@ -1380,7 +1381,7 @@ mod tests {
         assert_eq!(o.compression, SevenZCompression::Copy);
         assert!(!o.solid);
         assert_eq!(o.solid_size, Some(1 << 20));
-        assert_eq!(o.dict_size, 64 << 10);
+        assert_eq!(o.dict_size, Some(64 << 10));
         assert!(!o.header_compression);
         assert_eq!(o.level, 9);
 
@@ -1392,7 +1393,7 @@ mod tests {
         for bad in [
             "level=10",
             "compression=ppmd",
-            "dict_size=8MiB",
+            "dict_size=4GiB",
             "solid_size=0",
         ] {
             let mut bag = crate::format_opts::OptionMap::from_cli(bad).unwrap();
