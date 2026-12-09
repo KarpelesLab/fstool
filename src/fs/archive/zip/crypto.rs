@@ -35,15 +35,16 @@ pub fn wrong_password() -> Error {
     Error::InvalidArgument("zip: wrong passphrase for encrypted member".into())
 }
 
-/// Random bytes for ZipCrypto headers and AES salts. `uuid`'s v4
-/// generator is the one OS-backed randomness source the crate already
-/// carries; one call yields 16 bytes.
+/// Random bytes for ZipCrypto headers and AES salts. With `zip-aes` on a
+/// native target they come from `purecrypto`'s `OsRng`, which that feature
+/// already carries; otherwise from the crate's dependency-free generator
+/// (`crate::guid`), which is all a ZipCrypto header needs.
 pub fn random_bytes(n: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(n);
-    while out.len() < n {
-        out.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
-    }
-    out.truncate(n);
+    let mut out = vec![0u8; n];
+    #[cfg(all(feature = "zip-aes", not(target_arch = "wasm32")))]
+    purecrypto::rng::RngCore::fill_bytes(&mut purecrypto::rng::OsRng, &mut out);
+    #[cfg(not(all(feature = "zip-aes", not(target_arch = "wasm32"))))]
+    crate::guid::fill_random(&mut out);
     out
 }
 

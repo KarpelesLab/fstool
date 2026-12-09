@@ -96,10 +96,12 @@ default = [
 #                features = ["fat"] }
 #
 # and reads an SD card through the `BlockDevice` you implement over your
-# driver. `uuid` is the one dependency left; its random-GUID generator
-# (GPT formatting) is `std`-only, and `Gpt::build_with_guids` takes the
-# GUIDs from you instead.
-std = ["alloc", "uuid/std", "uuid/v4"]
+# driver. `uuid` is the one dependency left, with none of its own. The
+# random GUIDs that GPT formatting (and LUKS, UDIF, zip encryption) want
+# are drawn from `std`'s own OS-seeded hasher keys (`src/guid.rs`), so
+# `std` brings no RNG crate either; without `std`, `Gpt::build_with_guids`
+# takes the GUIDs from you.
+std = ["alloc", "uuid/std"]
 
 # The `alloc` crate — a heap. On by default (through `std`), and what
 # most backends are built on: the hosted API hands back `Vec`s and
@@ -544,7 +546,8 @@ env_logger = "0.11"
 # decode-only). Not linked into the shipped binary.
 lzfse_rust = "0.2"
 
-# wasm32 needs a browser randomness source for uuid v4 generation, plus the
+# wasm32's `std` has no OS randomness to seed `src/guid.rs` from, so there
+# GUIDs come from uuid's browser-backed v4 generator instead; plus the
 # wasm-bindgen glue when the `wasm` feature is on.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 uuid = { version = "1", features = ["v4", "js"] }

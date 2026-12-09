@@ -1043,7 +1043,7 @@ impl<W: Write + Seek> UdifWriter<W> {
             segment_id: self
                 .opts
                 .segment_id
-                .unwrap_or_else(|| *uuid::Uuid::new_v4().as_bytes()),
+                .unwrap_or_else(|| *crate::guid::new_v4().as_bytes()),
             data_checksum_type: fork.type_code(),
             data_checksum_size: fork.bits(),
             data_checksum: fork.bytes(),

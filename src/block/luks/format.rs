@@ -413,7 +413,7 @@ pub fn build_luks1(
         uuid: opts
             .uuid
             .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            .unwrap_or_else(|| crate::guid::new_v4().to_string()),
         slots,
     };
 
@@ -588,7 +588,7 @@ fn format_v2<B: BlockDevice>(
     let uuid = opts
         .uuid
         .clone()
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        .unwrap_or_else(|| crate::guid::new_v4().to_string());
 
     // Both copies carry the same seqid and the same JSON; they differ only
     // in magic, offset and their per-copy salt.

@@ -113,6 +113,8 @@ pub mod fs;
 #[cfg(feature = "fuse")]
 pub mod fuse_adapter;
 #[cfg(feature = "std")]
+pub(crate) mod guid;
+#[cfg(feature = "std")]
 pub mod inspect;
 #[cfg(feature = "alloc")]
 pub mod io;

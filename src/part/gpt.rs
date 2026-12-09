@@ -67,7 +67,7 @@ impl Gpt {
     /// checks intra-table consistency).
     #[cfg(feature = "std")]
     pub fn build(partitions: Vec<Partition>) -> Result<Self> {
-        Self::build_with_guids(partitions, Uuid::new_v4(), Uuid::new_v4)
+        Self::build_with_guids(partitions, crate::guid::new_v4(), crate::guid::new_v4)
     }
 
     /// [`build`](Self::build) with the GUIDs supplied by the caller: the

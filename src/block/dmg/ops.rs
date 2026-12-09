@@ -454,7 +454,7 @@ pub fn segment_udif(src: &Path, dst: &Path, opts: &SegmentOptions) -> Result<Seg
     let like = c.info.segments[0].data_checksum();
     let segment_id = opts
         .segment_id
-        .unwrap_or_else(|| *uuid::Uuid::new_v4().as_bytes());
+        .unwrap_or_else(|| *crate::guid::new_v4().as_bytes());
     let plist0 = original_plist(&mut c)?;
     let tmps: Vec<PathBuf> = paths
         .iter()
