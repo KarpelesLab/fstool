@@ -458,20 +458,20 @@ qcow2-crypto = ["qcow2", "luks"]
 fuse = ["dep:fuser", "unix-host"]
 
 [dependencies]
-log = { version = "0.4", optional = true }
-uuid = { version = "1", default-features = false }
+log = { version = "0.4.35", optional = true }
+uuid = { version = "1.29", default-features = false }
 # Argument parsing for the `fstool` binary — see the `cli` feature. The
 # library itself needs clap only to derive `ValueEnum` on `PathStyle`,
 # which is `cfg_attr`-gated on the same feature.
-clap = { version = "4", features = ["derive"], optional = true }
+clap = { version = "4.6", features = ["derive"], optional = true }
 # Serialization, behind the `json` and `spec` features.
-serde = { version = "1.0.228", features = ["derive"], optional = true }
-serde_json = { version = "1", optional = true }
+serde = { version = "1.0.230", features = ["derive"], optional = true }
+serde_json = { version = "1.0.157", optional = true }
 # TOML for the spec engine, via `tomlproc` (KarpelesLab) — a
 # self-contained TOML 1.0.0 parser whose only dependency is the `serde`
 # we already take. The `toml` crate it replaces brought five more
 # (toml_datetime, toml_parser, toml_writer, serde_spanned, winnow).
-tomlproc = { version = "0.1.1", optional = true, default-features = false, features = ["serde"] }
+tomlproc = { version = "0.1.2", optional = true, default-features = false, features = ["serde"] }
 # Unicode NFD + full case folding for the APFS drec hash function.
 # Volumes formatted with APFS_INCOMPAT_NORMALIZATION_INSENSITIVE (the
 # macOS default for user data volumes) store drec keys with a 22-bit
@@ -489,7 +489,7 @@ tomlproc = { version = "0.1.1", optional = true, default-features = false, featu
 # folds, so getting it wrong files a drec in a bucket the kernel never
 # looks up (see the `apfs_drec_hash_known_vectors` test, which pins the
 # exact hashes).
-intl = { version = "0.6.3", optional = true, default-features = false, features = ["case", "full"] }
+intl = { version = "0.6.5", optional = true, default-features = false, features = ["case", "full"] }
 
 # Legacy character encodings, via `charcode` (KarpelesLab) — the WHATWG
 # Encoding Standard with no dependencies of its own. Four of its tables
@@ -498,7 +498,7 @@ intl = { version = "0.6.3", optional = true, default-features = false, features 
 # `euc-jp` (the Japanese legacy encodings a ZIP filename may be in when
 # it carries no UTF-8 flag), and `single-byte` for the ISO-8859-15
 # fallback that maps every byte.
-charcode = { version = "0.1.3", optional = true, default-features = false, features = ["std", "euc-kr", "shift-jis", "euc-jp", "single-byte"] }
+charcode = { version = "0.1.5", optional = true, default-features = false, features = ["std", "euc-kr", "shift-jis", "euc-jp", "single-byte"] }
 
 # Compression codecs — all optional and feature-gated. Pure-rust where
 # possible (flate2 via miniz_oxide, lz4_flex, lzma-rs); zstd and lzo
@@ -506,11 +506,11 @@ charcode = { version = "0.1.3", optional = true, default-features = false, featu
 # compcol: uniform no_std codec collection serving gzip/zlib/deflate/xz/zstd
 # /lz4/lzo plus the CAB codecs. `std` is always on (for the `io` Read/Write
 # adapters); per-algorithm features are added by fstool's feature flags.
-compcol = { version = "0.8.2", optional = true, default-features = false, features = ["std", "checksum"] }
+compcol = { version = "0.8.3", optional = true, default-features = false, features = ["std", "checksum"] }
 
 # Line editing + persistent history for the interactive shell. Optional, behind
 # the `readline` feature; the bin enables it by default. Pure-Rust line editor.
-rustyline = { version = "15", optional = true }
+rustyline = { version = "19", optional = true }
 
 # Crypto for encrypted DMG (encrcdsa v2), LUKS1/LUKS2 and qcow2
 # encryption — `purecrypto`, a pure-Rust no_std toolkit (KarpelesLab,
@@ -519,7 +519,7 @@ rustyline = { version = "15", optional = true }
 # re-enables `hash` + `cipher`), not its TLS/PQC surface; RSA + DER come
 # in only with `dmg-encrypted-recovery`.
 # LUKS formatting draws its salts and master key from `rng` (OsRng).
-purecrypto = { version = "0.10.3", optional = true, default-features = false, features = ["std", "cipher", "hash", "kdf", "rng"] }
+purecrypto = { version = "0.10.9", optional = true, default-features = false, features = ["std", "cipher", "hash", "kdf", "rng"] }
 
 # FUSE adapter — Linux uses libfuse, macOS uses macFUSE. Off by default
 # (see the `fuse` feature). `fuser` is the maintained successor to
@@ -534,7 +534,7 @@ fuser = { version = "0.16", optional = true, features = ["libfuse"] }
 # refuses a mounted device, the terminal size and Ctrl-C. Raw system calls
 # on Linux, so the CLI needs no libc there; libSystem on macOS, kernel32 on
 # Windows.
-oscall = { version = "0.1.4", optional = true }
+oscall = { version = "0.1.6", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -550,5 +550,5 @@ lzfse_rust = "0.2"
 uuid = { version = "1", features = ["v4", "js"] }
 # Pinned to the wasm-bindgen CLI version CI installs; the crate and the CLI
 # that post-processes the .wasm must match exactly.
-wasm-bindgen = { version = "=0.2.121", optional = true }
+wasm-bindgen = { version = "=0.2.130", optional = true }
 console_error_panic_hook = { version = "0.1", optional = true }
