@@ -36,7 +36,7 @@ jobs:
       # no version at all. The CI job installs the same package.
       - name: Install libfuse (for the --all-features doc build)
         run: |
-          sudo apt-get update
+          sh tools/ci/apt-update.sh
           sudo apt-get install -y libfuse3-dev pkg-config
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -70,7 +70,7 @@ jobs:
       # no version at all. The CI job installs the same package.
       - name: Install libfuse (for the --all-features doc build)
         run: |
-          sudo apt-get update
+          sh tools/ci/apt-update.sh
           sudo apt-get install -y libfuse3-dev pkg-config
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

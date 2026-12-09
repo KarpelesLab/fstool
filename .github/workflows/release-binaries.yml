@@ -60,7 +60,7 @@ jobs:
       - name: Install cross compiler (Linux aarch64)
         if: matrix.apt_packages
         run: |
-          sudo apt-get update
+          sh tools/ci/apt-update.sh
           sudo apt-get install -y ${{ matrix.apt_packages }}
 
       - name: Install Rust toolchain

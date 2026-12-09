@@ -40,7 +40,7 @@ jobs:
 
       - name: Install system tools
         run: |
-          sudo apt-get update
+          sh tools/ci/apt-update.sh
           sudo apt-get install -y \
             gdisk \
             fdisk \
@@ -319,7 +319,7 @@ jobs:
 
       - name: Install system tools
         run: |
-          sudo apt-get update
+          sh tools/ci/apt-update.sh
           sudo apt-get install -y libfuse3-dev pkg-config
 
       - uses: dtolnay/rust-toolchain@1.95
