@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.5](https://github.com/KarpelesLab/fstool/compare/v0.5.4...v0.5.5) - 2026-12-09
+
+### Added
+
+- *(sevenz)* use compcol 0.8.2's 7z PPMd, streaming BCJ2 and LZMA2 config
+- *(sevenz)* read Unix modes, times and symlinks
+- *(cli)* encrypt 7z archives with --password
+- *(sevenz)* write AES-encrypted 7z archives, BCJ/Delta filters, atime/ctime
+- *(sevenz)* AES-256-CBC encryption side of the 7zAES coder
+- *(sevenz)* open encrypted archives with --password
+- *(spec)* build 7z archives from specs and memconv
+- *(cli)* create and repack 7z archives
+- *(sevenz)* 7z writer with LZMA2 solid folders
+- *(sevenz)* decode LZMA2, PPMd, filters and multi-coder folders
+- *(sevenz)* 7zAES key derivation and CBC reader
+- *(cramfs)* write big-endian and boot-padded images, verify the CRC
+
+### Other
+
+- *(deps)* update dependencies
+- *(sevenz)* accept p7zip 17's listing and filter set
+- *(sevenz)* set fixture times with POSIX touch -t
+- *(sevenz)* accept 7-Zip 23's refusal of absolute symlinks
+- run the binary Cargo built, not target/debug/fstool
+- *(archive)* give the empty-7z fixture a valid start header CRC
+- *(sevenz)* repack a 7zz archive to tar and keep its metadata
+- *(sevenz)* say encrypted 7z archives read with --password
+- *(sevenz)* read 7zz-encrypted archives through the CLI
+- *(readme)* document 7z creation
+- *(sevenz)* drive 7z output through the CLI and specs
+- *(zip)* tolerate ZipCrypto's 1-in-256 pass on an empty entry
+- satisfy the lints stable clippy 1.100 added
+- reach the host through oscall instead of libc
+- *(sevenz)* assert the 7z writer's header encoding choice
+- *(sevenz)* verify the 7z writer against 7zz
+- *(readme)* describe what the 7z reader decodes now
+- *(deps)* bump compcol to 0.8.1
+
 ## [0.5.4](https://github.com/KarpelesLab/fstool/compare/v0.5.3...v0.5.4) - 2026-11-12
 
 ### Fixed
