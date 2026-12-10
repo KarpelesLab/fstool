@@ -210,6 +210,29 @@ fn compression_label(c: Compression) -> &'static str {
     }
 }
 
+/// How a [`SquashfsFileReadHandle`] reaches its block device: either an
+/// owned device (any `D: BlockDevice`, including `Box<dyn BlockDevice>`)
+/// or a borrowed `&mut dyn BlockDevice`.
+///
+/// A concrete `&mut MyDevice` can be passed as `&mut dev as &mut dyn
+/// BlockDevice`.
+pub trait AsBlockDevice {
+    /// The device to read through.
+    fn as_block_device(&mut self) -> &mut dyn BlockDevice;
+}
+
+impl<D: BlockDevice> AsBlockDevice for D {
+    fn as_block_device(&mut self) -> &mut dyn BlockDevice {
+        self
+    }
+}
+
+impl<'b> AsBlockDevice for &mut (dyn BlockDevice + 'b) {
+    fn as_block_device(&mut self) -> &mut dyn BlockDevice {
+        &mut **self
+    }
+}
+
 /// Random-access (`Read + Seek + len`) handle for a SquashFS file.
 ///
 /// Walks the same block list as [`FileReader`] but caches the
@@ -220,8 +243,18 @@ fn compression_label(c: Compression) -> &'static str {
 ///
 /// Memory footprint: at most one decompressed block (typically
 /// 128 KiB) plus block-size table + on-disk offset prefix sum.
-pub struct SquashfsFileReadHandle<'a> {
-    dev: &'a mut dyn BlockDevice,
+///
+/// The handle is generic over how it holds its device (see
+/// [`AsBlockDevice`]): the path-based
+/// [`Squashfs::open_file_read_handle`](super::Squashfs::open_file_read_handle)
+/// borrows one (`D = &mut dyn BlockDevice`), while
+/// [`Squashfs::open_file_read_handle_by_ref`](super::Squashfs::open_file_read_handle_by_ref)
+/// accepts any holder, including an owned device, so the handle can be
+/// stored and reused across requests with its cached block and fragment
+/// tail intact. It does not borrow the [`Squashfs`](super::Squashfs) it
+/// came from.
+pub struct SquashfsFileReadHandle<D> {
+    dev: D,
     compression: Compression,
     fragment_table_start: u64,
     fragment_count: u32,
@@ -252,9 +285,16 @@ pub struct SquashfsFileReadHandle<'a> {
     cached_fragment_loaded: bool,
 }
 
-impl<'a> SquashfsFileReadHandle<'a> {
-    pub fn new(
-        dev: &'a mut dyn BlockDevice,
+impl<D> SquashfsFileReadHandle<D> {
+    /// Give back the device the handle reads through.
+    pub fn into_device(self) -> D {
+        self.dev
+    }
+}
+
+impl<D: AsBlockDevice> SquashfsFileReadHandle<D> {
+    pub(crate) fn new(
+        dev: D,
         inode: &FileInode,
         compression: Compression,
         fragment_table_start: u64,
@@ -317,7 +357,9 @@ impl<'a> SquashfsFileReadHandle<'a> {
             self.cached_buf = vec![0u8; block_logical_len];
         } else {
             let mut payload = vec![0u8; on_disk as usize];
-            self.dev.read_at(disk_offset, &mut payload)?;
+            self.dev
+                .as_block_device()
+                .read_at(disk_offset, &mut payload)?;
             let decoded = if uncompressed {
                 payload
             } else {
@@ -344,15 +386,16 @@ impl<'a> SquashfsFileReadHandle<'a> {
         }
         let frag_start_pos = self.fragment_start_pos();
         let tail_len = (self.len - frag_start_pos) as usize;
+        let dev = self.dev.as_block_device();
         let entry: FragmentEntry = fragment::read_fragment(
-            self.dev,
+            dev,
             self.fragment_table_start,
             self.fragment_count,
             self.compression,
             self.fragment_index,
         )?;
         let mut frag_buf = vec![0u8; entry.on_disk_size() as usize];
-        self.dev.read_at(entry.start, &mut frag_buf)?;
+        dev.read_at(entry.start, &mut frag_buf)?;
         let frag_buf = if entry.is_uncompressed() {
             frag_buf
         } else {
@@ -381,7 +424,7 @@ impl<'a> SquashfsFileReadHandle<'a> {
     }
 }
 
-impl<'a> Read for SquashfsFileReadHandle<'a> {
+impl<D: AsBlockDevice> Read for SquashfsFileReadHandle<D> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() || self.pos >= self.len {
             return Ok(0);
@@ -421,7 +464,7 @@ impl<'a> Read for SquashfsFileReadHandle<'a> {
     }
 }
 
-impl<'a> Seek for SquashfsFileReadHandle<'a> {
+impl<D: AsBlockDevice> Seek for SquashfsFileReadHandle<D> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let target_i128 = match pos {
             SeekFrom::Start(n) => n as i128,
@@ -441,7 +484,7 @@ impl<'a> Seek for SquashfsFileReadHandle<'a> {
     }
 }
 
-impl<'a> FileReadHandle for SquashfsFileReadHandle<'a> {
+impl<D: AsBlockDevice> FileReadHandle for SquashfsFileReadHandle<D> {
     fn len(&self) -> u64 {
         self.len
     }

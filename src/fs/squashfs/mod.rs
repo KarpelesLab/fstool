@@ -8,6 +8,20 @@
 //! - Streaming any regular file by absolute path.
 //! - Reading symlink targets.
 //!
+//! ## Serving an image
+//!
+//! Besides the path-based calls, every read has an inode-reference form
+//! ([`Squashfs::root_ref`], [`Squashfs::resolve_ref`],
+//! [`Squashfs::list_by_ref`], [`Squashfs::lookup_by_ref`],
+//! [`Squashfs::inode_meta_by_ref`], [`Squashfs::read_symlink_by_ref`],
+//! [`Squashfs::read_xattrs_by_ref`],
+//! [`Squashfs::open_file_read_handle_by_ref`]) whose cost does not depend
+//! on path depth. [`Squashfs`] is `Send + Sync`, so one instance can serve
+//! many threads, each with its own [`BlockDevice`]; decoded metadata
+//! blocks are shared between them through a small bounded cache. A
+//! [`SquashfsFileReadHandle`] can own its device and so be kept open
+//! across requests.
+//!
 //! Compressed metablocks, data blocks, and fragment blocks return
 //! [`crate::Error::Unsupported`] with the algorithm name. The integrator
 //! gates real decompressors (gzip / xz / lz4 / zstd / lzo / lzma) behind
@@ -24,8 +38,8 @@
 //! Only major version 4 is accepted. Earlier images open with an
 //! [`crate::Error::Unsupported`] error naming the version.
 
-use std::cell::RefCell;
 use std::io::Read;
+use std::sync::{Arc, OnceLock};
 
 use crate::Result;
 use crate::block::BlockDevice;
@@ -39,10 +53,12 @@ mod fragment;
 mod idtable;
 mod inode;
 mod metablock;
+#[cfg(test)]
+mod tests_by_ref;
 mod writer;
 mod xattr;
 
-pub use file::FileReader;
+pub use file::{AsBlockDevice, FileReader, SquashfsFileReadHandle};
 pub use writer::{DEFAULT_BLOCK_SIZE, EntryMeta};
 pub use xattr::Xattr;
 
@@ -237,17 +253,109 @@ pub struct InodeMeta {
     pub xattr_index: u32,
 }
 
+/// Reference to an inode in a SquashFS image: the location of its
+/// metadata block (relative to the inode table) and the byte offset of
+/// the inode inside that block once decompressed.
+///
+/// This is SquashFS's own 48-bit "inode reference" (block in bits 16..48,
+/// offset in bits 0..16), as stored in the superblock's root inode field
+/// and the NFS export table. Reading an inode by reference costs one
+/// metadata-block lookup, independent of how deep the inode sits in the
+/// tree, so a consumer that keeps references (for example as FUSE inode
+/// numbers, via [`InodeRef::as_raw`]) never re-walks paths.
+///
+/// A reference only means something for the image it was read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct InodeRef(u64);
+
+impl InodeRef {
+    /// Build a reference from a metadata-block offset (relative to the
+    /// inode table) and an offset inside the decompressed block.
+    pub fn new(block: u32, offset: u16) -> Self {
+        Self((u64::from(block) << 16) | u64::from(offset))
+    }
+
+    /// Wrap a raw 48-bit reference, as stored on disk or previously
+    /// returned by [`InodeRef::as_raw`]. Bits above 48 are ignored.
+    pub fn from_raw(raw: u64) -> Self {
+        Self(raw & 0xFFFF_FFFF_FFFF)
+    }
+
+    /// The raw 48-bit reference value.
+    pub fn as_raw(self) -> u64 {
+        self.0
+    }
+
+    /// Offset of the inode's metadata block, relative to the inode table.
+    pub fn block(self) -> u32 {
+        (self.0 >> 16) as u32
+    }
+
+    /// Offset of the inode inside its decompressed metadata block.
+    pub fn offset(self) -> u16 {
+        self.0 as u16
+    }
+}
+
+/// One directory entry returned by [`Squashfs::list_by_ref`] and
+/// [`Squashfs::lookup_by_ref`]: what [`DirEntry`] carries plus the
+/// entry's [`InodeRef`], so the inode can be read without resolving a
+/// path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SquashfsDirEntry {
+    /// Entry name (a single path component).
+    pub name: String,
+    /// Inode number, as in [`DirEntry::inode`].
+    pub inode: u32,
+    /// Entry type, taken from the directory entry (no inode read).
+    pub kind: crate::fs::EntryKind,
+    /// Where the entry's inode lives.
+    pub inode_ref: InodeRef,
+}
+
+impl From<SquashfsDirEntry> for DirEntry {
+    fn from(e: SquashfsDirEntry) -> Self {
+        DirEntry {
+            name: e.name,
+            inode: e.inode,
+            kind: e.kind,
+            // squashfs directory entries don't embed file size; it lives
+            // on the inode the entry references.
+            size: 0,
+        }
+    }
+}
+
 /// Open handle on a SquashFS image. Owns the on-disk superblock plus
-/// lazily-populated caches for the id and xattr tables. Read APIs may
-/// populate those caches on first use. After [`Squashfs::format`] the
-/// instance is in *write* mode; call [`Squashfs::flush`] to materialise
-/// the image, then it switches back to read mode.
+/// lazily-populated caches for the id and xattr tables and a small,
+/// bounded cache of decompressed metadata blocks. Read APIs may populate
+/// those caches on first use. After [`Squashfs::format`] the instance is
+/// in *write* mode; call [`Squashfs::flush`] to materialise the image,
+/// then it switches back to read mode.
+///
+/// `Squashfs` is `Send + Sync`: every read method takes `&self` plus the
+/// device to read through, so one instance can serve several threads at
+/// once, each bringing its own [`BlockDevice`] (for example its own open
+/// file on the image).
 pub struct Squashfs {
     sb: Superblock,
-    id_table: RefCell<idtable::IdTable>,
-    xattr_reader: RefCell<xattr::XattrReader>,
+    id_table: OnceLock<idtable::IdTable>,
+    xattr_reader: OnceLock<xattr::XattrReader>,
+    meta_cache: Arc<metablock::MetaCache>,
     write_state: Option<writer::WriteState>,
 }
+
+// Keep the reader shareable across threads; see the type's docs.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    fn assert_send<T: Send>() {}
+    assert_send_sync::<Squashfs>();
+    assert_send_sync::<InodeRef>();
+    assert_send_sync::<SquashfsDirEntry>();
+    assert_send::<SquashfsFileReadHandle<Box<dyn BlockDevice>>>();
+    assert_send::<SquashfsFileReadHandle<&mut dyn BlockDevice>>();
+};
 
 impl std::fmt::Debug for Squashfs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -297,8 +405,11 @@ impl Squashfs {
         }
         Ok(Self {
             sb,
-            id_table: RefCell::new(idtable::IdTable::new()),
-            xattr_reader: RefCell::new(xattr::XattrReader::new()),
+            id_table: OnceLock::new(),
+            meta_cache: Arc::new(metablock::MetaCache::new(
+                metablock::DEFAULT_META_CACHE_BLOCKS,
+            )),
+            xattr_reader: OnceLock::new(),
             write_state: None,
         })
     }
@@ -341,8 +452,11 @@ impl Squashfs {
         };
         Ok(Self {
             sb,
-            id_table: RefCell::new(idtable::IdTable::new()),
-            xattr_reader: RefCell::new(xattr::XattrReader::new()),
+            id_table: OnceLock::new(),
+            meta_cache: Arc::new(metablock::MetaCache::new(
+                metablock::DEFAULT_META_CACHE_BLOCKS,
+            )),
+            xattr_reader: OnceLock::new(),
             write_state: Some(writer::WriteState::new(opts.block_size, opts.compression)),
         })
     }
@@ -445,39 +559,101 @@ impl Squashfs {
         };
         let new_sb = state.flush(dev)?;
         self.sb = new_sb;
-        self.id_table = RefCell::new(idtable::IdTable::new());
-        self.xattr_reader = RefCell::new(xattr::XattrReader::new());
+        self.id_table = OnceLock::new();
+        self.xattr_reader = OnceLock::new();
+        self.meta_cache.clear();
         Ok(())
     }
 
-    /// Resolve a path to its inode metadata. uid/gid are looked up
-    /// through the id table; uid_idx / gid_idx out of range fall back
-    /// to 0.
-    pub fn inode_meta(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<InodeMeta> {
+    // ---- read-side internals --------------------------------------------
+
+    fn ensure_read_mode(&self, op: &str) -> Result<()> {
         if self.write_state.is_some() {
-            return Err(crate::Error::InvalidArgument(
-                "squashfs: inode_meta() unavailable until flush()".into(),
-            ));
+            return Err(crate::Error::InvalidArgument(format!(
+                "squashfs: {op}() unavailable until flush()"
+            )));
         }
-        let resolved = directory::resolve_path(
-            dev,
+        Ok(())
+    }
+
+    /// A cursor over the inode table that shares the image's metadata
+    /// cache.
+    fn inode_reader(&self) -> metablock::MetadataReader {
+        metablock::MetadataReader::with_cache(
             self.sb.inode_table_start,
+            self.sb.compression,
+            Arc::clone(&self.meta_cache),
+        )
+    }
+
+    /// A cursor over the directory table that shares the image's
+    /// metadata cache.
+    fn dir_reader(&self) -> metablock::MetadataReader {
+        metablock::MetadataReader::with_cache(
             self.sb.directory_table_start,
             self.sb.compression,
-            self.sb.root_inode,
+            Arc::clone(&self.meta_cache),
+        )
+    }
+
+    fn read_inode_at(&self, dev: &mut dyn BlockDevice, r: InodeRef) -> Result<inode::Inode> {
+        inode::read_inode(
+            dev,
+            &mut self.inode_reader(),
+            u64::from(r.block()),
+            r.offset(),
+            self.sb.block_size,
+        )
+    }
+
+    fn resolve(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<inode::Inode> {
+        let r = self.resolve_ref_unchecked(dev, path)?;
+        self.read_inode_at(dev, r)
+    }
+
+    fn resolve_ref_unchecked(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<InodeRef> {
+        directory::resolve_ref(
+            dev,
+            &mut self.inode_reader(),
+            &mut self.dir_reader(),
+            self.root_ref().as_raw(),
             self.sb.block_size,
             path,
-        )?;
-        self.id_table.borrow_mut().ensure_loaded(
+        )
+        .map(InodeRef::from_raw)
+    }
+
+    /// The id table, loaded on first use. A failed load is not remembered,
+    /// so the next call retries.
+    fn id_table(&self, dev: &mut dyn BlockDevice) -> Result<&idtable::IdTable> {
+        if let Some(t) = self.id_table.get() {
+            return Ok(t);
+        }
+        let mut t = idtable::IdTable::new();
+        t.ensure_loaded(
             dev,
             self.sb.id_table_start,
             self.sb.id_count,
             self.sb.compression,
         )?;
-        let id_table = self.id_table.borrow();
+        Ok(self.id_table.get_or_init(|| t))
+    }
+
+    /// The xattr lookup table, loaded on first use. A failed load is not
+    /// remembered, so the next call retries.
+    fn xattr_reader(&self, dev: &mut dyn BlockDevice) -> Result<&xattr::XattrReader> {
+        if let Some(r) = self.xattr_reader.get() {
+            return Ok(r);
+        }
+        let mut r = xattr::XattrReader::new();
+        r.ensure_loaded(dev, self.sb.xattr_id_table_start, self.sb.compression)?;
+        Ok(self.xattr_reader.get_or_init(|| r))
+    }
+
+    fn meta_of(&self, dev: &mut dyn BlockDevice, resolved: &inode::Inode) -> Result<InodeMeta> {
+        let id_table = self.id_table(dev)?;
         let hdr = resolved.header();
-        let kind = resolved.entry_kind();
-        let file_size = match &resolved {
+        let file_size = match resolved {
             inode::Inode::File(f) => f.file_size,
             inode::Inode::Dir(d) => d.file_size as u64,
             inode::Inode::Symlink(s) => s.target.len() as u64,
@@ -485,7 +661,7 @@ impl Squashfs {
         };
         Ok(InodeMeta {
             inode_number: hdr.inode_number,
-            kind,
+            kind: resolved.entry_kind(),
             mode: hdr.permissions,
             uid: id_table.resolve(hdr.uid_idx),
             gid: id_table.resolve(hdr.gid_idx),
@@ -495,35 +671,70 @@ impl Squashfs {
         })
     }
 
-    /// Read the extended attributes of the inode at `path`. Returns
-    /// an empty vector when the inode has no xattrs or the image was
-    /// built without an xattr table.
-    pub fn read_xattrs(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<Vec<Xattr>> {
-        if self.write_state.is_some() {
-            return Err(crate::Error::InvalidArgument(
-                "squashfs: read_xattrs() unavailable until flush()".into(),
-            ));
-        }
-        let resolved = directory::resolve_path(
-            dev,
-            self.sb.inode_table_start,
-            self.sb.directory_table_start,
-            self.sb.compression,
-            self.sb.root_inode,
-            self.sb.block_size,
-            path,
-        )?;
+    fn xattrs_of(&self, dev: &mut dyn BlockDevice, resolved: &inode::Inode) -> Result<Vec<Xattr>> {
         let idx = resolved.xattr_index();
         if idx == u32::MAX || self.sb.xattr_id_table_start == u64::MAX {
             return Ok(Vec::new());
         }
-        self.xattr_reader.borrow_mut().ensure_loaded(
+        self.xattr_reader(dev)?.fetch(dev, idx, self.sb.compression)
+    }
+
+    fn entries_of(
+        &self,
+        dev: &mut dyn BlockDevice,
+        dir: &inode::DirInode,
+    ) -> Result<Vec<SquashfsDirEntry>> {
+        let raw = directory::read_directory_entries(
             dev,
-            self.sb.xattr_id_table_start,
-            self.sb.compression,
+            &mut self.dir_reader(),
+            dir.block_index,
+            dir.block_offset,
+            dir.file_size,
         )?;
-        let reader = self.xattr_reader.borrow();
-        reader.fetch(dev, idx, self.sb.compression)
+        Ok(raw
+            .into_iter()
+            .map(|e| SquashfsDirEntry {
+                inode_ref: InodeRef::from_raw(e.inode_ref()),
+                inode: e.inode_number,
+                kind: directory::entry_kind_from_type(e.inode_type),
+                name: e.name,
+            })
+            .collect())
+    }
+
+    fn read_handle_of<D: AsBlockDevice>(
+        &self,
+        dev: D,
+        f: &inode::FileInode,
+    ) -> SquashfsFileReadHandle<D> {
+        SquashfsFileReadHandle::new(
+            dev,
+            f,
+            self.sb.compression,
+            self.sb.fragment_table_start,
+            self.sb.fragment_count,
+            self.sb.block_size,
+        )
+    }
+
+    // ---- path-based read API --------------------------------------------
+
+    /// Resolve a path to its inode metadata. uid/gid are looked up
+    /// through the id table; uid_idx / gid_idx out of range fall back
+    /// to 0.
+    pub fn inode_meta(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<InodeMeta> {
+        self.ensure_read_mode("inode_meta")?;
+        let resolved = self.resolve(dev, path)?;
+        self.meta_of(dev, &resolved)
+    }
+
+    /// Read the extended attributes of the inode at `path`. Returns
+    /// an empty vector when the inode has no xattrs or the image was
+    /// built without an xattr table.
+    pub fn read_xattrs(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<Vec<Xattr>> {
+        self.ensure_read_mode("read_xattrs")?;
+        let resolved = self.resolve(dev, path)?;
+        self.xattrs_of(dev, &resolved)
     }
 
     pub fn total_bytes(&self) -> u64 {
@@ -545,16 +756,7 @@ impl Squashfs {
     /// List a directory by absolute path. `/`, `""`, `.` all resolve to
     /// the root. Non-directory paths return [`crate::Error::InvalidArgument`].
     pub fn list_path(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<Vec<DirEntry>> {
-        let resolved = directory::resolve_path(
-            dev,
-            self.sb.inode_table_start,
-            self.sb.directory_table_start,
-            self.sb.compression,
-            self.sb.root_inode,
-            self.sb.block_size,
-            path,
-        )?;
-        let dir = match resolved {
+        let dir = match self.resolve(dev, path)? {
             inode::Inode::Dir(d) => d,
             _ => {
                 return Err(crate::Error::InvalidArgument(format!(
@@ -562,24 +764,10 @@ impl Squashfs {
                 )));
             }
         };
-        let raw_entries = directory::read_directory_entries(
-            dev,
-            self.sb.directory_table_start,
-            self.sb.compression,
-            dir.block_index,
-            dir.block_offset,
-            dir.file_size,
-        )?;
-        Ok(raw_entries
+        Ok(self
+            .entries_of(dev, &dir)?
             .into_iter()
-            .map(|e| DirEntry {
-                name: e.name,
-                inode: e.inode_number,
-                kind: directory::entry_kind_from_type(e.inode_type),
-                // squashfs directory entries don't embed file size; it
-                // lives on the inode block referenced by `inode_number`.
-                size: 0,
-            })
+            .map(DirEntry::from)
             .collect())
     }
 
@@ -592,16 +780,7 @@ impl Squashfs {
         dev: &'a mut dyn BlockDevice,
         path: &str,
     ) -> Result<Box<dyn Read + 'a>> {
-        let resolved = directory::resolve_path(
-            dev,
-            self.sb.inode_table_start,
-            self.sb.directory_table_start,
-            self.sb.compression,
-            self.sb.root_inode,
-            self.sb.block_size,
-            path,
-        )?;
-        let file_inode = match resolved {
+        let file_inode = match self.resolve(dev, path)? {
             inode::Inode::File(f) => f,
             _ => {
                 return Err(crate::Error::InvalidArgument(format!(
@@ -628,17 +807,8 @@ impl Squashfs {
         &self,
         dev: &'a mut dyn BlockDevice,
         path: &str,
-    ) -> Result<file::SquashfsFileReadHandle<'a>> {
-        let resolved = directory::resolve_path(
-            dev,
-            self.sb.inode_table_start,
-            self.sb.directory_table_start,
-            self.sb.compression,
-            self.sb.root_inode,
-            self.sb.block_size,
-            path,
-        )?;
-        let file_inode = match resolved {
+    ) -> Result<SquashfsFileReadHandle<&'a mut dyn BlockDevice>> {
+        let file_inode = match self.resolve(dev, path)? {
             inode::Inode::File(f) => f,
             _ => {
                 return Err(crate::Error::InvalidArgument(format!(
@@ -646,34 +816,119 @@ impl Squashfs {
                 )));
             }
         };
-        Ok(file::SquashfsFileReadHandle::new(
-            dev,
-            &file_inode,
-            self.sb.compression,
-            self.sb.fragment_table_start,
-            self.sb.fragment_count,
-            self.sb.block_size,
-        ))
+        Ok(self.read_handle_of(dev, &file_inode))
     }
 
     /// Read a symbolic link's target. The target lives inline in the
     /// inode, so no data-block decompression is involved.
     pub fn read_symlink(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<String> {
-        let resolved = directory::resolve_path(
-            dev,
-            self.sb.inode_table_start,
-            self.sb.directory_table_start,
-            self.sb.compression,
-            self.sb.root_inode,
-            self.sb.block_size,
-            path,
-        )?;
-        match resolved {
+        match self.resolve(dev, path)? {
             inode::Inode::Symlink(s) => Ok(s.target),
             _ => Err(crate::Error::InvalidArgument(format!(
                 "squashfs: {path:?} is not a symlink"
             ))),
         }
+    }
+
+    // ---- inode-reference read API ---------------------------------------
+    //
+    // Everything below addresses inodes by `InodeRef`: one metadata-block
+    // lookup per call (usually served from the metadata cache) whatever
+    // the inode's depth in the tree.
+
+    /// Reference to the root directory's inode.
+    pub fn root_ref(&self) -> InodeRef {
+        InodeRef::from_raw(self.sb.root_inode)
+    }
+
+    /// Resolve an absolute path to its inode reference, walking the tree
+    /// once. `/`, `""` and `.` resolve to [`Self::root_ref`]. The final
+    /// component's inode is not read, so this does not check that it is
+    /// well-formed; the `*_by_ref` call that uses the reference does.
+    /// A missing component returns [`crate::Error::InvalidArgument`].
+    pub fn resolve_ref(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<InodeRef> {
+        self.ensure_read_mode("resolve_ref")?;
+        self.resolve_ref_unchecked(dev, path)
+    }
+
+    /// Metadata of the inode at `r` (see [`Self::inode_meta`]).
+    pub fn inode_meta_by_ref(&self, dev: &mut dyn BlockDevice, r: InodeRef) -> Result<InodeMeta> {
+        self.ensure_read_mode("inode_meta_by_ref")?;
+        let resolved = self.read_inode_at(dev, r)?;
+        self.meta_of(dev, &resolved)
+    }
+
+    /// List the directory whose inode is at `dir`. Each entry carries its
+    /// own [`InodeRef`] for further `*_by_ref` calls. Returns
+    /// [`crate::Error::InvalidArgument`] when `dir` is not a directory.
+    pub fn list_by_ref(
+        &self,
+        dev: &mut dyn BlockDevice,
+        dir: InodeRef,
+    ) -> Result<Vec<SquashfsDirEntry>> {
+        self.ensure_read_mode("list_by_ref")?;
+        match self.read_inode_at(dev, dir)? {
+            inode::Inode::Dir(d) => self.entries_of(dev, &d),
+            _ => Err(crate::Error::InvalidArgument(format!(
+                "squashfs: inode {dir:?} is not a directory"
+            ))),
+        }
+    }
+
+    /// Find `name` (a single path component) in the directory whose inode
+    /// is at `dir`. `Ok(None)` when there is no such entry; an error when
+    /// `dir` is not a directory or the listing cannot be read.
+    pub fn lookup_by_ref(
+        &self,
+        dev: &mut dyn BlockDevice,
+        dir: InodeRef,
+        name: &str,
+    ) -> Result<Option<SquashfsDirEntry>> {
+        Ok(self
+            .list_by_ref(dev, dir)?
+            .into_iter()
+            .find(|e| e.name == name))
+    }
+
+    /// Open the regular file whose inode is at `r` for random-access
+    /// reads (see [`Self::open_file_read_handle`]).
+    ///
+    /// `dev` can be a borrowed `&mut dyn BlockDevice` or an owned device
+    /// (any `BlockDevice`, e.g. `Box<dyn BlockDevice>`). An owned device
+    /// makes the handle `'static`: it can be kept across requests and
+    /// keeps its cached data block and fragment tail between reads. Get the
+    /// device back with [`SquashfsFileReadHandle::into_device`]. When the
+    /// open fails, an owned `dev` is dropped.
+    pub fn open_file_read_handle_by_ref<D: AsBlockDevice>(
+        &self,
+        mut dev: D,
+        r: InodeRef,
+    ) -> Result<SquashfsFileReadHandle<D>> {
+        self.ensure_read_mode("open_file_read_handle_by_ref")?;
+        match self.read_inode_at(dev.as_block_device(), r)? {
+            inode::Inode::File(f) => Ok(self.read_handle_of(dev, &f)),
+            _ => Err(crate::Error::InvalidArgument(format!(
+                "squashfs: inode {r:?} is not a regular file"
+            ))),
+        }
+    }
+
+    /// Read the target of the symbolic link whose inode is at `r`.
+    pub fn read_symlink_by_ref(&self, dev: &mut dyn BlockDevice, r: InodeRef) -> Result<String> {
+        self.ensure_read_mode("read_symlink_by_ref")?;
+        match self.read_inode_at(dev, r)? {
+            inode::Inode::Symlink(s) => Ok(s.target),
+            _ => Err(crate::Error::InvalidArgument(format!(
+                "squashfs: inode {r:?} is not a symlink"
+            ))),
+        }
+    }
+
+    /// Extended attributes of the inode at `r` (see [`Self::read_xattrs`]).
+    pub fn read_xattrs_by_ref(&self, dev: &mut dyn BlockDevice, r: InodeRef) -> Result<Vec<Xattr>> {
+        self.ensure_read_mode("read_xattrs_by_ref")?;
+        let resolved = self.read_inode_at(dev, r)?;
+        self.xattrs_of(dev, &resolved)
     }
 }
 

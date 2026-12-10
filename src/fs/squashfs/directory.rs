@@ -9,7 +9,6 @@
 use crate::Result;
 use crate::block::BlockDevice;
 use crate::fs::EntryKind;
-use crate::fs::squashfs::Compression;
 use crate::fs::squashfs::inode::{self, Inode};
 use crate::fs::squashfs::metablock::MetadataReader;
 
@@ -33,16 +32,23 @@ pub struct RawDirEntry {
     pub inode_number: u32,
 }
 
-/// Read the full set of entries for a directory.
+impl RawDirEntry {
+    /// The entry's 48-bit inode reference: metablock offset (relative to
+    /// the inode table) in bits 16..48, offset within it in bits 0..16.
+    pub fn inode_ref(&self) -> u64 {
+        (u64::from(self.inode_block) << 16) | u64::from(self.inode_offset)
+    }
+}
+
+/// Read the full set of entries for a directory. `mr` must be anchored at
+/// the directory table.
 pub fn read_directory_entries(
     dev: &mut dyn BlockDevice,
-    dir_table_start: u64,
-    compression: Compression,
+    mr: &mut MetadataReader,
     block_index: u32,
     block_offset: u16,
     listing_size: u32,
 ) -> Result<Vec<RawDirEntry>> {
-    let mut mr = MetadataReader::new(dir_table_start, compression);
     let mut block: u64 = block_index as u64;
     let mut offset = block_offset as usize;
     let mut remaining = listing_size as usize;
@@ -117,24 +123,23 @@ pub fn split_path(path: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Walk from the root inode down to `path`, returning the inode at the
-/// final component. The root inode is loaded once and decoded; each path
-/// component triggers one directory listing.
-pub fn resolve_path(
+/// Walk from the inode at `root_ref` down to `path`, returning the inode
+/// reference of the final component. Each directory on the way is decoded
+/// and listed once; the final component's inode is *not* read. `inode_mr`
+/// must be anchored at the inode table, `dir_mr` at the directory table.
+pub fn resolve_ref(
     dev: &mut dyn BlockDevice,
-    inode_table_start: u64,
-    dir_table_start: u64,
-    compression: Compression,
+    inode_mr: &mut MetadataReader,
+    dir_mr: &mut MetadataReader,
     root_ref: u64,
     block_size: u32,
     path: &str,
-) -> Result<Inode> {
-    let mut mr = MetadataReader::new(inode_table_start, compression);
-    let (mut block, mut offset) = inode::inode_ref(root_ref);
-    let mut current = inode::read_inode(dev, &mut mr, block, offset, block_size)?;
+) -> Result<u64> {
+    let mut current = root_ref;
     for part in split_path(path) {
-        let dir = match &current {
-            Inode::Dir(d) => d.clone(),
+        let (block, offset) = inode::inode_ref(current);
+        let dir = match inode::read_inode(dev, inode_mr, block, offset, block_size)? {
+            Inode::Dir(d) => d,
             _ => {
                 return Err(crate::Error::InvalidArgument(format!(
                     "squashfs: component {part:?} is not a directory"
@@ -143,8 +148,7 @@ pub fn resolve_path(
         };
         let entries = read_directory_entries(
             dev,
-            dir_table_start,
-            compression,
+            dir_mr,
             dir.block_index,
             dir.block_offset,
             dir.file_size,
@@ -155,9 +159,7 @@ pub fn resolve_path(
             .ok_or_else(|| {
                 crate::Error::InvalidArgument(format!("squashfs: no such entry {part:?}"))
             })?;
-        block = entry.inode_block as u64;
-        offset = entry.inode_offset;
-        current = inode::read_inode(dev, &mut mr, block, offset, block_size)?;
+        current = entry.inode_ref();
     }
     Ok(current)
 }
