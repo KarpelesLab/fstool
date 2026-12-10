@@ -347,8 +347,17 @@ pub fn convert_image(src: &Path, dst: &Path, opts: &ConvertOptions) -> Result<Co
     Ok(report)
 }
 
+/// Granularity at which [`copy_sectors`] skips all-zero data: a common
+/// host filesystem block, so a raw target stays as sparse as the source's
+/// content allows.
+const ZERO_GRAIN: usize = 4096;
+
 /// Copy `total` bytes from `src` to the fresh, all-zero `dst`, skipping
 /// all-zero pieces so sparse targets stay sparse.
+///
+/// Each chunk read is scanned in [`ZERO_GRAIN`] pieces; runs of non-zero
+/// pieces are written with one call each, and zero pieces are not
+/// written at all.
 pub(crate) fn copy_sectors(
     src: &mut dyn BlockDevice,
     dst: &mut dyn BlockDevice,
@@ -358,11 +367,54 @@ pub(crate) fn copy_sectors(
     let mut off = 0u64;
     while off < total {
         let n = (total - off).min(buf.len() as u64) as usize;
-        src.read_at(off, &mut buf[..n])?;
-        if buf[..n].iter().any(|&b| b != 0) {
-            dst.write_at(off, &buf[..n])?;
+        let chunk = &mut buf[..n];
+        src.read_at(off, chunk)?;
+        let mut pos = 0usize;
+        while pos < n {
+            // Skip zero grains, then take the run of non-zero ones.
+            let grain = |p: usize| &chunk[p..(p + ZERO_GRAIN).min(n)];
+            if grain(pos).iter().all(|&b| b == 0) {
+                pos += grain(pos).len();
+                continue;
+            }
+            let start = pos;
+            while pos < n && grain(pos).iter().any(|&b| b != 0) {
+                pos += grain(pos).len();
+            }
+            dst.write_at(off + start as u64, &chunk[start..pos])?;
         }
         off += n as u64;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::MemoryBackend;
+    use crate::block::test_util::Counting;
+
+    /// Zero grains inside a chunk are not written; adjacent non-zero
+    /// grains go out as one write; the copy is exact.
+    #[test]
+    fn copy_skips_zero_grains_and_coalesces_data() {
+        let total = COPY_CHUNK as u64 * 2 + 5000;
+        let mut src = MemoryBackend::new(total);
+        // Two grains of data, a zero gap, a partial grain straddling the
+        // chunk boundary, and a short non-zero tail.
+        src.write_at(0, &[1u8; 2 * ZERO_GRAIN]).unwrap();
+        src.write_at(10 * ZERO_GRAIN as u64 + 7, &[2u8; 3]).unwrap();
+        src.write_at(COPY_CHUNK as u64 - 1, &[3u8; 2]).unwrap();
+        src.write_at(total - 1, &[4u8]).unwrap();
+        let mut dst = Counting::new(MemoryBackend::new(total));
+        copy_sectors(&mut src, &mut dst, total).unwrap();
+        assert_eq!(dst.inner.as_slice(), src.as_slice());
+        // Runs: [0, 2 grains), grain 10, last grain of chunk 0, first
+        // grain of chunk 1, last (partial) grain of the device.
+        assert_eq!(dst.writes, 5);
+        assert_eq!(
+            dst.written_bytes,
+            (2 + 1 + 1 + 1) as u64 * ZERO_GRAIN as u64 + (5000 % ZERO_GRAIN) as u64
+        );
+    }
 }
