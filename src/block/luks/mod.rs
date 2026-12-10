@@ -215,6 +215,9 @@ pub struct LuksBackend<B: BlockDevice> {
     master_key: MasterKey,
     cursor: u64,
     read_only: bool,
+    /// Reused bounce buffer for partial sectors and for encrypting a
+    /// write's whole sectors out of place (at most [`CHUNK_BYTES`]).
+    scratch: Vec<u8>,
 }
 
 impl<B: BlockDevice> std::fmt::Debug for LuksBackend<B> {
@@ -286,6 +289,7 @@ impl<B: BlockDevice> LuksBackend<B> {
             master_key: mk,
             cursor: 0,
             read_only,
+            scratch: Vec::new(),
         })
     }
 
@@ -585,7 +589,28 @@ impl<B: BlockDevice> LuksBackend<B> {
         Ok(end)
     }
 
+    /// Make `scratch` at least `len` bytes long.
+    fn scratch(&mut self, len: usize) -> &mut [u8] {
+        if self.scratch.len() < len {
+            self.scratch.resize(len, 0);
+        }
+        &mut self.scratch[..len]
+    }
+
+    /// Read and decrypt the single sector `sector` into `scratch[..ss]`.
+    fn read_sector_to_scratch(&mut self, sector: u64) -> Result<()> {
+        let ss = self.cipher.sector_size() as usize;
+        let at = self.payload_offset + sector * ss as u64;
+        self.scratch(ss);
+        let scratch = &mut self.scratch[..ss];
+        self.inner.read_at(at, scratch)?;
+        self.cipher.decrypt(self.iv_tweak + sector, scratch)
+    }
+
     /// Decrypt `[offset, offset + buf.len())` of the payload into `buf`.
+    ///
+    /// Whole sectors are read straight into `buf` and decrypted in place;
+    /// only a partial first or last sector goes through the bounce buffer.
     fn read_plain(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
         if buf.is_empty() {
             return Ok(());
@@ -596,29 +621,33 @@ impl<B: BlockDevice> LuksBackend<B> {
         while done < buf.len() {
             let cur = offset + done as u64;
             let sector = cur / ss;
-            let skew = cur - sector * ss;
-            // Cover the requested bytes with whole sectors, capped so a
-            // huge read doesn't allocate a huge scratch buffer.
-            let want = (buf.len() - done) as u64;
-            let span = (skew + want).min(CHUNK_BYTES.max(ss)).div_ceil(ss) * ss;
-            let mut scratch = vec![0u8; span as usize];
-            let at = self.payload_offset + sector * ss;
-            // The last sector of the payload is a whole sector by
-            // construction, so the read never runs past the container.
-            self.inner.read_at(at, &mut scratch)?;
-            self.cipher.decrypt(self.iv_tweak + sector, &mut scratch)?;
-            let take = ((span - skew) as usize).min(buf.len() - done);
-            buf[done..done + take].copy_from_slice(&scratch[skew as usize..skew as usize + take]);
-            done += take;
+            let skew = (cur - sector * ss) as usize;
+            let left = buf.len() - done;
+            if skew != 0 || (left as u64) < ss {
+                // The last sector of the payload is a whole sector by
+                // construction, so the read never runs past the container.
+                self.read_sector_to_scratch(sector)?;
+                let take = (ss as usize - skew).min(left);
+                buf[done..done + take].copy_from_slice(&self.scratch[skew..skew + take]);
+                done += take;
+            } else {
+                let n = left - left % ss as usize;
+                let out = &mut buf[done..done + n];
+                self.inner.read_at(self.payload_offset + sector * ss, out)?;
+                self.cipher.decrypt(self.iv_tweak + sector, out)?;
+                done += n;
+            }
         }
         Ok(())
     }
 
     /// Encrypt `buf` into `[offset, offset + buf.len())` of the payload.
     ///
-    /// A write that starts or ends mid-sector reads that sector back
+    /// A write that starts or ends mid-sector reads that one sector back
     /// first: the cipher works on whole sectors, so the untouched bytes
-    /// have to be re-encrypted alongside the new ones.
+    /// have to be re-encrypted alongside the new ones. The whole sectors
+    /// in between are encrypted out of place in bounded batches and never
+    /// read.
     fn write_plain(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
         if buf.is_empty() {
             return Ok(());
@@ -635,23 +664,26 @@ impl<B: BlockDevice> LuksBackend<B> {
         while done < buf.len() {
             let cur = offset + done as u64;
             let sector = cur / ss;
-            let skew = cur - sector * ss;
-            let want = (buf.len() - done) as u64;
-            let span = (skew + want).min(CHUNK_BYTES.max(ss)).div_ceil(ss) * ss;
-            let take = ((span - skew) as usize).min(buf.len() - done);
+            let skew = (cur - sector * ss) as usize;
+            let left = buf.len() - done;
             let at = self.payload_offset + sector * ss;
-
-            let mut scratch = vec![0u8; span as usize];
-            let partial = skew != 0 || (take as u64) < span;
-            if partial {
-                // Read-modify-write: pull the covered sectors back as
-                // plaintext, splice the new bytes in, re-encrypt.
-                self.inner.read_at(at, &mut scratch)?;
-                self.cipher.decrypt(self.iv_tweak + sector, &mut scratch)?;
-            }
-            scratch[skew as usize..skew as usize + take].copy_from_slice(&buf[done..done + take]);
-            self.cipher.encrypt(self.iv_tweak + sector, &mut scratch)?;
-            self.inner.write_at(at, &scratch)?;
+            let take = if skew != 0 || (left as u64) < ss {
+                // Read-modify-write of one partial sector.
+                self.read_sector_to_scratch(sector)?;
+                let take = (ss as usize - skew).min(left);
+                self.scratch[skew..skew + take].copy_from_slice(&buf[done..done + take]);
+                take
+            } else {
+                // Whole sectors, encrypted from a copy; capped so a huge
+                // write doesn't allocate a huge buffer.
+                let n = (left - left % ss as usize).min(CHUNK_BYTES.max(ss) as usize);
+                self.scratch(n).copy_from_slice(&buf[done..done + n]);
+                n
+            };
+            let span = (take + skew).div_ceil(ss as usize) * ss as usize;
+            let scratch = &mut self.scratch[..span];
+            self.cipher.encrypt(self.iv_tweak + sector, scratch)?;
+            self.inner.write_at(at, scratch)?;
             done += take;
         }
         Ok(())
@@ -913,6 +945,60 @@ mod tests {
         let mut back = vec![0u8; len];
         vol.read_at(0, &mut back).unwrap();
         assert_eq!(back, data);
+    }
+
+    /// Partial sectors cost one sector of read-back each, and whole
+    /// sectors move in one call with no read-back at all.
+    #[test]
+    fn io_reads_back_only_partial_sectors() {
+        use crate::block::test_util::Counting;
+        let opts = FormatOpts::fast_for_tests();
+        let mut vol = format(
+            Counting::new(MemoryBackend::new(8 * 1024 * 1024)),
+            "pw",
+            &opts,
+        )
+        .unwrap();
+        let ss = vol.block_size() as u64;
+        let data: Vec<u8> = (0..65_536u32).map(|i| (i * 13 % 253) as u8).collect();
+        // A known background, since the fresh payload decrypts to noise.
+        vol.write_at(0, &[0x5au8; 70_000 / 4096 * 4096 + 4096])
+            .unwrap();
+
+        // Unaligned write: head and tail sectors read back, nothing else.
+        vol.inner.reset();
+        vol.write_at(100, &data).unwrap();
+        assert!(vol.inner.read_bytes <= 2 * ss, "{}", vol.inner.read_bytes);
+        assert!(vol.inner.reads <= 2);
+        assert!(vol.inner.writes <= 3);
+        assert_eq!(vol.inner.written_bytes, 65_536 + ss);
+
+        // Aligned write: no read-back, one call.
+        vol.inner.reset();
+        vol.write_at(131_072, &data).unwrap();
+        assert_eq!((vol.inner.reads, vol.inner.writes), (0, 1));
+
+        // Aligned read: one call, exactly the bytes asked for.
+        vol.inner.reset();
+        let mut back = vec![0u8; data.len()];
+        vol.read_at(131_072, &mut back).unwrap();
+        assert_eq!(back, data);
+        assert_eq!((vol.inner.reads, vol.inner.read_bytes), (1, 65_536));
+
+        // Unaligned read: at most head + middle + tail.
+        vol.inner.reset();
+        vol.read_at(100, &mut back).unwrap();
+        assert_eq!(back, data);
+        assert!(vol.inner.reads <= 3);
+        assert!(vol.inner.read_bytes <= 65_536 + ss);
+
+        // Bytes around the unaligned write survived its read-modify-write.
+        let mut edge = [0xffu8; 100];
+        vol.read_at(0, &mut edge).unwrap();
+        assert!(edge.iter().all(|&b| b == 0x5a));
+        let mut after = [0xffu8; 10];
+        vol.read_at(100 + 65_536, &mut after).unwrap();
+        assert!(after.iter().all(|&b| b == 0x5a));
     }
 
     #[test]

@@ -712,3 +712,97 @@ impl<B: BlockDevice + ?Sized> BlockDevice for Box<B> {
         (**self).write_at(offset, buf)
     }
 }
+
+/// Test helpers shared by the backends' unit tests.
+#[cfg(test)]
+pub(crate) mod test_util {
+    use super::BlockDevice;
+    use crate::Result;
+    use crate::io::{self, Read, Seek, SeekFrom, Write};
+
+    /// Wraps a device and counts the I/O that reaches it, so a test can
+    /// put an upper bound on what a layer above costs.
+    #[derive(Debug)]
+    pub(crate) struct Counting<B> {
+        pub(crate) inner: B,
+        /// Read calls (positional and streaming).
+        pub(crate) reads: usize,
+        pub(crate) read_bytes: u64,
+        /// Write calls (positional and streaming).
+        pub(crate) writes: usize,
+        pub(crate) written_bytes: u64,
+    }
+
+    impl<B> Counting<B> {
+        pub(crate) fn new(inner: B) -> Self {
+            Self {
+                inner,
+                reads: 0,
+                read_bytes: 0,
+                writes: 0,
+                written_bytes: 0,
+            }
+        }
+
+        pub(crate) fn reset(&mut self) {
+            self.reads = 0;
+            self.read_bytes = 0;
+            self.writes = 0;
+            self.written_bytes = 0;
+        }
+    }
+
+    impl<B: BlockDevice> Read for Counting<B> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.reads += 1;
+            self.read_bytes += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl<B: BlockDevice> Write for Counting<B> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = self.inner.write(buf)?;
+            self.writes += 1;
+            self.written_bytes += n as u64;
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl<B: BlockDevice> Seek for Counting<B> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    impl<B: BlockDevice> BlockDevice for Counting<B> {
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+        fn total_size(&self) -> u64 {
+            self.inner.total_size()
+        }
+        fn zero_range(&mut self, offset: u64, len: u64) -> Result<()> {
+            self.writes += 1;
+            self.written_bytes += len;
+            self.inner.zero_range(offset, len)
+        }
+        fn sync(&mut self) -> Result<()> {
+            self.inner.sync()
+        }
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            self.reads += 1;
+            self.read_bytes += buf.len() as u64;
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
+            self.writes += 1;
+            self.written_bytes += buf.len() as u64;
+            self.inner.write_at(offset, buf)
+        }
+    }
+}
