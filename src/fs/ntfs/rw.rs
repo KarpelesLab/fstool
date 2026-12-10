@@ -494,8 +494,14 @@ impl<'a> NtfsFileHandle<'a> {
                 })?;
             w.mft_offset(self.rec_no)?
         };
-        let mut old_rec = vec![0u8; self.rec_size];
-        self.dev.read_at(mft_off, &mut old_rec)?;
+        let old_rec = match self.fs.cached_raw_record(self.rec_no) {
+            Some(raw) if raw.len() == self.rec_size => raw,
+            _ => {
+                let mut raw = vec![0u8; self.rec_size];
+                self.dev.read_at(mft_off, &mut raw)?;
+                raw
+            }
+        };
 
         // Gather pending journal entries. The MFT record is the
         // load-bearing one; the parent-dir index patch is best-effort
@@ -530,8 +536,15 @@ impl<'a> NtfsFileHandle<'a> {
             .as_ref()
             .ok_or_else(|| crate::Error::Unsupported("ntfs: writer not initialised".into()))?
             .mft_offset(parent_rec_no)?;
-        let mut rec = vec![0u8; self.rec_size];
-        self.dev.read_at(off, &mut rec)?;
+        let rec = match self.fs.cached_raw_record(parent_rec_no) {
+            Some(raw) if raw.len() == self.rec_size => raw,
+            _ => {
+                let mut raw = vec![0u8; self.rec_size];
+                self.dev.read_at(off, &mut raw)?;
+                raw
+            }
+        };
+        let mut rec = rec;
         let old_rec = rec.clone();
         if mft::apply_fixup(&mut rec, self.sector_size).is_err() {
             return Ok(Vec::new());
@@ -636,7 +649,16 @@ impl<'a> NtfsFileHandle<'a> {
                 break;
             }
             let byte_off = vcn * vcn_unit;
-            if super::writer::read_alloc_bytes(
+            let cached = match super::writer::alloc_byte_to_disk(&runs, self.cluster_size, byte_off)
+            {
+                Some((disk, left)) if left >= block_size as u64 => {
+                    self.fs.cached_raw_index_block(disk, block_size)
+                }
+                _ => None,
+            };
+            if let Some(raw) = cached {
+                block.copy_from_slice(&raw);
+            } else if super::writer::read_alloc_bytes(
                 self.dev,
                 &runs,
                 self.cluster_size,
@@ -728,11 +750,29 @@ pub(super) fn commit_txn(
     entries: &[super::logfile::RedoEntry],
 ) -> Result<()> {
     // The redo entries rewrite records / INDX blocks in place without
-    // going through the writer's caches, so drop what they may shadow.
-    // (Deferred records cannot exist here: `open_file_rw` writes them
-    // back first, and `set_attrs` journals only when none are pending.)
-    fs.wrecs.clear_clean();
-    for e in entries {
+    // going through the writer's caches. Drop the cached copies of what
+    // they overwrite before anything is written (so a failed commit
+    // leaves nothing stale behind), and once the commit has completed,
+    // cache what they wrote. Other cached records stay valid. (Deferred
+    // records cannot exist here: `open_file_rw` writes them back first,
+    // and `set_attrs` journals only when none are pending; one that did
+    // would be left alone, like `clear_clean` leaves it.)
+    let hits: Vec<super::writer::MftHit> = {
+        let w = fs.writer.as_ref().expect("writer present");
+        entries
+            .iter()
+            .map(|e| w.mft_hit(e.target_offset, e.redo_bytes.len() as u64))
+            .collect()
+    };
+    if hits.contains(&super::writer::MftHit::Partial) {
+        fs.wrecs.clear_clean();
+    }
+    for (e, hit) in entries.iter().zip(&hits) {
+        if let super::writer::MftHit::Record(rec) = *hit
+            && !fs.wrecs.is_dirty(rec)
+        {
+            fs.wrecs.forget(rec);
+        }
         fs.indx_cache
             .purge(e.target_offset, e.redo_bytes.len() as u64);
     }
@@ -741,6 +781,27 @@ pub(super) fn commit_txn(
     let was_checked = std::mem::replace(&mut fs.log_checked, false);
     commit_txn_inner(fs, dev, entries)?;
     fs.log_checked = was_checked;
+    // The device now holds every entry's redo bytes.
+    for (e, hit) in entries.iter().zip(&hits) {
+        let mut fixed = e.redo_bytes.clone();
+        let Some(usn) = mft::record_usn(&fixed) else {
+            continue;
+        };
+        if mft::apply_fixup(&mut fixed, mft::NTFS_BLOCK_SIZE).is_err() {
+            continue;
+        }
+        match *hit {
+            super::writer::MftHit::Record(rec) => {
+                if !fs.wrecs.is_dirty(rec) {
+                    fs.wrecs.put_clean(rec, fixed, usn);
+                }
+            }
+            super::writer::MftHit::None if fixed.starts_with(b"INDX") => {
+                fs.indx_cache.insert(e.target_offset, fixed);
+            }
+            _ => {}
+        }
+    }
     Ok(())
 }
 
@@ -844,6 +905,12 @@ impl<'a> NtfsFileHandle<'a> {
     /// Read the `flags` u16 from the current on-disk MFT record. Falls
     /// back to `FLAG_IN_USE` when the record can't be parsed.
     fn read_existing_flags(&mut self) -> Result<u16> {
+        if !self.fs.wrecs.is_dirty(self.rec_no)
+            && let Some(c) = self.fs.wrecs.get(self.rec_no)
+            && c.bytes.len() == self.rec_size
+        {
+            return Ok(mft::RecordHeader::parse(&c.bytes)?.flags);
+        }
         let off = self
             .fs
             .writer
@@ -863,6 +930,15 @@ impl<'a> NtfsFileHandle<'a> {
 /// Resolve `$LogFile`'s on-disk byte offset and total size by reading
 /// MFT record 2 and decoding its non-resident `$DATA` run list.
 fn locate_logfile(fs: &mut super::Ntfs, dev: &mut dyn BlockDevice) -> Result<(u64, u64)> {
+    if let Some(loc) = fs.logfile_loc {
+        return Ok(loc);
+    }
+    let loc = locate_logfile_uncached(fs, dev)?;
+    fs.logfile_loc = Some(loc);
+    Ok(loc)
+}
+
+fn locate_logfile_uncached(fs: &mut super::Ntfs, dev: &mut dyn BlockDevice) -> Result<(u64, u64)> {
     let (rec_size, sector_size, cluster_size) = {
         let w = fs.writer.as_ref().expect("writer present");
         (
@@ -1124,14 +1200,10 @@ impl super::Ntfs {
                 w.cluster_size,
             )
         };
-        let off = self
-            .writer
-            .as_ref()
-            .expect("writer present")
-            .mft_offset(rec_no)?;
-        let mut rec = vec![0u8; rec_size];
-        dev.read_at(off, &mut rec)?;
-        mft::apply_fixup(&mut rec, sector_size)?;
+        // Fixed-up record, through the writer's record cache (nothing is
+        // deferred: write_back_records ran above).
+        let rec = self.writer_record(dev, rec_no)?;
+        debug_assert_eq!(rec.len(), rec_size);
         let hdr = mft::RecordHeader::parse(&rec)?;
         if hdr.is_directory() {
             return Err(crate::Error::InvalidArgument(format!(

@@ -3124,6 +3124,8 @@ fn bulk_build_reads_are_bounded() {
 struct WriteLog {
     inner: MemoryBackend,
     writes: Vec<(u64, u64)>,
+    /// `(offset, len)` of every positional read.
+    reads: Vec<(u64, u64)>,
 }
 
 impl std::io::Read for WriteLog {
@@ -3165,6 +3167,7 @@ impl BlockDevice for WriteLog {
         self.inner.sync()
     }
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> crate::Result<()> {
+        self.reads.push((offset, buf.len() as u64));
         self.inner.read_at(offset, buf)
     }
     fn write_at(&mut self, offset: u64, buf: &[u8]) -> crate::Result<()> {
@@ -3183,6 +3186,7 @@ fn flush_rewrites_only_changed_bitmap_bytes() {
     let mut dev = WriteLog {
         inner: dev,
         writes: Vec::new(),
+        reads: Vec::new(),
     };
     ntfs.create_dir(&mut dev, "/d", FileMeta::default())
         .unwrap();
@@ -3265,6 +3269,7 @@ fn large_directory_rebuild_writes_only_changed_index_blocks() {
     let mut dev = WriteLog {
         inner: dev,
         writes: Vec::new(),
+        reads: Vec::new(),
     };
     ntfs.create_dir(&mut dev, "/big", FileMeta::default())
         .unwrap();
@@ -3320,5 +3325,99 @@ fn large_directory_rebuild_writes_only_changed_index_blocks() {
     }
     for i in N - 21..N {
         assert!(ro.lookup_path(&mut dev, &format!("/big/f{i:05}")).is_err());
+    }
+}
+
+/// A journalled commit keeps `$LogFile`'s location and every cached
+/// record / INDX block it did not touch, and refreshes the ones it
+/// wrote: repeated syncs of a file in a promoted directory no longer
+/// re-read MFT record 2, the file's own record, or the parent's index
+/// blocks (each sync used to drop the whole record cache and walk the
+/// parent's `$I30` tree from the device). What lands on disk is
+/// unchanged.
+#[test]
+fn journalled_syncs_reuse_cached_metadata() {
+    use crate::fs::{Filesystem, OpenFlags};
+    use std::io::Write as _;
+    use std::path::Path;
+
+    let (dev, mut ntfs) = fresh_volume(32 * 1024 * 1024);
+    let mut dev = WriteLog {
+        inner: dev,
+        writes: Vec::new(),
+        reads: Vec::new(),
+    };
+    ntfs.create_dir(&mut dev, "/d", FileMeta::default())
+        .unwrap();
+    for i in 0..600 {
+        put_file(&mut ntfs, &mut dev, &format!("/d/f{i:04}"), b"x", 0);
+    }
+    put_file(&mut ntfs, &mut dev, "/d/target", b"0", 0);
+    ntfs.flush(&mut dev).unwrap();
+    let target = ntfs.lookup_path(&mut dev, "/d/target").unwrap();
+    let rec_size = u64::from(ntfs.writer.as_ref().unwrap().layout.mft_record_size);
+    let slot = |ntfs: &Ntfs, rec: u64| {
+        let off = ntfs.writer.as_ref().unwrap().mft_offset(rec).unwrap();
+        (off, off + rec_size)
+    };
+    let (log_rec, target_rec) = (slot(&ntfs, 2), slot(&ntfs, target));
+    let touches = |reads: &[(u64, u64)], (lo, hi): (u64, u64)| {
+        reads.iter().any(|&(o, l)| o < hi && o + l > lo)
+    };
+
+    let append = |ntfs: &mut Ntfs, dev: &mut WriteLog, bytes: &[u8]| {
+        let mut h = Filesystem::open_file_rw(
+            ntfs,
+            dev,
+            Path::new("/d/target"),
+            OpenFlags {
+                append: true,
+                ..OpenFlags::default()
+            },
+            None,
+        )
+        .unwrap();
+        // One sync per byte: each journals the record and patches the
+        // parent's index entry (the file size changes every time).
+        for b in bytes {
+            h.write_all(std::slice::from_ref(b)).unwrap();
+            h.sync().unwrap();
+        }
+    };
+    append(&mut ntfs, &mut dev, b"a");
+
+    dev.reads.clear();
+    append(&mut ntfs, &mut dev, b"bcdefg");
+    assert!(
+        !touches(&dev.reads, log_rec),
+        "MFT record 2 re-read to find $LogFile"
+    );
+    assert!(
+        !touches(&dev.reads, target_rec),
+        "the file's own record re-read"
+    );
+    // Each sync reads $LogFile's two restart pages; opening the handle
+    // checks the log. The parent's ~16 INDX blocks and the records come
+    // from the caches.
+    assert!(
+        dev.reads.len() <= 48,
+        "reopen + 6 syncs took {} reads",
+        dev.reads.len()
+    );
+
+    let mut ro = Ntfs::open(&mut dev).unwrap();
+    let mut body = Vec::new();
+    ro.open_file_reader(&mut dev, "/d/target")
+        .unwrap()
+        .read_to_end(&mut body)
+        .unwrap();
+    assert_eq!(body, b"0abcdefg");
+    assert_eq!(
+        ro.getattr(&mut dev, Path::new("/d/target")).unwrap().size,
+        8
+    );
+    assert_eq!(ro.list_path(&mut dev, "/d").unwrap().len(), 601);
+    for i in [0, 299, 599] {
+        ro.lookup_path(&mut dev, &format!("/d/f{i:04}")).unwrap();
     }
 }

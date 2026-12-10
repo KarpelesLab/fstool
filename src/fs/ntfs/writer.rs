@@ -171,6 +171,37 @@ impl WriterState {
         self.layout.bitmap.allocate(count)
     }
 
+    /// Where a write of `len` bytes at device offset `off` lands in
+    /// `$MFT`: exactly one whole record slot ([`MftHit::Record`]), some
+    /// other part of it ([`MftHit::Partial`]), or nowhere.
+    pub(super) fn mft_hit(&self, off: u64, len: u64) -> MftHit {
+        let rec_size = self.layout.mft_record_size as u64;
+        let end = off.saturating_add(len);
+        let mut walked: u64 = 0;
+        let mut hit = MftHit::None;
+        for &(lcn, length) in &self.layout.mft_extents {
+            let start = lcn.saturating_mul(self.cluster_size);
+            let span = length.saturating_mul(self.cluster_size);
+            let stop = start.saturating_add(span);
+            if off < stop && end > start {
+                let rel = off.wrapping_sub(start);
+                if off >= start
+                    && rec_size > 0
+                    && len == rec_size
+                    && rel % rec_size == 0
+                    && end <= stop
+                    && hit == MftHit::None
+                {
+                    hit = MftHit::Record((walked + rel) / rec_size);
+                } else {
+                    return MftHit::Partial;
+                }
+            }
+            walked = walked.saturating_add(span);
+        }
+        hit
+    }
+
     /// Compute the physical byte offset for MFT record `rec_no`.
     pub fn mft_offset(&self, rec_no: u64) -> Result<u64> {
         let rec_size = self.layout.mft_record_size as u64;
@@ -188,6 +219,17 @@ impl WriterState {
             "ntfs: record {rec_no} past end of $MFT"
         )))
     }
+}
+
+/// See [`WriterState::mft_hit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MftHit {
+    /// Touches no MFT record.
+    None,
+    /// Covers exactly the slot of this record.
+    Record(u64),
+    /// Touches `$MFT` some other way.
+    Partial,
 }
 
 /// Public helpers exposed on [`super::Ntfs`].
@@ -1168,6 +1210,32 @@ impl super::Ntfs {
         let mut buf = vec![0u8; self.boot.mft_record_size() as usize];
         self.read_mft_record(dev, rec_no, &mut buf)?;
         Ok(buf)
+    }
+
+    /// On-disk (fixup-installed) bytes of MFT record `rec_no`, rebuilt
+    /// from the writer's record cache: `None` unless it holds a clean
+    /// copy. The cached fixed-up record plus its on-device USN determine
+    /// the raw bytes exactly (the USN goes over every sector tail, the
+    /// tails into the update sequence array).
+    pub(super) fn cached_raw_record(&self, rec_no: u64) -> Option<Vec<u8>> {
+        if self.wrecs.is_dirty(rec_no) {
+            return None;
+        }
+        let c = self.wrecs.get(rec_no)?;
+        let mut raw = c.bytes.clone();
+        mft::install_fixup(&mut raw, mft::NTFS_BLOCK_SIZE, c.usn);
+        Some(raw)
+    }
+
+    /// On-disk bytes of the `len`-byte INDX block at device offset
+    /// `disk`, rebuilt from the INDX cache (see
+    /// [`Self::cached_raw_record`]); the fixed-up copy keeps its USN in
+    /// the update sequence array.
+    pub(super) fn cached_raw_index_block(&self, disk: u64, len: usize) -> Option<Vec<u8>> {
+        let mut raw = self.indx_cache.get(disk, len)?.to_vec();
+        let usn = mft::record_usn(&raw)?;
+        mft::install_fixup(&mut raw, mft::NTFS_BLOCK_SIZE, usn);
+        Some(raw)
     }
 
     /// Write `raw` (a record with its fixup installed) to MFT slot

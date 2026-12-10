@@ -276,6 +276,9 @@ pub struct Ntfs {
     /// transaction since has completed, so `ensure_clean_log` can skip
     /// re-reading it.
     log_checked: bool,
+    /// `$LogFile`'s `(device byte offset, size)`, resolved from MFT
+    /// record 2 once per handle (nothing this crate writes moves it).
+    logfile_loc: Option<(u64, u64)>,
     /// What the last `flush` left on disk for `$Bitmap` / the MFT bitmap,
     /// so the next one rewrites only the bytes that changed.
     flushed_bitmaps: Option<writer::FlushedBitmaps>,
@@ -329,6 +332,7 @@ impl Ntfs {
             indx_cache: cache::IndexBlockCache::default(),
             staged_names: HashMap::new(),
             log_checked: false,
+            logfile_loc: None,
             flushed_bitmaps: None,
             writer: None,
         })

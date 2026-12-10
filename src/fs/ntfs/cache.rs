@@ -48,6 +48,11 @@ impl WriterRecordCache {
         self.recs.get(&rec)
     }
 
+    /// `rec` holds a change not yet written to the device.
+    pub fn is_dirty(&self, rec: u64) -> bool {
+        self.dirty.contains(&rec)
+    }
+
     pub fn has_dirty(&self) -> bool {
         !self.dirty.is_empty()
     }
