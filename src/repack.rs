@@ -3231,9 +3231,10 @@ mod ext_walk_tests {
             sink.update_dir("/d/new", meta, &[]).unwrap();
         }
         // `/d` alone is ~50 blocks: one scan of it per entry would read
-        // well over 100 MiB here.
+        // well over 100 MiB here. Each create still reads a block or so
+        // (inode table, bitmaps) the first time it touches it: ~1.6 MiB.
         assert!(
-            dev.read_bytes <= 1024 * 1024,
+            dev.read_bytes <= 4 * 1024 * 1024,
             "{} bytes read writing 2600 entries",
             dev.read_bytes
         );

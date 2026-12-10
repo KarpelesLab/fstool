@@ -900,9 +900,10 @@ fn trait_creates_in_wide_dir_do_not_rescan_it() {
         .unwrap();
     }
     // `/d` is ~50 blocks; a scan per resolution would read ~50 KiB
-    // several hundred times over.
+    // several hundred times over (~45 MiB). Cold inode-table and bitmap
+    // blocks still cost about a block per create: ~800 KiB.
     assert!(
-        dev.read_bytes <= 512 * 1024,
+        dev.read_bytes <= 2 * 1024 * 1024,
         "{} bytes read for 900 path-addressed creates",
         dev.read_bytes
     );
