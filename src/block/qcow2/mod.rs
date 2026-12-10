@@ -1122,8 +1122,7 @@ impl Qcow2Backend {
             out.copy_from_slice(&scratch[from..from + out.len()]);
             return Ok(());
         }
-        self.file.seek(SeekFrom::Start(phys + in_cluster))?;
-        self.file.read_exact(out)?;
+        crate::block::file::pread_exact(&self.file, out, phys + in_cluster)?;
         Ok(())
     }
 
@@ -1165,8 +1164,7 @@ impl Qcow2Backend {
             self.file.write_all(&scratch)?;
             return Ok(());
         }
-        self.file.seek(SeekFrom::Start(phys + in_cluster))?;
-        self.file.write_all(data)?;
+        crate::block::file::pwrite_all(&self.file, data, phys + in_cluster)?;
         Ok(())
     }
 
