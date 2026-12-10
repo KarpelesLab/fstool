@@ -3463,7 +3463,7 @@ fn cat_tar_stream(
         None => index.open_body(&want, || open_decoded_stream_plain(image))?,
     };
     let mut out = std::io::stdout().lock();
-    std::io::copy(&mut body, &mut out)?;
+    copy_large(&mut body, &mut out)?;
     Ok(())
 }
 
@@ -4801,6 +4801,24 @@ fn join_image_path(dir: &str, name: &str) -> String {
     }
 }
 
+/// `std::io::copy` with a 256 KiB buffer: `io::copy` pulls 8 KiB at a
+/// time, which turns every 8 KiB of a body into a read of the source.
+#[cfg(any(feature = "tar", feature = "hfs", feature = "hfs-plus"))]
+fn copy_large(r: &mut dyn std::io::Read, w: &mut dyn std::io::Write) -> std::io::Result<u64> {
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match r.read(&mut buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        w.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+}
+
 fn cat(image: &str, path: &str, style: PathStyle, password: Option<&str>) -> fstool::Result<()> {
     #[cfg(feature = "tar")]
     if let Some(algo) = tar_input_codec(image) {
@@ -4836,7 +4854,7 @@ fn cat_rsrc(
         let cpath = path_style::to_canonical(path, fs.kind(), style);
         let mut out = std::io::stdout().lock();
         let mut r = fs.open_resource_fork_reader(dev, &cpath)?;
-        std::io::copy(&mut r, &mut out)?;
+        copy_large(&mut r, &mut out)?;
         Ok(())
     })
 }
