@@ -1807,17 +1807,62 @@ impl UdfImage {
         for (off, bytes) in &self.raw {
             dev.write_at(*off, bytes)?;
         }
-        for (block, bytes) in &self.writes {
-            let padded = round_up(bytes.len().max(1) as u64, bs) as usize;
-            if padded == bytes.len() {
-                dev.write_at(block * bs, bytes)?;
-            } else {
-                let mut b = bytes.clone();
-                b.resize(padded, 0);
-                dev.write_at(block * bs, &b)?;
+        // Every write is block-aligned and zero-padded to whole blocks, so
+        // applying them in order is the same as giving each block the
+        // content of the last write covering it. Resolve that per block,
+        // then emit the blocks in address order as one device write per
+        // contiguous run (File Entries, directory blocks, the metadata
+        // partition and its mirror, ...) instead of one write per
+        // descriptor.
+        const RUN_CAP: usize = 1 << 20;
+        let bsz = bs as usize;
+        let mut last: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+        for (i, (block, bytes)) in self.writes.iter().enumerate() {
+            let n = bytes.len().max(1).div_ceil(bsz);
+            for k in 0..n {
+                last.insert(block + k as u64, (i, k * bsz));
             }
         }
+        let mut run: Vec<u8> = Vec::new();
+        let mut run_start = 0u64;
+        let mut next = 0u64;
+        for (&block, &(i, at)) in &last {
+            if run.is_empty() || block != next || run.len() >= RUN_CAP {
+                if !run.is_empty() {
+                    dev.write_at(run_start * bs, &run)?;
+                    run.clear();
+                }
+                run_start = block;
+            }
+            let bytes = &self.writes[i].1;
+            let end = run.len() + bsz;
+            if at < bytes.len() {
+                run.extend_from_slice(&bytes[at..(at + bsz).min(bytes.len())]);
+            }
+            run.resize(end, 0);
+            next = block + 1;
+        }
+        if !run.is_empty() {
+            dev.write_at(run_start * bs, &run)?;
+        }
         Ok(())
+    }
+
+    /// The straightforward form of [`write`](Self::write): every
+    /// descriptor written on its own, in list order. Returns how many
+    /// block writes that took. Kept for tests to compare against.
+    #[cfg(test)]
+    pub(crate) fn write_each(&self, dev: &mut dyn BlockDevice) -> Result<usize> {
+        let bs = u64::from(self.bs);
+        for (off, bytes) in &self.raw {
+            dev.write_at(*off, bytes)?;
+        }
+        for (block, bytes) in &self.writes {
+            let mut b = bytes.clone();
+            b.resize(round_up(bytes.len().max(1) as u64, bs) as usize, 0);
+            dev.write_at(block * bs, &b)?;
+        }
+        Ok(self.writes.len())
     }
 }
 

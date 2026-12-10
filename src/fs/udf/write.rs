@@ -404,10 +404,15 @@ impl UdfWriter {
                 let blocks = len.div_ceil(bs);
                 let end = (at + blocks) * bs;
                 if !self.opts.fill_device || end <= dev.total_size() {
-                    dev.write_at(at * bs, chunk)?;
-                    let pad = (blocks * bs - len) as usize;
-                    if pad > 0 {
-                        dev.write_at(at * bs + len, &vec![0u8; pad])?;
+                    // Fold the final block's zero pad into the same write
+                    // (`CHUNK` is a whole number of blocks, so it fits).
+                    let padded = (blocks * bs) as usize;
+                    if padded <= buf.len() {
+                        buf[n..padded].fill(0);
+                        dev.write_at(at * bs, &buf[..padded])?;
+                    } else {
+                        dev.write_at(at * bs, &buf[..n])?;
+                        dev.write_at(at * bs + len, &vec![0u8; padded - n])?;
                     }
                 } else {
                     return Err(crate::Error::InvalidArgument(format!(

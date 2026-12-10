@@ -734,3 +734,52 @@ fn getattr_after_list_reads_nothing() {
     );
     assert!(fs.getattr(&mut dev, Path::new("/a/b/c/many/nope")).is_err());
 }
+
+/// `UdfImage::write` resolves overlapping descriptors per block and
+/// emits contiguous runs: the bytes match writing every descriptor on
+/// its own in order, in a small fraction of the device writes.
+#[test]
+fn image_write_coalesces_descriptors() {
+    use crate::block::test_util::Counting;
+    const DEV: usize = 16 << 20;
+    for &rev in UdfRevision::WRITABLE {
+        let mut tree = UdfTree::new();
+        for i in 0..300 {
+            tree.add_file(
+                &format!("/d/f{i:03}"),
+                FileData::contiguous(300, 10),
+                meta(0o644),
+            )
+            .unwrap();
+        }
+        let opts = FormatOpts {
+            revision: rev,
+            ..FormatOpts::default()
+        };
+        let part = BlockRange::new(257, 7000);
+        let need = UdfImage::requirements(&tree, &opts, part.len).unwrap();
+        let mut placement = UdfPlacement::new(2048, 7258, part);
+        placement.free = vec![BlockRange::new(4000, need.metadata_blocks + 8)];
+        let image = UdfImage::build(&tree, &opts, &placement).unwrap();
+
+        let junk: Vec<u8> = (0..DEV).map(|i| (i % 251) as u8).collect();
+        let mut each = MemoryBackend::new(DEV as u64);
+        each.write_at(0, &junk).unwrap();
+        let mut runs = Counting::new(MemoryBackend::new(DEV as u64));
+        runs.inner.write_at(0, &junk).unwrap();
+        let descriptors = image.write_each(&mut each).unwrap();
+        image.write(&mut runs).unwrap();
+        assert!(
+            runs.inner.as_slice() == each.as_slice(),
+            "{rev}: coalesced write differs"
+        );
+        assert!(descriptors >= 300, "{rev}: {descriptors}");
+        assert!(
+            runs.writes * 5 <= descriptors,
+            "{rev}: {} writes for {descriptors} descriptors",
+            runs.writes
+        );
+        let mut fs = Udf::open(&mut runs).unwrap();
+        assert_eq!(fs.list(&mut runs, Path::new("/d")).unwrap().len(), 300);
+    }
+}
