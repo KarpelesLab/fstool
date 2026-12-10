@@ -154,8 +154,11 @@ pub struct WriteState {
     /// `fragment_entries.len()` for files whose tail lands in the current
     /// (not-yet-flushed) buffer.
     frag_block_count: u32,
-    /// Per-file on-disk layout, recorded as each file streams.
-    file_layouts: BTreeMap<String, FileLayout>,
+    /// Per-file on-disk layout, recorded as each file streams. Data blocks
+    /// in flight name their file by index here (no per-block path).
+    file_layouts: Vec<FileLayout>,
+    /// Path → index into `file_layouts` (the latest layout for a path).
+    file_layout_index: BTreeMap<String, usize>,
     /// 64 KiB staging buffer reused for copying tails into `frag_buf`.
     data_scratch: Vec<u8>,
     /// Whether [`Self::ensure_data_phase`] has run (placeholder superblock
@@ -192,7 +195,8 @@ impl WriteState {
             frag_buf: Vec::new(),
             fragment_entries: Vec::new(),
             frag_block_count: 0,
-            file_layouts: BTreeMap::new(),
+            file_layouts: Vec::new(),
+            file_layout_index: BTreeMap::new(),
             data_scratch: Vec::new(),
             data_started: false,
         }
@@ -324,6 +328,7 @@ impl WriteState {
             self.compression,
             next_disk_offset,
             threads,
+            self.block_size as usize,
         ));
         self.data_next_offset = next_disk_offset;
         if self.data_scratch.is_empty() {
@@ -344,7 +349,10 @@ impl WriteState {
         self.fragment_entries.push((0, 0)); // back-patched after the pool drains
         self.frag_block_count += 1;
         let pipe = self.data_pipe.as_mut().expect("data phase started");
-        pipe.submit(dev, buf, EmitTarget::Fragment { entry_idx })
+        pipe.submit(dev, buf, EmitTarget::Fragment { entry_idx })?;
+        // The next fragment block accumulates in a recycled buffer.
+        self.frag_buf = pipe.take_empty();
+        Ok(())
     }
 
     /// Stream one file's payload to the data area: full blocks via the
@@ -357,8 +365,10 @@ impl WriteState {
         reader: &mut dyn Read,
         total: u64,
     ) -> Result<()> {
-        let block_size = self.block_size;
-        let mut layout = FileLayout {
+        // The layout is registered up front so in-flight data blocks can
+        // name it by index; it is filled in as the file streams.
+        let layout_idx = self.file_layouts.len();
+        self.file_layouts.push(FileLayout {
             // `blocks_start` is back-patched from the first data block's
             // actual write offset; left 0 for fragment-only and empty
             // files (where it is unused).
@@ -367,9 +377,24 @@ impl WriteState {
             fragment_index: 0xFFFF_FFFF,
             fragment_offset: 0,
             file_size: total,
-        };
+        });
+        self.stream_into_layout(dev, layout_idx, reader, total)?;
+        // Only a fully streamed file replaces the layout a path resolves to.
+        self.file_layout_index.insert(path.to_string(), layout_idx);
+        Ok(())
+    }
+
+    /// The body of [`Self::stream_file`]: stream `total` bytes of `reader`
+    /// into the data area, recording them in `file_layouts[layout_idx]`.
+    fn stream_into_layout(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        layout_idx: usize,
+        reader: &mut dyn Read,
+        total: u64,
+    ) -> Result<()> {
+        let block_size = self.block_size;
         if total == 0 {
-            self.file_layouts.insert(path.to_string(), layout);
             return Ok(());
         }
         if total < block_size as u64 {
@@ -383,24 +408,26 @@ impl WriteState {
             let res = copy_to_buf(reader, &mut scratch, total, &mut self.frag_buf);
             self.data_scratch = scratch;
             res?;
+            let layout = &mut self.file_layouts[layout_idx];
             layout.fragment_index = self.frag_block_count;
             layout.fragment_offset = off as u32;
-            self.file_layouts.insert(path.to_string(), layout);
             return Ok(());
         }
         let mut consumed: u64 = 0;
         while total - consumed >= block_size as u64 {
-            // Fresh buffer per block — it is moved to a worker thread.
-            let mut block_buf = vec![0u8; block_size as usize];
-            read_exact(reader, &mut block_buf)?;
-            layout.block_size_words.push(0); // back-patched with the size word
-            let block_idx = layout.block_size_words.len() - 1;
             let pipe = self.data_pipe.as_mut().expect("data phase started");
+            // The buffer is moved to a worker thread; the pipeline hands
+            // back written blocks for reuse.
+            let mut block_buf = pipe.take_block(block_size as usize);
+            read_exact(reader, &mut block_buf)?;
+            let words = &mut self.file_layouts[layout_idx].block_size_words;
+            words.push(0); // back-patched with the size word
+            let block_idx = words.len() - 1;
             pipe.submit(
                 dev,
                 block_buf,
                 EmitTarget::Data {
-                    file_key: path.to_string(),
+                    layout: layout_idx,
                     block_idx,
                     first: block_idx == 0,
                 },
@@ -417,10 +444,10 @@ impl WriteState {
             let res = copy_to_buf(reader, &mut scratch, tail as u64, &mut self.frag_buf);
             self.data_scratch = scratch;
             res?;
+            let layout = &mut self.file_layouts[layout_idx];
             layout.fragment_index = self.frag_block_count;
             layout.fragment_offset = off as u32;
         }
-        self.file_layouts.insert(path.to_string(), layout);
         Ok(())
     }
 
@@ -679,14 +706,11 @@ impl WriteState {
             let (off, size_word) = results[seq];
             match target {
                 EmitTarget::Data {
-                    file_key,
+                    layout,
                     block_idx,
                     first,
                 } => {
-                    let layout = self
-                        .file_layouts
-                        .get_mut(file_key)
-                        .expect("data block targets an existing file layout");
+                    let layout = &mut self.file_layouts[*layout];
                     layout.block_size_words[*block_idx] = size_word;
                     if *first {
                         layout.blocks_start = off;
@@ -701,6 +725,7 @@ impl WriteState {
         // Hand the streamed state off to the locals Phase B+ expects.
         let mut next_disk_offset = self.data_next_offset;
         let file_layouts = std::mem::take(&mut self.file_layouts);
+        let file_layout_index = std::mem::take(&mut self.file_layout_index);
         let fragment_entries = std::mem::take(&mut self.fragment_entries);
         // `file_keys` preserves the deterministic iteration order Phase B
         // relies on.
@@ -775,7 +800,7 @@ impl WriteState {
             let force_ext = link_count > 1;
             match &entry.kind {
                 BuiltKind::File => {
-                    let layout = &file_layouts[path];
+                    let layout = &file_layouts[file_layout_index[path]];
                     if layout.blocks_start > u32::MAX as u64 {
                         return Err(crate::Error::InvalidImage(
                             "squashfs: blocks_start > 4GiB not supported by writer".into(),
@@ -978,10 +1003,9 @@ impl WriteState {
         // simply record the post-non-dir-inode raw_offset for each dir.
         let mut dir_raw_offsets: BTreeMap<String, usize> = BTreeMap::new();
         // Encode directory listings into a single raw byte buffer; record
-        // each directory's (raw_offset, raw_size). One or more runs per
-        // listing — see step 8.
+        // each directory's (raw_offset, raw_size) in `listing_offsets`. One
+        // or more runs per listing — see step 8.
         let mut dir_table_raw: Vec<u8> = Vec::new();
-        let mut dir_listing_offsets: BTreeMap<String, (usize, usize)> = BTreeMap::new(); // path -> (raw_offset, raw_size)
 
         // Decide which directories need the extended-dir inode form
         // (40 bytes instead of 32). We promote a dir to ext form when its
@@ -1040,6 +1064,93 @@ impl WriteState {
         // are compressed again.
         let mut inode_chunker = MetablockChunker::default();
         let mut dir_chunker = MetablockChunker::default();
+
+        // What a round needs, resolved once. A round only moves metablock
+        // boundaries: each listed child's raw inode offset, inode number
+        // and name, and each directory's ids, xattr index and link count
+        // stay the same, so the rounds index plain vectors instead of
+        // rebuilding path-keyed maps.
+        struct ListEntry<'a> {
+            name: &'a str,
+            /// Raw offset of the child's inode in `inode_table_raw`.
+            raw: usize,
+            ino: u32,
+            kind: u16,
+        }
+        struct DirPlan<'a> {
+            entries: Vec<ListEntry<'a>>,
+            /// Raw offset of the directory's own inode.
+            raw: usize,
+            is_ext: bool,
+            ino: u32,
+            parent_ino: u32,
+            uid_idx: u16,
+            gid_idx: u16,
+            xattr_idx: u32,
+            link_count: u32,
+            mode: u16,
+            mtime: u32,
+        }
+        // A directory's inode wins over a non-directory of the same path,
+        // as when both were keyed into one map.
+        let raw_of = |p: &str| -> usize {
+            *dir_raw_offsets
+                .get(p)
+                .or_else(|| nondir_raw_offsets.get(p))
+                .expect("listed child has an inode")
+        };
+        let mut plans: Vec<DirPlan> = Vec::with_capacity(self.dirs.len());
+        for d in self.dirs.keys() {
+            let listing = &listings[d];
+            let mut entries = Vec::with_capacity(listing.len());
+            for (name, child_path, kind) in listing {
+                // SQUASHFS_NAME_LEN: a directory entry name is at most 256
+                // bytes; the kernel and unsquashfs reject longer ones, so
+                // refuse to emit them.
+                if name.is_empty() || name.len() > 256 {
+                    return Err(crate::Error::InvalidArgument(format!(
+                        "squashfs: entry name {name:?} is {} bytes; limit is 256",
+                        name.len()
+                    )));
+                }
+                entries.push(ListEntry {
+                    name,
+                    raw: raw_of(child_path),
+                    ino: inode_numbers[child_path],
+                    kind: *kind,
+                });
+            }
+            let parent_ino = if d == "/" {
+                inode_numbers["/"]
+            } else {
+                inode_numbers[&parent_path(d)]
+            };
+            let dir_meta = &self.dirs[d];
+            plans.push(DirPlan {
+                entries,
+                raw: dir_raw_offsets[d],
+                is_ext: dir_is_ext[d],
+                ino: inode_numbers[d],
+                parent_ino,
+                uid_idx: 0,
+                gid_idx: 0,
+                xattr_idx: 0,
+                link_count: count_subdirs(&listings, d) as u32 + 2,
+                mode: dir_meta.meta.mode,
+                mtime: dir_meta.meta.mtime,
+            });
+        }
+        // Intern directory ids and xattr sets in the order the patch pass
+        // visits them (uid, gid, xattrs per directory), so the id and
+        // xattr tables come out as they always have.
+        for (plan, dir_meta) in plans.iter_mut().zip(self.dirs.values()) {
+            plan.uid_idx = intern_id(dir_meta.meta.uid)?;
+            plan.gid_idx = intern_id(dir_meta.meta.gid)?;
+            plan.xattr_idx = intern_xattr(&dir_meta.xattrs, &mut xattr_sets, &mut xattr_set_index);
+        }
+        // Per directory: (raw offset, raw size) of its listing this round.
+        let mut listing_offsets: Vec<(usize, usize)> = vec![(0, 0); plans.len()];
+
         for iter in 0..MAX_META_ITERS {
             if iter == MAX_META_ITERS / 2 {
                 meta_compression = Compression::Unknown(0);
@@ -1049,15 +1160,7 @@ impl WriteState {
             let raw_to_pos = |raw_off: usize| -> (u32, u16) {
                 (inode_block_rel_map[raw_off / 8192], (raw_off % 8192) as u16)
             };
-            inode_positions.clear();
-            for (path, &ro) in &nondir_raw_offsets {
-                inode_positions.insert(path.clone(), raw_to_pos(ro));
-            }
-            for (path, &ro) in &dir_raw_offsets {
-                inode_positions.insert(path.clone(), raw_to_pos(ro));
-            }
             dir_table_raw.clear();
-            dir_listing_offsets.clear();
 
             // ---- 8) Encode directory listings. ----
             //
@@ -1065,74 +1168,55 @@ impl WriteState {
             // header. We emit a single run per directory whose entries share
             // the same inode-table metablock; if a directory's children
             // straddle multiple inode blocks we split into runs accordingly.
-            for d in self.dirs.keys() {
-                let entries = &listings[d];
+            for (plan, slot) in plans.iter().zip(listing_offsets.iter_mut()) {
+                let entries = &plan.entries;
                 let raw_start = dir_table_raw.len();
-                if entries.is_empty() {
-                    dir_listing_offsets.insert(d.clone(), (raw_start, 0));
-                    continue;
-                }
                 // Group entries by their child's inode metablock (block_rel)
                 // — within a run the entries' signed inode_number_offset is
                 // also bounded to fit i16.
                 let mut idx = 0;
                 while idx < entries.len() {
-                    let (_name0, child0_path, _kind0) = &entries[idx];
-                    let (start_block, _) = inode_positions[child0_path];
-                    let base_inode = inode_numbers[child0_path];
-                    let mut run_entries: Vec<&(String, String, u16)> = Vec::new();
+                    let (start_block, _) = raw_to_pos(entries[idx].raw);
+                    let base_inode = entries[idx].ino;
+                    let run_start = idx;
                     while idx < entries.len() {
-                        let (_n, cp, _k) = &entries[idx];
-                        let (cb, _co) = inode_positions[cp];
+                        let e = &entries[idx];
+                        let (cb, _co) = raw_to_pos(e.raw);
                         if cb != start_block {
                             break;
                         }
-                        let ci = inode_numbers[cp];
-                        let diff = ci as i64 - base_inode as i64;
+                        let diff = e.ino as i64 - base_inode as i64;
                         if !(-32768..=32767).contains(&diff) {
                             break;
                         }
                         // Limit run size to 256 entries (spec: count is u32
                         // stored as count-1, so up to 256 entries per run is
                         // conservative).
-                        if run_entries.len() >= 256 {
+                        if idx - run_start >= 256 {
                             break;
                         }
-                        run_entries.push(&entries[idx]);
                         idx += 1;
                     }
                     // Header
-                    let count_minus_one = (run_entries.len() - 1) as u32;
+                    let count_minus_one = (idx - run_start - 1) as u32;
                     dir_table_raw.extend_from_slice(&count_minus_one.to_le_bytes());
                     dir_table_raw.extend_from_slice(&start_block.to_le_bytes());
                     dir_table_raw.extend_from_slice(&base_inode.to_le_bytes());
                     // Entries
-                    for (name, child_path, kind) in run_entries {
-                        let (_b, in_off) = inode_positions[child_path];
-                        let ci = inode_numbers[child_path];
-                        let diff = ci as i64 - base_inode as i64;
+                    for e in &entries[run_start..idx] {
+                        let (_b, in_off) = raw_to_pos(e.raw);
+                        let diff = e.ino as i64 - base_inode as i64;
                         let signed = diff as i16;
                         dir_table_raw.extend_from_slice(&in_off.to_le_bytes());
                         dir_table_raw.extend_from_slice(&signed.to_le_bytes());
-                        dir_table_raw.extend_from_slice(&kind.to_le_bytes());
-                        let name_bytes = name.as_bytes();
-                        // SQUASHFS_NAME_LEN: a directory entry name is at
-                        // most 256 bytes; the kernel and unsquashfs reject
-                        // longer ones, so refuse to emit them.
-                        if name_bytes.is_empty() || name_bytes.len() > 256 {
-                            return Err(crate::Error::InvalidArgument(format!(
-                                "squashfs: entry name {name:?} is {} bytes; limit is 256",
-                                name_bytes.len()
-                            )));
-                        }
-                        // Stored as len-1.
-                        let name_size = (name_bytes.len() - 1) as u16;
+                        dir_table_raw.extend_from_slice(&e.kind.to_le_bytes());
+                        // Stored as len-1 (names were checked above).
+                        let name_size = (e.name.len() - 1) as u16;
                         dir_table_raw.extend_from_slice(&name_size.to_le_bytes());
-                        dir_table_raw.extend_from_slice(name_bytes);
+                        dir_table_raw.extend_from_slice(e.name.as_bytes());
                     }
                 }
-                let raw_size = dir_table_raw.len() - raw_start;
-                dir_listing_offsets.insert(d.clone(), (raw_start, raw_size));
+                *slot = (raw_start, dir_table_raw.len() - raw_start);
             }
 
             // ---- 9) Chunk directory raw into metablocks. ----
@@ -1149,43 +1233,29 @@ impl WriteState {
 
             // ---- 10) Patch directory inodes with real listing offsets. ----
             let mut changed = false;
-            for d in self.dirs.keys() {
-                let (raw_off, listing_size) = dir_listing_offsets[d];
+            for (plan, &(raw_off, listing_size)) in plans.iter().zip(&listing_offsets) {
                 let (block_index, block_offset) = dir_raw_to_pos(raw_off);
-                let parent_inode = if d == "/" {
-                    inode_numbers["/"]
-                } else {
-                    let p = parent_path(d);
-                    inode_numbers[&p]
-                };
-                let inode_no = inode_numbers[d];
-                let dir_meta = &self.dirs[d];
-                let uid_idx = intern_id(dir_meta.meta.uid)?;
-                let gid_idx = intern_id(dir_meta.meta.gid)?;
-                let off = dir_raw_offsets[d];
-                let link_count = count_subdirs(&listings, d) as u32 + 2;
-                let xattr_idx =
-                    intern_xattr(&dir_meta.xattrs, &mut xattr_sets, &mut xattr_set_index);
-                if dir_is_ext[d] {
+                let off = plan.raw;
+                if plan.is_ext {
                     // ExtDir: 16-byte header + 24-byte payload + 0 index entries.
                     let mut buf = [0u8; 40];
                     buf[0..2].copy_from_slice(&INODE_EXT_DIR.to_le_bytes());
-                    buf[2..4].copy_from_slice(&dir_meta.meta.mode.to_le_bytes());
-                    buf[4..6].copy_from_slice(&uid_idx.to_le_bytes());
-                    buf[6..8].copy_from_slice(&gid_idx.to_le_bytes());
-                    buf[8..12].copy_from_slice(&dir_meta.meta.mtime.to_le_bytes());
-                    buf[12..16].copy_from_slice(&inode_no.to_le_bytes());
+                    buf[2..4].copy_from_slice(&plan.mode.to_le_bytes());
+                    buf[4..6].copy_from_slice(&plan.uid_idx.to_le_bytes());
+                    buf[6..8].copy_from_slice(&plan.gid_idx.to_le_bytes());
+                    buf[8..12].copy_from_slice(&plan.mtime.to_le_bytes());
+                    buf[12..16].copy_from_slice(&plan.ino.to_le_bytes());
                     // Payload: u32 link_count, u32 file_size (size+3),
                     //          u32 block_index, u32 parent_inode,
                     //          u16 index_count=0, u16 block_offset, u32 xattr.
-                    buf[16..20].copy_from_slice(&link_count.to_le_bytes());
+                    buf[16..20].copy_from_slice(&plan.link_count.to_le_bytes());
                     let stored: u32 = (listing_size as u32).saturating_add(3);
                     buf[20..24].copy_from_slice(&stored.to_le_bytes());
                     buf[24..28].copy_from_slice(&block_index.to_le_bytes());
-                    buf[28..32].copy_from_slice(&parent_inode.to_le_bytes());
+                    buf[28..32].copy_from_slice(&plan.parent_ino.to_le_bytes());
                     buf[32..34].copy_from_slice(&0u16.to_le_bytes()); // index_count
                     buf[34..36].copy_from_slice(&block_offset.to_le_bytes());
-                    buf[36..40].copy_from_slice(&xattr_idx.to_le_bytes());
+                    buf[36..40].copy_from_slice(&plan.xattr_idx.to_le_bytes());
                     if inode_table_raw[off..off + 40] != buf {
                         inode_table_raw[off..off + 40].copy_from_slice(&buf);
                         changed = true;
@@ -1194,13 +1264,13 @@ impl WriteState {
                     // BasicDir: 16-byte header + 16-byte payload.
                     let mut buf = [0u8; 32];
                     buf[0..2].copy_from_slice(&INODE_BASIC_DIR.to_le_bytes());
-                    buf[2..4].copy_from_slice(&dir_meta.meta.mode.to_le_bytes());
-                    buf[4..6].copy_from_slice(&uid_idx.to_le_bytes());
-                    buf[6..8].copy_from_slice(&gid_idx.to_le_bytes());
-                    buf[8..12].copy_from_slice(&dir_meta.meta.mtime.to_le_bytes());
-                    buf[12..16].copy_from_slice(&inode_no.to_le_bytes());
+                    buf[2..4].copy_from_slice(&plan.mode.to_le_bytes());
+                    buf[4..6].copy_from_slice(&plan.uid_idx.to_le_bytes());
+                    buf[6..8].copy_from_slice(&plan.gid_idx.to_le_bytes());
+                    buf[8..12].copy_from_slice(&plan.mtime.to_le_bytes());
+                    buf[12..16].copy_from_slice(&plan.ino.to_le_bytes());
                     buf[16..20].copy_from_slice(&block_index.to_le_bytes());
-                    buf[20..24].copy_from_slice(&link_count.to_le_bytes());
+                    buf[20..24].copy_from_slice(&plan.link_count.to_le_bytes());
                     let stored = if listing_size == 0 {
                         3u16
                     } else {
@@ -1208,7 +1278,7 @@ impl WriteState {
                     };
                     buf[24..26].copy_from_slice(&stored.to_le_bytes());
                     buf[26..28].copy_from_slice(&block_offset.to_le_bytes());
-                    buf[28..32].copy_from_slice(&parent_inode.to_le_bytes());
+                    buf[28..32].copy_from_slice(&plan.parent_ino.to_le_bytes());
                     if inode_table_raw[off..off + 32] != buf {
                         inode_table_raw[off..off + 32].copy_from_slice(&buf);
                         changed = true;
@@ -1231,8 +1301,19 @@ impl WriteState {
         // ---- 11) Final inode-table payload. ----
         // `inode_table_raw` is now the converged content (the last fixpoint
         // round rewrote nothing), so this chunking reproduces exactly the
-        // `block_rel` offsets baked into `inode_positions` above.
-        let (_, inode_disk_payload) = inode_chunker.chunk(&inode_table_raw, meta_compression)?;
+        // `block_rel` offsets the last round wrote into the listings; the
+        // export table and root ref resolve through the same map.
+        let (inode_block_rel_map, inode_disk_payload) =
+            inode_chunker.chunk(&inode_table_raw, meta_compression)?;
+        let raw_to_pos = |raw_off: usize| -> (u32, u16) {
+            (inode_block_rel_map[raw_off / 8192], (raw_off % 8192) as u16)
+        };
+        for (path, &ro) in &nondir_raw_offsets {
+            inode_positions.insert(path.clone(), raw_to_pos(ro));
+        }
+        for (path, &ro) in &dir_raw_offsets {
+            inode_positions.insert(path.clone(), raw_to_pos(ro));
+        }
         let inode_table_start = next_disk_offset;
         ensure_size(dev, next_disk_offset + inode_disk_payload.len() as u64)?;
         dev.write_at(inode_table_start, &inode_disk_payload)?;
@@ -1498,7 +1579,10 @@ impl MetablockChunker {
 /// copy) with the "uncompressed" high bit (`0x0100_0000`) set. Pure and
 /// `Send`-safe — every SquashFS codec is either pure Rust or a C library
 /// with stack-local state — so it runs on the compression worker pool.
-fn compress_block(compression: Compression, block: Vec<u8>) -> (Vec<u8>, u32) {
+///
+/// The third value is the input buffer when the payload is a different
+/// one (the block compressed), so the caller can reuse it.
+fn compress_block(compression: Compression, block: Vec<u8>) -> CompressResult {
     let algo = compression_to_algo(compression);
     if let Some(a) = algo
         && a.enabled()
@@ -1507,13 +1591,16 @@ fn compress_block(compression: Compression, block: Vec<u8>) -> (Vec<u8>, u32) {
         && c.len() < block.len()
     {
         let sw = c.len() as u32;
-        (c, sw)
+        (c, sw, Some(block))
     } else {
         // Uncompressed: high bit set in the size word.
         let sw = block.len() as u32 | 0x0100_0000;
-        (block, sw)
+        (block, sw, None)
     }
 }
+
+/// `(payload, size word, spare input buffer)` — see [`compress_block`].
+type CompressResult = (Vec<u8>, u32, Option<Vec<u8>>);
 
 /// How many compression worker threads to run. `FSTOOL_COMPRESS_THREADS`
 /// overrides (clamped to ≥1); otherwise one per logical CPU. `1` selects
@@ -1535,10 +1622,11 @@ type BlockResult = (u64, u32);
 /// Where a submitted block's [`BlockResult`] is recorded once the pool
 /// has compressed and the pipeline has written it in submission order.
 enum EmitTarget {
-    /// Full data block: `block_size_words[block_idx]` of `file_key`; when
-    /// `first`, the block's offset is the file's `blocks_start`.
+    /// Full data block: `block_size_words[block_idx]` of
+    /// `file_layouts[layout]`; when `first`, the block's offset is the
+    /// file's `blocks_start`.
     Data {
-        file_key: String,
+        layout: usize,
         block_idx: usize,
         first: bool,
     },
@@ -1546,8 +1634,9 @@ enum EmitTarget {
     Fragment { entry_idx: u32 },
 }
 
-/// One compressed block coming back from a worker: `(seq, payload, size word)`.
-type CompressedBlock = (u64, Vec<u8>, u32);
+/// One compressed block coming back from a worker: `seq` and its
+/// [`CompressResult`].
+type CompressedBlock = (u64, CompressResult);
 
 /// Bounded, order-preserving parallel compression pipeline for Phase A.
 ///
@@ -1576,14 +1665,25 @@ struct BlockPipeline {
     /// Next `seq` to write (parallel path only).
     next_write_seq: u64,
     /// Results recv'd out of order, awaiting their turn to be written.
-    reorder: HashMap<u64, (Vec<u8>, u32)>,
+    reorder: HashMap<u64, CompressResult>,
     /// One [`BlockResult`] per `seq`, pushed in write order.
     results: Vec<BlockResult>,
     next_disk_offset: u64,
+    /// Written block buffers kept for the next blocks (a data block is
+    /// `block_size` bytes, so a fresh one per block is a large
+    /// allocation each time).
+    spare: Vec<Vec<u8>>,
+    /// Capacity a buffer needs to be worth keeping.
+    block_len: usize,
+    /// Most buffers kept in `spare`.
+    max_spare: usize,
+    /// Block buffers allocated rather than reused.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fresh_blocks: usize,
 }
 
 impl BlockPipeline {
-    fn new(compression: Compression, start_offset: u64, threads: usize) -> Self {
+    fn new(compression: Compression, start_offset: u64, threads: usize, block_len: usize) -> Self {
         let n = threads.max(1);
         let mut pipe = Self {
             parallel: n > 1,
@@ -1596,12 +1696,17 @@ impl BlockPipeline {
             reorder: HashMap::new(),
             results: Vec::new(),
             next_disk_offset: start_offset,
+            spare: Vec::new(),
+            block_len,
+            // Enough for every block the bounded channels keep in flight.
+            max_spare: 5 * n + 2,
+            fresh_blocks: 0,
         };
         if !pipe.parallel {
             return pipe;
         }
         let (work_tx, work_rx) = sync_channel::<(u64, Vec<u8>)>(n * 2);
-        let (res_tx, res_rx) = sync_channel::<(u64, Vec<u8>, u32)>(n * 2);
+        let (res_tx, res_rx) = sync_channel::<CompressedBlock>(n * 2);
         // A single mpsc receiver shared behind a mutex fans work out to N
         // workers; the lock is held only for the (immediate, when work is
         // queued) `recv`, never during compression, so contention is
@@ -1618,8 +1723,8 @@ impl BlockPipeline {
                     };
                     match job {
                         Ok((seq, block)) => {
-                            let (payload, sw) = compress_block(compression, block);
-                            if tx.send((seq, payload, sw)).is_err() {
+                            let res = compress_block(compression, block);
+                            if tx.send((seq, res)).is_err() {
                                 break;
                             }
                         }
@@ -1637,22 +1742,54 @@ impl BlockPipeline {
         pipe
     }
 
+    /// A `len`-byte buffer for the next data block, reused from a written
+    /// block when one is spare. Its contents are stale: the caller fills
+    /// all of it.
+    fn take_block(&mut self, len: usize) -> Vec<u8> {
+        let mut b = self.spare.pop().unwrap_or_default();
+        if b.capacity() < len {
+            self.fresh_blocks += 1;
+        }
+        b.truncate(len);
+        b.resize(len, 0);
+        b
+    }
+
+    /// An empty buffer with room for a block (for the fragment
+    /// accumulator), reused when one is spare.
+    fn take_empty(&mut self) -> Vec<u8> {
+        let mut b = self.spare.pop().unwrap_or_default();
+        b.clear();
+        b
+    }
+
+    /// Keep a written buffer for reuse.
+    fn recycle(&mut self, b: Vec<u8>) {
+        if b.capacity() >= self.block_len && self.spare.len() < self.max_spare {
+            self.spare.push(b);
+        }
+    }
+
     /// Write one fully-resolved block at the running offset and record
     /// its `(offset, size_word)`.
-    fn write_block(&mut self, dev: &mut dyn BlockDevice, payload: Vec<u8>, sw: u32) -> Result<()> {
+    fn write_block(&mut self, dev: &mut dyn BlockDevice, res: CompressResult) -> Result<()> {
+        let (payload, sw, spare) = res;
         let off = self.next_disk_offset;
         ensure_size(dev, off + payload.len() as u64)?;
         dev.write_at(off, &payload)?;
         self.results.push((off, sw));
         self.next_disk_offset += payload.len() as u64;
+        // The input buffer comes back as `spare` when the block was
+        // compressed, else it is the payload itself.
+        self.recycle(spare.unwrap_or(payload));
         Ok(())
     }
 
     /// Write every reorder-buffered result that is now contiguous from
     /// `next_write_seq`.
     fn flush_ready(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
-        while let Some((payload, sw)) = self.reorder.remove(&self.next_write_seq) {
-            self.write_block(dev, payload, sw)?;
+        while let Some(res) = self.reorder.remove(&self.next_write_seq) {
+            self.write_block(dev, res)?;
             self.next_write_seq += 1;
         }
         Ok(())
@@ -1670,20 +1807,20 @@ impl BlockPipeline {
     /// Non-blocking: move all currently-available results into the
     /// reorder buffer, then write any that are now in order.
     fn collect_ready(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
-        while let Ok((seq, payload, sw)) = self.res_rx_mut().try_recv() {
-            self.reorder.insert(seq, (payload, sw));
+        while let Ok((seq, res)) = self.res_rx_mut().try_recv() {
+            self.reorder.insert(seq, res);
         }
         self.flush_ready(dev)
     }
 
     /// Block for one result, buffer it, then write any in-order results.
     fn drain_one(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
-        let (seq, payload, sw) = self.res_rx_mut().recv().map_err(|_| {
+        let (seq, res) = self.res_rx_mut().recv().map_err(|_| {
             crate::Error::Io(std::io::Error::other(
                 "squashfs compression workers disconnected",
             ))
         })?;
-        self.reorder.insert(seq, (payload, sw));
+        self.reorder.insert(seq, res);
         self.flush_ready(dev)
     }
 
@@ -1698,8 +1835,8 @@ impl BlockPipeline {
         let seq = self.targets.len() as u64;
         self.targets.push(target);
         if !self.parallel {
-            let (payload, sw) = compress_block(self.compression, block);
-            return self.write_block(dev, payload, sw);
+            let res = compress_block(self.compression, block);
+            return self.write_block(dev, res);
         }
         // Drain finished work first so memory stays bounded, then send —
         // falling back to a blocking drain whenever the work channel is
@@ -1919,6 +2056,57 @@ mod tests {
         std::io::Read::read_to_end(&mut r, &mut buf).unwrap();
         drop(r);
         assert_eq!(buf, payload);
+    }
+
+    /// Data blocks are read into recycled buffers: on the serial path a
+    /// 64-block file (stored or compressed) allocates one block buffer,
+    /// not 64, and the files still read back.
+    #[test]
+    fn data_blocks_reuse_buffers() {
+        for compression in [Compression::Unknown(0), Compression::Gzip] {
+            if compression == Compression::Gzip && !crate::compression::Algo::Zlib.enabled() {
+                continue;
+            }
+            let mut dev = MemoryBackend::new(4 * 1024 * 1024);
+            let mut state = WriteState::new(4096, compression);
+            state.compress_threads = Some(1);
+            let files: Vec<(String, Vec<u8>)> = [4096 * 64 + 100, 3000, 4096 * 3, 5000]
+                .iter()
+                .enumerate()
+                .map(|(i, &n)| {
+                    let data = (0..n).map(|j| ((i * 7 + j) % 97) as u8).collect();
+                    (format!("/f{i}"), data)
+                })
+                .collect();
+            for (path, data) in &files {
+                state
+                    .create_file(
+                        &mut dev,
+                        path,
+                        FileSource::Reader {
+                            reader: Box::new(std::io::Cursor::new(data.clone())),
+                            len: data.len() as u64,
+                        },
+                        EntryMeta::default(),
+                        Vec::new(),
+                    )
+                    .unwrap();
+            }
+            let fresh = state.data_pipe.as_ref().unwrap().fresh_blocks;
+            assert!(
+                fresh <= 1,
+                "{compression:?}: {fresh} block buffers allocated"
+            );
+            state.flush(&mut dev).unwrap();
+            let s = super::super::Squashfs::open(&mut dev).unwrap();
+            for (path, data) in &files {
+                let mut r = s.open_file_reader(&mut dev, path).unwrap();
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(&mut r, &mut buf).unwrap();
+                drop(r);
+                assert!(buf == *data, "{compression:?}: {path} differs");
+            }
+        }
     }
 
     /// Parallel compression must produce a byte-identical image to the
@@ -2212,6 +2400,77 @@ mod tests {
             std::io::Read::read_to_end(&mut r, &mut buf).unwrap();
             assert_eq!(buf, format!("{d}/copyright {}", i * 7919).into_bytes());
         }
+    }
+
+    /// The layout fixpoint resolves listings through per-directory plans:
+    /// a flat directory big enough for several runs and inode metablocks,
+    /// a hard link (shares the source's inode) and a directory carrying
+    /// xattrs all read back as written.
+    #[test]
+    fn layout_plans_resolve_runs_links_and_dirs() {
+        let mut dev = MemoryBackend::new(16 * 1024 * 1024);
+        let mut state = WriteState::new(DEFAULT_BLOCK_SIZE, Compression::Unknown(0));
+        let n = 700;
+        for i in 0..n {
+            let body = format!("file {i}").into_bytes();
+            let len = body.len() as u64;
+            state
+                .create_file(
+                    &mut dev,
+                    &format!("/flat/f{i:04}"),
+                    FileSource::Reader {
+                        reader: Box::new(std::io::Cursor::new(body)),
+                        len,
+                    },
+                    EntryMeta::default(),
+                    Vec::new(),
+                )
+                .unwrap();
+        }
+        state.create_hardlink("/flat/f0123", "/link").unwrap();
+        state
+            .create_dir(
+                "/tagged/sub",
+                EntryMeta {
+                    uid: 1000,
+                    gid: 100,
+                    ..EntryMeta::default()
+                },
+                vec![Xattr {
+                    key: "user.tag".into(),
+                    value: b"dir".to_vec(),
+                }],
+            )
+            .unwrap();
+        state.flush(&mut dev).unwrap();
+
+        let s = super::super::Squashfs::open(&mut dev).unwrap();
+        let flat = s.list_path(&mut dev, "/flat").unwrap();
+        assert_eq!(flat.len(), n);
+        for (i, e) in flat.iter().enumerate() {
+            assert_eq!(e.name, format!("f{i:04}"));
+        }
+        let root = s.list_path(&mut dev, "/").unwrap();
+        let names: Vec<&str> = root.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["flat", "link", "tagged"]);
+        let link = root.iter().find(|e| e.name == "link").unwrap();
+        assert_eq!(link.inode, flat[123].inode);
+        let tagged = s.list_path(&mut dev, "/tagged").unwrap();
+        assert_eq!(tagged.len(), 1);
+        assert_eq!(tagged[0].name, "sub");
+        assert!(s.list_path(&mut dev, "/tagged/sub").unwrap().is_empty());
+        for i in [0usize, 255, 256, 257, n - 1] {
+            let mut r = s
+                .open_file_reader(&mut dev, &format!("/flat/f{i:04}"))
+                .unwrap();
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut r, &mut buf).unwrap();
+            assert_eq!(buf, format!("file {i}").into_bytes());
+        }
+        let mut r = s.open_file_reader(&mut dev, "/link").unwrap();
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut r, &mut buf).unwrap();
+        assert_eq!(buf, b"file 123");
     }
 
     /// Directory entry names are capped at 256 bytes on disk (the name_size
