@@ -485,11 +485,7 @@ impl Tar {
                 )));
             }
         };
-        Ok(TarFileReader {
-            dev,
-            offset,
-            remaining,
-        })
+        Ok(TarFileReader::new(dev, offset, remaining))
     }
 }
 
@@ -923,27 +919,82 @@ pub(crate) fn normalise_path(p: &str) -> String {
     out
 }
 
-/// Streaming reader over one regular-file entry. Reads through the
-/// backing `BlockDevice`'s `read_at`; nothing is buffered beyond the
-/// caller's destination slice.
+/// First / largest chunk a [`TarFileReader`] reads from the device.
+const BODY_CHUNK_MIN: usize = 64 * 1024;
+const BODY_CHUNK_MAX: usize = 1024 * 1024;
+
+/// Streaming reader over one regular-file entry.
+///
+/// Small reads are served from a read-ahead chunk pulled from the device
+/// (never past the entry's end), so a consumer reading 8 KiB at a time
+/// (`std::io::copy`) costs one device read per chunk rather than per
+/// 8 KiB. The chunk starts at 64 KiB and doubles on each refill up to
+/// 1 MiB; reads of 1 MiB or more go straight to the device.
 pub struct TarFileReader<'a> {
     dev: &'a mut dyn BlockDevice,
+    /// Device offset of the first byte not yet fetched.
     offset: u64,
+    /// Bytes of the entry not yet fetched from the device.
     remaining: u64,
+    buf: Vec<u8>,
+    /// Unconsumed bytes are `buf[head..tail]`.
+    head: usize,
+    tail: usize,
+    chunk: usize,
+}
+
+impl<'a> TarFileReader<'a> {
+    fn new(dev: &'a mut dyn BlockDevice, offset: u64, len: u64) -> Self {
+        Self {
+            dev,
+            offset,
+            remaining: len,
+            buf: Vec::new(),
+            head: 0,
+            tail: 0,
+            chunk: BODY_CHUNK_MIN,
+        }
+    }
 }
 
 impl<'a> Read for TarFileReader<'a> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.head < self.tail {
+            let n = buf.len().min(self.tail - self.head);
+            buf[..n].copy_from_slice(&self.buf[self.head..self.head + n]);
+            self.head += n;
+            return Ok(n);
+        }
         if self.remaining == 0 {
             return Ok(0);
         }
-        let want = (buf.len() as u64).min(self.remaining) as usize;
+        if buf.len() >= BODY_CHUNK_MAX {
+            let want = (buf.len() as u64).min(self.remaining) as usize;
+            self.dev
+                .read_at(self.offset, &mut buf[..want])
+                .map_err(std::io::Error::other)?;
+            self.offset += want as u64;
+            self.remaining -= want as u64;
+            return Ok(want);
+        }
+        let want = (self.chunk as u64).min(self.remaining) as usize;
+        if self.buf.len() < want {
+            self.buf.resize(want, 0);
+        }
         self.dev
-            .read_at(self.offset, &mut buf[..want])
+            .read_at(self.offset, &mut self.buf[..want])
             .map_err(std::io::Error::other)?;
         self.offset += want as u64;
         self.remaining -= want as u64;
-        Ok(want)
+        self.chunk = (self.chunk * 2).min(BODY_CHUNK_MAX);
+        let n = buf.len().min(want);
+        buf[..n].copy_from_slice(&self.buf[..n]);
+        self.head = n;
+        self.tail = want;
+        Ok(n)
     }
 }
 
@@ -1774,5 +1825,48 @@ mod tests {
             }
         }
         assert_eq!(out, expect);
+    }
+
+    /// Copying a 4 MiB member out through `io::copy` (8 KiB reads) takes
+    /// a handful of device reads, and the bytes are the member's.
+    #[test]
+    fn body_copy_reads_in_large_chunks() {
+        use crate::block::test_util::Counting;
+        const N: usize = 4 << 20;
+        let body: Vec<u8> = (0..N).map(|i| (i % 251) as u8).collect();
+        let mut dev = MemoryBackend::growable();
+        {
+            let mut w = TarWriter::new(&mut dev);
+            let mut r: &[u8] = b"x";
+            w.add_file("/small", &mut r, 1, test_meta(), &[]).unwrap();
+            let mut r: &[u8] = &body;
+            w.add_file("/big", &mut r, N as u64, test_meta(), &[])
+                .unwrap();
+            w.finish().unwrap();
+        }
+        let mut dev = Counting::new(dev);
+        let tar = Tar::open(&mut dev).unwrap();
+        dev.reset();
+        let mut out = Vec::new();
+        {
+            let mut r = tar.open_file_reader(&mut dev, "/big").unwrap();
+            std::io::copy(&mut r, &mut out).unwrap();
+        }
+        assert!(out == body, "body mismatch");
+        // Scan (a few windows) + 64K..1M doubling chunks (8 for 4 MiB).
+        assert!(dev.reads <= 16, "copy took {} reads", dev.reads);
+
+        // Small reads straddling chunk boundaries give the same bytes.
+        let mut r = tar.open_file_reader(&mut dev, "/big").unwrap();
+        let mut got = Vec::new();
+        let mut piece = [0u8; 777];
+        loop {
+            let n = r.read(&mut piece).unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&piece[..n]);
+        }
+        assert!(got == body, "small-read mismatch");
     }
 }

@@ -8,37 +8,124 @@ use crate::Result;
 use crate::block::BlockDevice;
 use crate::fs::FileReadHandle;
 
-/// Reads exactly `remaining` bytes from `dev` starting at `offset`,
-/// through `read_at` — nothing is buffered beyond the caller's slice.
-/// Same shape as tar's `TarFileReader`.
+/// Reads exactly `len` bytes from `dev` starting at `offset`, pulling
+/// them from the device in large read-ahead chunks (see `BodyWindow`)
+/// so a consumer reading 8 KiB at a time (`std::io::copy`) doesn't turn
+/// every 8 KiB into a device read. Same shape as tar's `TarFileReader`.
 pub struct BoundedDevReader<'a> {
     dev: &'a mut dyn BlockDevice,
-    offset: u64,
-    remaining: u64,
+    win: BodyWindow,
 }
 
 impl<'a> BoundedDevReader<'a> {
     pub fn new(dev: &'a mut dyn BlockDevice, offset: u64, len: u64) -> Self {
         Self {
             dev,
-            offset,
-            remaining: len,
+            win: BodyWindow::new(offset, len),
         }
     }
 }
 
 impl<'a> Read for BoundedDevReader<'a> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.remaining == 0 {
+        self.win.read(self.dev, buf)
+    }
+}
+
+/// First / largest chunk a `BodyWindow` reads from the device.
+const BODY_CHUNK_MIN: usize = 64 * 1024;
+const BODY_CHUNK_MAX: usize = 1024 * 1024;
+
+/// Read-ahead state for one member body: the byte range `[start,
+/// start + len)` of the device, read through a logical cursor.
+///
+/// A small read that misses the buffered chunk refills it with up to
+/// `chunk` bytes (never past the member's end), so a run of 8 KiB reads
+/// costs one device read per chunk. The chunk starts at 64 KiB and
+/// doubles on every sequential refill up to 1 MiB; a seek elsewhere
+/// drops it back, so random access doesn't over-read much. Reads of
+/// 1 MiB or more bypass the buffer and go straight to the device.
+pub(crate) struct BodyWindow {
+    start: u64,
+    len: u64,
+    pos: u64,
+    buf: Vec<u8>,
+    /// Logical offset and length of what `buf` holds.
+    win_start: u64,
+    win_len: usize,
+    /// Logical offset right after the last device read: a miss there
+    /// is a sequential one and keeps the chunk growing.
+    next_seq: u64,
+    chunk: usize,
+}
+
+impl BodyWindow {
+    pub(crate) fn new(start: u64, len: u64) -> Self {
+        Self {
+            start,
+            len,
+            pos: 0,
+            buf: Vec::new(),
+            win_start: 0,
+            win_len: 0,
+            next_seq: 0,
+            chunk: BODY_CHUNK_MIN,
+        }
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub(crate) fn pos(&self) -> u64 {
+        self.pos
+    }
+
+    /// Move the cursor (clamped to the end: reads there yield 0 bytes).
+    pub(crate) fn set_pos(&mut self, pos: u64) {
+        self.pos = pos.min(self.len);
+    }
+
+    pub(crate) fn read(&mut self, dev: &mut dyn BlockDevice, out: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.len || out.is_empty() {
             return Ok(0);
         }
-        let want = (buf.len() as u64).min(self.remaining) as usize;
-        self.dev
-            .read_at(self.offset, &mut buf[..want])
+        let win_end = self.win_start + self.win_len as u64;
+        if self.pos >= self.win_start && self.pos < win_end {
+            let off = (self.pos - self.win_start) as usize;
+            let n = out.len().min(self.win_len - off);
+            out[..n].copy_from_slice(&self.buf[off..off + n]);
+            self.pos += n as u64;
+            return Ok(n);
+        }
+        if self.pos != self.next_seq {
+            self.chunk = BODY_CHUNK_MIN;
+        }
+        let left = self.len - self.pos;
+        if out.len() >= BODY_CHUNK_MAX {
+            let n = (out.len() as u64).min(left) as usize;
+            dev.read_at(self.start + self.pos, &mut out[..n])
+                .map_err(io::Error::other)?;
+            self.pos += n as u64;
+            self.next_seq = self.pos;
+            return Ok(n);
+        }
+        let want = (self.chunk as u64).min(left) as usize;
+        if self.buf.len() < want {
+            self.buf.resize(want, 0);
+        }
+        // Invalidate first so a failed read leaves no stale window.
+        self.win_len = 0;
+        dev.read_at(self.start + self.pos, &mut self.buf[..want])
             .map_err(io::Error::other)?;
-        self.offset += want as u64;
-        self.remaining -= want as u64;
-        Ok(want)
+        self.win_start = self.pos;
+        self.win_len = want;
+        self.next_seq = self.pos + want as u64;
+        self.chunk = (self.chunk * 2).min(BODY_CHUNK_MAX);
+        let n = out.len().min(want);
+        out[..n].copy_from_slice(&self.buf[..n]);
+        self.pos += n as u64;
+        Ok(n)
     }
 }
 
@@ -435,9 +522,7 @@ pub fn open_ro<'a>(
     match loc.method {
         Method::Stored if loc.crypto == Crypto::None => Ok(Box::new(StoredHandle {
             dev,
-            start: loc.offset,
-            len: loc.compressed_len,
-            pos: 0,
+            win: BodyWindow::new(loc.offset, loc.compressed_len),
         })),
         Method::Unsupported(id) => Err(unsupported_method(id)),
         _ if loc.crypto != Crypto::None => Err(crate::Error::Unsupported(
@@ -453,25 +538,16 @@ pub fn open_ro<'a>(
     }
 }
 
-/// Seekable view over a `Stored` byte range of the device.
+/// Seekable view over a `Stored` byte range of the device, read through
+/// a `BodyWindow`.
 struct StoredHandle<'a> {
     dev: &'a mut dyn BlockDevice,
-    start: u64,
-    len: u64,
-    pos: u64,
+    win: BodyWindow,
 }
 
 impl<'a> Read for StoredHandle<'a> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.pos >= self.len {
-            return Ok(0);
-        }
-        let want = (buf.len() as u64).min(self.len - self.pos) as usize;
-        self.dev
-            .read_at(self.start + self.pos, &mut buf[..want])
-            .map_err(io::Error::other)?;
-        self.pos += want as u64;
-        Ok(want)
+        self.win.read(self.dev, buf)
     }
 }
 
@@ -479,8 +555,8 @@ impl<'a> Seek for StoredHandle<'a> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let new = match pos {
             SeekFrom::Start(n) => n as i64,
-            SeekFrom::End(n) => self.len as i64 + n,
-            SeekFrom::Current(n) => self.pos as i64 + n,
+            SeekFrom::End(n) => self.win.len() as i64 + n,
+            SeekFrom::Current(n) => self.win.pos() as i64 + n,
         };
         if new < 0 {
             return Err(io::Error::new(
@@ -488,14 +564,105 @@ impl<'a> Seek for StoredHandle<'a> {
                 "archive: seek before start",
             ));
         }
-        // Cap at len so seeking past EOF then reading yields 0 bytes.
-        self.pos = (new as u64).min(self.len);
-        Ok(self.pos)
+        // Clamped at len so seeking past EOF then reading yields 0 bytes.
+        self.win.set_pos(new as u64);
+        Ok(self.win.pos())
     }
 }
 
 impl<'a> FileReadHandle for StoredHandle<'a> {
     fn len(&self) -> u64 {
-        self.len
+        self.win.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::MemoryBackend;
+    use crate::block::test_util::Counting;
+
+    /// A device whose byte at offset `i` is `i % 251`.
+    fn patterned(len: usize) -> MemoryBackend {
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let mut dev = MemoryBackend::new(len as u64);
+        dev.write_at(0, &data).unwrap();
+        dev
+    }
+
+    fn stored(offset: u64, len: u64) -> DataLocator {
+        DataLocator {
+            offset,
+            compressed_len: len,
+            uncompressed_len: len,
+            method: Method::Stored,
+            crypto: Crypto::None,
+            crc32: None,
+        }
+    }
+
+    fn check(at: u64, b: &[u8]) {
+        for (i, &x) in b.iter().enumerate() {
+            let off = at as usize + i;
+            assert_eq!(x, (off % 251) as u8, "byte {off}");
+        }
+    }
+
+    #[test]
+    fn stored_body_copy_reads_in_large_chunks() {
+        const MEMBER: usize = 4 << 20;
+        let mut dev = Counting::new(patterned(MEMBER + 4096));
+        // A plain writer, so `io::copy` takes its generic path and pulls
+        // through an 8 KiB buffer (a `Vec` target reads into its spare
+        // capacity instead).
+        struct Sink(Vec<u8>);
+        impl io::Write for Sink {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.0.extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut sink = Sink(Vec::new());
+        {
+            let mut r = open(&mut dev, stored(1000, MEMBER as u64)).unwrap();
+            io::copy(&mut r, &mut sink).unwrap();
+        }
+        let out = sink.0;
+        assert_eq!(out.len(), MEMBER);
+        check(1000, &out);
+        // 64K, 128K, 256K, 512K, then 1 MiB chunks: 8 reads for 4 MiB.
+        assert!(
+            dev.reads <= 10,
+            "4 MiB stored body took {} reads",
+            dev.reads
+        );
+        assert_eq!(dev.read_bytes, MEMBER as u64);
+    }
+
+    #[test]
+    fn stored_handle_seeks_and_reads_through_the_window() {
+        const MEMBER: usize = 3 << 20;
+        let mut dev = Counting::new(patterned(MEMBER));
+        let mut h = open_ro(&mut dev, stored(0, MEMBER as u64)).unwrap();
+        let mut buf = [0u8; 5000];
+        for &at in &[0u64, 70_000, 10, (MEMBER - 3000) as u64, 1 << 20, 1 << 20] {
+            h.seek(SeekFrom::Start(at)).unwrap();
+            let n = h.read(&mut buf).unwrap();
+            assert!(n > 0);
+            check(at, &buf[..n]);
+        }
+        // Past the end reads nothing; a seek before the start fails.
+        assert_eq!(h.seek(SeekFrom::End(10)).unwrap(), MEMBER as u64);
+        assert_eq!(h.read(&mut buf).unwrap(), 0);
+        assert!(h.seek(SeekFrom::Current(-(MEMBER as i64) - 1)).is_err());
+        // A whole sequential read from 0 is correct too.
+        h.seek(SeekFrom::Start(0)).unwrap();
+        let mut all = Vec::new();
+        h.read_to_end(&mut all).unwrap();
+        assert_eq!(all.len(), MEMBER);
+        check(0, &all);
     }
 }

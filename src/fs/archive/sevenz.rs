@@ -1070,26 +1070,17 @@ mod imp {
     type SharedDev<'a> = Rc<RefCell<&'a mut dyn BlockDevice>>;
 
     /// Reads exactly one packed stream: `remaining` bytes at `offset`,
-    /// through `read_at` on the shared device.
+    /// from the shared device in read-ahead chunks, so a decoder pulling
+    /// small slices doesn't cost a device read each.
     struct PackReader<'a> {
         dev: SharedDev<'a>,
-        offset: u64,
-        remaining: u64,
+        win: crate::fs::archive::reader::BodyWindow,
     }
 
     impl Read for PackReader<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if self.remaining == 0 || buf.is_empty() {
-                return Ok(0);
-            }
-            let want = (buf.len() as u64).min(self.remaining) as usize;
-            self.dev
-                .borrow_mut()
-                .read_at(self.offset, &mut buf[..want])
-                .map_err(io::Error::other)?;
-            self.offset += want as u64;
-            self.remaining -= want as u64;
-            Ok(want)
+            let mut dev = self.dev.borrow_mut();
+            self.win.read(&mut **dev, buf)
         }
     }
 
@@ -1135,8 +1126,7 @@ mod imp {
                 let (offset, len) = run.packs[j];
                 inputs.push(Box::new(PackReader {
                     dev: Rc::clone(dev),
-                    offset,
-                    remaining: len,
+                    win: crate::fs::archive::reader::BodyWindow::new(offset, len),
                 }));
             }
         }
