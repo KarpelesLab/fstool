@@ -41,7 +41,9 @@ use crate::fs::squashfs::inode::{
     INODE_BASIC_SOCKET, INODE_BASIC_SYMLINK, INODE_EXT_BLOCK, INODE_EXT_CHAR, INODE_EXT_DIR,
     INODE_EXT_FIFO, INODE_EXT_FILE, INODE_EXT_SOCKET, INODE_EXT_SYMLINK,
 };
-use crate::fs::squashfs::metablock::{compression_to_algo, encode_metablock};
+use crate::fs::squashfs::metablock::{
+    compression_to_algo, encode_metablock, encode_metablock_with,
+};
 use crate::fs::squashfs::xattr::Xattr;
 
 /// Maximum bytes per data block. We mirror the SquashFS default of 128 KiB.
@@ -1543,6 +1545,8 @@ struct MetablockChunker {
     /// Metablocks actually encoded (not reused).
     #[cfg_attr(not(test), allow(dead_code))]
     encoded: usize,
+    /// Codec output buffer reused for every metablock encoded.
+    scratch: Vec<u8>,
 }
 
 impl MetablockChunker {
@@ -1557,13 +1561,15 @@ impl MetablockChunker {
             rel_offsets.push(out.len() as u32);
             let hit = self.blocks.get(i).is_some_and(|(r, _)| r[..] == *piece);
             if !hit {
-                let mb = encode_metablock(piece, compression)?;
+                let mb = encode_metablock_with(piece, compression, &mut self.scratch)?;
                 self.encoded += 1;
-                let slot = (piece.to_vec(), mb);
-                if i < self.blocks.len() {
-                    self.blocks[i] = slot;
+                if let Some((r, enc)) = self.blocks.get_mut(i) {
+                    // Keep the slot's raw-slice allocation.
+                    r.clear();
+                    r.extend_from_slice(piece);
+                    *enc = mb;
                 } else {
-                    self.blocks.push(slot);
+                    self.blocks.push((piece.to_vec(), mb));
                 }
             }
             out.extend_from_slice(&self.blocks[i].1);
@@ -1575,32 +1581,41 @@ impl MetablockChunker {
 
 /// Compress one data/fragment block. Returns the payload to write and
 /// the encoded size word for the block list: the compressed bytes when
-/// they are strictly smaller, otherwise the original buffer (reused, no
-/// copy) with the "uncompressed" high bit (`0x0100_0000`) set. Pure and
-/// `Send`-safe — every SquashFS codec is either pure Rust or a C library
-/// with stack-local state — so it runs on the compression worker pool.
+/// they are strictly smaller, otherwise the original bytes with the
+/// "uncompressed" high bit (`0x0100_0000`) set. Pure and `Send`-safe —
+/// every SquashFS codec is either pure Rust or a C library with
+/// stack-local state — so it runs on the compression worker pool.
 ///
-/// The third value is the input buffer when the payload is a different
-/// one (the block compressed), so the caller can reuse it.
-fn compress_block(compression: Compression, block: Vec<u8>) -> CompressResult {
+/// Allocation-free once warmed up: the codec writes into `scratch` (a
+/// buffer the caller keeps across blocks, one per worker thread), and the
+/// compressed bytes — strictly shorter than the block — are copied back
+/// into the block's own buffer. The payload is therefore always the input
+/// allocation, which the pipeline recycles for a later block.
+fn compress_block(
+    compression: Compression,
+    mut block: Vec<u8>,
+    scratch: &mut Vec<u8>,
+) -> CompressResult {
     let algo = compression_to_algo(compression);
     if let Some(a) = algo
         && a.enabled()
-        && let Ok(c) = crate::compression::compress(a, &block)
-        && !c.is_empty()
-        && c.len() < block.len()
+        && crate::compression::compress_into(a, &block, scratch).is_ok()
+        && !scratch.is_empty()
+        && scratch.len() < block.len()
     {
-        let sw = c.len() as u32;
-        (c, sw, Some(block))
+        let sw = scratch.len() as u32;
+        block.clear();
+        block.extend_from_slice(scratch);
+        (block, sw)
     } else {
         // Uncompressed: high bit set in the size word.
         let sw = block.len() as u32 | 0x0100_0000;
-        (block, sw, None)
+        (block, sw)
     }
 }
 
-/// `(payload, size word, spare input buffer)` — see [`compress_block`].
-type CompressResult = (Vec<u8>, u32, Option<Vec<u8>>);
+/// `(payload, size word)` — see [`compress_block`].
+type CompressResult = (Vec<u8>, u32);
 
 /// How many compression worker threads to run. `FSTOOL_COMPRESS_THREADS`
 /// overrides (clamped to ≥1); otherwise one per logical CPU. `1` selects
@@ -1680,6 +1695,9 @@ struct BlockPipeline {
     /// Block buffers allocated rather than reused.
     #[cfg_attr(not(test), allow(dead_code))]
     fresh_blocks: usize,
+    /// Codec output buffer for the serial path (on the parallel path each
+    /// worker thread keeps its own).
+    scratch: Vec<u8>,
 }
 
 impl BlockPipeline {
@@ -1701,6 +1719,7 @@ impl BlockPipeline {
             // Enough for every block the bounded channels keep in flight.
             max_spare: 5 * n + 2,
             fresh_blocks: 0,
+            scratch: Vec::new(),
         };
         if !pipe.parallel {
             return pipe;
@@ -1716,6 +1735,9 @@ impl BlockPipeline {
             let rx = Arc::clone(&work_rx);
             let tx = res_tx.clone();
             pipe.workers.push(thread::spawn(move || {
+                // Codec output buffer, reused for every block this worker
+                // compresses.
+                let mut scratch = Vec::new();
                 loop {
                     let job = {
                         let guard = rx.lock().unwrap();
@@ -1723,7 +1745,7 @@ impl BlockPipeline {
                     };
                     match job {
                         Ok((seq, block)) => {
-                            let res = compress_block(compression, block);
+                            let res = compress_block(compression, block, &mut scratch);
                             if tx.send((seq, res)).is_err() {
                                 break;
                             }
@@ -1773,15 +1795,14 @@ impl BlockPipeline {
     /// Write one fully-resolved block at the running offset and record
     /// its `(offset, size_word)`.
     fn write_block(&mut self, dev: &mut dyn BlockDevice, res: CompressResult) -> Result<()> {
-        let (payload, sw, spare) = res;
+        let (payload, sw) = res;
         let off = self.next_disk_offset;
         ensure_size(dev, off + payload.len() as u64)?;
         dev.write_at(off, &payload)?;
         self.results.push((off, sw));
         self.next_disk_offset += payload.len() as u64;
-        // The input buffer comes back as `spare` when the block was
-        // compressed, else it is the payload itself.
-        self.recycle(spare.unwrap_or(payload));
+        // The payload is always the submitted block's own buffer.
+        self.recycle(payload);
         Ok(())
     }
 
@@ -1835,7 +1856,7 @@ impl BlockPipeline {
         let seq = self.targets.len() as u64;
         self.targets.push(target);
         if !self.parallel {
-            let res = compress_block(self.compression, block);
+            let res = compress_block(self.compression, block, &mut self.scratch);
             return self.write_block(dev, res);
         }
         // Drain finished work first so memory stays bounded, then send —
@@ -2056,6 +2077,49 @@ mod tests {
         std::io::Read::read_to_end(&mut r, &mut buf).unwrap();
         drop(r);
         assert_eq!(buf, payload);
+    }
+
+    /// `compress_block` writes the same bytes `compression::compress`
+    /// produces, hands back the input block's own allocation as the
+    /// payload (compressed or not), and reuses its scratch buffer: after
+    /// the first block, compressing more blocks allocates nothing.
+    #[test]
+    fn compress_block_reuses_buffers() {
+        if !crate::compression::Algo::Zlib.enabled() {
+            return;
+        }
+        let mut scratch = Vec::new();
+        let mut scratch_ptr = None;
+        for round in 0..4u8 {
+            // Compressible block: the payload is the compressed stream.
+            let plain: Vec<u8> = (0..4096u32).map(|i| (i / 7) as u8).collect();
+            let block = plain.clone();
+            let block_ptr = block.as_ptr();
+            let (payload, sw) = compress_block(Compression::Gzip, block, &mut scratch);
+            let expect =
+                crate::compression::compress(crate::compression::Algo::Zlib, &plain).unwrap();
+            assert!(expect.len() < plain.len());
+            assert_eq!(payload, expect, "round {round}");
+            assert_eq!(sw, expect.len() as u32);
+            assert_eq!(payload.as_ptr(), block_ptr, "payload must reuse the block");
+            match scratch_ptr {
+                None => scratch_ptr = Some(scratch.as_ptr()),
+                Some(p) => assert_eq!(scratch.as_ptr(), p, "scratch reallocated"),
+            }
+        }
+        // Incompressible block: stored as-is, uncompressed bit set.
+        let mut x = 0x1234_5678u32;
+        let noise: Vec<u8> = (0..4096)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        let (payload, sw) = compress_block(Compression::Gzip, noise.clone(), &mut scratch);
+        assert_eq!(payload, noise);
+        assert_eq!(sw, 4096 | 0x0100_0000);
     }
 
     /// Data blocks are read into recycled buffers: on the serial path a

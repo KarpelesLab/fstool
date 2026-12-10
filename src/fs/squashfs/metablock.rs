@@ -50,9 +50,9 @@ pub fn read_metablock(
             "squashfs: metablock at {disk_offset} has invalid on-disk size {on_disk_len}"
         )));
     }
-    let mut payload = vec![0u8; on_disk_len];
-    dev.read_at(disk_offset + 2, &mut payload)?;
     let data = if uncompressed {
+        let mut payload = vec![0u8; on_disk_len];
+        dev.read_at(disk_offset + 2, &mut payload)?;
         payload
     } else {
         let algo = compression_to_algo(compression).ok_or_else(|| {
@@ -61,7 +61,17 @@ pub fn read_metablock(
                 compression_label(compression)
             ))
         })?;
-        crate::compression::decompress(algo, &payload, METABLOCK_SIZE)?
+        // The compressed bytes are only needed while decoding: stage them
+        // on the stack, and decode straight into the block's own
+        // (cache-owned) buffer, capped at one metablock — a larger
+        // payload is an error.
+        let mut payload = [0u8; METABLOCK_SIZE];
+        let payload = &mut payload[..on_disk_len];
+        dev.read_at(disk_offset + 2, payload)?;
+        let mut data = vec![0u8; METABLOCK_SIZE];
+        let n = crate::compression::decompress_into(algo, payload, &mut data)?;
+        data.truncate(n);
+        data
     };
     Ok(Metablock {
         data,
@@ -355,19 +365,30 @@ pub fn encode_uncompressed(payload: &[u8]) -> Vec<u8> {
 /// compression is `Unknown(_)`, when the codec is disabled at build time,
 /// or when the compressed form would not be smaller than the input.
 pub fn encode_metablock(payload: &[u8], compression: Compression) -> Result<Vec<u8>> {
+    encode_metablock_with(payload, compression, &mut Vec::new())
+}
+
+/// [`encode_metablock`] with a caller-kept codec output buffer, so a
+/// writer encoding table after table of metablocks reuses one allocation
+/// for the compressor's output. Same bytes as [`encode_metablock`].
+pub(crate) fn encode_metablock_with(
+    payload: &[u8],
+    compression: Compression,
+    scratch: &mut Vec<u8>,
+) -> Result<Vec<u8>> {
     assert!(payload.len() <= METABLOCK_SIZE);
     let algo = compression_to_algo(compression);
     if let Some(a) = algo
         && a.enabled()
-        && let Ok(c) = crate::compression::compress(a, payload)
-        && !c.is_empty()
-        && c.len() < payload.len()
-        && c.len() <= 0x7FFF
+        && crate::compression::compress_into(a, payload, scratch).is_ok()
+        && !scratch.is_empty()
+        && scratch.len() < payload.len()
+        && scratch.len() <= 0x7FFF
     {
-        let mut out = Vec::with_capacity(c.len() + 2);
-        let header = c.len() as u16;
+        let mut out = Vec::with_capacity(scratch.len() + 2);
+        let header = scratch.len() as u16;
         out.extend_from_slice(&header.to_le_bytes());
-        out.extend_from_slice(&c);
+        out.extend_from_slice(scratch);
         return Ok(out);
     }
     Ok(encode_uncompressed(payload))
