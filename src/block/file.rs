@@ -121,6 +121,17 @@ pub struct FileBackend {
     /// refusal at the BlockDevice API so callers get a clean
     /// `PermissionDenied` instead of a syscall-level errno.
     read_only: bool,
+    /// The `Read` / `Write` / `Seek` cursor. Kept here rather than in the
+    /// kernel so every transfer is one positional syscall (`pread` /
+    /// `pwrite`) with no `lseek` beside it.
+    pos: u64,
+    /// Every byte at or past this offset is known to read as zero: a
+    /// regular file [`FileBackend::create`] just truncated starts at 0 and
+    /// the mark rises with each write. [`BlockDevice::zero_range`] skips
+    /// what lies above it, so zeroing a fresh image (as a filesystem
+    /// format does) neither costs I/O nor fills in the file's holes.
+    /// `u64::MAX` — nothing known — for opened files and block devices.
+    zero_from: u64,
 }
 
 impl FileBackend {
@@ -163,6 +174,8 @@ impl FileBackend {
                 size: actual,
                 block_size,
                 read_only: false,
+                pos: 0,
+                zero_from: u64::MAX,
             });
         }
         let file = OpenOptions::new()
@@ -177,6 +190,9 @@ impl FileBackend {
             size,
             block_size,
             read_only: false,
+            pos: 0,
+            // Truncated to nothing and then extended: all of it is hole.
+            zero_from: 0,
         })
     }
 
@@ -206,6 +222,8 @@ impl FileBackend {
             size,
             block_size,
             read_only: false,
+            pos: 0,
+            zero_from: u64::MAX,
         })
     }
 
@@ -241,6 +259,8 @@ impl FileBackend {
             size,
             block_size,
             read_only: true,
+            pos: 0,
+            zero_from: u64::MAX,
         })
     }
 
@@ -280,22 +300,127 @@ fn open_existing_for_write(path: &Path, exclusive: bool) -> io::Result<File> {
     opts.open(path)
 }
 
-impl Read for FileBackend {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.file.read(buf)
+/// One positional read at `offset`; the file's own cursor is not used.
+fn pread(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_at(file, buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::FileExt::seek_read(file, buf, offset)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let mut f = file;
+        f.seek(SeekFrom::Start(offset))?;
+        f.read(buf)
     }
 }
 
-impl Write for FileBackend {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+/// One positional write at `offset`; the file's own cursor is not used.
+fn pwrite(file: &File, buf: &[u8], offset: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::write_at(file, buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::FileExt::seek_write(file, buf, offset)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let mut f = file;
+        f.seek(SeekFrom::Start(offset))?;
+        f.write(buf)
+    }
+}
+
+/// Positional `read_exact`.
+fn pread_exact(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        match pread(file, buf, offset) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Positional `write_all`.
+fn pwrite_all(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        match pwrite(file, buf, offset) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(n) => {
+                buf = &buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Bytes [`FileBackend::zero_range`] writes per syscall.
+const ZERO_CHUNK: usize = 64 * 1024;
+
+impl FileBackend {
+    fn refuse_read_only(&self) -> io::Result<()> {
         if self.read_only {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "FileBackend opened read-only — write refused",
             ));
         }
-        let pos = self.file.stream_position()?;
-        let remaining = self.size.saturating_sub(pos);
+        Ok(())
+    }
+
+    /// Bounds-check `[offset, offset + len)` against the capacity.
+    fn check(&self, offset: u64, len: u64) -> Result<u64> {
+        let size = self.size;
+        match offset.checked_add(len) {
+            Some(end) if end <= size => Ok(end),
+            _ => Err(crate::Error::OutOfBounds { offset, len, size }),
+        }
+    }
+
+    /// Record that `[.., end)` may now hold data.
+    fn note_written(&mut self, end: u64) {
+        if end > self.zero_from {
+            self.zero_from = end;
+        }
+    }
+}
+
+impl Read for FileBackend {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = pread(&self.file, buf, self.pos)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Write for FileBackend {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.refuse_read_only()?;
+        let remaining = self.size.saturating_sub(self.pos);
         if remaining == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
@@ -303,7 +428,10 @@ impl Write for FileBackend {
             ));
         }
         let n = remaining.min(buf.len() as u64) as usize;
-        self.file.write(&buf[..n])
+        let n = pwrite(&self.file, &buf[..n], self.pos)?;
+        self.pos += n as u64;
+        self.note_written(self.pos);
+        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -317,7 +445,19 @@ impl Write for FileBackend {
 
 impl Seek for FileBackend {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.file.seek(pos)
+        let new = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(d) => self.size.checked_add_signed(d),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        };
+        let new = new.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to a negative or overflowing position",
+            )
+        })?;
+        self.pos = new;
+        Ok(new)
     }
 }
 
@@ -331,30 +471,45 @@ impl BlockDevice for FileBackend {
     }
 
     fn zero_range(&mut self, offset: u64, len: u64) -> Result<()> {
-        let size = self.total_size();
-        if offset.checked_add(len).is_none_or(|e| e > size) {
-            return Err(crate::Error::OutOfBounds { offset, len, size });
-        }
+        let end = self.check(offset, len)?;
         if len == 0 {
             return Ok(());
         }
-        // On Linux we could use fallocate(FALLOC_FL_PUNCH_HOLE) for a true
-        // sparse hole; for portability v1 just writes zeros. A future
-        // optimisation can detect Linux and punch instead. The result is
-        // semantically identical: bytes read as zero.
-        self.seek(SeekFrom::Start(offset))?;
-        let zero = [0u8; 4096];
-        let mut remaining = len;
-        while remaining > 0 {
-            let n = remaining.min(zero.len() as u64) as usize;
-            self.write_all(&zero[..n])?;
-            remaining -= n as u64;
+        self.refuse_read_only()?;
+        // What lies at or past `zero_from` already reads as zero (and is
+        // most likely a hole): leave it alone. On Linux we could also
+        // punch a hole below the mark; for portability the rest is plain
+        // zero writes, which read back the same.
+        let stop = end.min(self.zero_from.max(offset));
+        let zero = vec![0u8; (stop - offset).min(ZERO_CHUNK as u64) as usize];
+        let mut at = offset;
+        while at < stop {
+            let n = (stop - at).min(ZERO_CHUNK as u64) as usize;
+            pwrite_all(&self.file, &zero[..n], at)?;
+            at += n as u64;
         }
+        self.pos = end;
         Ok(())
     }
 
     fn sync(&mut self) -> Result<()> {
         self.file.sync_data()?;
+        Ok(())
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let end = self.check(offset, buf.len() as u64)?;
+        pread_exact(&self.file, buf, offset)?;
+        self.pos = end;
+        Ok(())
+    }
+
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
+        let end = self.check(offset, buf.len() as u64)?;
+        self.refuse_read_only()?;
+        pwrite_all(&self.file, buf, offset)?;
+        self.pos = end;
+        self.note_written(end);
         Ok(())
     }
 }
@@ -417,6 +572,83 @@ mod tests {
         let mut buf = [0u8; 13];
         dev.read_at(2000, &mut buf).unwrap();
         assert_eq!(&buf, b"hello, fstool");
+    }
+
+    #[test]
+    fn zero_range_skips_the_untouched_tail_of_a_fresh_file() {
+        let tmp = temp_path();
+        let mut dev = FileBackend::create(tmp.path(), 1 << 20).unwrap();
+        assert_eq!(dev.zero_from, 0);
+        dev.write_at(4096, &[0xaa; 100]).unwrap();
+        assert_eq!(dev.zero_from, 4196);
+        // Zeroing everything must still clear what was written…
+        dev.zero_range(0, 1 << 20).unwrap();
+        let mut buf = vec![0xffu8; 1 << 20];
+        dev.read_at(0, &mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0));
+        // …without writing past the mark (it did not move).
+        assert_eq!(dev.zero_from, 4196);
+        dev.zero_range(8192, 4096).unwrap();
+        assert_eq!(dev.zero_from, 4196);
+        // Streaming writes move the mark too.
+        dev.seek(SeekFrom::Start(10_000)).unwrap();
+        dev.write_all(b"xyz").unwrap();
+        assert_eq!(dev.zero_from, 10_003);
+        dev.zero_range(9_000, 2_000).unwrap();
+        let mut got = [0xffu8; 3];
+        dev.read_at(10_000, &mut got).unwrap();
+        assert_eq!(got, [0, 0, 0]);
+    }
+
+    #[test]
+    fn opened_file_trusts_nothing_to_be_zero() {
+        let tmp = temp_path();
+        std::fs::write(tmp.path(), [0x55u8; 8192]).unwrap();
+        let mut dev = FileBackend::open(tmp.path()).unwrap();
+        assert_eq!(dev.zero_from, u64::MAX);
+        dev.zero_range(1000, 5000).unwrap();
+        let mut buf = [0u8; 8192];
+        dev.read_at(0, &mut buf).unwrap();
+        assert!(buf[..1000].iter().all(|&b| b == 0x55));
+        assert!(buf[1000..6000].iter().all(|&b| b == 0));
+        assert!(buf[6000..].iter().all(|&b| b == 0x55));
+    }
+
+    #[test]
+    fn cursor_follows_positional_and_streaming_io() {
+        let tmp = temp_path();
+        let mut dev = FileBackend::create(tmp.path(), 4096).unwrap();
+        dev.write_at(100, b"abcdef").unwrap();
+        // The trait's positional calls leave the cursor at their end.
+        assert_eq!(dev.stream_position().unwrap(), 106);
+        dev.seek(SeekFrom::Start(102)).unwrap();
+        let mut two = [0u8; 2];
+        dev.read_exact(&mut two).unwrap();
+        assert_eq!(&two, b"cd");
+        assert_eq!(dev.seek(SeekFrom::Current(-4)).unwrap(), 100);
+        assert_eq!(dev.seek(SeekFrom::End(-96)).unwrap(), 4000);
+        assert!(dev.seek(SeekFrom::Current(-5000)).is_err());
+        // A streaming write is capped at the capacity.
+        dev.seek(SeekFrom::Start(4094)).unwrap();
+        assert_eq!(dev.write(b"wxyz").unwrap(), 2);
+        assert!(dev.write(b"z").is_err());
+        // Reads short at the end of the file.
+        dev.seek(SeekFrom::Start(4090)).unwrap();
+        let mut tail = [0u8; 16];
+        assert_eq!(dev.read(&mut tail).unwrap(), 6);
+        assert_eq!(&tail[4..6], b"wx");
+    }
+
+    #[test]
+    fn read_only_refuses_writes_and_zeroing() {
+        let tmp = temp_path();
+        std::fs::write(tmp.path(), [1u8; 1024]).unwrap();
+        let mut dev = FileBackend::open_read_only(tmp.path()).unwrap();
+        assert!(dev.write_at(0, b"x").is_err());
+        assert!(dev.zero_range(0, 10).is_err());
+        let mut b = [0u8; 4];
+        dev.read_at(1020, &mut b).unwrap();
+        assert_eq!(b, [1; 4]);
     }
 
     #[cfg(unix)]
