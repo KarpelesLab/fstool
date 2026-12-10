@@ -715,6 +715,8 @@ impl<B: BlockDevice + ?Sized> BlockDevice for Box<B> {
 
 /// Test helpers shared by the backends' unit tests.
 #[cfg(test)]
+// Which helpers are used depends on the backends compiled in.
+#[allow(dead_code)]
 pub(crate) mod test_util {
     use super::BlockDevice;
     use crate::Result;
