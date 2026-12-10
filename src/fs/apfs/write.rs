@@ -438,7 +438,20 @@ pub struct ApfsWriter<'a> {
     /// on format, carried over from the live superblock on a
     /// checkpoint.
     xp_data_blocks: u32,
+    /// Metadata blocks written by `finish` that have not reached the
+    /// device yet: a run of consecutive blocks starting at
+    /// `meta_run_start`, written in one call when the next block is not
+    /// adjacent (or the run reaches [`META_RUN_MAX`]). Device writes
+    /// keep the order of the `write_block` calls; only adjacent ones merge.
+    meta_run: Vec<u8>,
+    meta_run_start: u64,
+    /// Cap on a coalesced run, normally [`META_RUN_MAX`]; tests set 0 to
+    /// get one write per block.
+    meta_run_max: usize,
 }
+
+/// Largest coalesced metadata write `finish` issues.
+const META_RUN_MAX: usize = 1 << 20;
 
 // ───────────────────────── shared record builders ─────────────────────────
 //
@@ -773,6 +786,9 @@ impl<'a> ApfsWriter<'a> {
             num_directories: 0,
             num_symlinks: 0,
             finished: false,
+            meta_run: Vec::new(),
+            meta_run_start: 0,
+            meta_run_max: META_RUN_MAX,
             xid: WRITE_XID,
             nxsb_paddr: NXSB_LIVE_PADDR,
             write_label_nxsb: true,
@@ -872,6 +888,9 @@ impl<'a> ApfsWriter<'a> {
             num_directories,
             num_symlinks,
             finished: false,
+            meta_run: Vec::new(),
+            meta_run_start: 0,
+            meta_run_max: META_RUN_MAX,
             xid,
             nxsb_paddr,
             write_label_nxsb: false,
@@ -1239,10 +1258,15 @@ impl<'a> ApfsWriter<'a> {
         // — it acts as a stable "where to find the xp_desc area"
         // hint and must NOT be rewritten mid-checkpoint or readers may
         // see a torn label.
+        //
+        // Everything else reaches the device first, and the superblock
+        // goes out in a write of its own: it is what makes the checkpoint
+        // live, so it is never merged with the blocks it points at.
         let nxsb = self.build_nxsb(bs, cont_omap_paddr, spaceman_vid, reaper_vid, volume_vid)?;
-        self.write_block(nxsb_live_paddr, &nxsb)?;
+        self.flush_meta_run()?;
+        self.write_block_now(nxsb_live_paddr, &nxsb)?;
         if format {
-            self.write_block(nxsb_label_paddr, &nxsb)?;
+            self.write_block_now(nxsb_label_paddr, &nxsb)?;
         }
         Ok(())
     }
@@ -1389,7 +1413,41 @@ impl<'a> ApfsWriter<'a> {
         Ok(start)
     }
 
+    /// Queue a metadata block for writing, merging it into the pending
+    /// run when it is the block right after it. Call
+    /// [`Self::flush_meta_run`] before anything that must observe it.
     fn write_block(&mut self, paddr: u64, buf: &[u8]) -> Result<()> {
+        let bs = self.block_size as usize;
+        if !self.meta_run.is_empty() {
+            let next = self.meta_run_start + (self.meta_run.len() / bs) as u64;
+            if paddr == next && buf.len() == bs && self.meta_run.len() + bs <= self.meta_run_max {
+                self.meta_run.extend_from_slice(buf);
+                return Ok(());
+            }
+            self.flush_meta_run()?;
+        }
+        if buf.len() != bs {
+            return self.write_block_now(paddr, buf);
+        }
+        self.meta_run_start = paddr;
+        self.meta_run.extend_from_slice(buf);
+        Ok(())
+    }
+
+    /// Write the pending run of metadata blocks, if any.
+    fn flush_meta_run(&mut self) -> Result<()> {
+        if self.meta_run.is_empty() {
+            return Ok(());
+        }
+        let off = self.meta_run_start.saturating_mul(self.block_size as u64);
+        let r = self.dev.write_at(off, &self.meta_run);
+        self.meta_run.clear();
+        r
+    }
+
+    /// Write a block straight to the device (the pending run must have
+    /// been flushed if ordering against it matters).
+    fn write_block_now(&mut self, paddr: u64, buf: &[u8]) -> Result<()> {
         let off = paddr.saturating_mul(self.block_size as u64);
         self.dev.write_at(off, buf)
     }
@@ -2579,6 +2637,53 @@ mod tests {
         let mut want = b"0123456789".to_vec();
         want.resize(short_len as usize, 0);
         assert_eq!(out, want);
+    }
+
+    /// `finish` writes contiguous metadata blocks (tree leaves and their
+    /// root, omap nodes, the IP-bitmap ring, …) in one call per run; the
+    /// image is byte-identical to writing every block on its own.
+    #[test]
+    fn finish_coalesces_metadata_writes_byte_identically() {
+        use super::super::counting::CountingDev;
+        let total_blocks = 4096u64;
+        let bs = 4096u32;
+        let build = |coalesce: bool| -> (Vec<u8>, usize) {
+            let mut dev = CountingDev::new(MemoryBackend::new(total_blocks * bs as u64));
+            let c = dev.counters();
+            let finish_writes;
+            {
+                let mut w = ApfsWriter::new(&mut dev, total_blocks, bs, "Vol").unwrap();
+                if !coalesce {
+                    w.meta_run_max = 0;
+                }
+                for i in 0..800u32 {
+                    w.add_file_from_reader(
+                        2,
+                        &format!("file-{i:04}.txt"),
+                        0o644,
+                        &mut Cursor::new(vec![i as u8; 1 + i as usize % 7]),
+                        1 + i as u64 % 7,
+                    )
+                    .unwrap();
+                }
+                let before = c.writes();
+                w.finish().unwrap();
+                finish_writes = c.writes() - before;
+            }
+            let mut img = vec![0u8; (total_blocks * bs as u64) as usize];
+            dev.read_at(0, &mut img).unwrap();
+            (img, finish_writes)
+        };
+        let (per_block, n_per_block) = build(false);
+        let (coalesced, n_coalesced) = build(true);
+        assert!(per_block == coalesced, "coalescing changed the image");
+        assert!(
+            n_per_block >= 40 && n_coalesced * 2 < n_per_block,
+            "finish: {n_coalesced} coalesced writes vs {n_per_block} per-block"
+        );
+        let mut dev = MemoryBackend::from_bytes(coalesced);
+        let apfs = Apfs::open(&mut dev).unwrap();
+        assert_eq!(apfs.list_path(&mut dev, "/").unwrap().len(), 800);
     }
 
     /// Build a small image with one regular file and round-trip it
