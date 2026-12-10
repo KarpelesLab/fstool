@@ -161,6 +161,8 @@ pub struct Iso9660Writer {
     image_len: Option<u64>,
     /// Set once `flush` has run successfully.
     flushed: bool,
+    /// Staging buffer for file bodies, kept across files.
+    scratch: Vec<u8>,
 }
 
 impl Iso9660Writer {
@@ -172,6 +174,7 @@ impl Iso9660Writer {
             data_cursor,
             image_len: None,
             flushed: false,
+            scratch: Vec::new(),
         }
     }
 
@@ -252,22 +255,15 @@ impl Iso9660Writer {
         self.validate_entry(&path, false, None)?;
         let lba = self.data_cursor;
         let base = u64::from(lba) * SECTOR;
-        let mut scratch = vec![0u8; 64 * 1024];
-        let mut written: u64 = 0;
-        loop {
-            let n = reader.read(&mut scratch)?;
-            if n == 0 {
-                break;
-            }
-            dev.write_at(base + written, &scratch[..n])?;
-            written += n as u64;
-        }
-        // Zero-pad the final partial sector so the next file starts clean.
-        let used = written % SECTOR;
-        if used != 0 {
-            let pad = vec![0u8; (SECTOR - used) as usize];
-            dev.write_at(base + written, &pad)?;
-        }
+        // Fill a 64 KiB staging buffer completely before writing it, and
+        // put the final partial sector's zero pad in the same write: a
+        // small file is one device write (it was one per `read` plus one
+        // for the pad), and the buffer is reused across files.
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.resize(64 * 1024, 0);
+        let res = copy_padded(dev, reader, base, &mut scratch);
+        self.scratch = scratch;
+        let written = res?;
         // Empty files still occupy one LBA (an extent must point somewhere).
         self.data_cursor += sectors_for(written.max(1));
         self.entries.insert(
@@ -737,6 +733,40 @@ fn record_size_for(
     }
 }
 
+/// Copy `reader` to the device at `base` through `scratch` (a multiple of
+/// the sector size), zero-padding the final partial sector in the same
+/// write. Returns the body length (without the pad).
+fn copy_padded(
+    dev: &mut dyn BlockDevice,
+    reader: &mut dyn Read,
+    base: u64,
+    scratch: &mut [u8],
+) -> Result<u64> {
+    let mut written: u64 = 0;
+    loop {
+        let mut fill = 0;
+        while fill < scratch.len() {
+            let n = reader.read(&mut scratch[fill..])?;
+            if n == 0 {
+                break;
+            }
+            fill += n;
+        }
+        if fill < scratch.len() {
+            // End of the body. Every earlier write was a whole buffer, so
+            // `fill` is the offset within the final sector run.
+            let padded = (fill as u64).next_multiple_of(SECTOR) as usize;
+            scratch[fill..padded].fill(0);
+            if padded > 0 {
+                dev.write_at(base + written, &scratch[..padded])?;
+            }
+            return Ok(written + fill as u64);
+        }
+        dev.write_at(base + written, scratch)?;
+        written += scratch.len() as u64;
+    }
+}
+
 /// Write the metadata: system area, volume descriptors, path tables, and
 /// directory records. File data is already on the device (streamed during
 /// add), so this never touches the data area.
@@ -747,10 +777,7 @@ fn write_image(
     opts: &FormatOpts,
 ) -> Result<()> {
     // 0. System area — zero bytes 0..16*2048.
-    let zero = vec![0u8; SECTOR as usize];
-    for s in 0u64..16 {
-        dev.write_at(s * SECTOR, &zero)?;
-    }
+    dev.write_at(0, &vec![0u8; 16 * SECTOR as usize])?;
 
     // 1. PVD at LBA 16.
     let pvd = encode_pvd(layout, opts, root, /*joliet*/ false);
@@ -1308,6 +1335,64 @@ mod tests {
     use crate::block::{BlockDevice, MemoryBackend};
     use crate::fs::FileMeta;
     use std::io::Cursor;
+
+    /// A reader that hands out at most 7 bytes per `read`, as a pipe or
+    /// decompressor may.
+    struct Trickle<'a>(&'a [u8]);
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.0.len()).min(7);
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    /// File bodies are staged into whole 64 KiB writes with the sector
+    /// pad folded into the last one — however the source chunks its
+    /// reads — and land byte-exact, zero-padded, at consecutive LBAs.
+    #[test]
+    fn file_bodies_are_written_in_whole_padded_chunks() {
+        use crate::block::test_util::Counting;
+        let sizes = [0usize, 1, 2047, 2048, 2049, 65_536, 70_000, 131_072];
+        let mut dev = Counting::new(MemoryBackend::new(4 * 1024 * 1024));
+        // Pre-fill with garbage so a missing pad would show.
+        dev.inner
+            .write_at(0, &vec![0xeeu8; 4 * 1024 * 1024])
+            .unwrap();
+        let mut w = Iso9660Writer::new(FormatOpts::default());
+        let start = w.data_cursor;
+        let bodies: Vec<Vec<u8>> = sizes
+            .iter()
+            .map(|&n| (0..n).map(|i| (i % 253) as u8 + 1).collect())
+            .collect();
+        for (i, b) in bodies.iter().enumerate() {
+            let mut r = Trickle(b);
+            w.add_file_streaming(
+                &mut dev,
+                Path::new(&format!("/f{i}")),
+                &mut r,
+                b.len() as u64,
+                FileMeta::default(),
+            )
+            .unwrap();
+        }
+        // 0 bytes: no write; up to 64 KiB: one; 70 000: two; 128 KiB:
+        // two whole buffers.
+        assert_eq!(dev.writes, 9);
+        let mut lba = u64::from(start);
+        for b in &bodies {
+            let sectors = (b.len() as u64).max(1).div_ceil(SECTOR);
+            let mut got = vec![0u8; (sectors * SECTOR) as usize];
+            dev.inner.read_at(lba * SECTOR, &mut got).unwrap();
+            assert_eq!(&got[..b.len()], &b[..]);
+            if !b.is_empty() {
+                assert!(got[b.len()..].iter().all(|&x| x == 0), "pad not zeroed");
+            }
+            lba += sectors;
+        }
+        assert_eq!(u64::from(w.data_cursor), lba);
+    }
 
     #[test]
     fn root_dot_record_carries_sp_marker() {
