@@ -1523,5 +1523,15 @@ mod tests {
         assert!(staged_writes <= 3, "{staged_writes}");
         let (got, _) = read_back(&staged, "/d/m123.txt");
         assert_eq!(got, b"member 123\n");
+
+        // Scanning reads the local headers (and their extras) through a
+        // read-ahead window: a handful of reads, not two per member.
+        let mut dev = Counting::new(dev_of(&staged));
+        let idx = super::super::scan::scan(&mut dev, None).unwrap();
+        assert_eq!(idx.entries().len(), 300);
+        assert!(dev.reads <= 8, "scan read {} times", dev.reads);
+        let e = idx.lookup("/d/m042.txt").unwrap();
+        assert_eq!(e.mtime, u64::from(meta().mtime));
+        assert_eq!(e.data.as_ref().unwrap().uncompressed_len, 10);
     }
 }

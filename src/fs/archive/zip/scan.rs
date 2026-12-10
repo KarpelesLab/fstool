@@ -375,6 +375,10 @@ pub fn scan(dev: &mut dyn BlockDevice, password: Option<&[u8]>) -> Result<Archiv
     }
 
     let mut idx = ArchiveIndex::new("zip");
+    // Local headers of small members sit back to back (in central
+    // directory order, as every writer lays them out), so they come out
+    // of one read-ahead window instead of one or two device reads each.
+    let mut local = crate::fs::archive::reader::ReadAhead::new(dev);
     let mut p = 0usize;
     let mut seen = 0u64;
     while p + 46 <= cd.len() {
@@ -431,15 +435,14 @@ pub fn scan(dev: &mut dyn BlockDevice, password: Option<&[u8]>) -> Result<Archiv
                 Error::InvalidImage("zip: local-header offset past end of archive".into())
             })?;
         let mut lh = [0u8; 30];
-        dev.read_at(local_offset, &mut lh)?;
+        lh.copy_from_slice(local.get(dev, local_offset, 30)?);
         let l_name = le16(&lh, 26) as u64;
         let l_extra = le16(&lh, 28) as usize;
         let data_off = local_offset + 30 + l_name + l_extra as u64;
         let lx = if l_extra > 0 && data_off <= dev.total_size() {
-            let mut buf = vec![0u8; l_extra];
-            dev.read_at(local_offset + 30 + l_name, &mut buf)?;
+            let buf = local.get(dev, local_offset + 30 + l_name, l_extra)?;
             let (mut d0, mut d1, mut d2, mut d3) = (0u64, 0u64, 0u64, 0u64);
-            parse_extras(&buf, name_bytes, &mut d0, &mut d1, &mut d2, &mut d3)
+            parse_extras(buf, name_bytes, &mut d0, &mut d1, &mut d2, &mut d3)
         } else {
             Extras::default()
         };

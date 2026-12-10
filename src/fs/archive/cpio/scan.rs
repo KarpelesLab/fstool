@@ -3,6 +3,7 @@
 
 use super::{MAGIC_NEWC, MAGIC_NEWC_CRC, MAGIC_ODC, S_IFMT, TRAILER};
 use crate::block::BlockDevice;
+use crate::fs::archive::reader::ReadAhead;
 use crate::fs::archive::{ArchiveEntry, ArchiveIndex, Crypto, DataLocator, EntryKind, Method};
 use crate::{Error, Result};
 
@@ -34,9 +35,8 @@ struct Hdr {
     align: u64,
 }
 
-fn read_newc(dev: &mut dyn BlockDevice, pos: u64) -> Result<Hdr> {
-    let mut h = [0u8; NEWC_HEADER_LEN as usize];
-    dev.read_at(pos, &mut h)?;
+fn read_newc(win: &mut ReadAhead, dev: &mut dyn BlockDevice, pos: u64) -> Result<Hdr> {
+    let h = win.get(dev, pos, NEWC_HEADER_LEN as usize)?;
     let f = |a: usize, b: usize, what: &str| parse_radix(&h[a..b], 16, what);
     Ok(Hdr {
         mode: f(14, 22, "mode")? as u32,
@@ -52,9 +52,8 @@ fn read_newc(dev: &mut dyn BlockDevice, pos: u64) -> Result<Hdr> {
     })
 }
 
-fn read_odc(dev: &mut dyn BlockDevice, pos: u64) -> Result<Hdr> {
-    let mut h = [0u8; ODC_HEADER_LEN as usize];
-    dev.read_at(pos, &mut h)?;
+fn read_odc(win: &mut ReadAhead, dev: &mut dyn BlockDevice, pos: u64) -> Result<Hdr> {
+    let h = win.get(dev, pos, ODC_HEADER_LEN as usize)?;
     let f = |a: usize, b: usize, what: &str| parse_radix(&h[a..b], 8, what);
     // odc field layout (POSIX.1 "old character"): magic 0, dev 6, ino 12,
     // mode 18, uid 24, gid 30, nlink 36, rdev 42, mtime 48 (11), namesize
@@ -101,14 +100,17 @@ pub fn scan(dev: &mut dyn BlockDevice) -> Result<ArchiveIndex> {
     let total = dev.total_size();
     let mut idx = ArchiveIndex::new("cpio");
     let mut pos: u64 = 0;
+    // Headers, names and symlink targets of consecutive records come out
+    // of one read-ahead window rather than a device read apiece.
+    let mut win = ReadAhead::new(dev);
 
     while pos + 6 <= total {
         let mut magic = [0u8; 6];
-        dev.read_at(pos, &mut magic)?;
+        magic.copy_from_slice(win.get(dev, pos, 6)?);
         let hdr = if &magic == MAGIC_NEWC || &magic == MAGIC_NEWC_CRC {
-            read_newc(dev, pos)?
+            read_newc(&mut win, dev, pos)?
         } else if &magic == MAGIC_ODC {
-            read_odc(dev, pos)?
+            read_odc(&mut win, dev, pos)?
         } else {
             return Err(Error::InvalidImage(format!(
                 "cpio: unrecognised record magic {magic:?} at offset {pos}"
@@ -130,12 +132,11 @@ pub fn scan(dev: &mut dyn BlockDevice) -> Result<ArchiveIndex> {
                 "cpio: name extends past end of archive".into(),
             ));
         }
-        let mut name_buf = vec![0u8; hdr.namesize as usize];
-        dev.read_at(name_off, &mut name_buf)?;
-        while name_buf.last() == Some(&0) {
-            name_buf.pop();
+        let mut name_buf = win.get(dev, name_off, hdr.namesize as usize)?;
+        while let [rest @ .., 0] = name_buf {
+            name_buf = rest;
         }
-        let name = String::from_utf8_lossy(&name_buf).into_owned();
+        let name = String::from_utf8_lossy(name_buf).into_owned();
 
         // Records are 4-byte aligned from the archive start (newc) so a
         // file-offset alignment equals record-relative alignment. Use
@@ -191,9 +192,15 @@ pub fn scan(dev: &mut dyn BlockDevice) -> Result<ArchiveIndex> {
                 });
             }
             EntryKind::Symlink => {
-                let mut tbuf = vec![0u8; hdr.filesize as usize];
-                dev.read_at(body_off, &mut tbuf)?;
-                entry.link_target = Some(String::from_utf8_lossy(&tbuf).into_owned());
+                let target = if hdr.filesize <= MAX_NAMESIZE {
+                    String::from_utf8_lossy(win.get(dev, body_off, hdr.filesize as usize)?)
+                        .into_owned()
+                } else {
+                    let mut tbuf = vec![0u8; hdr.filesize as usize];
+                    dev.read_at(body_off, &mut tbuf)?;
+                    String::from_utf8_lossy(&tbuf).into_owned()
+                };
+                entry.link_target = Some(target);
             }
             _ => {}
         }
@@ -290,5 +297,45 @@ mod tests {
         dev.write_at(0, &hdr).unwrap();
         dev.write_at(NEWC_HEADER_LEN, b"a\0").unwrap();
         assert!(matches!(scan(&mut dev), Err(Error::InvalidImage(_))));
+    }
+
+    /// Headers, names and symlink targets of small records come out of
+    /// the read-ahead window: a scan of 300 members costs a handful of
+    /// device reads (it was three or four per record).
+    #[test]
+    fn scan_reads_small_records_through_a_window() {
+        use crate::block::test_util::Counting;
+        use crate::fs::FileMeta;
+        use crate::fs::archive::ArchiveBuilder;
+        let mut dev = MemoryBackend::growable();
+        {
+            let mut w = super::super::write::CpioWriter::new(&dev);
+            let meta = FileMeta {
+                mode: 0o644,
+                ..FileMeta::default()
+            };
+            for i in 0..300 {
+                let body = format!("member {i}\n");
+                w.add_file_streaming(
+                    &mut dev,
+                    &format!("/d/m{i:03}"),
+                    &mut body.as_bytes(),
+                    body.len() as u64,
+                    meta,
+                )
+                .unwrap();
+            }
+            w.add_symlink(&mut dev, "/d/link", "m007", meta).unwrap();
+            w.finish(&mut dev).unwrap();
+        }
+        let mut dev = Counting::new(dev);
+        let idx = scan(&mut dev).unwrap();
+        // 300 files and the link (`/d` itself is only synthesised).
+        assert_eq!(idx.entries().len(), 301);
+        assert!(dev.reads <= 8, "scan read {} times", dev.reads);
+        let e = idx.lookup("/d/m123").unwrap();
+        assert_eq!(e.data.as_ref().unwrap().uncompressed_len, 11);
+        let l = idx.lookup("/d/link").unwrap();
+        assert_eq!(l.link_target.as_deref(), Some("m007"));
     }
 }

@@ -1,6 +1,7 @@
 //! `ar` reader: walk the member chain into an [`ArchiveIndex`].
 
 use crate::block::BlockDevice;
+use crate::fs::archive::reader::ReadAhead;
 use crate::fs::archive::{ArchiveEntry, ArchiveIndex, Crypto, DataLocator, EntryKind, Method};
 use crate::{Error, Result};
 
@@ -27,10 +28,13 @@ pub fn scan(dev: &mut dyn BlockDevice) -> Result<ArchiveIndex> {
     let mut idx = ArchiveIndex::new("ar");
     let mut gnu_table: Option<Vec<u8>> = None;
     let mut pos: u64 = 8;
+    // Member headers (and BSD `#1/` names) of small members come out of
+    // one read-ahead window rather than a device read apiece.
+    let mut win = ReadAhead::new(dev);
 
     while pos + HEADER_LEN <= total {
         let mut hdr = [0u8; 60];
-        dev.read_at(pos, &mut hdr)?;
+        hdr.copy_from_slice(win.get(dev, pos, 60)?);
         if &hdr[58..60] != b"`\n" {
             // Not a valid header terminator — stop (trailing slack or
             // corruption). Real archives always align here.
@@ -101,9 +105,15 @@ pub fn scan(dev: &mut dyn BlockDevice) -> Result<ArchiveIndex> {
                     "ar: #1/ name longer than member".into(),
                 ));
             }
-            let mut nbuf = vec![0u8; nlen as usize];
-            dev.read_at(data_off, &mut nbuf)?;
-            let nm = String::from_utf8_lossy(&nbuf)
+            let mut big;
+            let nbuf: &[u8] = if nlen <= 4096 {
+                win.get(dev, data_off, nlen as usize)?
+            } else {
+                big = vec![0u8; nlen as usize];
+                dev.read_at(data_off, &mut big)?;
+                &big
+            };
+            let nm = String::from_utf8_lossy(nbuf)
                 .trim_end_matches('\0')
                 .to_string();
             (nm, data_off + nlen, size - nlen)

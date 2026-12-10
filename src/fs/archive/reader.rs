@@ -42,6 +42,66 @@ impl<'a> Read for BoundedDevReader<'a> {
     }
 }
 
+/// Smallest / largest read a [`ReadAhead`] issues on a miss.
+const READAHEAD_MIN: usize = 4 * 1024;
+const READAHEAD_MAX: usize = 64 * 1024;
+
+/// Read-ahead window for the header scanners (cpio, ar, zip local
+/// headers).
+///
+/// Records of small members sit back to back, so one larger read covers
+/// many headers, names and symlink targets instead of a device read for
+/// each. The read-ahead adapts: a miss right at the end of the window
+/// (the scan walked off it — small members) doubles it, a miss further
+/// on (the scan jumped a large body) halves it, so archives of big
+/// members don't pay for bytes they skip.
+pub(crate) struct ReadAhead {
+    buf: Vec<u8>,
+    base: u64,
+    len: usize,
+    readahead: usize,
+    total: u64,
+}
+
+impl ReadAhead {
+    pub(crate) fn new(dev: &dyn BlockDevice) -> Self {
+        Self {
+            buf: Vec::new(),
+            base: 0,
+            len: 0,
+            readahead: READAHEAD_MIN * 4,
+            total: dev.total_size(),
+        }
+    }
+
+    /// `n` bytes at `pos`. A range past the end of the device fails
+    /// exactly like a direct `read_at` would; callers bound `n` before
+    /// asking (it sizes the window's buffer).
+    pub(crate) fn get(&mut self, dev: &mut dyn BlockDevice, pos: u64, n: usize) -> Result<&[u8]> {
+        let end = self.base + self.len as u64;
+        if pos >= self.base && pos.saturating_add(n as u64) <= end {
+            let off = (pos - self.base) as usize;
+            return Ok(&self.buf[off..off + n]);
+        }
+        self.readahead = if pos == end {
+            (self.readahead * 2).min(READAHEAD_MAX)
+        } else {
+            (self.readahead / 2).max(READAHEAD_MIN)
+        };
+        let avail = self.total.saturating_sub(pos);
+        let want = (self.readahead as u64).min(avail).max(n as u64) as usize;
+        if self.buf.len() < want {
+            self.buf.resize(want, 0);
+        }
+        // Invalidate first so a failed read leaves no stale window.
+        self.len = 0;
+        dev.read_at(pos, &mut self.buf[..want])?;
+        self.base = pos;
+        self.len = want;
+        Ok(&self.buf[..n])
+    }
+}
+
 /// Open a streaming reader over an entry's body. Encrypted entries need
 /// [`open_with_password`].
 pub fn open<'a>(dev: &'a mut dyn BlockDevice, loc: DataLocator) -> Result<Box<dyn Read + 'a>> {
