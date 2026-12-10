@@ -145,16 +145,9 @@ pub struct Entry {
 /// first block.
 pub struct Tar;
 
-/// A transient in-memory tree reconstructed by [`Tar::scan_index`] for a
-/// single operation, then dropped. Never persisted on the handle.
-struct TransientIndex {
-    entries: Vec<Entry>,
-    /// Normalised absolute path → index into `entries`.
-    by_path: HashMap<String, usize>,
-    /// Normalised absolute directory path → direct child names (archive
-    /// order).
-    children: HashMap<String, Vec<String>>,
-}
+/// The last member stored at exactly `dir/child` while listing `dir`:
+/// its archive index, kind and size.
+type ChildMember = (usize, EntryKind, u64);
 
 impl Tar {
     /// Open a tar archive. Does **not** scan — only light validation:
@@ -182,17 +175,20 @@ impl Tar {
     /// every read path reuses; nothing is retained across calls.
     fn for_each_entry(
         dev: &mut dyn BlockDevice,
-        mut f: impl FnMut(&Entry) -> std::ops::ControlFlow<()>,
+        mut f: impl FnMut(Entry) -> std::ops::ControlFlow<()>,
     ) -> Result<()> {
         let total = dev.total_size();
         let mut pos = 0u64;
         let mut block = [0u8; BLOCK_SIZE];
+        // Headers of small members sit back to back, so they are pulled
+        // through a read-ahead window instead of one device read each.
+        let mut win = ScanWindow::new(total);
         // PAX overrides that should be applied to the NEXT plain header.
         let mut pending: PaxOverrides = PaxOverrides::default();
         let mut consecutive_zero = 0u32;
 
         while pos + BLOCK_SIZE as u64 <= total {
-            dev.read_at(pos, &mut block)?;
+            block.copy_from_slice(win.get(dev, pos, BLOCK_SIZE)?);
             if header::is_zero_block(&block) {
                 consecutive_zero += 1;
                 pos += BLOCK_SIZE as u64;
@@ -219,7 +215,7 @@ impl Tar {
             match h.typeflag {
                 header::TYPEFLAG_PAX => {
                     // Read the PAX body.
-                    let body = read_meta_body_at(dev, data_off, h.size, "PAX header")?;
+                    let body = read_meta_body_at(dev, &mut win, data_off, h.size, "PAX header")?;
                     pending.merge(pax::decode_records(&body)?);
                     let Some(next) = next_entry_pos(data_off, size_padded, total) else {
                         break;
@@ -236,7 +232,7 @@ impl Tar {
                     continue;
                 }
                 header::TYPEFLAG_GNU_LONGNAME => {
-                    let body = read_meta_body_at(dev, data_off, h.size, "GNU long name")?;
+                    let body = read_meta_body_at(dev, &mut win, data_off, h.size, "GNU long name")?;
                     pending.path = Some(trim_nul(body));
                     let Some(next) = next_entry_pos(data_off, size_padded, total) else {
                         break;
@@ -245,7 +241,7 @@ impl Tar {
                     continue;
                 }
                 header::TYPEFLAG_GNU_LONGLINK => {
-                    let body = read_meta_body_at(dev, data_off, h.size, "GNU long link")?;
+                    let body = read_meta_body_at(dev, &mut win, data_off, h.size, "GNU long link")?;
                     pending.linkpath = Some(trim_nul(body));
                     let Some(next) = next_entry_pos(data_off, size_padded, total) else {
                         break;
@@ -312,7 +308,7 @@ impl Tar {
             // scan then stops instead of computing a wrapped position.
             let next = next_entry_pos(data_off, body_padded, total);
 
-            if let std::ops::ControlFlow::Break(()) = f(&entry) {
+            if let std::ops::ControlFlow::Break(()) = f(entry) {
                 return Ok(());
             }
             let Some(next) = next else {
@@ -323,56 +319,20 @@ impl Tar {
         Ok(())
     }
 
-    /// Forward-scan and rebuild the full transient tree (flat entry list
-    /// plus path/children maps), exactly as the old `open` did — but the
-    /// result is used for a single operation and then dropped.
-    fn scan_index(dev: &mut dyn BlockDevice) -> Result<TransientIndex> {
-        let mut entries: Vec<Entry> = Vec::new();
+    /// Forward-scan for the **last** entry stored under `want` (already
+    /// normalised) — later members override earlier ones of the same
+    /// path, as when the archive is extracted. Returns its archive index.
+    fn find_last_entry(dev: &mut dyn BlockDevice, want: &str) -> Result<Option<(usize, Entry)>> {
+        let mut found = None;
+        let mut i = 0usize;
         Self::for_each_entry(dev, |e| {
-            entries.push(e.clone());
+            if e.path == want {
+                found = Some((i, e));
+            }
+            i += 1;
             std::ops::ControlFlow::Continue(())
         })?;
-
-        // Build the path → entry and parent → children maps.
-        let mut by_path = HashMap::new();
-        let mut children: HashMap<String, Vec<String>> = HashMap::new();
-        // The root "/" exists implicitly even if the archive doesn't
-        // list it.
-        children.entry("/".into()).or_default();
-        for (i, e) in entries.iter().enumerate() {
-            by_path.insert(e.path.clone(), i);
-            // Register every path component under its parent — not just
-            // the direct parent — so an archive that stores `etc/conf`
-            // without an explicit `etc/` entry still lists `etc` under
-            // `/`. (A recursive `list()` walk depends on this.)
-            let comps: Vec<&str> = e.path.trim_start_matches('/').split('/').collect();
-            let mut parent = String::from("/");
-            for (depth, comp) in comps.iter().enumerate() {
-                let child_path = if parent == "/" {
-                    format!("/{comp}")
-                } else {
-                    format!("{parent}/{comp}")
-                };
-                let kids = children.entry(parent.clone()).or_default();
-                if !kids.iter().any(|k| k == comp) {
-                    kids.push((*comp).to_string());
-                }
-                // Intermediate components are directories; give them a
-                // children bucket so they list as dirs.
-                if depth + 1 < comps.len() {
-                    children.entry(child_path.clone()).or_default();
-                }
-                parent = child_path;
-            }
-            if matches!(e.kind, EntryKind::Dir) {
-                children.entry(e.path.clone()).or_default();
-            }
-        }
-        Ok(TransientIndex {
-            entries,
-            by_path,
-            children,
-        })
+        Ok(found)
     }
 
     /// Forward-scan for a single entry by (normalised) path, returning it
@@ -382,7 +342,7 @@ impl Tar {
         let mut found: Option<Entry> = None;
         Self::for_each_entry(dev, |e| {
             if e.path == want {
-                found = Some(e.clone());
+                found = Some(e);
                 std::ops::ControlFlow::Break(())
             } else {
                 std::ops::ControlFlow::Continue(())
@@ -395,7 +355,7 @@ impl Tar {
     pub fn entries(&self, dev: &mut dyn BlockDevice) -> Result<Vec<Entry>> {
         let mut entries = Vec::new();
         Self::for_each_entry(dev, |e| {
-            entries.push(e.clone());
+            entries.push(e);
             std::ops::ControlFlow::Continue(())
         })?;
         Ok(entries)
@@ -412,49 +372,83 @@ impl Tar {
         path: &str,
     ) -> Result<Vec<crate::fs::DirEntry>> {
         let path = normalise_path(path);
-        let idx = Self::scan_index(dev)?;
-        let entries = idx.children.get(&path).ok_or_else(|| {
-            crate::Error::InvalidArgument(format!("tar: no such directory {path:?}"))
+        // One forward scan that keeps only `path`'s direct children — no
+        // whole-archive tree. Each child remembers the last member stored
+        // at exactly `path/child` (its archive index, kind and size); a
+        // child seen only as an intermediate component lists as a dir.
+        let mut kids: Vec<(String, Option<ChildMember>)> = Vec::new();
+        let mut slot: HashMap<String, usize> = HashMap::new();
+        // The root always exists; any other path exists when some member
+        // lives under it or it is itself a directory member.
+        let mut exists = path == "/";
+        let mut i = 0usize;
+        Self::for_each_entry(dev, |e| {
+            let idx = i;
+            i += 1;
+            let rest = if path == "/" {
+                Some(e.path.trim_start_matches('/'))
+            } else {
+                e.path
+                    .strip_prefix(path.as_str())
+                    .and_then(|r| r.strip_prefix('/'))
+            };
+            if let Some(rest) = rest {
+                exists = true;
+                let (comp, direct) = match rest.split_once('/') {
+                    Some((c, _)) => (c, false),
+                    None => (rest, true),
+                };
+                let k = match slot.get(comp) {
+                    Some(&k) => k,
+                    None => {
+                        slot.insert(comp.to_string(), kids.len());
+                        kids.push((comp.to_string(), None));
+                        kids.len() - 1
+                    }
+                };
+                if direct {
+                    kids[k].1 = Some((idx, e.kind, e.size));
+                }
+            } else if e.path == path && matches!(e.kind, EntryKind::Dir) {
+                exists = true;
+            }
+            std::ops::ControlFlow::Continue(())
         })?;
-        let mut out = Vec::with_capacity(entries.len());
-        for name in entries {
-            let child_path = if path == "/" {
-                format!("/{name}")
-            } else {
-                format!("{path}/{name}")
-            };
-            // Tar can have a file listed without its parent dir.
-            // Synthesise the missing parent on the fly: list it as Dir.
-            let kind = idx
-                .by_path
-                .get(&child_path)
-                .map(|&i| match idx.entries[i].kind {
-                    EntryKind::Dir => crate::fs::EntryKind::Dir,
-                    EntryKind::Regular | EntryKind::HardLink => crate::fs::EntryKind::Regular,
-                    EntryKind::Symlink => crate::fs::EntryKind::Symlink,
-                    EntryKind::CharDev => crate::fs::EntryKind::Char,
-                    EntryKind::BlockDev => crate::fs::EntryKind::Block,
-                    EntryKind::Fifo => crate::fs::EntryKind::Fifo,
-                })
-                .unwrap_or(crate::fs::EntryKind::Dir);
-            // "inode": fold the entry index for stability across runs.
-            let inode = idx.by_path.get(&child_path).copied().unwrap_or(0) as u32 + 1;
-            let size = if matches!(kind, crate::fs::EntryKind::Regular) {
-                idx.by_path
-                    .get(&child_path)
-                    .map(|&i| idx.entries[i].size)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            out.push(crate::fs::DirEntry {
-                name: name.clone(),
-                inode,
-                kind,
-                size,
-            });
+        if !exists {
+            return Err(crate::Error::InvalidArgument(format!(
+                "tar: no such directory {path:?}"
+            )));
         }
-        Ok(out)
+        Ok(kids
+            .into_iter()
+            .map(|(name, last)| {
+                // Tar can have a file listed without its parent dir.
+                // Synthesise the missing parent on the fly: list it as Dir.
+                let kind = last
+                    .map(|(_, k, _)| match k {
+                        EntryKind::Dir => crate::fs::EntryKind::Dir,
+                        EntryKind::Regular | EntryKind::HardLink => crate::fs::EntryKind::Regular,
+                        EntryKind::Symlink => crate::fs::EntryKind::Symlink,
+                        EntryKind::CharDev => crate::fs::EntryKind::Char,
+                        EntryKind::BlockDev => crate::fs::EntryKind::Block,
+                        EntryKind::Fifo => crate::fs::EntryKind::Fifo,
+                    })
+                    .unwrap_or(crate::fs::EntryKind::Dir);
+                // "inode": fold the entry index for stability across runs.
+                let inode = last.map(|(i, _, _)| i).unwrap_or(0) as u32 + 1;
+                let size = if matches!(kind, crate::fs::EntryKind::Regular) {
+                    last.map(|(_, _, s)| s).unwrap_or(0)
+                } else {
+                    0
+                };
+                crate::fs::DirEntry {
+                    name,
+                    inode,
+                    kind,
+                    size,
+                }
+            })
+            .collect())
     }
 
     /// Open a streaming reader over a regular file's archive content.
@@ -654,27 +648,39 @@ impl crate::fs::Filesystem for Tar {
             return Ok(dir_attrs(1));
         }
         let p = normalise_path(s);
-        let idx = Self::scan_index(dev)?;
-        let Some(&i) = idx.by_path.get(&p) else {
+        // One forward scan: the last member stored at `p`, or — failing
+        // that — whether `p` is an intermediate directory of some member.
+        let prefix = format!("{p}/");
+        let mut found: Option<(usize, Entry)> = None;
+        let mut implicit_dir = false;
+        let mut idx = 0usize;
+        Self::for_each_entry(dev, |e| {
+            if e.path == p {
+                found = Some((idx, e));
+            } else if !implicit_dir && e.path.starts_with(&prefix) {
+                implicit_dir = true;
+            }
+            idx += 1;
+            std::ops::ControlFlow::Continue(())
+        })?;
+        let Some((i, e)) = found else {
             // Intermediate directory present only as a path component.
-            if idx.children.contains_key(&p) {
+            if implicit_dir {
                 return Ok(dir_attrs(0));
             }
             return Err(crate::Error::InvalidArgument(format!(
                 "tar: no entry at {p:?}"
             )));
         };
-        let e = &idx.entries[i];
         let (kind, size) = match e.kind {
             EntryKind::Regular => (crate::fs::EntryKind::Regular, e.size),
             EntryKind::HardLink => {
-                let sz = e
-                    .link_target
-                    .as_ref()
-                    .map(|t| normalise_path(t))
-                    .and_then(|t| idx.by_path.get(&t).copied())
-                    .map(|ti| idx.entries[ti].size)
-                    .unwrap_or(0);
+                let sz = match e.link_target.as_ref() {
+                    Some(t) => Self::find_last_entry(dev, &normalise_path(t))?
+                        .map(|(_, te)| te.size)
+                        .unwrap_or(0),
+                    None => 0,
+                };
                 (crate::fs::EntryKind::Regular, sz)
             }
             EntryKind::Dir => (crate::fs::EntryKind::Dir, 0),
@@ -794,9 +800,64 @@ fn read_exact_at(dev: &mut dyn BlockDevice, offset: u64, len: usize) -> Result<V
     Ok(buf)
 }
 
-/// Read a metadata entry body (PAX / GNU long name / long link) at a fixed
-/// offset, rejecting an attacker-inflated `size` before allocating. These
-/// bodies are bounded by [`header::MAX_META_BODY`].
+/// Smallest / largest read the header scanner issues on a window miss.
+const SCAN_WINDOW_MIN: usize = 4 * 1024;
+const SCAN_WINDOW_MAX: usize = 64 * 1024;
+
+/// Read-ahead window the header scanner reads through.
+///
+/// Small members sit back to back (header, a block or two of body, next
+/// header), so one larger read covers many headers instead of one device
+/// read per 512-byte header. The read-ahead adapts: a miss right at the
+/// end of the window (the scan walked off it — small members) doubles
+/// it; a miss further on (the scan jumped over a large body) halves it,
+/// so archives of big files don't pay for bytes they skip.
+struct ScanWindow {
+    buf: Vec<u8>,
+    base: u64,
+    len: usize,
+    readahead: usize,
+    total: u64,
+}
+
+impl ScanWindow {
+    fn new(total: u64) -> Self {
+        Self {
+            buf: Vec::new(),
+            base: 0,
+            len: 0,
+            readahead: SCAN_WINDOW_MIN * 4,
+            total,
+        }
+    }
+
+    /// `n` bytes at `pos` (`n` at most [`SCAN_WINDOW_MAX`]). A range past
+    /// the end of the device fails exactly like a direct read would.
+    fn get(&mut self, dev: &mut dyn BlockDevice, pos: u64, n: usize) -> Result<&[u8]> {
+        let end = self.base + self.len as u64;
+        if pos >= self.base && pos.saturating_add(n as u64) <= end {
+            let off = (pos - self.base) as usize;
+            return Ok(&self.buf[off..off + n]);
+        }
+        self.readahead = if pos == end {
+            (self.readahead * 2).min(SCAN_WINDOW_MAX)
+        } else {
+            (self.readahead / 2).max(SCAN_WINDOW_MIN)
+        };
+        let avail = self.total.saturating_sub(pos);
+        let want = (self.readahead as u64).min(avail).max(n as u64) as usize;
+        if self.buf.len() < want {
+            self.buf.resize(want, 0);
+        }
+        // Invalidate first so a failed read leaves no stale window.
+        self.len = 0;
+        dev.read_at(pos, &mut self.buf[..want])?;
+        self.base = pos;
+        self.len = want;
+        Ok(&self.buf[..n])
+    }
+}
+
 /// Offset of the header following an entry whose body starts at `data_off`
 /// and occupies `body_padded` bytes (already rounded up to a block).
 ///
@@ -810,8 +871,13 @@ fn next_entry_pos(data_off: u64, body_padded: u64, total: u64) -> Option<u64> {
         .filter(|&next| next <= total)
 }
 
+/// Read a metadata entry body (PAX / GNU long name / long link) at a fixed
+/// offset, rejecting an attacker-inflated `size` before allocating. These
+/// bodies are bounded by [`header::MAX_META_BODY`]; the common small ones
+/// come out of the scanner's read-ahead window.
 fn read_meta_body_at(
     dev: &mut dyn BlockDevice,
+    win: &mut ScanWindow,
     offset: u64,
     size: u64,
     what: &str,
@@ -821,6 +887,9 @@ fn read_meta_body_at(
             "tar: {what} body size {size} exceeds {} byte cap",
             header::MAX_META_BODY
         )));
+    }
+    if size as usize <= SCAN_WINDOW_MAX {
+        return Ok(win.get(dev, offset, size as usize)?.to_vec());
     }
     read_exact_at(dev, offset, size as usize)
 }
@@ -925,24 +994,34 @@ impl<'a> TarWriter<'a> {
             &meta,
             pax::carries_path(&records),
         )?;
-        self.write_block(&h.encode()?)?;
-        // Stream the file content, padding to a 512-byte boundary.
-        let mut remaining = size;
+        // Header, content and the trailing pad go out through one staging
+        // buffer, so a small file costs a single device write instead of
+        // three (header, body, pad). The bytes written are unchanged.
         let mut buf = [0u8; 64 * 1024];
-        while remaining > 0 {
-            let want = remaining.min(buf.len() as u64) as usize;
+        buf[..BLOCK_SIZE].copy_from_slice(&h.encode()?);
+        let mut fill = BLOCK_SIZE;
+        let mut remaining = size;
+        loop {
+            let want = remaining.min((buf.len() - fill) as u64) as usize;
             reader
-                .read_exact(&mut buf[..want])
+                .read_exact(&mut buf[fill..fill + want])
                 .map_err(crate::Error::from)?;
-            self.write_at_cursor(&buf[..want])?;
+            fill += want;
             remaining -= want as u64;
+            if remaining == 0 {
+                // Pad to the next 512-byte boundary. `buf.len()` is a
+                // multiple of the block size and every earlier flush was a
+                // full buffer, so the padded end still fits.
+                let padded = fill.next_multiple_of(BLOCK_SIZE);
+                buf[fill..padded].fill(0);
+                self.write_at_cursor(&buf[..padded])?;
+                return Ok(());
+            }
+            if fill == buf.len() {
+                self.write_at_cursor(&buf)?;
+                fill = 0;
+            }
         }
-        // Pad to the next 512-byte boundary.
-        let pad = (BLOCK_SIZE - (size as usize % BLOCK_SIZE)) % BLOCK_SIZE;
-        if pad > 0 {
-            self.write_at_cursor(&[0u8; BLOCK_SIZE][..pad])?;
-        }
-        Ok(())
     }
 
     pub fn add_dir(&mut self, path: &str, meta: TarEntryMeta, xattrs: &[Xattr]) -> Result<()> {
@@ -1077,13 +1156,12 @@ impl<'a> TarWriter<'a> {
         )?;
         // PAX header carries the size of `body` exactly.
         h.size = body.len() as u64;
-        self.write_block(&h.encode()?)?;
-        // Body + pad.
-        self.write_at_cursor(&body)?;
-        let pad = (BLOCK_SIZE - (body.len() % BLOCK_SIZE)) % BLOCK_SIZE;
-        if pad > 0 {
-            self.write_at_cursor(&[0u8; BLOCK_SIZE][..pad])?;
-        }
+        // Header + body + pad in one write.
+        let mut out = Vec::with_capacity(BLOCK_SIZE + body.len().next_multiple_of(BLOCK_SIZE));
+        out.extend_from_slice(&h.encode()?);
+        out.extend_from_slice(&body);
+        out.resize(out.len().next_multiple_of(BLOCK_SIZE), 0);
+        self.write_at_cursor(&out)?;
         Ok(())
     }
 }
@@ -1269,6 +1347,7 @@ impl<W: std::io::Write> TarSink for TarStreamWriter<W> {
 mod tests {
     use super::*;
     use crate::block::MemoryBackend;
+    use std::path::Path;
 
     #[test]
     fn normalise_path_drops_dotdot_and_dot() {
@@ -1499,5 +1578,201 @@ mod tests {
         assert!(names.contains(&"hello.txt"));
         assert!(names.contains(&"sub"));
         assert!(names.contains(&"link-to-hello"));
+    }
+
+    /// An archive of `n` one-block files under `/d`, written through
+    /// [`TarWriter`] into a growable device.
+    fn many_small_files(n: usize) -> MemoryBackend {
+        let mut dev = MemoryBackend::growable();
+        {
+            let mut w = TarWriter::new(&mut dev);
+            for i in 0..n {
+                let body = format!("file {i}\n");
+                let mut r = body.as_bytes();
+                w.add_file(
+                    &format!("/d/f{i:04}"),
+                    &mut r,
+                    body.len() as u64,
+                    test_meta(),
+                    &[],
+                )
+                .unwrap();
+            }
+            w.finish().unwrap();
+        }
+        dev
+    }
+
+    /// The header scan reads through a read-ahead window: listing 400
+    /// small members costs a handful of device reads, not one per header.
+    #[test]
+    fn scan_reads_headers_through_a_window() {
+        use crate::block::test_util::Counting;
+        let n = 400;
+        let mut dev = Counting::new(many_small_files(n));
+        let total = dev.total_size();
+        // header + one body block per member, plus the end marker.
+        assert_eq!(total, (n as u64 * 2 + 2) * BLOCK_SIZE as u64);
+        let tar = Tar::open(&mut dev).unwrap();
+        dev.reset();
+        let list = tar.list_path(&mut dev, "/d").unwrap();
+        assert_eq!(list.len(), n);
+        assert_eq!(list[7].name, "f0007");
+        assert_eq!(list[7].kind, crate::fs::EntryKind::Regular);
+        assert_eq!(list[7].size, 7);
+        assert_eq!(list[7].inode, 8);
+        // ~400 KiB through a window growing to 64 KiB: about ten reads
+        // (one per header — 400+ — before).
+        assert!(dev.reads <= 16, "list read {} times", dev.reads);
+        assert!(dev.read_bytes <= total, "read {} bytes", dev.read_bytes);
+
+        dev.reset();
+        let a = crate::fs::Filesystem::getattr(&mut Tar, &mut dev, Path::new("/d/f0399")).unwrap();
+        assert_eq!(a.size, 9);
+        assert_eq!(a.inode, 400);
+        assert!(dev.reads <= 16, "getattr read {} times", dev.reads);
+
+        dev.reset();
+        let mut r = tar.open_file_reader(&mut dev, "/d/f0123").unwrap();
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"file 123\n");
+    }
+
+    /// A scan over large members shrinks its read-ahead rather than
+    /// reading most of every body it skips.
+    #[test]
+    fn scan_over_large_members_reads_little() {
+        use crate::block::test_util::Counting;
+        let mut dev = MemoryBackend::growable();
+        let body = vec![0x5au8; 1024 * 1024];
+        {
+            let mut w = TarWriter::new(&mut dev);
+            for i in 0..8 {
+                let mut r: &[u8] = &body;
+                w.add_file(
+                    &format!("/big{i}"),
+                    &mut r,
+                    body.len() as u64,
+                    test_meta(),
+                    &[],
+                )
+                .unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let mut dev = Counting::new(dev);
+        let tar = Tar::open(&mut dev).unwrap();
+        dev.reset();
+        let list = tar.list_path(&mut dev, "/").unwrap();
+        assert_eq!(list.len(), 8);
+        assert!(list.iter().all(|e| e.size == body.len() as u64));
+        assert!(dev.reads <= 10, "list read {} times", dev.reads);
+        // At most one window per header (the first two may be 32 KiB and
+        // 16 KiB, the rest shrink to 4 KiB): far below the 8 MiB archive.
+        assert!(
+            dev.read_bytes <= 128 * 1024,
+            "read {} bytes",
+            dev.read_bytes
+        );
+    }
+
+    /// `list` / `getattr` semantics the single-scan implementations must
+    /// keep: implicit parents list as dirs, a later member overrides an
+    /// earlier one of the same path, hard links report the target's size,
+    /// and a regular file is not a directory.
+    #[test]
+    fn list_and_getattr_semantics() {
+        use crate::fs::Filesystem;
+        let mut out = Vec::new();
+        {
+            let mut w = TarStreamWriter::new(&mut out);
+            let add = |w: &mut TarStreamWriter<&mut Vec<u8>>, p: &str, b: &[u8]| {
+                let mut r = b;
+                w.add_file(p, &mut r, b.len() as u64, test_meta(), &[])
+                    .unwrap();
+            };
+            add(&mut w, "a/b/c.txt", b"abc");
+            add(&mut w, "x", b"first");
+            add(&mut w, "x", b"second!");
+            w.add_hardlink("h", "x", test_meta(), &[]).unwrap();
+            add(&mut w, "xy", b"1");
+            w.finish().unwrap();
+        }
+        let mut dev = MemoryBackend::from_bytes(out);
+        let mut tar = Tar::open(&mut dev).unwrap();
+        let root = tar.list_path(&mut dev, "/").unwrap();
+        let names: Vec<&str> = root.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a", "x", "h", "xy"]);
+        assert_eq!(root[0].kind, crate::fs::EntryKind::Dir);
+        assert_eq!(root[0].inode, 1);
+        assert_eq!((root[1].size, root[1].inode), (7, 3));
+        assert_eq!(root[2].kind, crate::fs::EntryKind::Regular);
+        let ab = tar.list_path(&mut dev, "/a").unwrap();
+        assert_eq!(ab.len(), 1);
+        assert_eq!(
+            (ab[0].name.as_str(), ab[0].kind),
+            ("b", crate::fs::EntryKind::Dir)
+        );
+        assert!(tar.list_path(&mut dev, "/x").is_err());
+        assert!(tar.list_path(&mut dev, "/nope").is_err());
+
+        let a = tar.getattr(&mut dev, Path::new("/a/b")).unwrap();
+        assert_eq!((a.kind, a.inode), (crate::fs::EntryKind::Dir, 0));
+        let x = tar.getattr(&mut dev, Path::new("/x")).unwrap();
+        assert_eq!((x.size, x.inode), (7, 3));
+        let h = tar.getattr(&mut dev, Path::new("/h")).unwrap();
+        assert_eq!((h.kind, h.size), (crate::fs::EntryKind::Regular, 7));
+        assert!(tar.getattr(&mut dev, Path::new("/a/b/c")).is_err());
+    }
+
+    /// The writer stages header + body + pad into one device write per
+    /// small member, and the bytes are exactly header, body, zero pad.
+    #[test]
+    fn writer_coalesces_small_members() {
+        use crate::block::test_util::Counting;
+        let sizes = [0usize, 1, 511, 512, 513, 65_024, 65_536, 70_000, 200_000];
+        let mut dev = Counting::new(MemoryBackend::growable());
+        let mut expect = Vec::new();
+        {
+            let mut w = TarWriter::new(&mut dev);
+            for (i, &n) in sizes.iter().enumerate() {
+                let body: Vec<u8> = (0..n).map(|b| (b % 251) as u8 + 1).collect();
+                let path = format!("/f{i}");
+                let h = build_header(
+                    &path,
+                    header::TYPEFLAG_REG,
+                    n as u64,
+                    None,
+                    (0, 0),
+                    &test_meta(),
+                    false,
+                )
+                .unwrap();
+                expect.extend_from_slice(&h.encode().unwrap());
+                expect.extend_from_slice(&body);
+                expect.resize(expect.len().next_multiple_of(BLOCK_SIZE), 0);
+                let mut r: &[u8] = &body;
+                w.add_file(&path, &mut r, n as u64, test_meta(), &[])
+                    .unwrap();
+            }
+        }
+        // Members up to 64 KiB - 512 of body take one write; the three
+        // larger ones take two, two and four (64 KiB staging chunks).
+        assert_eq!(dev.writes, 6 + 2 + 2 + 4);
+        assert_eq!(dev.inner.as_slice(), &expect[..]);
+
+        // The stream writer produces the same bytes.
+        let mut out = Vec::new();
+        {
+            let mut w = TarStreamWriter::new(&mut out);
+            for (i, &n) in sizes.iter().enumerate() {
+                let body: Vec<u8> = (0..n).map(|b| (b % 251) as u8 + 1).collect();
+                let mut r: &[u8] = &body;
+                w.add_file(&format!("/f{i}"), &mut r, n as u64, test_meta(), &[])
+                    .unwrap();
+            }
+        }
+        assert_eq!(out, expect);
     }
 }

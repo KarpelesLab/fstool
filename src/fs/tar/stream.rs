@@ -118,21 +118,33 @@ impl<W: Write> TarStreamWriter<W> {
             &meta,
             pax::carries_path(&records),
         )?;
-        self.write_all_block(&h.encode()?)?;
-        // Stream the file content, then pad to a 512-byte boundary.
+        // Header, content and trailing pad go out through one staging
+        // buffer sized to the member (capped at the pump size), so a small
+        // file is one `write_all` and one small allocation rather than
+        // three writes plus a 64 KiB zero-filled buffer.
+        let member = (BLOCK_SIZE as u64).saturating_add(size.saturating_add(511) & !511);
+        let mut buf = vec![0u8; member.min(PUMP_BUF as u64) as usize];
+        buf[..BLOCK_SIZE].copy_from_slice(&h.encode()?);
+        let mut fill = BLOCK_SIZE;
         let mut remaining = size;
-        let mut buf = vec![0u8; PUMP_BUF];
-        while remaining > 0 {
-            let want = remaining.min(buf.len() as u64) as usize;
-            reader.read_exact(&mut buf[..want])?;
-            self.write_all_at(&buf[..want])?;
+        loop {
+            let want = remaining.min((buf.len() - fill) as u64) as usize;
+            reader.read_exact(&mut buf[fill..fill + want])?;
+            fill += want;
             remaining -= want as u64;
+            if remaining == 0 {
+                // Pad to the next 512-byte boundary: `buf.len()` is a
+                // block multiple and earlier flushes were whole buffers,
+                // so the padded end fits.
+                let padded = fill.next_multiple_of(BLOCK_SIZE);
+                buf[fill..padded].fill(0);
+                return self.write_all_at(&buf[..padded]);
+            }
+            if fill == buf.len() {
+                self.write_all_at(&buf)?;
+                fill = 0;
+            }
         }
-        let pad = (BLOCK_SIZE - (size as usize % BLOCK_SIZE)) % BLOCK_SIZE;
-        if pad > 0 {
-            self.write_all_at(&[0u8; BLOCK_SIZE][..pad])?;
-        }
-        Ok(())
     }
 
     pub fn add_dir(&mut self, path: &str, meta: TarEntryMeta, xattrs: &[Xattr]) -> Result<()> {
@@ -279,13 +291,12 @@ impl<W: Write> TarStreamWriter<W> {
             false,
         )?;
         h.size = body.len() as u64;
-        self.write_all_block(&h.encode()?)?;
-        self.write_all_at(&body)?;
-        let pad = (BLOCK_SIZE - (body.len() % BLOCK_SIZE)) % BLOCK_SIZE;
-        if pad > 0 {
-            self.write_all_at(&[0u8; BLOCK_SIZE][..pad])?;
-        }
-        Ok(())
+        // Header + body + pad in one write.
+        let mut out = Vec::with_capacity(BLOCK_SIZE + body.len().next_multiple_of(BLOCK_SIZE));
+        out.extend_from_slice(&h.encode()?);
+        out.extend_from_slice(&body);
+        out.resize(out.len().next_multiple_of(BLOCK_SIZE), 0);
+        self.write_all_at(&out)
     }
 
     fn write_all_block(&mut self, block: &[u8; BLOCK_SIZE]) -> Result<()> {
