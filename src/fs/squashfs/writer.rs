@@ -1511,6 +1511,9 @@ enum EmitTarget {
     Fragment { entry_idx: u32 },
 }
 
+/// One compressed block coming back from a worker: `(seq, payload, size word)`.
+type CompressedBlock = (u64, Vec<u8>, u32);
+
 /// Bounded, order-preserving parallel compression pipeline for Phase A.
 ///
 /// Worker threads compress blocks in parallel; the owning (main) thread
@@ -1529,7 +1532,9 @@ struct BlockPipeline {
     parallel: bool,
     compression: Compression,
     work_tx: Option<SyncSender<(u64, Vec<u8>)>>,
-    res_rx: Option<Receiver<(u64, Vec<u8>, u32)>>,
+    // Behind a `Mutex` only so `WriteState` (and with it `Squashfs`) stays
+    // `Sync`; it is always reached through `&mut self` via `get_mut`.
+    res_rx: Option<Mutex<Receiver<CompressedBlock>>>,
     workers: Vec<thread::JoinHandle<()>>,
     /// Where each submitted block's result belongs; index == `seq`.
     targets: Vec<EmitTarget>,
@@ -1593,7 +1598,7 @@ impl BlockPipeline {
         // every worker has exited.
         drop(res_tx);
         pipe.work_tx = Some(work_tx);
-        pipe.res_rx = Some(res_rx);
+        pipe.res_rx = Some(Mutex::new(res_rx));
         pipe
     }
 
@@ -1618,10 +1623,19 @@ impl BlockPipeline {
         Ok(())
     }
 
+    /// The result channel (parallel path only).
+    fn res_rx_mut(&mut self) -> &mut Receiver<CompressedBlock> {
+        self.res_rx
+            .as_mut()
+            .expect("result channel exists on the parallel path")
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Non-blocking: move all currently-available results into the
     /// reorder buffer, then write any that are now in order.
     fn collect_ready(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
-        while let Ok((seq, payload, sw)) = self.res_rx.as_ref().unwrap().try_recv() {
+        while let Ok((seq, payload, sw)) = self.res_rx_mut().try_recv() {
             self.reorder.insert(seq, (payload, sw));
         }
         self.flush_ready(dev)
@@ -1629,7 +1643,7 @@ impl BlockPipeline {
 
     /// Block for one result, buffer it, then write any in-order results.
     fn drain_one(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
-        let (seq, payload, sw) = self.res_rx.as_ref().unwrap().recv().map_err(|_| {
+        let (seq, payload, sw) = self.res_rx_mut().recv().map_err(|_| {
             crate::Error::Io(std::io::Error::other(
                 "squashfs compression workers disconnected",
             ))
