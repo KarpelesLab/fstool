@@ -9,6 +9,10 @@
 //! compressed block is encountered we return [`crate::Error::Unsupported`]
 //! naming the algorithm, so callers can surface a clear message.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
 use crate::Result;
 use crate::block::BlockDevice;
 use crate::fs::squashfs::Compression;
@@ -81,6 +85,119 @@ pub(crate) fn compression_to_algo(c: Compression) -> Option<crate::compression::
     })
 }
 
+/// Number of decoded metablocks [`MetaCache`] keeps by default. Each is at
+/// most 8 KiB, so the cache tops out around 512 KiB per open image.
+pub const DEFAULT_META_CACHE_BLOCKS: usize = 64;
+
+/// A bounded, thread-safe cache of decoded metablocks keyed by their
+/// absolute on-disk offset, shared by every reader of one image.
+///
+/// Inode and directory reads go through it, so a directory listing followed
+/// by one inode lookup per entry (READDIRPLUS) decompresses each metablock
+/// once rather than once per entry. Eviction is least-recently-used.
+///
+/// Decompression happens outside the lock, so concurrent readers of
+/// different blocks never wait on each other's codec work; two readers
+/// missing on the same block at once may both decode it (the second insert
+/// is a harmless overwrite).
+#[derive(Debug)]
+pub struct MetaCache {
+    inner: Mutex<CacheInner>,
+    capacity: usize,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct CacheInner {
+    /// disk offset -> (block, last-use tick)
+    map: HashMap<u64, (Arc<Metablock>, u64)>,
+    tick: u64,
+}
+
+impl MetaCache {
+    /// A cache holding at most `capacity` metablocks. `0` disables caching.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            inner: Mutex::new(CacheInner::default()),
+            capacity,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    /// The decoded metablock whose header sits at absolute `disk_offset`:
+    /// from the cache when present, else read from `dev` and remembered.
+    pub fn get(
+        &self,
+        dev: &mut dyn BlockDevice,
+        disk_offset: u64,
+        compression: Compression,
+    ) -> Result<Arc<Metablock>> {
+        if self.capacity == 0 {
+            return Ok(Arc::new(read_metablock(dev, disk_offset, compression)?));
+        }
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.tick += 1;
+            let tick = inner.tick;
+            if let Some((mb, last)) = inner.map.get_mut(&disk_offset) {
+                *last = tick;
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(Arc::clone(mb));
+            }
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let mb = Arc::new(read_metablock(dev, disk_offset, compression)?);
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.map.len() >= self.capacity && !inner.map.contains_key(&disk_offset) {
+            // Linear scan for the least-recently-used entry: the cache is
+            // small, and this only runs on a miss that already paid for a
+            // device read and (usually) a decompression.
+            if let Some(victim) = inner
+                .map
+                .iter()
+                .min_by_key(|(_, (_, last))| *last)
+                .map(|(k, _)| *k)
+            {
+                inner.map.remove(&victim);
+            }
+        }
+        inner.tick += 1;
+        let tick = inner.tick;
+        inner.map.insert(disk_offset, (Arc::clone(&mb), tick));
+        Ok(mb)
+    }
+
+    /// Drop every cached block (the image was rewritten).
+    pub fn clear(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.map.clear();
+    }
+
+    /// Lookups answered from the cache so far.
+    #[cfg(test)]
+    pub fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    /// Lookups that had to read the device so far.
+    #[cfg(test)]
+    pub fn misses(&self) -> u64 {
+        self.misses.load(Ordering::Relaxed)
+    }
+
+    /// Blocks currently held.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map
+            .len()
+    }
+}
+
 /// A logical cursor into a stream of metablocks, anchored at a table-start
 /// disk offset. Used to read inodes (anchored at `inode_table_start`) and
 /// directory contents (anchored at `directory_table_start`). The reader
@@ -94,16 +211,16 @@ pub struct MetadataReader {
     compression: Compression,
     /// Cached metablock and the byte offset of its header relative to `base`.
     cached: Option<CachedBlock>,
+    /// Image-wide cache consulted before the device, when present.
+    shared: Option<Arc<MetaCache>>,
 }
 
 struct CachedBlock {
     /// Offset (relative to `base`) of the metablock header on disk.
     disk_rel: u64,
-    /// Decoded payload.
-    data: Vec<u8>,
-    /// On-disk size of header + payload, so we know where the next block
-    /// header begins.
-    on_disk_size: u32,
+    /// Decoded payload plus the on-disk size of header + payload, so we
+    /// know where the next block header begins.
+    block: Arc<Metablock>,
 }
 
 impl MetadataReader {
@@ -112,6 +229,18 @@ impl MetadataReader {
             base,
             compression,
             cached: None,
+            shared: None,
+        }
+    }
+
+    /// Like [`MetadataReader::new`], but looks blocks up in (and adds them
+    /// to) the image-wide `cache` before going to the device.
+    pub fn with_cache(base: u64, compression: Compression, cache: Arc<MetaCache>) -> Self {
+        Self {
+            base,
+            compression,
+            cached: None,
+            shared: Some(cache),
         }
     }
 
@@ -123,12 +252,14 @@ impl MetadataReader {
         {
             return Ok(());
         }
-        let mb = read_metablock(dev, self.base + disk_rel, self.compression)?;
-        self.cached = Some(CachedBlock {
-            disk_rel,
-            data: mb.data,
-            on_disk_size: mb.on_disk_size,
-        });
+        let disk_offset = self.base.checked_add(disk_rel).ok_or_else(|| {
+            crate::Error::InvalidImage("squashfs: metablock offset overflowed u64".into())
+        })?;
+        let block = match &self.shared {
+            Some(cache) => cache.get(dev, disk_offset, self.compression)?,
+            None => Arc::new(read_metablock(dev, disk_offset, self.compression)?),
+        };
+        self.cached = Some(CachedBlock { disk_rel, block });
         Ok(())
     }
 
@@ -153,7 +284,7 @@ impl MetadataReader {
         let mut out = Vec::with_capacity(reserve);
         while out.len() < n {
             self.ensure(dev, block_disk_rel)?;
-            let cached = self.cached.as_ref().expect("cached after ensure");
+            let cached = &self.cached.as_ref().expect("cached after ensure").block;
             if offset > cached.data.len() {
                 return Err(crate::Error::InvalidImage(format!(
                     "squashfs: metablock offset {offset} past uncompressed length {}",
@@ -180,7 +311,7 @@ impl MetadataReader {
         // Normalise: if we ended exactly at the boundary, advance to the
         // next block so callers see (next, 0) — this matches how SquashFS
         // inode references encode positions.
-        if let Some(cached) = &self.cached
+        if let Some(cached) = self.cached.as_ref().map(|c| &c.block)
             && offset == cached.data.len()
         {
             block_disk_rel = block_disk_rel
@@ -283,6 +414,39 @@ mod tests {
         // Should now sit inside the second block at offset 3.
         assert_eq!(next_off, 3);
         assert_eq!(next_block, 7); // first block was 2+5 = 7 bytes on disk
+    }
+
+    #[test]
+    fn meta_cache_is_bounded_lru() {
+        let mut image = Vec::new();
+        let mut offs = Vec::new();
+        for i in 0u8..3 {
+            offs.push(image.len() as u64);
+            image.extend_from_slice(&encode_uncompressed(&[i; 4]));
+        }
+        let mut dev = MemoryBackend::new(image.len() as u64 + 16);
+        dev.write_at(0, &image).unwrap();
+        let c = MetaCache::new(2);
+        let get = |dev: &mut MemoryBackend, i: usize| {
+            c.get(dev, offs[i], Compression::Gzip).unwrap().data[0]
+        };
+        assert_eq!(get(&mut dev, 0), 0); // miss
+        assert_eq!(get(&mut dev, 1), 1); // miss
+        assert_eq!(get(&mut dev, 0), 0); // hit; 1 is now least recent
+        assert_eq!(get(&mut dev, 2), 2); // miss, evicts 1
+        assert_eq!((c.hits(), c.misses(), c.len()), (1, 3, 2));
+        assert_eq!(get(&mut dev, 0), 0); // still cached
+        assert_eq!(get(&mut dev, 1), 1); // was evicted
+        assert_eq!((c.hits(), c.misses(), c.len()), (2, 4, 2));
+
+        // A reader backed by the cache sees the cached blocks.
+        let shared = Arc::new(c);
+        let mut mr = MetadataReader::with_cache(0, Compression::Gzip, Arc::clone(&shared));
+        let (bytes, _, _) = mr.read(&mut dev, offs[1], 0, 4).unwrap();
+        assert_eq!(bytes, vec![1; 4]);
+        assert_eq!(shared.hits(), 3);
+        shared.clear();
+        assert_eq!(shared.len(), 0);
     }
 
     #[test]
