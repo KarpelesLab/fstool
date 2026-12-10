@@ -38,7 +38,9 @@
 //! [`BlockDevice`] in 64 KiB chunks. The reader never loads a whole
 //! file into memory.
 
+use std::collections::HashMap;
 use std::io::Read;
+use std::sync::{Arc, Mutex};
 
 use crate::Result;
 use crate::block::BlockDevice;
@@ -101,6 +103,39 @@ pub struct Iso9660 {
     /// Which directory hierarchy name lookups and listings walk; see
     /// [`Iso9660::set_read_view`].
     view: ReadView,
+    /// Parsed directories, so path resolution and listings don't re-read
+    /// and re-parse (Rock Ridge continuation areas included) every
+    /// ancestor directory on each call.
+    dirs: Mutex<DirCache>,
+}
+
+/// Most directory entries [`DirCache`] holds before starting over.
+const DIR_CACHE_ENTRIES: usize = 1 << 18;
+
+/// Parsed directories keyed by `(extent LBA, length, Rock Ridge, Joliet)`
+/// — the view flags change how a directory's names are cooked. The image
+/// is read-only to this handle, so entries never go stale.
+#[derive(Default)]
+struct DirCache {
+    map: HashMap<(u32, u64, bool, bool), Arc<CachedDir>>,
+    entries: usize,
+}
+
+/// One parsed directory: its entries ("." and ".." included), the Rock
+/// Ridge attributes parsed with each, and a name index (first entry of a
+/// name wins, matching a linear scan).
+struct CachedDir {
+    entries: Vec<DirEntryRaw>,
+    rr: Vec<Option<rock_ridge::RockRidgeAttrs>>,
+    by_name: HashMap<String, usize>,
+}
+
+/// A resolved path: its record and, unless it is the root (whose record
+/// comes from the volume descriptor), the Rock Ridge attributes parsed
+/// from it in its parent's listing.
+struct Resolved {
+    record: DirRecord,
+    rr: Option<Option<rock_ridge::RockRidgeAttrs>>,
 }
 
 /// Which of the hierarchies on an ISO 9660 volume the reader walks.
@@ -191,6 +226,7 @@ impl Iso9660 {
             rock_ridge,
             writer: None,
             view: ReadView::Auto,
+            dirs: Mutex::default(),
         })
     }
 
@@ -221,6 +257,7 @@ impl Iso9660 {
             rock_ridge: opts.rock_ridge,
             writer: Some(Iso9660Writer::new(opts.clone())),
             view: ReadView::Auto,
+            dirs: Mutex::default(),
         })
     }
 
@@ -282,22 +319,65 @@ impl Iso9660 {
                 "iso9660: {path:?} is not a directory"
             )));
         }
-        let prefer_joliet = self.use_joliet();
-        let entries = directory::read_directory(
-            dev,
-            &rec,
-            self.use_rr(),
-            if prefer_joliet {
-                self.joliet.as_ref()
-            } else {
-                None
-            },
-        )?;
-        Ok(entries
-            .into_iter()
+        let dir = self.directory(dev, &rec)?;
+        Ok(dir
+            .entries
+            .iter()
             .filter(|e| e.name != "." && e.name != "..")
-            .map(|e| e.into_dir_entry())
+            .map(|e| e.clone().into_dir_entry())
             .collect())
+    }
+
+    fn dir_cache(&self) -> std::sync::MutexGuard<'_, DirCache> {
+        self.dirs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The parsed directory `rec`, from the cache or read (and cached).
+    fn directory(&self, dev: &mut dyn BlockDevice, rec: &DirRecord) -> Result<Arc<CachedDir>> {
+        let use_rr = self.use_rr();
+        let joliet = self.use_joliet();
+        let key = (rec.extent_lba, rec.length, use_rr, joliet);
+        if let Some(d) = self.dir_cache().map.get(&key) {
+            return Ok(Arc::clone(d));
+        }
+        let listing = directory::read_directory(
+            dev,
+            rec,
+            use_rr,
+            if joliet { self.joliet.as_ref() } else { None },
+        )?;
+        let mut by_name = HashMap::with_capacity(listing.entries.len());
+        for (i, e) in listing.entries.iter().enumerate() {
+            by_name.entry(e.name.clone()).or_insert(i);
+        }
+        let dir = Arc::new(CachedDir {
+            entries: listing.entries,
+            rr: listing.rr,
+            by_name,
+        });
+        let mut cache = self.dir_cache();
+        if cache.entries + dir.entries.len() > DIR_CACHE_ENTRIES {
+            cache.map.clear();
+            cache.entries = 0;
+        }
+        cache.entries += dir.entries.len();
+        cache.map.insert(key, Arc::clone(&dir));
+        Ok(dir)
+    }
+
+    /// Rock Ridge attributes of a resolved path: those parsed with its
+    /// parent's listing, or (for the root) parsed from its record now.
+    fn rock_ridge_of(
+        &self,
+        dev: &mut dyn BlockDevice,
+        r: &Resolved,
+    ) -> Option<rock_ridge::RockRidgeAttrs> {
+        match &r.rr {
+            Some(rr) => rr.clone(),
+            None => rock_ridge::parse_system_use(dev, &r.record.system_use),
+        }
     }
 
     /// Resolve `path` to a directory record (file or directory).
@@ -312,11 +392,19 @@ impl Iso9660 {
     /// 3. **Plain ISO 9660** otherwise — uppercased 8.3 with `;version`
     ///    stripped.
     fn resolve_path(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<DirRecord> {
-        let prefer_joliet = self.use_joliet();
-        let mut cur = if prefer_joliet {
-            self.joliet.as_ref().unwrap().root.clone()
-        } else {
-            self.pvd.root.clone()
+        Ok(self.resolve(dev, path)?.record)
+    }
+
+    /// [`Self::resolve_path`], keeping the Rock Ridge attributes parsed
+    /// with the final component.
+    fn resolve(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<Resolved> {
+        let mut cur = Resolved {
+            record: if self.use_joliet() {
+                self.joliet.as_ref().unwrap().root.clone()
+            } else {
+                self.pvd.root.clone()
+            },
+            rr: None,
         };
         let path = path.trim_matches('/');
         if path.is_empty() {
@@ -326,26 +414,20 @@ impl Iso9660 {
             if comp.is_empty() {
                 continue;
             }
-            if !cur.is_dir() {
+            if !cur.record.is_dir() {
                 return Err(crate::Error::InvalidArgument(format!(
                     "iso9660: non-directory in path before {comp:?}"
                 )));
             }
-            let entries = directory::read_directory(
-                dev,
-                &cur,
-                self.use_rr(),
-                if prefer_joliet {
-                    self.joliet.as_ref()
-                } else {
-                    None
-                },
-            )?;
-            let m = entries
-                .iter()
-                .find(|e| e.name == comp)
+            let dir = self.directory(dev, &cur.record)?;
+            let &i = dir
+                .by_name
+                .get(comp)
                 .ok_or_else(|| crate::Error::InvalidArgument(format!("iso9660: no {comp:?}")))?;
-            cur = m.record.clone();
+            cur = Resolved {
+                record: dir.entries[i].record.clone(),
+                rr: Some(dir.rr[i].clone()),
+            };
         }
         Ok(cur)
     }
@@ -512,13 +594,13 @@ impl crate::fs::Filesystem for Iso9660 {
         let p = path
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("iso9660: non-UTF-8 path".into()))?;
-        let rec = self.resolve_path(dev, p)?;
+        let r = self.resolve(dev, p)?;
         if !self.use_rr() {
             return Err(crate::Error::Unsupported(
                 "iso9660: symlinks require Rock Ridge extensions".into(),
             ));
         }
-        match rock_ridge::parse_system_use(dev, &rec.system_use).and_then(|rr| rr.symlink_target) {
+        match self.rock_ridge_of(dev, &r).and_then(|rr| rr.symlink_target) {
             Some(target) => Ok(std::path::PathBuf::from(target)),
             None => Err(crate::Error::InvalidArgument(format!(
                 "iso9660: {p:?} is not a symlink"
@@ -534,7 +616,8 @@ impl crate::fs::Filesystem for Iso9660 {
         let p = path
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("iso9660: non-UTF-8 path".into()))?;
-        let rec = self.resolve_path(dev, p)?;
+        let r = self.resolve(dev, p)?;
+        let rec = &r.record;
         let mut kind = if rec.is_dir() {
             crate::fs::EntryKind::Dir
         } else {
@@ -545,7 +628,7 @@ impl crate::fs::Filesystem for Iso9660 {
         // Rock Ridge carries POSIX mode/uid/gid (PX) + timestamps (TF);
         // plain ISO / Joliet have none, so defaults stand.
         if self.use_rr()
-            && let Some(rr) = rock_ridge::parse_system_use(dev, &rec.system_use)
+            && let Some(rr) = self.rock_ridge_of(dev, &r)
         {
             if let Some(m) = rr.mode {
                 mode = (m & 0o7777) as u16;
@@ -622,6 +705,11 @@ impl crate::fs::Filesystem for Iso9660 {
         if let Some(w) = self.writer.as_mut() {
             w.flush(dev)?;
         }
+        // The device now holds a new image; drop anything parsed before.
+        *self
+            .dirs
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = DirCache::default();
         Ok(())
     }
 
@@ -875,5 +963,71 @@ mod tests {
         let mut chunk = [0u8; 32];
         let n = h.read(&mut chunk).unwrap();
         assert_eq!(n, 0);
+    }
+
+    /// Path resolution goes through the parsed-directory cache: stat-ing
+    /// every file of a 200-entry Rock Ridge directory reads the root and
+    /// that directory once, not both again per file (with their
+    /// continuation areas).
+    #[test]
+    fn getattr_walk_reads_each_directory_once() {
+        use crate::block::test_util::Counting;
+        use crate::fs::Filesystem;
+        use std::path::Path;
+
+        let mut dev = MemoryBackend::new(8 * 1024 * 1024);
+        let mut iso = Iso9660::format(&mut dev, &FormatOpts::default()).unwrap();
+        let meta = crate::fs::FileMeta::default();
+        iso.create_dir(&mut dev, Path::new("/d"), meta).unwrap();
+        let n = 200;
+        for i in 0..n {
+            let body = format!("body of file {i}\n").into_bytes();
+            iso.create_file(
+                &mut dev,
+                Path::new(&format!("/d/a-rather-long-file-name-{i:03}.txt")),
+                crate::fs::FileSource::Reader {
+                    len: body.len() as u64,
+                    reader: Box::new(std::io::Cursor::new(body)),
+                },
+                meta,
+            )
+            .unwrap();
+        }
+        iso.create_symlink(
+            &mut dev,
+            Path::new("/d/link"),
+            Path::new("a-rather-long-file-name-007.txt"),
+            meta,
+        )
+        .unwrap();
+        iso.flush(&mut dev).unwrap();
+
+        let mut dev = Counting::new(dev);
+        let mut iso = Iso9660::open(&mut dev).unwrap();
+        assert!(iso.rock_ridge);
+        dev.reset();
+        for i in 0..n {
+            let p = format!("/d/a-rather-long-file-name-{i:03}.txt");
+            let a = iso.getattr(&mut dev, Path::new(&p)).unwrap();
+            assert_eq!(a.kind, crate::fs::EntryKind::Regular, "{p}");
+            assert_eq!(a.size, format!("body of file {i}\n").len() as u64);
+        }
+        assert_eq!(
+            iso.read_symlink(&mut dev, Path::new("/d/link")).unwrap(),
+            Path::new("a-rather-long-file-name-007.txt")
+        );
+        let a = iso.getattr(&mut dev, Path::new("/d/link")).unwrap();
+        assert_eq!(a.kind, crate::fs::EntryKind::Symlink);
+        assert_eq!(iso.list(&mut dev, Path::new("/d")).unwrap().len(), n + 1);
+        // The root and `/d` extents, plus any continuation sectors they
+        // point at — a few reads in all (well over 400 before).
+        assert!(dev.reads <= 12, "{} reads", dev.reads);
+
+        let mut r = iso
+            .read_file(&mut dev, Path::new("/d/a-rather-long-file-name-123.txt"))
+            .unwrap();
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"body of file 123\n");
     }
 }

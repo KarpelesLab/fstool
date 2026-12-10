@@ -120,6 +120,14 @@ impl DirEntryRaw {
     }
 }
 
+/// A directory's cooked entries plus, per entry, the Rock Ridge
+/// attributes parsed while naming it (`None` without Rock Ridge, for "."
+/// / "..", or when the SUA held nothing of interest).
+pub(crate) struct Listing {
+    pub entries: Vec<DirEntryRaw>,
+    pub rr: Vec<Option<rock_ridge::RockRidgeAttrs>>,
+}
+
 /// Read every record in `dir`'s extent, returning the cooked entries.
 /// Skips the first two ("." and "..") for callers but parses them so
 /// Rock Ridge System Use Area at slot 0 (where `SP` would land) is
@@ -129,8 +137,11 @@ pub fn read_directory(
     dir: &DirRecord,
     use_rock_ridge: bool,
     joliet_svd: Option<&SupplementaryVolumeDescriptor>,
-) -> Result<Vec<DirEntryRaw>> {
+) -> Result<Listing> {
     let mut out = Vec::new();
+    let mut rr_out = Vec::new();
+    // Records of one directory share continuation sectors.
+    let mut ce = rock_ridge::CeCache::default();
     // Defend against a crafted directory record whose `length` (up to
     // ~4 GiB) far exceeds the backing device: allocating it blindly is an
     // OOM vector. A legitimate directory extent fits within the image, so
@@ -161,7 +172,7 @@ pub fn read_directory(
         cursor += len_dr;
 
         // Skip "." (ident=0x00) and ".." (ident=0x01).
-        let ident = rec.identifier.clone();
+        let ident = &rec.identifier;
         if ident.len() == 1 && (ident[0] == 0x00 || ident[0] == 0x01) {
             // Preserve them as "." / ".." for callers who want them.
             let name = if ident[0] == 0x00 { "." } else { ".." };
@@ -170,6 +181,7 @@ pub fn read_directory(
                 record: rec,
                 symlink_target: None,
             });
+            rr_out.push(None);
             continue;
         }
 
@@ -202,18 +214,23 @@ pub fn read_directory(
         // override on top, else the 8.3 form.
         let mut cooked = if joliet_svd.is_some() {
             // Joliet identifiers are UCS-2 BE per Joliet §3.4.2.
-            super::joliet::ucs2_be_to_string(&ident)
+            super::joliet::ucs2_be_to_string(ident)
         } else {
-            iso_basename(&ident)
+            iso_basename(ident)
         };
 
         let mut symlink_target = None;
-        if use_rock_ridge && let Some(rr) = rock_ridge::parse_system_use(dev, &rec.system_use) {
-            if let Some(nm) = rr.alternate_name {
-                cooked = nm;
+        let rr = if use_rock_ridge {
+            rock_ridge::parse_system_use_cached(dev, &rec.system_use, &mut ce)
+        } else {
+            None
+        };
+        if let Some(rr) = &rr {
+            if let Some(nm) = &rr.alternate_name {
+                cooked = nm.clone();
             }
-            if let Some(sl) = rr.symlink_target {
-                symlink_target = Some(sl);
+            if let Some(sl) = &rr.symlink_target {
+                symlink_target = Some(sl.clone());
             }
         }
 
@@ -222,8 +239,12 @@ pub fn read_directory(
             record: rec,
             symlink_target,
         });
+        rr_out.push(rr);
     }
-    Ok(out)
+    Ok(Listing {
+        entries: out,
+        rr: rr_out,
+    })
 }
 
 /// Strip the `;version` suffix and lowercase the 8.3 form for

@@ -40,6 +40,60 @@ pub struct RockRidgeAttrs {
 /// cooked attributes. Returns `None` if the SUA contained nothing of
 /// interest (the caller can then fall back to defaults).
 pub fn parse_system_use(dev: &mut dyn BlockDevice, sua: &[u8]) -> Option<RockRidgeAttrs> {
+    parse_system_use_cached(dev, sua, &mut CeCache::default())
+}
+
+/// Most continuation sectors a [`CeCache`] keeps before starting over.
+const CE_CACHE_SECTORS: usize = 64;
+
+/// Continuation-area sectors already read, shared across the records of
+/// one directory. Writers pack the `CE` areas of many records into the
+/// same sector (mkisofs / xorriso put a directory's spill-over names and
+/// symlink targets together), so without it every such record re-read
+/// that sector.
+#[derive(Default)]
+pub(crate) struct CeCache {
+    sectors: std::collections::HashMap<u32, Vec<u8>>,
+}
+
+impl CeCache {
+    /// The `len` bytes at `off` in sector `lba` (`off + len` within one
+    /// sector, checked by the caller), or `None` when unreadable.
+    fn read(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        lba: u32,
+        off: usize,
+        len: usize,
+    ) -> Option<Vec<u8>> {
+        let sector = u64::from(SECTOR_SIZE);
+        if let Some(s) = self.sectors.get(&lba) {
+            return Some(s[off..off + len].to_vec());
+        }
+        let mut whole = vec![0u8; SECTOR_SIZE as usize];
+        if dev.read_at(u64::from(lba) * sector, &mut whole).is_ok() {
+            let out = whole[off..off + len].to_vec();
+            if self.sectors.len() >= CE_CACHE_SECTORS {
+                self.sectors.clear();
+            }
+            self.sectors.insert(lba, whole);
+            return Some(out);
+        }
+        // The whole sector isn't readable (an image truncated inside it):
+        // fall back to exactly the bytes the entry names.
+        let mut buf = vec![0u8; len];
+        dev.read_at(u64::from(lba) * sector + off as u64, &mut buf)
+            .ok()
+            .map(|()| buf)
+    }
+}
+
+/// [`parse_system_use`] reading continuation areas through `ce`.
+pub(crate) fn parse_system_use_cached(
+    dev: &mut dyn BlockDevice,
+    sua: &[u8],
+    ce: &mut CeCache,
+) -> Option<RockRidgeAttrs> {
     let mut acc = Acc {
         attrs: RockRidgeAttrs::default(),
         name: String::new(),
@@ -49,7 +103,7 @@ pub fn parse_system_use(dev: &mut dyn BlockDevice, sua: &[u8]) -> Option<RockRid
         ce_budget: MAX_CE_FOLLOWS,
     };
 
-    parse_block(sua, dev, &mut acc);
+    parse_block(sua, dev, &mut acc, ce);
 
     if !acc.any {
         return None;
@@ -117,7 +171,7 @@ const MAX_CE_FOLLOWS: usize = 8;
 /// A `CE` entry continues into its continuation area on disk; per IEEE
 /// P1282 §4.1.5 it is the last entry of the area it sits in, so nothing
 /// after it is looked at.
-fn parse_block(sua: &[u8], dev: &mut dyn BlockDevice, acc: &mut Acc) {
+fn parse_block(sua: &[u8], dev: &mut dyn BlockDevice, acc: &mut Acc, ce: &mut CeCache) {
     let mut i = 0;
     while i + 4 <= sua.len() {
         let sig = &sua[i..i + 2];
@@ -210,10 +264,8 @@ fn parse_block(sua: &[u8], dev: &mut dyn BlockDevice, acc: &mut Acc) {
                     if clen == 0 || off >= sector || off + clen > sector {
                         // Out-of-range continuation pointer — ignore it.
                     } else {
-                        let mut buf = vec![0u8; clen as usize];
-                        let abs = u64::from(lba) * sector + off;
-                        if dev.read_at(abs, &mut buf).is_ok() {
-                            parse_block(&buf, dev, acc);
+                        if let Some(buf) = ce.read(dev, lba, off as usize, clen as usize) {
+                            parse_block(&buf, dev, acc, ce);
                         }
                     }
                 }
