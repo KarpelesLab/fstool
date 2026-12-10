@@ -466,68 +466,13 @@ fn decompress_zlib_block(_src: &[u8], _target_len: usize) -> Result<Vec<u8>> {
 /// Inflate the zlib stream `src` directly into `out`, which it must fill
 /// exactly: a stream that decodes to fewer or more bytes, or is
 /// truncated or corrupt, is an error (as with [`decompress_zlib_block`]).
+/// The decoder writes into `out` itself ([`crate::compression::decompress_into`]):
+/// no temporary buffer, no copy.
 #[cfg(feature = "gzip")]
 fn inflate_zlib_into(src: &[u8], out: &mut [u8]) -> Result<()> {
-    use compcol::{Algorithm, Decoder, Status};
     let target = out.len();
-    let fail = |e: compcol::Error| {
-        crate::Error::InvalidImage(format!("hfs+: decmpfs zlib block decode failed: {e}"))
-    };
-    let too_long = || {
-        crate::Error::InvalidImage(format!(
-            "hfs+: decmpfs zlib block inflated to more than {target} bytes"
-        ))
-    };
-    let mut dec = compcol::zlib::Zlib::decoder();
-    // Output past `target` lands here, only to detect the overrun. The
-    // decoder may also refuse a tail of `out` too short for its next
-    // atomic step; the spare then takes that step and is copied back.
-    let mut spare = [0u8; 512];
-    let (mut consumed, mut written) = (0usize, 0usize);
-    let mut finishing = false;
-    loop {
-        let room = target - written;
-        let direct = room >= spare.len();
-        let dst: &mut [u8] = if direct {
-            &mut out[written..]
-        } else {
-            &mut spare[..]
-        };
-        let (p, status) = if finishing {
-            dec.finish(dst)
-        } else {
-            dec.decode(&src[consumed..], dst)
-        }
-        .map_err(fail)?;
-        if !direct {
-            if p.written > room {
-                return Err(too_long());
-            }
-            out[written..written + p.written].copy_from_slice(&spare[..p.written]);
-        }
-        written += p.written;
-        consumed += p.consumed;
-        match status {
-            Status::StreamEnd => break,
-            // Mirrors `compression::decompress`: a finish call that ends
-            // short of the stream end without output is a truncation.
-            _ if finishing => {
-                if p.written == 0 {
-                    return Err(crate::Error::InvalidImage(
-                        "hfs+: decmpfs zlib block is truncated".into(),
-                    ));
-                }
-            }
-            Status::OutputFull => {
-                if p.written == 0 && p.consumed == 0 {
-                    return Err(crate::Error::InvalidImage(
-                        "hfs+: decmpfs zlib block decoder made no progress".into(),
-                    ));
-                }
-            }
-            Status::InputEmpty => finishing = true,
-        }
-    }
+    let written = crate::compression::decompress_into(crate::compression::Algo::Zlib, src, out)
+        .map_err(|e| crate::Error::InvalidImage(format!("hfs+: decmpfs block: {e}")))?;
     if written != target {
         return Err(crate::Error::InvalidImage(format!(
             "hfs+: decmpfs zlib block inflated to {written} bytes but expected {target}"

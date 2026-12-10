@@ -175,6 +175,90 @@ pub fn compress(algo: Algo, plain: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
+/// Block decompression straight into a caller-provided buffer: the
+/// decoded payload must fit in `out`, whose length doubles as the output
+/// cap (as `max_out` does for [`decompress`]). Returns the number of bytes
+/// written to the front of `out`; a payload that would decode past the
+/// end of `out` is an error, never silently truncated.
+///
+/// Unlike [`decompress`], nothing is allocated for the gzip / zlib / xz /
+/// lzma / zstd / bzip2 codecs: the decoder writes into `out` directly, so
+/// a caller decoding many blocks (a filesystem reading a file block by
+/// block) can reuse one buffer for all of them. The lz4 / lzo block
+/// codecs only decode into a `Vec`, so for them this costs one temporary
+/// allocation, as [`decompress`] does.
+pub fn decompress_into(algo: Algo, compressed: &[u8], out: &mut [u8]) -> Result<usize> {
+    match algo {
+        #[cfg(feature = "gzip")]
+        Algo::Gzip => cc_decompress_into::<compcol::gzip::Gzip>(compressed, out),
+        #[cfg(feature = "gzip")]
+        Algo::Zlib => cc_decompress_into::<compcol::zlib::Zlib>(compressed, out),
+        #[cfg(feature = "xz")]
+        Algo::Xz => cc_decompress_into::<compcol::xz::Xz>(compressed, out),
+        #[cfg(feature = "lzma")]
+        Algo::Lzma => cc_decompress_into::<compcol::lzma::Lzma>(compressed, out),
+        #[cfg(feature = "zstd")]
+        Algo::Zstd => cc_decompress_into::<compcol::zstd::Zstd>(compressed, out),
+        #[cfg(feature = "bzip2")]
+        Algo::Bzip2 => cc_decompress_into::<compcol::bzip2::Bzip2>(compressed, out),
+        // The raw block codecs (and every codec compiled out, which
+        // reports the missing feature) go through the Vec path.
+        #[allow(unreachable_patterns)]
+        _ => {
+            let cap = out.len();
+            let v = decompress(algo, compressed, cap)?;
+            let dst = out.get_mut(..v.len()).ok_or_else(|| {
+                crate::Error::InvalidImage(format!(
+                    "{} decode failed: payload {} > buffer {cap}",
+                    algo.name(),
+                    v.len(),
+                ))
+            })?;
+            dst.copy_from_slice(&v);
+            Ok(v.len())
+        }
+    }
+}
+
+/// Block compression into a caller-provided, reusable `Vec`: `out` is
+/// cleared and then holds exactly the bytes [`compress`] would return for
+/// the same input (the encoder is driven identically). Its allocation is
+/// kept, so a producer compressing block after block (a SquashFS writer,
+/// say) can pass the same `Vec` every time and stop allocating once it
+/// has grown to fit the largest block.
+pub fn compress_into(algo: Algo, plain: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    match algo {
+        #[cfg(feature = "gzip")]
+        Algo::Gzip => cc_compress_into::<compcol::gzip::Gzip>(plain, out),
+        #[cfg(feature = "gzip")]
+        Algo::Zlib => cc_compress_into::<compcol::zlib::Zlib>(plain, out),
+        #[cfg(feature = "xz")]
+        Algo::Xz => cc_compress_into::<compcol::xz::Xz>(plain, out),
+        #[cfg(feature = "lzma")]
+        Algo::Lzma => cc_compress_into::<compcol::lzma::Lzma>(plain, out),
+        #[cfg(feature = "zstd")]
+        Algo::Zstd => cc_compress_into::<compcol::zstd::Zstd>(plain, out),
+        #[cfg(feature = "bzip2")]
+        Algo::Bzip2 => cc_compress_into::<compcol::bzip2::Bzip2>(plain, out),
+        // compcol's raw block encoders clear and fill the Vec themselves.
+        #[cfg(feature = "lz4")]
+        Algo::Lz4 => {
+            compcol::lz4::block::encode_block(plain, out);
+            Ok(())
+        }
+        #[cfg(feature = "lzo")]
+        Algo::Lzo => {
+            compcol::lzo::block::encode_block(plain, out);
+            Ok(())
+        }
+        #[allow(unreachable_patterns)]
+        _ => {
+            let _ = (plain, &out);
+            Err(disabled(algo))
+        }
+    }
+}
+
 /// Wrap a `Read` in an algorithm-specific decompressor.
 pub fn make_reader<'a, R: std::io::Read + 'a>(
     algo: Algo,
@@ -241,6 +325,18 @@ fn cap_check(buf: &[u8], max_out: usize) -> Result<()> {
 // adapt compcol to fstool's block + stream API; each per-algorithm arm
 // below just instantiates them with the right `compcol::*` marker type.
 
+/// Output window handed to the codec per call by the block helpers — the
+/// size `compcol::vec` stages through, so [`cc_compress_into`] makes the
+/// very calls [`cc_compress`] does.
+#[cfg(any(
+    feature = "gzip",
+    feature = "xz",
+    feature = "zstd",
+    feature = "lzma",
+    feature = "bzip2"
+))]
+const CC_WINDOW: usize = 64 * 1024;
+
 /// One-shot decompress with a hard output cap (decompression-bomb guard
 /// via [`compcol::limit::LimitedDecoder`], which aborts mid-stream rather
 /// than allocating the whole payload first).
@@ -249,6 +345,12 @@ fn cap_check(buf: &[u8], max_out: usize) -> Result<()> {
 /// `src` slice — the same shape as `compcol::vec::decompress_to_vec` —
 /// rather than `compcol::io::DecoderReader`, which mishandles end-of-input
 /// on some complete streams (e.g. small zlib; KarpelesLab/compcol#17).
+///
+/// The decoder writes straight into the output `Vec`'s tail, grown one
+/// window at a time (a window no larger than the cap needs), rather than
+/// through a 64 KiB scratch buffer copied into a growing `Vec`: one
+/// allocation instead of two and no copy, and a small block (a SquashFS
+/// metablock) allocates only its own size.
 #[cfg(any(
     feature = "gzip",
     feature = "xz",
@@ -258,38 +360,121 @@ fn cap_check(buf: &[u8], max_out: usize) -> Result<()> {
 ))]
 fn cc_decompress<A: compcol::Algorithm>(src: &[u8], max_out: usize) -> Result<Vec<u8>> {
     use compcol::{Decoder, Status};
+    let fail =
+        |e: compcol::Error| crate::Error::InvalidImage(format!("{} decode failed: {e}", A::NAME));
     let mut dec = compcol::limit::LimitedDecoder::new(A::decoder(), max_out as u64);
-    let mut out = Vec::new();
-    let mut scratch = vec![0u8; 64 * 1024];
-    let mut consumed = 0usize;
+    // One byte past the cap lets the limiter see (and reject) an overrun.
+    let mut window = max_out.saturating_add(1).clamp(512, CC_WINDOW);
+    let mut out: Vec<u8> = Vec::new();
+    let (mut written, mut consumed) = (0usize, 0usize);
+    let mut finishing = false;
     loop {
-        let (p, status) = dec
-            .decode(&src[consumed..], &mut scratch)
-            .map_err(|e| crate::Error::InvalidImage(format!("{} decode failed: {e}", A::NAME)))?;
-        out.extend_from_slice(&scratch[..p.written]);
+        if out.len() < written + window {
+            out.resize(written + window, 0);
+        }
+        let dst = &mut out[written..];
+        let (p, status) = if finishing {
+            dec.finish(dst)
+        } else {
+            dec.decode(&src[consumed..], dst)
+        }
+        .map_err(fail)?;
+        written += p.written;
         consumed += p.consumed;
         match status {
-            Status::StreamEnd => return Ok(out),
-            Status::OutputFull => continue,
-            Status::InputEmpty => break,
+            Status::StreamEnd => break,
+            // A finish call that ends short of the stream end without
+            // output: the stream is truncated.
+            _ if finishing && p.written == 0 => {
+                return Err(crate::Error::InvalidImage(format!(
+                    "{} decode failed: truncated stream",
+                    A::NAME
+                )));
+            }
+            Status::OutputFull if p.written == 0 && p.consumed == 0 => {
+                // The codec wants more room for its next atomic step.
+                if window >= 16 * CC_WINDOW {
+                    return Err(crate::Error::InvalidImage(format!(
+                        "{} decode failed: decoder made no progress",
+                        A::NAME
+                    )));
+                }
+                window *= 2;
+            }
+            Status::InputEmpty => finishing = true,
+            _ => {}
         }
     }
-    loop {
-        let (p, status) = dec
-            .finish(&mut scratch)
-            .map_err(|e| crate::Error::InvalidImage(format!("{} decode failed: {e}", A::NAME)))?;
-        out.extend_from_slice(&scratch[..p.written]);
-        if matches!(status, Status::StreamEnd) {
-            break;
-        }
-        if p.written == 0 {
-            return Err(crate::Error::InvalidImage(format!(
-                "{} decode failed: truncated stream",
-                A::NAME
-            )));
-        }
-    }
+    out.truncate(written);
     Ok(out)
+}
+
+/// [`decompress_into`] for a compcol stream codec: decode straight into
+/// `out`, capped at its length.
+#[cfg(any(
+    feature = "gzip",
+    feature = "xz",
+    feature = "zstd",
+    feature = "lzma",
+    feature = "bzip2"
+))]
+fn cc_decompress_into<A: compcol::Algorithm>(src: &[u8], out: &mut [u8]) -> Result<usize> {
+    use compcol::{Decoder, Status};
+    let cap = out.len();
+    let fail =
+        |e: compcol::Error| crate::Error::InvalidImage(format!("{} decode failed: {e}", A::NAME));
+    // No `LimitedDecoder`: it would clamp the output slice to the bytes
+    // left, and the decoder may refuse a tail too short for its next
+    // atomic step. Instead, near the end of `out`, decode into `spare`
+    // and copy back what fits; output past `cap` is caught there, and
+    // `out` bounds everything else.
+    let mut dec = A::decoder();
+    let mut spare = [0u8; 4096];
+    let (mut written, mut consumed) = (0usize, 0usize);
+    let mut finishing = false;
+    loop {
+        let room = cap - written;
+        let direct = room >= spare.len();
+        let dst: &mut [u8] = if direct {
+            &mut out[written..]
+        } else {
+            &mut spare[..]
+        };
+        let (p, status) = if finishing {
+            dec.finish(dst)
+        } else {
+            dec.decode(&src[consumed..], dst)
+        }
+        .map_err(fail)?;
+        if !direct {
+            if p.written > room {
+                return Err(crate::Error::InvalidImage(format!(
+                    "{} decode failed: payload larger than the {cap}-byte buffer",
+                    A::NAME
+                )));
+            }
+            out[written..written + p.written].copy_from_slice(&spare[..p.written]);
+        }
+        written += p.written;
+        consumed += p.consumed;
+        match status {
+            Status::StreamEnd => return Ok(written),
+            _ if finishing && p.written == 0 => {
+                return Err(crate::Error::InvalidImage(format!(
+                    "{} decode failed: truncated stream",
+                    A::NAME
+                )));
+            }
+            Status::OutputFull if p.written == 0 && p.consumed == 0 => {
+                return Err(crate::Error::InvalidImage(format!(
+                    "{} decode failed: decoder made no progress",
+                    A::NAME
+                )));
+            }
+            Status::InputEmpty => finishing = true,
+            _ => {}
+        }
+    }
 }
 
 /// One-shot compress with `A`'s default encoder config.
@@ -301,12 +486,76 @@ fn cc_decompress<A: compcol::Algorithm>(src: &[u8], max_out: usize) -> Result<Ve
     feature = "bzip2"
 ))]
 fn cc_compress<A: compcol::Algorithm>(plain: &[u8]) -> Result<Vec<u8>> {
-    compcol::vec::compress_to_vec::<A>(plain).map_err(|e| {
-        crate::Error::Io(std::io::Error::other(format!(
-            "{} encode failed: {e}",
-            A::NAME
-        )))
-    })
+    compcol::vec::compress_to_vec::<A>(plain).map_err(cc_encode_error::<A>)
+}
+
+#[cfg(any(
+    feature = "gzip",
+    feature = "xz",
+    feature = "zstd",
+    feature = "lzma",
+    feature = "bzip2"
+))]
+fn cc_encode_error<A: compcol::Algorithm>(e: compcol::Error) -> crate::Error {
+    crate::Error::Io(std::io::Error::other(format!(
+        "{} encode failed: {e}",
+        A::NAME
+    )))
+}
+
+/// [`compress_into`] for a compcol stream codec. Makes exactly the calls
+/// `compcol::vec::compress_to_vec` makes — the default config, the same
+/// input slices, a [`CC_WINDOW`]-byte output window per call, the same
+/// stall checks — so the bytes match [`cc_compress`]; only the window is
+/// `out`'s own tail instead of a scratch buffer copied into a fresh `Vec`.
+#[cfg(any(
+    feature = "gzip",
+    feature = "xz",
+    feature = "zstd",
+    feature = "lzma",
+    feature = "bzip2"
+))]
+fn cc_compress_into<A: compcol::Algorithm>(plain: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    use compcol::{Encoder, Status};
+    let mut enc = A::encoder_with(A::EncoderConfig::default());
+    out.clear();
+    let mut written = 0usize;
+    let mut drive = || -> Result<()> {
+        let mut consumed = 0usize;
+        while consumed < plain.len() {
+            out.resize(written + CC_WINDOW, 0);
+            let (p, status) = enc
+                .encode(&plain[consumed..], &mut out[written..])
+                .map_err(cc_encode_error::<A>)?;
+            written += p.written;
+            consumed += p.consumed;
+            match status {
+                Status::InputEmpty | Status::StreamEnd => break,
+                // A stalled encoder (no input taken, no output made)
+                // would spin forever; compress_to_vec fails the same way.
+                Status::OutputFull if p.consumed == 0 && p.written == 0 => {
+                    return Err(cc_encode_error::<A>(compcol::Error::Corrupt));
+                }
+                Status::OutputFull => {}
+            }
+        }
+        loop {
+            out.resize(written + CC_WINDOW, 0);
+            let (p, status) = enc
+                .finish(&mut out[written..])
+                .map_err(cc_encode_error::<A>)?;
+            written += p.written;
+            if matches!(status, Status::StreamEnd) {
+                return Ok(());
+            }
+            if p.written == 0 {
+                return Err(cc_encode_error::<A>(compcol::Error::Corrupt));
+            }
+        }
+    };
+    let result = drive();
+    out.truncate(written);
+    result
 }
 
 /// Wrap a `Read` in a streaming decompressor for `A`.
@@ -865,6 +1114,108 @@ mod tests {
         let enc = compress(Algo::Lzo, &plain).unwrap();
         let dec = decompress(Algo::Lzo, &enc, plain.len()).unwrap();
         assert_eq!(dec, plain);
+    }
+
+    /// Every block codec compiled in.
+    fn block_algos() -> Vec<Algo> {
+        [
+            Algo::Gzip,
+            Algo::Zlib,
+            Algo::Xz,
+            Algo::Lzma,
+            Algo::Lz4,
+            Algo::Zstd,
+            Algo::Lzo,
+            Algo::Bzip2,
+        ]
+        .into_iter()
+        .filter(|a| a.enabled())
+        .collect()
+    }
+
+    /// Payloads: empty, tiny, compressible, and larger than the 64 KiB
+    /// window with incompressible stretches (so encoders emit several
+    /// windows' worth and decoders refill more than once).
+    fn payloads() -> Vec<Vec<u8>> {
+        let mut x: u32 = 0x1234_5678;
+        let noisy: Vec<u8> = (0..150_000u32)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                if (i / 4096) % 3 == 0 { b'a' } else { x as u8 }
+            })
+            .collect();
+        vec![
+            Vec::new(),
+            b"x".to_vec(),
+            b"hello hfsplus decmpfs world!".repeat(40),
+            (0u8..=255).cycle().take(140_000).collect(),
+            noisy,
+        ]
+    }
+
+    /// `compress_into` produces exactly `compress`'s bytes, reuses the
+    /// caller's allocation, and `decompress_into` decodes into a caller
+    /// buffer: exact fit, roomier buffer (reports the length), and a
+    /// buffer one byte short (an error, never a truncated success).
+    #[test]
+    fn into_variants_match_the_allocating_ones() {
+        for algo in block_algos() {
+            let mut enc = Vec::new();
+            for plain in payloads() {
+                if plain.is_empty() && matches!(algo, Algo::Lz4 | Algo::Lzo) {
+                    // Raw blocks: an empty block isn't a case their
+                    // callers (SquashFS) ever produce.
+                    continue;
+                }
+                compress_into(algo, &plain, &mut enc).unwrap();
+                let want = compress(algo, &plain).unwrap();
+                assert!(
+                    enc == want,
+                    "{algo:?}: compress_into differs (len {})",
+                    plain.len()
+                );
+                // A second call with the same input reuses the buffer.
+                let ptr = enc.as_ptr();
+                compress_into(algo, &plain, &mut enc).unwrap();
+                assert!(enc == want);
+                assert_eq!(enc.as_ptr(), ptr, "{algo:?}: compress_into reallocated");
+
+                let mut out = vec![0xEEu8; plain.len()];
+                let n = decompress_into(algo, &enc, &mut out).unwrap();
+                assert_eq!(n, plain.len(), "{algo:?}");
+                assert!(out == plain, "{algo:?}: decompress_into exact fit");
+
+                let mut roomy = vec![0xEEu8; plain.len() + 5000];
+                let n = decompress_into(algo, &enc, &mut roomy).unwrap();
+                assert_eq!(n, plain.len(), "{algo:?}");
+                assert!(roomy[..n] == plain[..], "{algo:?}: decompress_into roomy");
+
+                if !plain.is_empty() {
+                    let mut short = vec![0u8; plain.len() - 1];
+                    assert!(
+                        decompress_into(algo, &enc, &mut short).is_err(),
+                        "{algo:?}: a short buffer must be an error (len {})",
+                        plain.len()
+                    );
+                }
+                // The allocating decoder agrees, at the exact cap.
+                assert!(decompress(algo, &enc, plain.len()).unwrap() == plain);
+            }
+        }
+    }
+
+    /// A truncated stream is an error from both decoders.
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn truncated_stream_errors() {
+        let plain: Vec<u8> = (0u8..=255).cycle().take(100_000).collect();
+        let enc = compress(Algo::Zlib, &plain).unwrap();
+        let cut = &enc[..enc.len() / 2];
+        assert!(decompress(Algo::Zlib, cut, plain.len()).is_err());
+        let mut out = vec![0u8; plain.len()];
+        assert!(decompress_into(Algo::Zlib, cut, &mut out).is_err());
     }
 
     #[cfg(feature = "gzip")]
