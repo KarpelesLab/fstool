@@ -269,6 +269,17 @@ struct AgState {
     /// build quadratic in the number of chunks). Only ever a lower
     /// bound: `0` is always valid.
     first_free_chunk: usize,
+    /// `startino_ag` → index into `chunks`, so freeing an inode finds its
+    /// chunk with an ordered-map probe instead of a scan of every chunk
+    /// (which made a bulk remove quadratic). Kept in step by
+    /// [`AgState::new`] / [`AgState::push_chunk`], the only ways chunks
+    /// are added; chunks are never removed.
+    chunk_at: std::collections::BTreeMap<u32, usize>,
+    /// No two chunks' 64-inode spans overlap, so the chunk starting at or
+    /// just below an inode is the only one that can own it. Always true
+    /// for chunks this writer allocates; a hostile INOBT can break it,
+    /// and `chunk_of` then falls back to the first-match scan.
+    chunks_disjoint: bool,
 }
 
 /// The AG's free space as BNO/CNT leaf records: every explicitly freed
@@ -295,6 +306,53 @@ fn coalesce_free_extents(st: &AgState, this_ag_blocks: u32) -> Vec<(u32, u32)> {
 }
 
 impl AgState {
+    fn new(next_agblock: u32, chunks: Vec<InodeChunk>, freed_extents: Vec<(u32, u32)>) -> Self {
+        let mut st = Self {
+            next_agblock,
+            chunks: Vec::with_capacity(chunks.len()),
+            freed_extents,
+            inobt_leaves: Vec::new(),
+            first_free_chunk: 0,
+            chunk_at: std::collections::BTreeMap::new(),
+            chunks_disjoint: true,
+        };
+        for c in chunks {
+            st.push_chunk(c);
+        }
+        st
+    }
+
+    fn push_chunk(&mut self, chunk: InodeChunk) {
+        let start = chunk.startino_ag;
+        let below = self.chunk_at.range(..=start).next_back();
+        let above = self.chunk_at.range(start..).next();
+        let overlaps = below.is_some_and(|(&s, _)| start - s < 64)
+            || above.is_some_and(|(&s, _)| s - start < 64);
+        if overlaps {
+            // Keep the first chunk at a given start, like the scan does.
+            self.chunks_disjoint = false;
+            self.chunk_at.entry(start).or_insert(self.chunks.len());
+        } else {
+            self.chunk_at.insert(start, self.chunks.len());
+        }
+        self.chunks.push(chunk);
+    }
+
+    /// Index of the chunk holding AG-relative inode `agrel_ino`: the
+    /// first chunk (in `chunks` order) whose 64-inode span covers it.
+    fn chunk_of(&self, agrel_ino: u32) -> Option<usize> {
+        let covers = |c: &InodeChunk| agrel_ino >= c.startino_ag && agrel_ino - c.startino_ag < 64;
+        if self.chunks_disjoint {
+            return self
+                .chunk_at
+                .range(..=agrel_ino)
+                .next_back()
+                .map(|(_, &i)| i)
+                .filter(|&i| covers(&self.chunks[i]));
+        }
+        self.chunks.iter().position(covers)
+    }
+
     fn freecount_inodes(&self) -> u32 {
         self.chunks.iter().map(|c| c.freecount()).sum()
     }
@@ -363,13 +421,7 @@ impl WriteState {
             } else {
                 (AG0_METADATA_BLOCKS, Vec::new())
             };
-            ags.push(AgState {
-                next_agblock,
-                chunks,
-                freed_extents: Vec::new(),
-                inobt_leaves: Vec::new(),
-                first_free_chunk: 0,
-            });
+            ags.push(AgState::new(next_agblock, chunks, Vec::new()));
         }
         Self {
             ags,
@@ -569,13 +621,7 @@ impl Xfs {
             // free extents, every one of them is a recoverable hole.
             // `next_agblock = this_ag_blocks` is still correct in that
             // case (no room past the last allocation).
-            ags.push(AgState {
-                next_agblock,
-                chunks,
-                freed_extents,
-                inobt_leaves: Vec::new(),
-                first_free_chunk: 0,
-            });
+            ags.push(AgState::new(next_agblock, chunks, freed_extents));
         }
 
         self.write_state = Some(WriteState {
@@ -869,7 +915,7 @@ impl Xfs {
         let rel = chunk.alloc().expect("fresh chunk has 64 free inodes");
         {
             let ws = self.ws_mut()?;
-            ws.ags[ag as usize].chunks.push(chunk);
+            ws.ags[ag as usize].push_chunk(chunk);
             ws.inodes_used += 1;
             ws.inodes_free += 63;
             ws.next_inode_ag = (ag + 1) % (ws.ags.len() as u32);
@@ -973,22 +1019,21 @@ impl Xfs {
         }
         // Find the chunk that owns this ino (relative to AG).
         let ag_state = &mut ws.ags[ag as usize];
-        for (i, chunk) in ag_state.chunks.iter_mut().enumerate() {
-            if agrel_ino >= chunk.startino_ag && agrel_ino < chunk.startino_ag + 64 {
-                let slot_in_chunk = agrel_ino - chunk.startino_ag;
-                if chunk.free_slot(slot_in_chunk) {
-                    ag_state.first_free_chunk = ag_state.first_free_chunk.min(i);
-                    ws.inodes_used -= 1;
-                    ws.inodes_free += 1;
-                    return Ok((ag, slot));
-                }
-                return Err(crate::Error::InvalidArgument(format!(
-                    "xfs: free_inode {ino}: slot already free"
-                )));
-            }
+        let Some(i) = ag_state.chunk_of(agrel_ino) else {
+            return Err(crate::Error::InvalidImage(format!(
+                "xfs: free_inode {ino}: no chunk owns this inode"
+            )));
+        };
+        let chunk = &mut ag_state.chunks[i];
+        let slot_in_chunk = agrel_ino - chunk.startino_ag;
+        if chunk.free_slot(slot_in_chunk) {
+            ag_state.first_free_chunk = ag_state.first_free_chunk.min(i);
+            ws.inodes_used -= 1;
+            ws.inodes_free += 1;
+            return Ok((ag, slot));
         }
-        Err(crate::Error::InvalidImage(format!(
-            "xfs: free_inode {ino}: no chunk owns this inode"
+        Err(crate::Error::InvalidArgument(format!(
+            "xfs: free_inode {ino}: slot already free"
         )))
     }
 
@@ -4085,5 +4130,112 @@ mod tests {
                     .is_ok()
             );
         }
+    }
+
+    /// `free_inode` finds a chunk through the ordered `chunk_at` index;
+    /// it must pick exactly what the old first-match scan did, for
+    /// 32-inode-aligned chunks (what `INODE_CHUNK_ALIGN` yields) and for
+    /// overlapping hostile records (which fall back to the scan).
+    #[test]
+    fn chunk_index_matches_first_match_scan() {
+        let chunk = |startino_ag: u32| InodeChunk {
+            startino_ag,
+            ir_free: 0,
+            agblock: startino_ag / 8,
+        };
+        let scan = |st: &AgState, ino: u32| {
+            st.chunks
+                .iter()
+                .position(|c| ino >= c.startino_ag && ino < c.startino_ag + 64)
+        };
+        let mut st = AgState::new(100, vec![chunk(64), chunk(160)], Vec::new());
+        for start in [416, 288, 224, 352, 0] {
+            st.push_chunk(chunk(start));
+        }
+        assert!(st.chunks_disjoint);
+        for ino in 0..600 {
+            assert_eq!(st.chunk_of(ino), scan(&st, ino), "ino {ino}");
+        }
+        // An INOBT record overlapping another (or repeating one) switches
+        // to the scan, which keeps answering first-match.
+        st.push_chunk(chunk(100));
+        st.push_chunk(chunk(64));
+        assert!(!st.chunks_disjoint);
+        for ino in 0..600 {
+            assert_eq!(st.chunk_of(ino), scan(&st, ino), "ino {ino}");
+        }
+        let dup = AgState::new(0, vec![chunk(64), chunk(64)], Vec::new());
+        assert!(!dup.chunks_disjoint);
+        assert_eq!(dup.chunk_of(70), Some(0));
+    }
+
+    /// A bulk remove frees every inode through the chunk index and the
+    /// counters / image stay consistent; the freed inodes are reused.
+    #[test]
+    fn bulk_remove_frees_through_chunk_index() {
+        let mut dev = MemoryBackend::new(64 * 1024 * 1024);
+        let opts = super::super::FormatOpts::default();
+        let mut xfs = super::super::format(&mut dev, &opts).unwrap();
+        xfs.begin_writes([0u8; 16]);
+        let root = xfs.superblock().rootino;
+        let mut dirs = Vec::new();
+        for d in 0..8 {
+            let dir = xfs
+                .add_dir(&mut dev, root, &format!("d{d}"), EntryMeta::default())
+                .unwrap();
+            for i in 0..40 {
+                let mut src = std::io::Cursor::new(vec![b'x']);
+                xfs.add_file(
+                    &mut dev,
+                    dir,
+                    &format!("f{i}"),
+                    EntryMeta::default(),
+                    1,
+                    &mut src,
+                )
+                .unwrap();
+            }
+            dirs.push(dir);
+        }
+        let used = |xfs: &super::super::Xfs| xfs.write_state.as_ref().unwrap().inodes_used;
+        let before = used(&xfs);
+        let mut freed = std::collections::HashSet::new();
+        for &dir in &dirs {
+            for i in 0..40 {
+                freed.insert(xfs.remove(&mut dev, dir, &format!("f{i}")).unwrap());
+            }
+        }
+        assert_eq!(freed.len(), 8 * 40);
+        assert_eq!(used(&xfs), before - 8 * 40);
+        let ws = xfs.write_state.as_ref().unwrap();
+        for st in &ws.ags {
+            assert!(st.chunks_disjoint);
+        }
+        let free: u64 = ws.ags.iter().map(|a| u64::from(a.freecount_inodes())).sum();
+        assert_eq!(free, ws.inodes_free);
+        // A freed inode is a free slot again, and new files reuse the
+        // freed numbers.
+        let mut src = std::io::Cursor::new(vec![b'y']);
+        let again = xfs
+            .add_file(&mut dev, dirs[0], "new", EntryMeta::default(), 1, &mut src)
+            .unwrap();
+        assert!(freed.contains(&again), "{again} was not a freed inode");
+        xfs.flush_writes(&mut dev).unwrap();
+        let ro = super::super::Xfs::open(&mut dev).unwrap();
+        let names: Vec<String> = ro
+            .list_path(&mut dev, "/d0")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .filter(|n| n != "." && n != "..")
+            .collect();
+        assert_eq!(names, vec!["new".to_string()]);
+        let rest = ro
+            .list_path(&mut dev, "/d7")
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.name != "." && e.name != "..")
+            .count();
+        assert_eq!(rest, 0);
     }
 }
