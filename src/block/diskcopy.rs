@@ -137,7 +137,7 @@ impl Read for DiskCopy42Backend {
             return Ok(0);
         }
         self.read_at(self.cursor, &mut buf[..take])
-            .map_err(|e| io::Error::other(format!("{e}")))?;
+            .map_err(io::Error::other)?;
         self.cursor += take as u64;
         Ok(take)
     }

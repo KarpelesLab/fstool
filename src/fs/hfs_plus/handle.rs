@@ -165,7 +165,7 @@ impl<'a> HfsPlusFileHandle<'a> {
             })?;
             let chunk = (want - done).min(in_run as usize);
             self.dev_read_at(dev_off, &mut buf[done..done + chunk])
-                .map_err(|e| io::Error::other(e.to_string()))?;
+                .map_err(io::Error::other)?;
             done += chunk;
         }
         self.pos += done as u64;
@@ -349,7 +349,7 @@ impl<'a> HfsPlusFileHandle<'a> {
             })?;
             let chunk = (data.len() - done).min(in_run as usize);
             self.dev_write_at(dev_off, &data[done..done + chunk])
-                .map_err(|e| io::Error::other(e.to_string()))?;
+                .map_err(io::Error::other)?;
             done += chunk;
         }
         Ok(())
@@ -381,8 +381,7 @@ impl<'a> HfsPlusFileHandle<'a> {
         let new_end = self.pos + buf.len() as u64;
         let gap_start = self.file_size;
         let gap_end = self.pos.min(new_end);
-        self.ensure_capacity(new_end)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        self.ensure_capacity(new_end).map_err(io::Error::other)?;
         if gap_end > gap_start {
             self.zero_range(gap_start, gap_end)?;
         }
@@ -545,8 +544,7 @@ impl<'a> Write for HfsPlusFileHandle<'a> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.sync_inner()
-            .map_err(|e| io::Error::other(e.to_string()))
+        self.sync_inner().map_err(io::Error::other)
     }
 }
 

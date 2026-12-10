@@ -718,7 +718,7 @@ impl Read for AffsFileReader<'_> {
         let off = blk as u64 * self.block_size as u64 + data_off + within;
         self.dev
             .read_at(off, &mut buf[..want])
-            .map_err(|e| io::Error::other(e.to_string()))?;
+            .map_err(io::Error::other)?;
         self.pos += want as u64;
         Ok(want)
     }

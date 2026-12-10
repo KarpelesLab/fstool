@@ -17,7 +17,6 @@ use crate::io::{self, Read, Seek, SeekFrom, Write};
 use crate::path::{Path, PathBuf};
 use alloc::boxed::Box;
 use alloc::format;
-use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -100,7 +99,7 @@ impl<'a> FileReader<'a> {
 impl Read for FileReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = read_source(self.dev, &self.geom, &self.src, self.pos, buf)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+            .map_err(io::Error::other)?;
         self.pos += n as u64;
         Ok(n)
     }
@@ -364,10 +363,10 @@ impl ctz::ChunkSource for RebuildSource<'_> {
 
 impl Read for FileWriter<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.apply().map_err(|e| io::Error::other(e.to_string()))?;
-        let src = self.source().map_err(|e| io::Error::other(e.to_string()))?;
-        let n = read_source(self.dev, &self.fs.geom, &src, self.pos, buf)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        self.apply().map_err(io::Error::other)?;
+        let src = self.source().map_err(io::Error::other)?;
+        let n =
+            read_source(self.dev, &self.fs.geom, &src, self.pos, buf).map_err(io::Error::other)?;
         self.pos += n as u64;
         Ok(n)
     }
@@ -386,7 +385,7 @@ impl Write for FileWriter<'_> {
         if !absorbs {
             // The write doesn't touch the pending region — land that one
             // first so the two don't have to be tracked separately.
-            self.apply().map_err(|e| io::Error::other(e.to_string()))?;
+            self.apply().map_err(io::Error::other)?;
             self.dirty = Some(Dirty {
                 start: self.pos,
                 buf: data.to_vec(),
@@ -407,13 +406,13 @@ impl Write for FileWriter<'_> {
             .as_ref()
             .is_some_and(|d| d.buf.len() >= threshold)
         {
-            self.apply().map_err(|e| io::Error::other(e.to_string()))?;
+            self.apply().map_err(io::Error::other)?;
         }
         Ok(data.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.apply().map_err(|e| io::Error::other(e.to_string()))
+        self.apply().map_err(io::Error::other)
     }
 }
 

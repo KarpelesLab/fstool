@@ -13,7 +13,6 @@
 //! full lifetime, matching the trait signature.
 
 use crate::io::{self, Read, Seek, SeekFrom, Write};
-use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -261,7 +260,7 @@ impl<'a> FatFileHandle<'a> {
         let gap_start = self.file_size;
         let gap_end = self.pos.min(new_end);
         self.ensure_chain_clusters(needed_clusters)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+            .map_err(io::Error::other)?;
         // Zero the gap (between old EOF and the cursor) so unwritten bytes
         // read back as zero. Newly-allocated clusters are already zeroed,
         // but bytes inside the old EOF cluster between old_size and
@@ -319,11 +318,8 @@ impl<'a> Write for FatFileHandle<'a> {
         if !self.dirty {
             return Ok(());
         }
-        self.flush_dir_entry()
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        self.fs
-            .flush(self.dev)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        self.flush_dir_entry().map_err(io::Error::other)?;
+        self.fs.flush(self.dev).map_err(io::Error::other)?;
         self.dirty = false;
         Ok(())
     }

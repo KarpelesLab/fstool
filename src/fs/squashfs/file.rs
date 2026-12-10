@@ -186,7 +186,7 @@ impl<'a> Read for FileReader<'a> {
             match self.refill() {
                 Ok(true) => {}
                 Ok(false) => return Ok(0),
-                Err(e) => return Err(io::Error::other(format!("{e}"))),
+                Err(e) => return Err(io::Error::other(e)),
             }
         }
         let avail = self.buf.len() - self.buf_pos;
@@ -395,7 +395,7 @@ impl<'a> Read for SquashfsFileReadHandle<'a> {
                 return Ok(0);
             }
             self.ensure_block_cached(block_idx)
-                .map_err(|e| io::Error::other(format!("{e}")))?;
+                .map_err(io::Error::other)?;
             let block_logical_start = u64::from(self.full_block_size) * block_idx as u64;
             let off_in_block = (self.pos - block_logical_start) as usize;
             // A malformed image can decode a block shorter than its logical
@@ -410,8 +410,7 @@ impl<'a> Read for SquashfsFileReadHandle<'a> {
             self.pos += n as u64;
             Ok(n)
         } else {
-            self.ensure_fragment_cached()
-                .map_err(|e| io::Error::other(format!("{e}")))?;
+            self.ensure_fragment_cached().map_err(io::Error::other)?;
             let off_in_tail = (self.pos - frag_start) as usize;
             let avail = self.cached_fragment_tail.len() - off_in_tail;
             let n = avail.min(out.len());

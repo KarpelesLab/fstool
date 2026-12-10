@@ -370,7 +370,7 @@ impl Read for UdfFileReader<'_> {
                     Some(d) => self
                         .dev
                         .read_at(d + within, &mut buf[..n])
-                        .map_err(|e| std::io::Error::other(e.to_string()))?,
+                        .map_err(std::io::Error::other)?,
                     None => buf[..n].fill(0),
                 }
                 n

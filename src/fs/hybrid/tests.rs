@@ -435,7 +435,7 @@ impl Read for SparseDev {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = buf.len().min((self.size - self.pos) as usize);
         self.read_at(self.pos, &mut buf[..n])
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+            .map_err(std::io::Error::other)?;
         self.pos += n as u64;
         Ok(n)
     }
@@ -444,7 +444,7 @@ impl Read for SparseDev {
 impl Write for SparseDev {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.write_at(self.pos, buf)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+            .map_err(std::io::Error::other)?;
         self.pos += buf.len() as u64;
         Ok(buf.len())
     }

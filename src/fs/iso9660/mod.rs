@@ -667,7 +667,7 @@ mod file {
             let want = (buf.len() as u64).min(self.remaining) as usize;
             self.dev
                 .read_at(self.start_byte + self.cursor, &mut buf[..want])
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                .map_err(std::io::Error::other)?;
             self.cursor += want as u64;
             self.remaining -= want as u64;
             Ok(want)
@@ -708,7 +708,7 @@ mod file {
             let want = (buf.len() as u64).min(remaining) as usize;
             self.dev
                 .read_at(self.start_byte + self.pos, &mut buf[..want])
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                .map_err(std::io::Error::other)?;
             self.pos += want as u64;
             Ok(want)
         }

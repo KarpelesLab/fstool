@@ -279,7 +279,7 @@ impl Shell {
         install_interrupt_handler();
 
         let mut rl = rustyline::DefaultEditor::new()
-            .map_err(|e| fstool::Error::Io(std::io::Error::other(e.to_string())))?;
+            .map_err(|e| fstool::Error::Io(std::io::Error::other(e)))?;
         let history = history_path();
         if let Some(path) = history.as_ref() {
             // A missing history file on first run is fine.
@@ -310,7 +310,7 @@ impl Shell {
                 Err(ReadlineError::Interrupted) => continue,
                 // Ctrl-D at the prompt: exit the shell.
                 Err(ReadlineError::Eof) => break,
-                Err(e) => return Err(fstool::Error::Io(std::io::Error::other(e.to_string()))),
+                Err(e) => return Err(fstool::Error::Io(std::io::Error::other(e))),
             }
         }
 
