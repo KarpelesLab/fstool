@@ -308,11 +308,20 @@ pub struct DmgBackend {
     /// a binary search; on a 100 GB image with thousands of chunks
     /// the linear cost would otherwise dominate every read.
     chunks: Vec<Chunk>,
-    /// The most recently decoded chunk (index into `chunks`, plaintext),
-    /// so a run of small reads inside one chunk inflates it once rather
-    /// than once per read.
-    decoded: Option<(usize, Vec<u8>)>,
+    /// Recently decoded chunks (index into `chunks`, plaintext), most
+    /// recent first, so a run of small reads inside one chunk inflates it
+    /// once rather than once per read — and a filesystem bouncing between
+    /// a few chunks (metadata in one, file data in another) does not
+    /// re-inflate each on every switch. Bounded by [`DECODED_CACHE_CHUNKS`]
+    /// entries and [`DECODED_CACHE_BYTES`] of plaintext.
+    decoded: Vec<(usize, Vec<u8>)>,
 }
+
+/// Most chunks [`DmgBackend`] keeps decoded.
+const DECODED_CACHE_CHUNKS: usize = 8;
+/// Plaintext bytes past which [`DmgBackend`] drops older decoded chunks
+/// (the most recent one is always kept, whatever its size).
+const DECODED_CACHE_BYTES: usize = 32 << 20;
 
 // `DmgBackend` stays `Send`, `Sync` and unwind-safe (it was all of these
 // in 0.5.x, holding a plain `File`).
@@ -399,7 +408,7 @@ impl DmgBackend {
             virtual_size,
             cursor: 0,
             chunks,
-            decoded: None,
+            decoded: Vec::new(),
         })
     }
 
@@ -496,6 +505,33 @@ impl DmgBackend {
             // Comment / Terminator are filtered during mish parsing.
             ChunkType::Comment | ChunkType::Terminator => Ok(vec![0u8; plain_len]),
         }
+    }
+
+    /// The plaintext of chunk `idx`, from the decoded-chunk cache or
+    /// freshly decoded into it.
+    fn decoded_chunk(&mut self, idx: usize) -> Result<&[u8]> {
+        if let Some(pos) = self.decoded.iter().position(|(i, _)| *i == idx) {
+            // Move to the front: most recently used.
+            self.decoded[..=pos].rotate_right(1);
+        } else {
+            let chunk = self.chunks[idx];
+            let plain = self.decode_chunk(&chunk)?;
+            debug_assert_eq!(plain.len() as u64, chunk.sector_count * 512);
+            self.decoded.insert(0, (idx, plain));
+            // Evict from the back past either bound, always keeping the
+            // chunk just decoded.
+            let mut bytes = 0usize;
+            let mut keep = 0usize;
+            for (_, p) in &self.decoded {
+                bytes += p.len();
+                if keep > 0 && (keep >= DECODED_CACHE_CHUNKS || bytes > DECODED_CACHE_BYTES) {
+                    break;
+                }
+                keep += 1;
+            }
+            self.decoded.truncate(keep);
+        }
+        Ok(&self.decoded[0].1)
     }
 
     /// Locate the chunk whose virtual-sector span contains `sector`.
@@ -634,16 +670,29 @@ impl BlockDevice for DmgBackend {
                 | ChunkType::Ignored
                 | ChunkType::Comment
                 | ChunkType::Terminator => out.fill(0),
+                // Stored bytes: read just the slice wanted, in place.
+                // Decoding would read (and allocate) the whole chunk.
+                ChunkType::Raw => {
+                    if chunk.compressed_length != chunk.sector_count.saturating_mul(512) {
+                        return Err(crate::Error::InvalidImage(format!(
+                            "dmg: raw chunk has compressed_length {} but sector_count*512 = {}",
+                            chunk.compressed_length,
+                            chunk.sector_count.saturating_mul(512)
+                        )));
+                    }
+                    let at = chunk
+                        .compressed_offset_in_fork
+                        .checked_add(local_start as u64)
+                        .ok_or_else(|| {
+                            crate::Error::InvalidImage("dmg: raw chunk offset overflows".into())
+                        })?;
+                    self.container.read_fork(at, out)?;
+                }
                 _ => {
                     // Decode the chunk once and keep it: we may take a
                     // partial slice on either end, and the next read is
                     // likely to land in the same chunk.
-                    if self.decoded.as_ref().map(|(i, _)| *i) != Some(idx) {
-                        let plain = self.decode_chunk(&chunk)?;
-                        debug_assert_eq!(plain.len() as u64, chunk.sector_count * 512);
-                        self.decoded = Some((idx, plain));
-                    }
-                    let plain = &self.decoded.as_ref().expect("just filled").1;
+                    let plain = self.decoded_chunk(idx)?;
                     out.copy_from_slice(&plain[local_start..local_start + want]);
                 }
             }
@@ -1271,6 +1320,108 @@ mod tests {
         dmg.read_at(2048 - 16, &mut out2).unwrap();
         assert_eq!(&out2[..16], &raw_payload[1008..1024]);
         assert_eq!(&out2[16..], &zlib_plain[..16]);
+    }
+
+    /// A seekable in-memory source that counts the bytes read from it.
+    struct CountingSrc {
+        inner: std::io::Cursor<Vec<u8>>,
+        read: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl Read for CountingSrc {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read
+                .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    impl Seek for CountingSrc {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    /// Open the image at `p` from memory through a [`CountingSrc`].
+    fn open_counting(
+        p: &std::path::Path,
+    ) -> (DmgBackend, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+        let bytes = std::fs::read(p).unwrap();
+        let len = bytes.len() as u64;
+        let read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let src = CountingSrc {
+            inner: std::io::Cursor::new(bytes),
+            read: read.clone(),
+        };
+        (DmgBackend::from_reader(src, len).unwrap(), read)
+    }
+
+    /// A small read inside a big raw chunk reads only those bytes, not
+    /// the whole chunk.
+    #[test]
+    fn raw_chunk_reads_only_the_requested_bytes() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let payload: Vec<u8> = (0..(2u32 << 20)).map(|i| (i % 249) as u8).collect();
+        let chunks = vec![Chunk {
+            kind: ChunkType::Raw,
+            virtual_sector_start: 0,
+            sector_count: 4096,
+            compressed_offset_in_fork: 0,
+            compressed_length: 2 << 20,
+        }];
+        let p = build_test_dmg(dir.path(), 4096, &chunks, &payload);
+        let (mut dmg, read) = open_counting(&p);
+        read.store(0, Ordering::Relaxed);
+        let mut out = [0u8; 4096];
+        for off in [1u64 << 20, 12_345, (2 << 20) - 4096] {
+            dmg.read_at(off, &mut out).unwrap();
+            assert_eq!(out, payload[off as usize..off as usize + 4096]);
+        }
+        assert_eq!(read.load(Ordering::Relaxed), 3 * 4096);
+    }
+
+    /// Alternating reads between two compressed chunks inflate each once.
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn alternating_compressed_chunks_decode_once_each() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let a: Vec<u8> = (0..4096u32).map(|i| (i % 7) as u8).collect();
+        let b: Vec<u8> = (0..4096u32).map(|i| (i % 11) as u8).collect();
+        let za = crate::compression::compress(crate::compression::Algo::Zlib, &a).unwrap();
+        let zb = crate::compression::compress(crate::compression::Algo::Zlib, &b).unwrap();
+        let mut fork = za.clone();
+        fork.extend_from_slice(&zb);
+        let chunks = vec![
+            Chunk {
+                kind: ChunkType::Zlib,
+                virtual_sector_start: 0,
+                sector_count: 8,
+                compressed_offset_in_fork: 0,
+                compressed_length: za.len() as u64,
+            },
+            Chunk {
+                kind: ChunkType::Zlib,
+                virtual_sector_start: 8,
+                sector_count: 8,
+                compressed_offset_in_fork: za.len() as u64,
+                compressed_length: zb.len() as u64,
+            },
+        ];
+        let p = build_test_dmg(dir.path(), 16, &chunks, &fork);
+        let (mut dmg, read) = open_counting(&p);
+        read.store(0, Ordering::Relaxed);
+        let mut out = [0u8; 16];
+        for round in 0..10u64 {
+            let o = round * 100;
+            dmg.read_at(o, &mut out).unwrap();
+            assert_eq!(out, a[o as usize..o as usize + 16]);
+            dmg.read_at(4096 + o, &mut out).unwrap();
+            assert_eq!(out, b[o as usize..o as usize + 16]);
+        }
+        assert_eq!(read.load(Ordering::Relaxed), (za.len() + zb.len()) as u64);
     }
 
     /// Out-of-bounds reads must return `OutOfBounds` rather than
