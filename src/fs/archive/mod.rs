@@ -272,25 +272,42 @@ pub struct ArchiveIndex {
     /// Short identifier (`"zip"`, `"cpio"`, …) used in error messages.
     pub kind: &'static str,
     entries: Vec<ArchiveEntry>,
+    /// Every path seen (stored entries and the directories synthesised
+    /// from their components); node `0` is the root. Children are node
+    /// indices, so a path component is keyed into `by_path` once, when
+    /// first seen, and a repeat component costs one lookup by slice with
+    /// no allocation.
+    nodes: Vec<Node>,
+    /// Normalised path → index into `nodes`.
     by_path: HashMap<String, usize>,
-    children: HashMap<String, Vec<String>>,
-    /// Every path already listed in some `children` bucket, so a repeat
-    /// component is an O(1) lookup instead of a scan of its siblings
-    /// (which made indexing a flat directory of N members O(N²)).
-    registered: std::collections::HashSet<String>,
+}
+
+/// One path in an [`ArchiveIndex`]'s synthesised tree.
+struct Node {
+    /// Last path component (empty for the root).
+    name: String,
+    /// Index into `entries` when an entry is stored at this path.
+    entry: Option<usize>,
+    /// Child node indices, in first-seen order; `Some` once the path is
+    /// known to be a directory (an ancestor of an entry, a `Dir` entry,
+    /// or the root) — a path with `None` does not list.
+    children: Option<Vec<usize>>,
 }
 
 impl ArchiveIndex {
     /// An empty index rooted at `/`.
     pub fn new(kind: &'static str) -> Self {
-        let mut children = HashMap::new();
-        children.insert("/".to_string(), Vec::new());
+        let mut by_path = HashMap::new();
+        by_path.insert("/".to_string(), 0);
         Self {
             kind,
             entries: Vec::new(),
-            by_path: HashMap::new(),
-            children,
-            registered: std::collections::HashSet::new(),
+            nodes: vec![Node {
+                name: String::new(),
+                entry: None,
+                children: Some(Vec::new()),
+            }],
+            by_path,
         }
     }
 
@@ -306,38 +323,48 @@ impl ArchiveIndex {
             return;
         }
 
-        // Register each path component as a child of its parent, and
-        // give every intermediate component an empty children bucket.
-        let comps: Vec<&str> = e.path.trim_start_matches('/').split('/').collect();
-        let mut parent = String::from("/");
-        for (i, comp) in comps.iter().enumerate() {
-            let child_path = if parent == "/" {
-                format!("/{comp}")
-            } else {
-                format!("{parent}/{comp}")
+        // Walk the components as prefixes of the normalised path, adding
+        // each one not seen before as a child of its parent; every
+        // intermediate component is a directory.
+        let path = e.path.as_str();
+        let mut parent = 0usize;
+        let mut start = 1usize;
+        let leaf = loop {
+            let end = path[start..].find('/').map_or(path.len(), |i| start + i);
+            let id = match self.by_path.get(&path[..end]) {
+                Some(&id) => id,
+                None => {
+                    let id = self.nodes.len();
+                    self.nodes.push(Node {
+                        name: path[start..end].to_string(),
+                        entry: None,
+                        children: None,
+                    });
+                    self.by_path.insert(path[..end].to_string(), id);
+                    self.nodes[parent]
+                        .children
+                        .get_or_insert_with(Vec::new)
+                        .push(id);
+                    id
+                }
             };
-            if self.registered.insert(child_path.clone()) {
-                self.children
-                    .entry(parent.clone())
-                    .or_default()
-                    .push((*comp).to_string());
+            if end == path.len() {
+                break id;
             }
-            let is_leaf = i + 1 == comps.len();
-            if !is_leaf {
-                self.children.entry(child_path.clone()).or_default();
-            }
-            parent = child_path;
-        }
+            self.nodes[id].children.get_or_insert_with(Vec::new);
+            parent = id;
+            start = end + 1;
+        };
+        let node = &mut self.nodes[leaf];
         if matches!(e.kind, EntryKind::Dir) {
-            self.children.entry(e.path.clone()).or_default();
+            node.children.get_or_insert_with(Vec::new);
         }
-
-        if let Some(&existing) = self.by_path.get(&e.path) {
-            self.entries[existing] = e;
-        } else {
-            let idx = self.entries.len();
-            self.by_path.insert(e.path.clone(), idx);
-            self.entries.push(e);
+        match node.entry {
+            Some(existing) => self.entries[existing] = e,
+            None => {
+                node.entry = Some(self.entries.len());
+                self.entries.push(e);
+            }
         }
     }
 
@@ -349,25 +376,38 @@ impl ArchiveIndex {
     /// Look up an entry by path (normalised).
     pub fn lookup(&self, path: &str) -> Option<&ArchiveEntry> {
         let p = tree::normalise_path(path);
-        self.by_path.get(&p).map(|&i| &self.entries[i])
+        self.entry_index(&p).map(|i| &self.entries[i])
+    }
+
+    /// Index into `entries` of the entry stored at the already-normalised
+    /// path `p`.
+    fn entry_index(&self, p: &str) -> Option<usize> {
+        self.by_path.get(p).and_then(|&n| self.nodes[n].entry)
+    }
+
+    /// Whether the already-normalised path `p` lists as a directory.
+    fn is_dir_path(&self, p: &str) -> bool {
+        self.by_path
+            .get(p)
+            .is_some_and(|&n| self.nodes[n].children.is_some())
     }
 
     /// List a directory's children as [`DirEntry`]s. Intermediate
     /// directories with no stored record list as `Dir`.
     pub fn list(&self, path: &str) -> Result<Vec<DirEntry>> {
         let p = tree::normalise_path(path);
-        let names = self.children.get(&p).ok_or_else(|| {
-            crate::Error::InvalidArgument(format!("{}: no such directory {p:?}", self.kind))
-        })?;
-        let mut out = Vec::with_capacity(names.len());
-        for name in names {
-            let child = if p == "/" {
-                format!("/{name}")
-            } else {
-                format!("{p}/{name}")
-            };
-            let (kind, size, inode) = match self.by_path.get(&child) {
-                Some(&i) => {
+        let kids = self
+            .by_path
+            .get(&p)
+            .and_then(|&n| self.nodes[n].children.as_ref())
+            .ok_or_else(|| {
+                crate::Error::InvalidArgument(format!("{}: no such directory {p:?}", self.kind))
+            })?;
+        let mut out = Vec::with_capacity(kids.len());
+        for &k in kids {
+            let node = &self.nodes[k];
+            let (kind, size, inode) = match node.entry {
+                Some(i) => {
                     let e = &self.entries[i];
                     (e.kind.to_fs(), e.logical_size(), i as u32 + 1)
                 }
@@ -375,7 +415,7 @@ impl ArchiveIndex {
                 None => (crate::fs::EntryKind::Dir, 0, 0),
             };
             out.push(DirEntry {
-                name: name.clone(),
+                name: node.name.clone(),
                 inode,
                 kind,
                 size,
@@ -806,10 +846,10 @@ impl crate::fs::Filesystem for ArchiveFs {
         // sequential formats), reading the attributes straight off the
         // indexed entry.
         let resolved = self.with_index(dev, |idx| {
-            Ok(match idx.by_path.get(s).copied() {
+            Ok(match idx.entry_index(s) {
                 Some(i) => Resolved::Entry(entry_attrs(&idx.entries[i], i as u32 + 1)),
                 // A synthesised intermediate dir (path component only).
-                None if idx.children.contains_key(s) => Resolved::Dir,
+                None if idx.is_dir_path(s) => Resolved::Dir,
                 None => Resolved::Missing,
             })
         })?;
@@ -904,7 +944,7 @@ fn dir_attrs(inode: u32) -> FileAttrs {
 }
 
 /// Reproduce the trait-default `getattr` (list the parent, find the
-/// entry) for paths that aren't directly in `by_path`.
+/// entry) for paths that aren't directly in the index.
 fn default_getattr(
     fs: &mut ArchiveFs,
     dev: &mut dyn BlockDevice,
@@ -1103,6 +1143,134 @@ mod tests {
         assert_eq!(root.len(), 1);
         assert_eq!(root[0].kind, crate::fs::EntryKind::Dir);
         assert_eq!(idx.list("/d").unwrap()[0].name, "f");
+    }
+
+    /// The node-table index agrees with a straightforward string-keyed
+    /// model (the previous implementation) on a large synthetic archive of
+    /// deep paths: duplicates, explicit dir records arriving before and
+    /// after their contents, a file later shadowed by a deeper path, and
+    /// un-normalised spellings.
+    #[test]
+    fn deep_index_matches_reference_model() {
+        use std::collections::{HashMap, HashSet};
+
+        #[derive(Default)]
+        struct Model {
+            entries: Vec<(String, u64, bool)>,
+            by_path: HashMap<String, usize>,
+            children: HashMap<String, Vec<String>>,
+            registered: HashSet<String>,
+        }
+        impl Model {
+            fn push(&mut self, raw: &str, size: u64, dir: bool) {
+                let path = tree::normalise_path(raw);
+                if path == "/" {
+                    return;
+                }
+                self.children.entry("/".into()).or_default();
+                let comps: Vec<&str> = path[1..].split('/').collect();
+                let mut parent = String::from("/");
+                for (i, comp) in comps.iter().enumerate() {
+                    let child = if parent == "/" {
+                        format!("/{comp}")
+                    } else {
+                        format!("{parent}/{comp}")
+                    };
+                    if self.registered.insert(child.clone()) {
+                        self.children
+                            .entry(parent.clone())
+                            .or_default()
+                            .push(comp.to_string());
+                    }
+                    if i + 1 != comps.len() {
+                        self.children.entry(child.clone()).or_default();
+                    }
+                    parent = child;
+                }
+                if dir {
+                    self.children.entry(path.clone()).or_default();
+                }
+                match self.by_path.get(&path) {
+                    Some(&i) => self.entries[i] = (path, size, dir),
+                    None => {
+                        self.by_path.insert(path.clone(), self.entries.len());
+                        self.entries.push((path, size, dir));
+                    }
+                }
+            }
+        }
+
+        let mut idx = ArchiveIndex::new("test");
+        let mut model = Model::default();
+        let mut push = |idx: &mut ArchiveIndex, raw: &str, size: u64, dir: bool| {
+            model.push(raw, size, dir);
+            idx.push(if dir {
+                ArchiveEntry::dir(raw)
+            } else {
+                ArchiveEntry::regular(raw, loc(size))
+            });
+        };
+        let mut n = 0u64;
+        for a in 0..8 {
+            push(&mut idx, &format!("top{a}/"), 0, true);
+            for b in 0..6 {
+                for c in 0..5 {
+                    for f in 0..12 {
+                        n += 1;
+                        let raw = format!("top{a}/m{b}/d{c}/deep/er/f{f}.dat");
+                        push(&mut idx, &raw, n, false);
+                    }
+                    push(&mut idx, &format!("./top{a}//m{b}/d{c}"), 0, true);
+                }
+            }
+            // A duplicate (last write wins) and a dotted spelling.
+            push(&mut idx, &format!("top{a}/m0/d0/deep/er/f0.dat"), 7, false);
+            push(&mut idx, &format!("/top{a}/../top{a}/m1/x"), 3, false);
+        }
+        // A file that later gains a child path, a root record, and a
+        // dir record replaced by a file.
+        push(&mut idx, "solo", 5, false);
+        push(&mut idx, "solo/inner", 6, false);
+        push(&mut idx, "/", 0, true);
+        push(&mut idx, "flip", 0, true);
+        push(&mut idx, "flip", 9, false);
+        push(&mut idx, "leaf-only", 1, false);
+
+        assert_eq!(idx.entries().len(), model.entries.len());
+        for (e, (p, size, dir)) in idx.entries().iter().zip(&model.entries) {
+            assert_eq!(&e.path, p);
+            assert_eq!(matches!(e.kind, EntryKind::Dir), *dir);
+            assert_eq!(e.logical_size(), if *dir { 0 } else { *size });
+        }
+        for (p, &i) in &model.by_path {
+            assert_eq!(idx.lookup(p).map(|e| e.path.as_str()), Some(p.as_str()));
+            assert_eq!(idx.entry_index(p), Some(i));
+        }
+        assert!(idx.lookup("/top0/m0").is_none());
+        assert!(idx.list("/leaf-only").is_err());
+        for (dir, names) in &model.children {
+            let got = idx.list(dir).unwrap();
+            let got_names: Vec<&str> = got.iter().map(|d| d.name.as_str()).collect();
+            assert_eq!(got_names, *names, "children of {dir}");
+            for d in &got {
+                let child = if dir == "/" {
+                    format!("/{}", d.name)
+                } else {
+                    format!("{dir}/{}", d.name)
+                };
+                match model.by_path.get(&child) {
+                    Some(&i) => {
+                        assert_eq!(d.inode, i as u32 + 1, "{child}");
+                        let (_, size, isdir) = &model.entries[i];
+                        assert_eq!(d.size, if *isdir { 0 } else { *size });
+                    }
+                    None => {
+                        assert_eq!((d.kind, d.inode), (crate::fs::EntryKind::Dir, 0));
+                    }
+                }
+                assert_eq!(idx.is_dir_path(&child), model.children.contains_key(&child));
+            }
+        }
     }
 
     /// `getattr` reads an indexed entry's attributes in place, reports a
