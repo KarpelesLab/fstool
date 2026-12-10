@@ -2039,6 +2039,10 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
             });
         let lower = target_fs_str.to_ascii_lowercase();
         require_fs_feature("repack", &lower)?;
+        // The metadata walk behind `--shrink` sizing, kept so the ext
+        // formatter below reuses it instead of walking the source again.
+        #[cfg(feature = "ext")]
+        let mut analysis: Option<fstool::analyze::Analysis> = None;
         let dst_size = match (size_arg, shrink) {
             (Some(s), _) => fstool::spec::parse_size(s)?,
             (None, true) => match lower.as_str() {
@@ -2047,9 +2051,15 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
                 // byte heuristic).
                 #[cfg(any(feature = "ext", feature = "fat"))]
                 "ext2" | "ext3" | "ext4" | "fat12" | "fat16" | "fat32" | "vfat" => {
-                    fstool::analyze::analyze_fs(src_fs, src_dev, block_size)?
+                    let a = fstool::analyze::analyze_fs(src_fs, src_dev, block_size)?;
+                    let size = a
                         .recommended_size(&lower)
-                        .expect("block fs has a recommended size")
+                        .expect("block fs has a recommended size");
+                    #[cfg(feature = "ext")]
+                    {
+                        analysis = Some(a);
+                    }
+                    size
                 }
                 // Tar output streams to a file; no pre-sized device, so
                 // the destination size is unused.
@@ -2214,8 +2224,11 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
                     "ext3" => fstool::fs::ext::FsKind::Ext3,
                     _ => fstool::fs::ext::FsKind::Ext4,
                 };
-                let mut opts =
-                    fstool::analyze::analyze_fs(src_fs, src_dev, block_size)?.ext_format_opts(kind);
+                let analysis = match analysis.take() {
+                    Some(a) => a,
+                    None => fstool::analyze::analyze_fs(src_fs, src_dev, block_size)?,
+                };
+                let mut opts = analysis.ext_format_opts(kind);
                 // Sparse: the source reader emits zeros over holes and
                 // the ext writer re-sparsifies all-zero blocks, so holes
                 // round-trip.
