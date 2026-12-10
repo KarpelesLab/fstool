@@ -573,3 +573,46 @@ fn streaming_a_file_reads_its_block_table_once() {
         dev.reads
     );
 }
+
+/// A multi-block file mixing compressible, incompressible and hole blocks
+/// reads back intact, sequentially and after seeks, and every block is
+/// decoded into the reader's one reused buffer.
+#[test]
+fn multi_block_reads_reuse_the_block_buffer() {
+    let mut body: Vec<u8> = (0..3 * 4096).map(|i| (i / 3 % 251) as u8).collect();
+    body.extend(noise(4096, 11));
+    body.extend(std::iter::repeat_n(0u8, 2 * 4096));
+    body.extend((0..4096 + 999).map(|i| (i % 17) as u8));
+    let mut dev = MemoryBackend::new(8 * 1024 * 1024);
+    let mut fs = Cramfs::format(&mut dev, &FormatOpts::default()).unwrap();
+    fs.create_file(&mut dev, Path::new("/f"), src(&body), meta(0o644, 0, 0))
+        .unwrap();
+    fs.flush(&mut dev).unwrap();
+    let mut dev = MemoryBackend::from_bytes(dev.as_slice().to_vec());
+    let fs = Cramfs::open(&mut dev).unwrap();
+
+    let mut h = fs.open_file_read_handle(&mut dev, "/f").unwrap();
+    let mut got = Vec::new();
+    let mut chunk = [0u8; 1000];
+    let mut block_ptr = None;
+    loop {
+        let n = h.read(&mut chunk).unwrap();
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&chunk[..n]);
+        match block_ptr {
+            None => block_ptr = Some(h.block.as_ptr()),
+            Some(p) => assert_eq!(h.block.as_ptr(), p, "block buffer reallocated"),
+        }
+    }
+    assert!(got == body, "contents differ");
+
+    for &(pos, len) in &[(5000u64, 9000usize), (10, 20), (7 * 4096 + 5, 990)] {
+        h.seek(SeekFrom::Start(pos)).unwrap();
+        let mut buf = vec![0u8; len];
+        h.read_exact(&mut buf).unwrap();
+        let p = pos as usize;
+        assert!(buf[..] == body[p..p + len], "at {pos}");
+    }
+}

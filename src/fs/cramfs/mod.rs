@@ -883,7 +883,13 @@ pub struct FileReader<'a> {
     ext_ptrs: bool,
     image_size: u64,
     pos: u64,
-    cached: Option<(u64, Vec<u8>)>,
+    /// Index of the block decoded in `block`, if any.
+    cached: Option<u64>,
+    /// The last decoded block. Reused for every block (as `raw` is for
+    /// the compressed bytes), so reading a file allocates once, not once
+    /// per block.
+    block: Vec<u8>,
+    raw: Vec<u8>,
     /// The file's block pointer table, read in one go on first use
     /// rather than two pointer reads per block.
     ptrs: Option<Vec<u32>>,
@@ -917,6 +923,8 @@ impl<'a> FileReader<'a> {
             image_size,
             pos: 0,
             cached: None,
+            block: Vec::new(),
+            raw: Vec::new(),
             ptrs: None,
         })
     }
@@ -991,34 +999,42 @@ impl<'a> FileReader<'a> {
         }
     }
 
-    /// Decode block `idx` into exactly the bytes it should hold.
-    fn load(&mut self, idx: u64) -> Result<Vec<u8>> {
+    /// Decode block `idx` into `self.block`, which ends up holding exactly
+    /// the bytes the block should hold. The buffer keeps its allocation
+    /// from block to block; on error its contents are unspecified.
+    fn load(&mut self, idx: u64) -> Result<()> {
         let bs = u64::from(self.block_size);
         let want = (self.size - idx * bs).min(bs) as usize;
         let (start, len, uncompressed) = self.locate(idx)?;
         if len == 0 {
-            return Ok(vec![0u8; want]);
+            self.block.clear();
+            self.block.resize(want, 0);
+            return Ok(());
         }
         if start + len > self.image_size || len > 2 * bs + 64 {
             return Err(crate::Error::InvalidImage(format!(
                 "cramfs: block {idx} at {start}+{len} is out of range"
             )));
         }
-        let mut raw = vec![0u8; len as usize];
-        self.dev.read_at(start, &mut raw)?;
-        let mut out = if uncompressed {
-            raw
+        let got = if uncompressed {
+            self.block.resize(len as usize, 0);
+            self.dev.read_at(start, &mut self.block)?;
+            self.block.len()
         } else {
-            crate::compression::decompress(Algo::Zlib, &raw, bs as usize)?
+            self.raw.resize(len as usize, 0);
+            self.dev.read_at(start, &mut self.raw)?;
+            // One block is the decode cap: a payload inflating past it is
+            // an error, never a larger allocation.
+            self.block.resize(bs as usize, 0);
+            crate::compression::decompress_into(Algo::Zlib, &self.raw, &mut self.block)?
         };
-        if out.len() != want {
+        if got != want {
             return Err(crate::Error::InvalidImage(format!(
-                "cramfs: block {idx} decoded to {} bytes, expected {want}",
-                out.len()
+                "cramfs: block {idx} decoded to {got} bytes, expected {want}"
             )));
         }
-        out.truncate(want);
-        Ok(out)
+        self.block.truncate(want);
+        Ok(())
     }
 }
 
@@ -1029,11 +1045,17 @@ impl Read for FileReader<'_> {
         }
         let bs = u64::from(self.block_size);
         let idx = self.pos / bs;
-        if self.cached.as_ref().is_none_or(|(i, _)| *i != idx) {
-            let data = self.load(idx).map_err(std::io::Error::other)?;
-            self.cached = Some((idx, data));
+        if self.cached != Some(idx) {
+            // `block` is overwritten in place: it holds no valid block
+            // until the load succeeds.
+            self.cached = None;
+            if let Err(e) = self.load(idx) {
+                self.block.clear();
+                return Err(std::io::Error::other(e));
+            }
+            self.cached = Some(idx);
         }
-        let (_, data) = self.cached.as_ref().expect("cached above");
+        let data = &self.block;
         let within = (self.pos - idx * bs) as usize;
         let n = (data.len() - within).min(buf.len());
         buf[..n].copy_from_slice(&data[within..within + n]);
