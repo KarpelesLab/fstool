@@ -446,7 +446,31 @@ pub struct Ext {
     /// with — the journal is fresh and clean). Subsequent flushes on an
     /// image with a journal go through the JBD2 commit/checkpoint path.
     bootstrap: bool,
+    /// Canonical absolute path (`/a/b`) → inode number of directories
+    /// resolved or created through the path-addressed [`Filesystem`]
+    /// methods. Populating an image entry by entry (repack, `add`)
+    /// resolves every entry's parent path from the root; without this,
+    /// each component cost a scan of its parent directory, so filling
+    /// a wide directory (or one of many subdirectories of a wide one)
+    /// was O(N²). Entries are only ever added while nothing can change
+    /// what a path names: every unlink, inode free, `..` rewrite,
+    /// truncate and journal replay clears the whole cache (see
+    /// [`Ext::invalidate_path_cache`]). Bounded by
+    /// [`PATH_CACHE_MAX`].
+    ///
+    /// [`Filesystem`]: crate::fs::Filesystem
+    path_cache: std::collections::HashMap<String, u32>,
+    /// The entry most recently created through a path-addressed
+    /// [`crate::fs::Filesystem`] method: `(canonical path, inode)`. A
+    /// writer typically follows a create with `set_xattrs` /
+    /// `set_attrs` on the same path, which would otherwise re-scan the
+    /// whole parent directory for the name it just appended. Cleared
+    /// with [`Self::path_cache`].
+    last_created: Option<(String, u32)>,
 }
+
+/// Most directory paths [`Ext::path_cache`] holds before it starts over.
+const PATH_CACHE_MAX: usize = 1 << 16;
 
 /// See [`Ext::gdt_ctx`]: checksum seed, UUID, metadata_csum, gdt_csum,
 /// descriptor size.
@@ -660,6 +684,8 @@ impl Ext {
             // lands this is set to false so subsequent incremental
             // edits ride the journal commit/checkpoint path.
             bootstrap: true,
+            path_cache: std::collections::HashMap::new(),
+            last_created: None,
         };
 
         // Set feature flags up front — before create_root / create_lost_found
@@ -3722,6 +3748,7 @@ impl Ext {
     /// dirs, symlinks, devices.
     pub fn truncate(&mut self, dev: &mut dyn BlockDevice, ino: u32, new_size: u64) -> Result<()> {
         self.forget_dir_fill(ino);
+        self.invalidate_path_cache();
         let bs = self.layout.block_size;
         let new_blocks_u64 = new_size.div_ceil(bs as u64);
         if new_blocks_u64 > u32::MAX as u64 {
@@ -3922,6 +3949,7 @@ impl Ext {
         // Idempotent (backed by `dir_block_set`).
         self.track_dir_block(blk, dir_ino);
         self.forget_dir_fill(dir_ino);
+        self.invalidate_path_cache();
         let pos = self
             .data_block_pos(blk)
             .expect("ensure_block_staged staged it");
@@ -4218,6 +4246,7 @@ impl Ext {
     fn free_inode(&mut self, ino: u32) {
         // The number may come back as a different directory.
         self.forget_dir_fill(ino);
+        self.invalidate_path_cache();
         let (g, idx) = self.inode_location(ino);
         group::clear_bit(&mut self.groups[g as usize].inode_bitmap, idx);
         self.groups[g as usize].dirty = true;
@@ -4243,6 +4272,7 @@ impl Ext {
     ) -> Result<()> {
         // Removing an entry frees room in one of the directory's blocks.
         self.forget_dir_fill(dir_inode);
+        self.invalidate_path_cache();
         self.ensure_inode_staged(dev, dir_inode)?;
         let inode_copy = *self.staged_inode(dir_inode).unwrap();
         let bs = self.layout.block_size;
@@ -4589,6 +4619,8 @@ impl Ext {
             // returning, so by the time we land here the on-disk journal
             // is clean.
             bootstrap: false,
+            path_cache: std::collections::HashMap::new(),
+            last_created: None,
         })
     }
 
@@ -4605,6 +4637,7 @@ impl Ext {
     pub(crate) fn reload_groups_from_disk(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
         // A replay may have rewritten directory blocks.
         self.dir_fill_hints.clear();
+        self.invalidate_path_cache();
         // ... and inode-table blocks: the next flush writes every staged
         // inode back over them, as it always did.
         self.dirty_inodes = self.inodes.iter().map(|(ino, _)| *ino).collect();
@@ -4840,6 +4873,95 @@ impl Ext {
             off += entry.rec_len;
         }
         Ok(())
+    }
+
+    /// Drop every cached path resolution ([`Self::path_cache`],
+    /// [`Self::last_created`]). Called by everything that can change
+    /// what an existing path names.
+    pub(crate) fn invalidate_path_cache(&mut self) {
+        if !self.path_cache.is_empty() {
+            self.path_cache.clear();
+        }
+        self.last_created = None;
+    }
+
+    /// Remember that directory `key` (a canonical path, see
+    /// [`canonical_path`]) is inode `ino`.
+    fn cache_dir_path(&mut self, key: String, ino: u32) {
+        if self.path_cache.len() >= PATH_CACHE_MAX {
+            self.path_cache.clear();
+        }
+        self.path_cache.insert(key, ino);
+    }
+
+    /// Record a just-created entry: its path becomes
+    /// [`Self::last_created`], and a directory also goes into
+    /// [`Self::path_cache`] so its children resolve their parent without
+    /// a scan of the grandparent.
+    fn note_created(&mut self, parent: &str, name: &str, ino: u32, is_dir: bool) {
+        let mut key = canonical_path(parent);
+        if key.len() > 1 {
+            key.push('/');
+        }
+        key.push_str(name);
+        if is_dir {
+            self.cache_dir_path(key.clone(), ino);
+        }
+        self.last_created = Some((key, ino));
+    }
+
+    /// [`Self::path_to_inode`] through [`Self::path_cache`] /
+    /// [`Self::last_created`]: resolves from the longest cached
+    /// directory prefix of `path` and caches each directory it walks
+    /// through. Same answer (and same errors) as the uncached walk.
+    pub(crate) fn path_to_inode_cached(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &str,
+    ) -> Result<u32> {
+        if !path.starts_with('/') {
+            return self.path_to_inode(dev, path);
+        }
+        let key = canonical_path(path);
+        if let Some((k, ino)) = &self.last_created
+            && *k == key
+        {
+            return Ok(*ino);
+        }
+        // Component boundaries: `key[..ends[i]]` is the path of the
+        // first `i + 1` components.
+        let ends: Vec<usize> = key
+            .match_indices('/')
+            .map(|(i, _)| i)
+            .skip(1)
+            .chain(std::iter::once(key.len()))
+            .filter(|_| key.len() > 1)
+            .collect();
+        // Longest cached prefix.
+        let mut cur = constants::INO_ROOT_DIR;
+        let mut done = 0usize;
+        for (i, &end) in ends.iter().enumerate().rev() {
+            if let Some(&ino) = self.path_cache.get(&key[..end]) {
+                cur = ino;
+                done = i + 1;
+                break;
+            }
+        }
+        for i in done..ends.len() {
+            let start = if i == 0 { 1 } else { ends[i - 1] + 1 };
+            let comp = &key[start..ends[i]];
+            cur = self
+                .lookup_dir_entry(dev, cur, comp.as_bytes())?
+                .ok_or_else(|| {
+                    crate::Error::InvalidArgument(format!("ext: no such entry {comp:?} in path"))
+                })?;
+            // Every component but the last is a directory the walk went
+            // through; the leaf may be anything, so it isn't cached.
+            if i + 1 < ends.len() {
+                self.cache_dir_path(key[..ends[i]].to_string(), cur);
+            }
+        }
+        Ok(cur)
     }
 
     /// Resolve an absolute path (must start with '/') to its inode number.
@@ -5524,6 +5646,20 @@ fn build_jbd2_superblock(block_size: u32, journal_blocks: u32) -> Vec<u8> {
     buf
 }
 
+/// `path`'s components joined as `/a/b` (`/` for the root): the key
+/// [`Ext::path_cache`] uses, so `/a//b/` and `/a/b` share an entry.
+fn canonical_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 1);
+    for comp in path.split('/').filter(|c| !c.is_empty()) {
+        out.push('/');
+        out.push_str(comp);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
 /// Split an absolute path into (parent path, last component). Errors for
 /// paths that don't start with '/', that ARE just '/', or whose last
 /// component contains a slash (defensive).
@@ -5578,8 +5714,9 @@ impl crate::fs::Filesystem for Ext {
         let parent_str = parent
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("ext: non-UTF-8 parent path".into()))?;
-        let parent_ino = self.path_to_inode(dev, parent_str)?;
-        self.add_file_to(dev, parent_ino, name.as_bytes(), src, meta)?;
+        let parent_ino = self.path_to_inode_cached(dev, parent_str)?;
+        let ino = self.add_file_to(dev, parent_ino, name.as_bytes(), src, meta)?;
+        self.note_created(parent_str, &name, ino, false);
         Ok(())
     }
 
@@ -5596,8 +5733,9 @@ impl crate::fs::Filesystem for Ext {
         let parent_str = parent
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("ext: non-UTF-8 parent path".into()))?;
-        let parent_ino = self.path_to_inode(dev, parent_str)?;
-        self.add_file_to_streaming(dev, parent_ino, name.as_bytes(), body, len, meta)?;
+        let parent_ino = self.path_to_inode_cached(dev, parent_str)?;
+        let ino = self.add_file_to_streaming(dev, parent_ino, name.as_bytes(), body, len, meta)?;
+        self.note_created(parent_str, &name, ino, false);
         Ok(())
     }
 
@@ -5610,8 +5748,9 @@ impl crate::fs::Filesystem for Ext {
         self.check_writable()?;
         let (parent, name) = split_path(path)?;
         let parent_str = parent.to_str().unwrap();
-        let parent_ino = self.path_to_inode(dev, parent_str)?;
-        self.add_dir_to(dev, parent_ino, name.as_bytes(), meta)?;
+        let parent_ino = self.path_to_inode_cached(dev, parent_str)?;
+        let ino = self.add_dir_to(dev, parent_ino, name.as_bytes(), meta)?;
+        self.note_created(parent_str, &name, ino, true);
         Ok(())
     }
 
@@ -5625,12 +5764,13 @@ impl crate::fs::Filesystem for Ext {
         self.check_writable()?;
         let (parent, name) = split_path(path)?;
         let parent_str = parent.to_str().unwrap();
-        let parent_ino = self.path_to_inode(dev, parent_str)?;
+        let parent_ino = self.path_to_inode_cached(dev, parent_str)?;
         let target_bytes = target
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("ext: non-UTF-8 symlink target".into()))?
             .as_bytes();
-        self.add_symlink_to(dev, parent_ino, name.as_bytes(), target_bytes, meta)?;
+        let ino = self.add_symlink_to(dev, parent_ino, name.as_bytes(), target_bytes, meta)?;
+        self.note_created(parent_str, &name, ino, false);
         Ok(())
     }
 
@@ -5646,8 +5786,9 @@ impl crate::fs::Filesystem for Ext {
         self.check_writable()?;
         let (parent, name) = split_path(path)?;
         let parent_str = parent.to_str().unwrap();
-        let parent_ino = self.path_to_inode(dev, parent_str)?;
-        self.add_device_to(dev, parent_ino, name.as_bytes(), kind, major, minor, meta)?;
+        let parent_ino = self.path_to_inode_cached(dev, parent_str)?;
+        let ino = self.add_device_to(dev, parent_ino, name.as_bytes(), kind, major, minor, meta)?;
+        self.note_created(parent_str, &name, ino, false);
         Ok(())
     }
 
@@ -5733,7 +5874,7 @@ impl crate::fs::Filesystem for Ext {
         let s = path
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("ext: non-UTF-8 path".into()))?;
-        let ino = self.path_to_inode(dev, s)?;
+        let ino = self.path_to_inode_cached(dev, s)?;
         let inode = self.read_inode(dev, ino)?;
         let kind = kind_from_mode(inode.mode);
         // A char/block device's number lives in `i_block[0..2]`; `rdev`
@@ -5782,7 +5923,7 @@ impl crate::fs::Filesystem for Ext {
         let s = path
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("ext: non-UTF-8 path".into()))?;
-        let ino = self.path_to_inode(dev, s)?;
+        let ino = self.path_to_inode_cached(dev, s)?;
         if let Some(m) = attrs.mode {
             self.chmod(dev, ino, m)?;
         }
@@ -5842,12 +5983,12 @@ impl crate::fs::Filesystem for Ext {
         let target_s = target_path
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("ext: non-UTF-8 target path".into()))?;
-        let target_ino = self.path_to_inode(dev, target_s)?;
+        let target_ino = self.path_to_inode_cached(dev, target_s)?;
         let (np, nn) = split_path(new_path)?;
         let np_s = np
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("ext: non-UTF-8 new parent".into()))?;
-        let np_ino = self.path_to_inode(dev, np_s)?;
+        let np_ino = self.path_to_inode_cached(dev, np_s)?;
         self.add_link_to(dev, np_ino, nn.as_bytes(), target_ino)
     }
 
@@ -5859,7 +6000,7 @@ impl crate::fs::Filesystem for Ext {
         let s = path
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("ext: non-UTF-8 path".into()))?;
-        let ino = self.path_to_inode(dev, s)?;
+        let ino = self.path_to_inode_cached(dev, s)?;
         let xattrs = self.read_xattrs(dev, ino)?;
         Ok(xattrs
             .into_iter()
@@ -5883,7 +6024,7 @@ impl crate::fs::Filesystem for Ext {
         let s = path
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("ext: non-UTF-8 path".into()))?;
-        let ino = self.path_to_inode(dev, s)?;
+        let ino = self.path_to_inode_cached(dev, s)?;
         let converted: Vec<xattr::Xattr> = xattrs
             .iter()
             .map(|x| xattr::Xattr {

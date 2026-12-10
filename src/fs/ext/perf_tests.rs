@@ -837,3 +837,120 @@ fn indexed_remove_reads_one_leaf() {
     let listed = ext.list_inode(&mut dev, dir).unwrap();
     assert_eq!(listed.len(), names.len() - removed.len() + 2);
 }
+
+/// Path-addressed creates resolve the parent through the path cache,
+/// and a create followed by `set_xattrs` / `set_attrs` on the same path
+/// doesn't re-scan the parent. On a cold handle over an existing wide
+/// directory every one of those resolutions used to read the whole
+/// directory back from the device.
+#[test]
+fn trait_creates_in_wide_dir_do_not_rescan_it() {
+    use crate::fs::{Filesystem, SetAttrs, XattrPair};
+    use std::path::Path;
+
+    let (mut ext, mut dev) = format(FsKind::Ext2, 1024, 16384, 8192);
+    ext.create_dir(&mut dev, Path::new("/d"), FileMeta::with_mode(0o755))
+        .unwrap();
+    for i in 0..2000 {
+        ext.create_file(
+            &mut dev,
+            Path::new(&format!("/d/old-entry-{i:05}")),
+            FileSource::Zero(0),
+            FileMeta::with_mode(0o644),
+        )
+        .unwrap();
+    }
+    ext.flush(&mut dev).unwrap();
+
+    let mut ext = Ext::open(&mut dev).unwrap();
+    dev.reset();
+    let x = [XattrPair {
+        name: "user.k".into(),
+        value: b"v".to_vec(),
+    }];
+    for i in 0..300 {
+        let sub = format!("/d/sub-{i:04}");
+        ext.create_dir(&mut dev, Path::new(&sub), FileMeta::with_mode(0o755))
+            .unwrap();
+        let f = format!("{sub}/f");
+        ext.create_file(
+            &mut dev,
+            Path::new(&f),
+            FileSource::Zero(0),
+            FileMeta::with_mode(0o600),
+        )
+        .unwrap();
+        Filesystem::set_xattrs(&mut ext, &mut dev, Path::new(&f), &x).unwrap();
+        let new = format!("/d/new-entry-{i:04}");
+        ext.create_file(
+            &mut dev,
+            Path::new(&new),
+            FileSource::Zero(0),
+            FileMeta::with_mode(0o644),
+        )
+        .unwrap();
+        ext.set_attrs(
+            &mut dev,
+            Path::new(&new),
+            SetAttrs {
+                mtime: Some(1234),
+                ..SetAttrs::default()
+            },
+        )
+        .unwrap();
+    }
+    // `/d` is ~50 blocks; a scan per resolution would read ~50 KiB
+    // several hundred times over.
+    assert!(
+        dev.read_bytes <= 512 * 1024,
+        "{} bytes read for 900 path-addressed creates",
+        dev.read_bytes
+    );
+    ext.flush(&mut dev).unwrap();
+
+    let re = Ext::open(&mut dev).unwrap();
+    let d = re.path_to_inode(&mut dev, "/d").unwrap();
+    assert_eq!(re.list_inode(&mut dev, d).unwrap().len(), 2000 + 600 + 2);
+    let f = re.path_to_inode(&mut dev, "/d/sub-0299/f").unwrap();
+    let xs = re.read_xattrs(&mut dev, f).unwrap();
+    assert!(xs.iter().any(|a| a.name == "user.k" && a.value == b"v"));
+    let n = re.path_to_inode(&mut dev, "/d/new-entry-0007").unwrap();
+    assert_eq!(re.read_inode(&mut dev, n).unwrap().mtime, 1234);
+}
+
+/// Unlinks and renames drop the path cache: a removed directory's path
+/// stops resolving, a moved one resolves only at its new path, and
+/// lookups through the cache agree with the uncached walk.
+#[test]
+fn path_cache_follows_remove_and_rename() {
+    use crate::fs::Filesystem;
+    use std::path::Path;
+
+    let (mut ext, mut dev) = format(FsKind::Ext4, 1024, 4096, 256);
+    let m = FileMeta::with_mode(0o755);
+    ext.create_dir(&mut dev, Path::new("/a"), m).unwrap();
+    ext.create_dir(&mut dev, Path::new("/a/b"), m).unwrap();
+    ext.create_file(&mut dev, Path::new("/a/b/f"), FileSource::Zero(0), m)
+        .unwrap();
+    let b = ext.path_to_inode(&mut dev, "/a/b").unwrap();
+    assert_eq!(ext.path_to_inode_cached(&mut dev, "//a/b/").unwrap(), b);
+    ext.remove(&mut dev, Path::new("/a/b/f")).unwrap();
+    ext.remove(&mut dev, Path::new("/a/b")).unwrap();
+    assert!(ext.path_to_inode_cached(&mut dev, "/a/b").is_err());
+    assert!(ext.path_to_inode_cached(&mut dev, "//a/b/").is_err());
+
+    ext.create_dir(&mut dev, Path::new("/c"), m).unwrap();
+    ext.create_dir(&mut dev, Path::new("/c/b"), m).unwrap();
+    let cb = ext.path_to_inode_cached(&mut dev, "/c/b").unwrap();
+    Filesystem::rename(&mut ext, &mut dev, Path::new("/c"), Path::new("/a/c2")).unwrap();
+    assert!(ext.path_to_inode_cached(&mut dev, "/c/b").is_err());
+    assert_eq!(ext.path_to_inode_cached(&mut dev, "/a/c2/b").unwrap(), cb);
+    ext.create_file(&mut dev, Path::new("/a/c2/b/g"), FileSource::Zero(0), m)
+        .unwrap();
+    let g = ext.path_to_inode(&mut dev, "/a/c2/b/g").unwrap();
+    assert_eq!(ext.path_to_inode_cached(&mut dev, "/a/c2/b/g").unwrap(), g);
+    assert_eq!(
+        ext.path_to_inode_cached(&mut dev, "/").unwrap(),
+        constants::INO_ROOT_DIR
+    );
+}

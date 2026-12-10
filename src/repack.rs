@@ -3158,6 +3158,103 @@ mod ext_walk_tests {
         );
     }
 
+    /// Writing entries through [`super::FsSink`] into an ext destination
+    /// resolves each entry's parent path — and, for xattrs and directory
+    /// metadata, the entry's own path — from the root. Every resolution
+    /// that crossed a wide directory used to re-scan it (from the device,
+    /// on an existing image), so adding N entries cost O(N × dir size).
+    /// The ext driver now caches resolved directories and the entry just
+    /// created: thousands of entries cost a near-constant number of
+    /// device reads, and land exactly as before.
+    #[test]
+    fn fs_sink_into_wide_ext_dir_reads_near_linear() {
+        use super::{FsSink, RepackMeta, RepackSink};
+        use crate::block::test_util::Counting;
+
+        // An existing image with a 2000-entry directory.
+        let opts = FormatOpts {
+            block_size: 1024,
+            blocks_count: 16384,
+            inodes_count: 8192,
+            ..FormatOpts::default()
+        };
+        let mut mem = MemoryBackend::new(opts.blocks_count as u64 * opts.block_size as u64);
+        let mut ext = Ext::format_with(&mut mem, &opts).unwrap();
+        let d = ext
+            .add_dir_to(&mut mem, 2, b"d", FileMeta::with_mode(0o755))
+            .unwrap();
+        for i in 0..2000 {
+            ext.add_file_to_streaming(
+                &mut mem,
+                d,
+                format!("existing-{i:05}").as_bytes(),
+                &mut std::io::empty(),
+                0,
+                FileMeta::with_mode(0o644),
+            )
+            .unwrap();
+        }
+        ext.flush(&mut mem).unwrap();
+
+        let mut dev = Counting::new(mem);
+        let mut ext = Ext::open(&mut dev).unwrap();
+        dev.reset();
+        let meta = RepackMeta {
+            mode: 0o640,
+            uid: 7,
+            gid: 8,
+            mtime: 1_700_000_000,
+            atime: 1_700_000_001,
+            ctime: 1_700_000_002,
+        };
+        let x = [XattrPair {
+            name: "user.k".into(),
+            value: b"v".to_vec(),
+        }];
+        {
+            let mut sink = FsSink::new(&mut ext, &mut dev);
+            // A new wide directory under the existing one...
+            sink.put_dir("/d/new", meta, &x).unwrap();
+            for i in 0..2000 {
+                let p = format!("/d/new/f{i:05}");
+                sink.put_file(&p, &mut std::io::empty(), 0, meta, &x)
+                    .unwrap();
+            }
+            // ...many small subdirectories of the existing wide one...
+            for i in 0..300 {
+                let s = format!("/d/s{i:04}");
+                sink.put_dir(&s, meta, &[]).unwrap();
+                sink.put_symlink(&format!("{s}/l"), "../existing-00001", meta, &x)
+                    .unwrap();
+            }
+            // ...and a late metadata update of a directory made earlier.
+            sink.update_dir("/d/new", meta, &[]).unwrap();
+        }
+        // `/d` alone is ~50 blocks: one scan of it per entry would read
+        // well over 100 MiB here.
+        assert!(
+            dev.read_bytes <= 1024 * 1024,
+            "{} bytes read writing 2600 entries",
+            dev.read_bytes
+        );
+        ext.flush(&mut dev).unwrap();
+
+        let mut dev = dev.inner;
+        let mut re = Ext::open(&mut dev).unwrap();
+        let new = re.path_to_inode(&mut dev, "/d/new").unwrap();
+        assert_eq!(re.list_inode(&mut dev, new).unwrap().len(), 2000 + 2);
+        let attrs = re.getattr(&mut dev, Path::new("/d/new/f01999")).unwrap();
+        assert_eq!((attrs.mode, attrs.uid, attrs.gid), (0o640, 7, 8));
+        let xs = re
+            .list_xattrs(&mut dev, Path::new("/d/new/f00000"))
+            .unwrap();
+        assert!(xs.iter().any(|a| a.name == "user.k" && a.value == b"v"));
+        let target = re.read_symlink(&mut dev, Path::new("/d/s0299/l")).unwrap();
+        assert_eq!(target, Path::new("../existing-00001"));
+        let d = re.path_to_inode(&mut dev, "/d").unwrap();
+        assert_eq!(re.list_inode(&mut dev, d).unwrap().len(), 2000 + 301 + 2);
+    }
+
     /// A sink that never reads bodies (sizing / analysis) makes the walk
     /// skip opening each file: same entries and lengths, and at least one
     /// read fewer per file than a body-reading walk.
