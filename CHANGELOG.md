@@ -7,6 +7,100 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.8](https://github.com/KarpelesLab/fstool/compare/v0.5.7...v0.5.8) - 2026-12-10
+
+### Fixed
+
+- *(xfs)* write INOBT records in startino order
+
+### Other
+
+- *(hfs+)* look up the last of the 20 replayed files, not the 40th
+- *(grf)* inflate entries in place; add Grf::read_entry_into
+- *(dmg)* decode chunks into reused buffers
+- *(cramfs)* decode file blocks into one reused buffer
+- *(squashfs)* compress and decompress blocks through reused buffers
+- *(repack,inspect,cli)* route the remaining ext sinks through FsSink::new_ext
+- *(hfs+,compression)* keep the replay transaction small; give empty payloads a non-zero cap
+- *(inspect,cli)* open HFS+ lazily for ls / cat / info / mount
+- *(hfs+)* read xattrs and resource forks from the on-disk trees; reload headers after replay
+- *(compression)* decode into the output Vec; add decompress_into / compress_into
+- *(ntfs)* keep caches across journalled commits; cache $LogFile location
+- *(ntfs)* skip rewriting INDX blocks the device already holds
+- *(xfs)* index freed extents by size for allocation
+- *(repack)* ext FsSink links remembered inodes instead of resolving targets
+- *(f2fs)* sync dirty data blocks a contiguous run at a time
+- *(cab)* read folder CFDATA blocks through a 256 KiB window
+- *(archive)* index paths through a node table keyed once per path
+- *(xfs)* find a freed inode's chunk through an ordered index
+- *(ntfs)* writer record/INDX caches, deferred set_attrs, diffed bitmap flush
+- *(archive)* getattr reads the indexed entry in place
+- *(iso9660)* stage the placed writer's metadata into large contiguous writes
+- *(squashfs)* reuse data block buffers; resolve the layout fixpoint by index
+- *(archive)* scan lha/arc/sit/lzx/rar headers through the read-ahead window
+- *(cli)* copy tar-stream and resource-fork bodies with a 256 KiB buffer
+- *(archive,tar)* read member bodies from the device in large chunks
+- *(ext)* size the wide-directory read budgets to what CI measured
+- *(littlefs)* sequential driver reads resume the skip-list walk
+- *(f2fs)* flush metadata a contiguous run at a time
+- *(grf)* stream unencrypted members through the zlib decoder
+- *(hfs)* write each B-tree extent's nodes in one call, zero slack in place
+- *(affs)* coalesce contiguous FFS data blocks on read and write
+- *(cramfs)* read a file's block pointer table once
+- *(grf)* write each member and its padding in one device call
+- *(hybrid)* binary-search source tree lookups, no per-insert name vector
+- *(f2fs)* cache node blocks, hash-bucket lookups, coalesced data I/O
+- *(littlefs)* index skip-lists for streaming reads, derive skip pointers on write
+- *(ext)* don't overflow on the open-ended trailing hole run
+- *(ext)* cache path resolutions for path-addressed creates
+- *(ext)* unlink through the HTree index
+- *(ext)* key staged extent-leaf blocks by block number
+- *(ext)* stage indirect-block updates in rw handles until flush
+- *(ext)* replay the journal a contiguous run at a time
+- *(xfs)* constant-time inode slot and staged-child lookups on bulk builds
+- *(xfs)* cache directory inodes and name lookups on read-only volumes
+- *(ntfs)* cache directory records, single-walk getattr, coalesced rw I/O
+- *(hfs+)* don't assume the root listing holds only the test's dirs
+- *(apfs)* coalesce contiguous metadata block writes in finish
+- *(apfs)* share cached B-tree nodes; binary-search file extents
+- *(hfs+)* stream HFS-compressed files one 64 KiB block at a time
+- *(hfs+)* lazy writer state on open_lazy; fix stale overflow header after flush
+- *(udf)* write image descriptors as contiguous runs; fold data pads
+- *(udf)* cache decoded File Entries; index directory listings by name
+- *(iso9660)* stage file bodies into whole padded writes
+- *(iso9660)* cache parsed directories; share Rock Ridge continuation sectors
+- *(squashfs)* re-encode only changed metablocks in the metadata fixpoint
+- *(archive)* read zip local headers and cpio/ar records through a read-ahead window
+- *(archive)* stage zip/cpio/ar output into large device writes
+- *(tar)* windowed header scan, single-scan list/getattr, coalesced member writes
+- *(ext)* start block allocation past exhausted groups
+- *(ext)* flush only the inodes that changed
+- *(ext)* flush only the groups that changed
+- *(ext)* bulk I/O through open_file_rw handles
+- *(ext)* coalesce flush, journal and file-data I/O
+- *(ext)* skip known-full blocks when growing a directory
+- *(ext)* bulk directory walks, cached inode-table reads, htree lookup
+- *(ext)* read files a contiguous run at a time
+- *(ext)* O(1) staged-inode lookups and hashed checksum-stamp tags
+- *(xfs)* hash-index directory lookups, batched dir block reads
+- *(ntfs)* search $I30 B-trees for lookups, read data a run at a time
+- *(exfat)* extent I/O, incremental flush and directory name index
+- *(fat)* extent I/O, incremental FAT flush and directory name index
+- *(fat)* coalesce contiguous clusters and batch FAT mirroring in the driver
+- *(apfs)* point lookups for path components, chunked file data writes
+- *(hfs+)* cache B-tree nodes, read leaf chains in windows, coalesce writes
+- *(cli)* reuse the --shrink analysis when formatting an ext repack
+- *(merge)* range-scan whiteouts; metadata-only walks skip tar layers
+- *(repack)* address ext sources by inode; skip bodies for sizing walks
+- *(block)* allow unused test_util helpers in reduced feature builds
+- *(qcow2)* positional I/O for plain cluster data
+- *(dmg)* keep the last decrypted encrcdsa chunk
+- *(imageops)* skip zero data at 4 KiB granularity when converting
+- *(qcow2)* coalesce reads of host-contiguous clusters
+- *(dmg)* read raw chunks in place; keep several decoded chunks
+- *(luks)* read back only partial sectors; decrypt reads in place
+- *(block)* positional I/O and hole-aware zero_range for FileBackend
+
 ## [0.5.7](https://github.com/KarpelesLab/fstool/compare/v0.5.6...v0.5.7) - 2026-12-10
 
 ### Added
