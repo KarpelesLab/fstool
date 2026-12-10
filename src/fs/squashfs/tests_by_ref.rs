@@ -540,3 +540,84 @@ fn xattr_reads_go_through_metadata_cache() {
     assert_eq!(dev.reads, reads, "second xattr pass touched the device");
     assert_eq!(s.meta_cache.misses(), misses);
 }
+
+/// Open every entry by ref, read its (fragment-tail) body and its xattrs.
+fn open_and_read_pass(s: &Squashfs, dev: &mut FaultyDev, entries: &[SquashfsDirEntry]) {
+    for e in entries {
+        let i = tail_index(e);
+        let h = s
+            .open_file_read_handle_by_ref(&mut *dev as &mut dyn BlockDevice, e.inode_ref)
+            .unwrap();
+        assert_eq!(read_all(h), many_body(i), "{}", e.name);
+    }
+    xattr_pass(s, dev, entries);
+}
+
+#[test]
+fn fragment_lookups_go_through_metadata_cache() {
+    let mut dev = FaultyDev::counting(&build_tail_image());
+    let s = Squashfs::open(&mut dev).unwrap();
+    let dir = s.resolve_ref(&mut dev, "/tails").unwrap();
+    let entries = s.list_by_ref(&mut dev, dir).unwrap();
+    assert_eq!(entries.len(), TAILS);
+    // Every body is a fragment tail with no full data block.
+    for e in &entries {
+        let inode::Inode::File(f) = s.read_inode_at(&mut dev, e.inode_ref).unwrap() else {
+            panic!("{} is not a regular file", e.name);
+        };
+        assert!(f.block_sizes.is_empty(), "{}", e.name);
+        assert_ne!(f.fragment_index, u32::MAX, "{}", e.name);
+    }
+
+    // First pass: the fragment-table index is read once and its entry
+    // metablock decoded once for all handles. Each handle still reads its
+    // own fragment data block.
+    let (reads, misses) = (dev.reads, s.meta_cache.misses());
+    open_and_read_pass(&s, &mut dev, &entries);
+    let pass_reads = dev.reads - reads;
+    let pass_misses = s.meta_cache.misses() - misses;
+    assert!(
+        pass_misses <= 4,
+        "{pass_misses} metablock decodes opening {TAILS} files"
+    );
+    assert!(
+        pass_reads <= TAILS as u64 + 16,
+        "{pass_reads} device reads opening {TAILS} files"
+    );
+
+    // Second pass: no metadata reads at all, only one fragment data block
+    // read per handle.
+    let (reads, misses) = (dev.reads, s.meta_cache.misses());
+    open_and_read_pass(&s, &mut dev, &entries);
+    assert_eq!(s.meta_cache.misses(), misses);
+    assert_eq!(dev.reads - reads, TAILS as u64);
+}
+
+#[test]
+fn failed_fragment_index_load_is_retried() {
+    let image = build_tail_image();
+    let mut dev = FaultyDev::counting(&image);
+    let s = Squashfs::open(&mut dev).unwrap();
+    let f = s.resolve_ref(&mut dev, "/tails/f-07").unwrap();
+    let at = s.superblock().fragment_table_start;
+
+    // The fragment-table index can't be read: the tail read fails.
+    dev.fail = Some(at..at + 8);
+    let mut h = s
+        .open_file_read_handle_by_ref(&mut dev as &mut dyn BlockDevice, f)
+        .unwrap();
+    let mut buf = [0u8; 16];
+    assert!(h.read(&mut buf).is_err());
+    let mut fr = s.open_file_reader(&mut dev, "/tails/f-07").unwrap();
+    assert!(fr.read(&mut buf).is_err());
+    drop(fr);
+
+    // Once the device heals, the next lookup loads it.
+    dev.fail = None;
+    let h = s
+        .open_file_read_handle_by_ref(&mut dev as &mut dyn BlockDevice, f)
+        .unwrap();
+    assert_eq!(read_all(h), many_body(7));
+    let fr = s.open_file_reader(&mut dev, "/tails/f-07").unwrap();
+    assert_eq!(read_all(fr), many_body(7));
+}

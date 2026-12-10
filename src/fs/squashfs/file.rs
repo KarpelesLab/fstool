@@ -10,12 +10,13 @@
 //! through `io::Read::read()` via `io::Error::other`.
 
 use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::Arc;
 
 use crate::Result;
 use crate::block::BlockDevice;
 use crate::fs::FileReadHandle;
 use crate::fs::squashfs::Compression;
-use crate::fs::squashfs::fragment::{self, FragmentEntry};
+use crate::fs::squashfs::fragment::{FragmentEntry, FragmentTable};
 use crate::fs::squashfs::inode::FileInode;
 use crate::fs::squashfs::metablock::compression_to_algo;
 
@@ -26,8 +27,8 @@ pub struct FileReader<'a> {
     /// Compression algorithm from the superblock (used only for error
     /// messages when we hit a compressed block).
     compression: Compression,
-    fragment_table_start: u64,
-    fragment_count: u32,
+    /// Where the fragment tail's block is looked up.
+    fragments: Arc<FragmentTable>,
     /// Disk offset where the file's first data block starts.
     next_disk_offset: u64,
     /// Block sizes copied out of the inode.
@@ -60,11 +61,28 @@ impl<'a> FileReader<'a> {
         fragment_count: u32,
         full_block_size: u32,
     ) -> Self {
+        let fragments = Arc::new(FragmentTable::new(
+            fragment_table_start,
+            fragment_count,
+            compression,
+            None,
+        ));
+        Self::with_fragments(dev, inode, compression, fragments, full_block_size)
+    }
+
+    /// Like [`FileReader::new`], but looks the fragment tail up through an
+    /// image's shared fragment table.
+    pub(crate) fn with_fragments(
+        dev: &'a mut dyn BlockDevice,
+        inode: &FileInode,
+        compression: Compression,
+        fragments: Arc<FragmentTable>,
+        full_block_size: u32,
+    ) -> Self {
         Self {
             dev,
             compression,
-            fragment_table_start,
-            fragment_count,
+            fragments,
             next_disk_offset: inode.blocks_start,
             block_sizes: inode.block_sizes.clone(),
             next_block_idx: 0,
@@ -132,13 +150,7 @@ impl<'a> FileReader<'a> {
         // Out of full blocks — fall back to fragment tail, if any.
         if self.has_fragment() && !self.fragment_consumed {
             self.fragment_consumed = true;
-            let entry: FragmentEntry = fragment::read_fragment(
-                self.dev,
-                self.fragment_table_start,
-                self.fragment_count,
-                self.compression,
-                self.fragment_index,
-            )?;
+            let entry: FragmentEntry = self.fragments.lookup(self.dev, self.fragment_index)?;
             // Read the fragment block, decompressing if needed, then slice
             // out our tail.
             let frag_size = entry.on_disk_size() as usize;
@@ -256,8 +268,10 @@ impl<'b> AsBlockDevice for &mut (dyn BlockDevice + 'b) {
 pub struct SquashfsFileReadHandle<D> {
     dev: D,
     compression: Compression,
-    fragment_table_start: u64,
-    fragment_count: u32,
+    /// The image's fragment table, shared with every other handle (and the
+    /// [`Squashfs`](super::Squashfs)) so the fragment-tail lookup reuses
+    /// already decoded fragment-table blocks.
+    fragments: Arc<FragmentTable>,
     /// Disk offset of the first data block. Prefix-summed against
     /// `block_disk_offsets` so block N starts at
     /// `blocks_start + block_disk_offsets[N]`.
@@ -297,8 +311,7 @@ impl<D: AsBlockDevice> SquashfsFileReadHandle<D> {
         dev: D,
         inode: &FileInode,
         compression: Compression,
-        fragment_table_start: u64,
-        fragment_count: u32,
+        fragments: Arc<FragmentTable>,
         full_block_size: u32,
     ) -> Self {
         // Prefix-sum the on-disk block sizes so any block's disk
@@ -314,8 +327,7 @@ impl<D: AsBlockDevice> SquashfsFileReadHandle<D> {
         Self {
             dev,
             compression,
-            fragment_table_start,
-            fragment_count,
+            fragments,
             blocks_start: inode.blocks_start,
             block_sizes: inode.block_sizes.clone(),
             block_disk_offsets,
@@ -387,13 +399,7 @@ impl<D: AsBlockDevice> SquashfsFileReadHandle<D> {
         let frag_start_pos = self.fragment_start_pos();
         let tail_len = (self.len - frag_start_pos) as usize;
         let dev = self.dev.as_block_device();
-        let entry: FragmentEntry = fragment::read_fragment(
-            dev,
-            self.fragment_table_start,
-            self.fragment_count,
-            self.compression,
-            self.fragment_index,
-        )?;
+        let entry: FragmentEntry = self.fragments.lookup(dev, self.fragment_index)?;
         let mut frag_buf = vec![0u8; entry.on_disk_size() as usize];
         dev.read_at(entry.start, &mut frag_buf)?;
         let frag_buf = if entry.is_uncompressed() {

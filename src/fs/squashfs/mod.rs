@@ -343,6 +343,8 @@ pub struct Squashfs {
     id_table: OnceLock<idtable::IdTable>,
     xattr_reader: OnceLock<xattr::XattrReader>,
     meta_cache: Arc<metablock::MetaCache>,
+    /// Shared with every read handle opened on the image.
+    fragments: Arc<fragment::FragmentTable>,
     write_state: Option<writer::WriteState>,
 }
 
@@ -403,15 +405,7 @@ impl Squashfs {
                 sb.block_log, sb.block_size
             )));
         }
-        Ok(Self {
-            sb,
-            id_table: OnceLock::new(),
-            meta_cache: Arc::new(metablock::MetaCache::new(
-                metablock::DEFAULT_META_CACHE_BLOCKS,
-            )),
-            xattr_reader: OnceLock::new(),
-            write_state: None,
-        })
+        Ok(Self::with_superblock(sb, None))
     }
 
     /// Begin building a fresh SquashFS image on `dev`. The returned
@@ -450,15 +444,37 @@ impl Squashfs {
             fragment_table_start: u64::MAX,
             export_table_start: u64::MAX,
         };
-        Ok(Self {
+        Ok(Self::with_superblock(
+            sb,
+            Some(writer::WriteState::new(opts.block_size, opts.compression)),
+        ))
+    }
+
+    /// A handle on the image described by `sb`, with empty caches.
+    fn with_superblock(sb: Superblock, write_state: Option<writer::WriteState>) -> Self {
+        let meta_cache = Arc::new(metablock::MetaCache::new(
+            metablock::DEFAULT_META_CACHE_BLOCKS,
+        ));
+        Self {
+            fragments: Self::fragment_table(&sb, &meta_cache),
             sb,
             id_table: OnceLock::new(),
-            meta_cache: Arc::new(metablock::MetaCache::new(
-                metablock::DEFAULT_META_CACHE_BLOCKS,
-            )),
+            meta_cache,
             xattr_reader: OnceLock::new(),
-            write_state: Some(writer::WriteState::new(opts.block_size, opts.compression)),
-        })
+            write_state,
+        }
+    }
+
+    fn fragment_table(
+        sb: &Superblock,
+        meta_cache: &Arc<metablock::MetaCache>,
+    ) -> Arc<fragment::FragmentTable> {
+        Arc::new(fragment::FragmentTable::new(
+            sb.fragment_table_start,
+            sb.fragment_count,
+            sb.compression,
+            Some(Arc::clone(meta_cache)),
+        ))
     }
 
     /// Buffer a new directory in the writer's in-memory tree. Parents
@@ -562,6 +578,7 @@ impl Squashfs {
         self.id_table = OnceLock::new();
         self.xattr_reader = OnceLock::new();
         self.meta_cache.clear();
+        self.fragments = Self::fragment_table(&self.sb, &self.meta_cache);
         Ok(())
     }
 
@@ -711,8 +728,7 @@ impl Squashfs {
             dev,
             f,
             self.sb.compression,
-            self.sb.fragment_table_start,
-            self.sb.fragment_count,
+            Arc::clone(&self.fragments),
             self.sb.block_size,
         )
     }
@@ -788,12 +804,11 @@ impl Squashfs {
                 )));
             }
         };
-        Ok(Box::new(FileReader::new(
+        Ok(Box::new(FileReader::with_fragments(
             dev,
             &file_inode,
             self.sb.compression,
-            self.sb.fragment_table_start,
-            self.sb.fragment_count,
+            Arc::clone(&self.fragments),
             self.sb.block_size,
         )))
     }

@@ -8,10 +8,12 @@
 //! 2. Each of those metablocks (8 KiB uncompressed each → up to 512
 //!    16-byte entries) stores [`FragmentEntry`] records in order.
 
+use std::sync::{Arc, OnceLock};
+
 use crate::Result;
 use crate::block::BlockDevice;
 use crate::fs::squashfs::Compression;
-use crate::fs::squashfs::metablock::MetadataReader;
+use crate::fs::squashfs::metablock::{MetaCache, MetadataReader};
 
 /// On-disk fragment table entry. The unused trailing `u32` is ignored.
 #[derive(Debug, Clone, Copy)]
@@ -31,35 +33,105 @@ impl FragmentEntry {
     }
 }
 
-/// Look up fragment index `idx` in the on-disk fragment table.
+/// Fragment entries per 8 KiB metablock.
+const ENTRIES_PER_METABLOCK: u32 = 512;
+
+/// Fragment-table lookups for one image.
 ///
-/// `fragment_count` is taken from the superblock and bounds-checked.
-/// `fragment_table_start` points at the L1 array of metablock locations.
-pub fn read_fragment(
+/// The L1 array of entry-metablock locations is read once, on first use,
+/// and kept; a failed load is not remembered, so the next lookup retries.
+/// The entry metablocks go through the image's shared [`MetaCache`] when
+/// one is supplied, so opening many files whose tails are described by the
+/// same fragment-table block decodes that block once.
+#[derive(Debug)]
+pub struct FragmentTable {
+    /// `fragment_table_start` from the superblock: the L1 array.
+    table_start: u64,
+    /// `fragment_count` from the superblock.
+    count: u32,
+    compression: Compression,
+    locations: OnceLock<Vec<u64>>,
+    cache: Option<Arc<MetaCache>>,
+}
+
+impl FragmentTable {
+    /// `table_start` and `count` come from the superblock; `cache` is the
+    /// image-wide metadata cache, if any.
+    pub fn new(
+        table_start: u64,
+        count: u32,
+        compression: Compression,
+        cache: Option<Arc<MetaCache>>,
+    ) -> Self {
+        Self {
+            table_start,
+            count,
+            compression,
+            locations: OnceLock::new(),
+            cache,
+        }
+    }
+
+    /// The L1 array of entry-metablock locations, loaded on first use.
+    fn locations(&self, dev: &mut dyn BlockDevice) -> Result<&[u64]> {
+        if let Some(l) = self.locations.get() {
+            return Ok(l);
+        }
+        // `count` is a raw u32 from disk: bound the array by what the
+        // device could physically hold before allocating for it.
+        let blocks = u64::from(self.count).div_ceil(u64::from(ENTRIES_PER_METABLOCK));
+        let bytes = blocks
+            .checked_mul(8)
+            .filter(|&b| b <= dev.total_size())
+            .ok_or_else(|| {
+                crate::Error::InvalidImage(format!(
+                    "squashfs: fragment count {} exceeds device-bounded cap",
+                    self.count
+                ))
+            })?;
+        let mut raw = vec![0u8; bytes as usize];
+        dev.read_at(self.table_start, &mut raw)?;
+        let locs = raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| u64::from_le_bytes(c))
+            .collect();
+        Ok(self.locations.get_or_init(|| locs))
+    }
+
+    /// Look up fragment index `idx`, bounds-checked against the
+    /// superblock's fragment count.
+    pub fn lookup(&self, dev: &mut dyn BlockDevice, idx: u32) -> Result<FragmentEntry> {
+        if idx >= self.count {
+            return Err(crate::Error::InvalidImage(format!(
+                "squashfs: fragment index {idx} >= fragment_count {}",
+                self.count
+            )));
+        }
+        let mb_disk = self.locations(dev)?[(idx / ENTRIES_PER_METABLOCK) as usize];
+        let entry_idx_in_mb = (idx % ENTRIES_PER_METABLOCK) as usize;
+        let mut mr = match &self.cache {
+            Some(c) => MetadataReader::with_cache(mb_disk, self.compression, Arc::clone(c)),
+            None => MetadataReader::new(mb_disk, self.compression),
+        };
+        let (bytes, _, _) = mr.read(dev, 0, entry_idx_in_mb * 16, 16)?;
+        let start = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let size_word = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        Ok(FragmentEntry { start, size_word })
+    }
+}
+
+/// Look up fragment index `idx` without keeping anything between calls.
+#[cfg(test)]
+fn read_fragment(
     dev: &mut dyn BlockDevice,
     fragment_table_start: u64,
     fragment_count: u32,
     compression: Compression,
     idx: u32,
 ) -> Result<FragmentEntry> {
-    if idx >= fragment_count {
-        return Err(crate::Error::InvalidImage(format!(
-            "squashfs: fragment index {idx} >= fragment_count {fragment_count}"
-        )));
-    }
-    // 512 entries per 8 KiB metablock.
-    let metablock_idx = (idx / 512) as u64;
-    let entry_idx_in_mb = (idx % 512) as usize;
-    // Read the L1 pointer (u64) at fragment_table_start + 8*metablock_idx.
-    let mut ptr_buf = [0u8; 8];
-    dev.read_at(fragment_table_start + 8 * metablock_idx, &mut ptr_buf)?;
-    let mb_disk = u64::from_le_bytes(ptr_buf);
-    // Now read entry_idx_in_mb * 16 bytes into the metablock.
-    let mut mr = MetadataReader::new(mb_disk, compression);
-    let (bytes, _, _) = mr.read(dev, 0, entry_idx_in_mb * 16, 16)?;
-    let start = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-    let size_word = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    Ok(FragmentEntry { start, size_word })
+    FragmentTable::new(fragment_table_start, fragment_count, compression, None).lookup(dev, idx)
 }
 
 #[cfg(test)]

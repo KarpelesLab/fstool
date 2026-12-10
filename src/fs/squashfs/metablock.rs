@@ -92,9 +92,10 @@ pub const DEFAULT_META_CACHE_BLOCKS: usize = 64;
 /// A bounded, thread-safe cache of decoded metablocks keyed by their
 /// absolute on-disk offset, shared by every reader of one image.
 ///
-/// Inode and directory reads go through it, so a directory listing followed
-/// by one inode lookup per entry (READDIRPLUS) decompresses each metablock
-/// once rather than once per entry. Eviction is least-recently-used.
+/// Inode, directory, xattr K/V and fragment-table reads go through it, so
+/// a directory listing followed by one inode lookup, xattr read or file
+/// open per entry (READDIRPLUS) decompresses each metablock once rather
+/// than once per entry. Eviction is least-recently-used.
 ///
 /// Decompression happens outside the lock, so concurrent readers of
 /// different blocks never wait on each other's codec work; two readers
