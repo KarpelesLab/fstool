@@ -1,0 +1,255 @@
+//! I/O-count regression tests for the ext driver's hot paths. Each test
+//! wraps a [`MemoryBackend`] in [`CountingDev`] and asserts an upper bound
+//! on device calls next to an unchanged result, so a change that brings
+//! back per-block device traffic fails here.
+
+use super::*;
+use crate::block::MemoryBackend;
+use std::io::{Read as _, Seek as _, SeekFrom};
+
+/// Forwards to a [`MemoryBackend`], counting positional reads and writes.
+pub(super) struct CountingDev {
+    pub inner: MemoryBackend,
+    pub reads: usize,
+    pub read_bytes: u64,
+    pub writes: usize,
+    pub write_bytes: u64,
+}
+
+impl CountingDev {
+    pub fn new(inner: MemoryBackend) -> Self {
+        Self {
+            inner,
+            reads: 0,
+            read_bytes: 0,
+            writes: 0,
+            write_bytes: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.reads = 0;
+        self.read_bytes = 0;
+        self.writes = 0;
+        self.write_bytes = 0;
+    }
+}
+
+impl std::io::Read for CountingDev {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reads += 1;
+        self.read_bytes += buf.len() as u64;
+        self.inner.read(buf)
+    }
+}
+
+impl std::io::Write for CountingDev {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.writes += 1;
+        self.write_bytes += buf.len() as u64;
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl std::io::Seek for CountingDev {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+impl BlockDevice for CountingDev {
+    fn block_size(&self) -> u32 {
+        self.inner.block_size()
+    }
+
+    fn total_size(&self) -> u64 {
+        self.inner.total_size()
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        self.inner.sync()
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.reads += 1;
+        self.read_bytes += buf.len() as u64;
+        self.inner.read_at(offset, buf)
+    }
+
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
+        self.writes += 1;
+        self.write_bytes += buf.len() as u64;
+        self.inner.write_at(offset, buf)
+    }
+}
+
+/// Deterministic, non-zero, non-repeating-per-block payload.
+pub(super) fn pattern(len: usize, seed: u32) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x as u8) | 1
+        })
+        .collect()
+}
+
+fn format(kind: FsKind, block_size: u32, blocks: u32, inodes: u32) -> (Ext, CountingDev) {
+    let mut dev = CountingDev::new(MemoryBackend::new(blocks as u64 * block_size as u64));
+    let opts = FormatOpts {
+        kind,
+        block_size,
+        blocks_count: blocks,
+        inodes_count: inodes,
+        sparse_super: true,
+        ..FormatOpts::default()
+    };
+    let ext = Ext::format_with(&mut dev, &opts).expect("format");
+    (ext, dev)
+}
+
+fn add_file(ext: &mut Ext, dev: &mut CountingDev, name: &str, body: &[u8]) -> u32 {
+    ext.add_file_to_streaming(
+        dev,
+        constants::INO_ROOT_DIR,
+        name.as_bytes(),
+        &mut std::io::Cursor::new(body.to_vec()),
+        body.len() as u64,
+        FileMeta::default(),
+    )
+    .expect("add file")
+}
+
+/// Read the whole file through `read_exact` into a buffer of its size.
+fn read_whole(ext: &Ext, dev: &mut CountingDev, ino: u32, len: usize) -> Vec<u8> {
+    let mut r = ext.open_file_reader(dev, ino).expect("open reader");
+    let mut out = vec![0u8; len];
+    r.read_exact(&mut out).expect("read");
+    let mut extra = [0u8; 1];
+    assert_eq!(r.read(&mut extra).unwrap(), 0, "read past EOF");
+    out
+}
+
+/// Every block of the file maps the same through `file_block_run` as
+/// through the per-block `file_block`.
+fn assert_runs_match_file_block(ext: &Ext, dev: &mut CountingDev, ino: u32) {
+    let inode = ext.read_inode(dev, ino).unwrap();
+    let n_blocks = inode.file_size().div_ceil(ext.layout.block_size as u64) as u32;
+    let mut n = 0;
+    while n < n_blocks {
+        let run = ext.file_block_run(dev, &inode, n).unwrap();
+        assert!(run.len >= 1);
+        for k in 0..run.len.min(n_blocks - n) {
+            assert_eq!(
+                ext.file_block(dev, &inode, n + k).unwrap(),
+                run.phys_at(k),
+                "logical block {} (run from {n})",
+                n + k
+            );
+        }
+        n += run.len;
+    }
+}
+
+/// A contiguous ext2 file spanning direct, single- and double-indirect
+/// blocks used to cost one device read per data block plus one or two
+/// indirect-block reads per block past the 12th. Now: a handful of
+/// reads, one per contiguous run per pointer block.
+#[test]
+fn ext2_sequential_read_is_bulk() {
+    let (mut ext, mut dev) = format(FsKind::Ext2, 1024, 8192, 256);
+    // 12 direct + 256 single-indirect + 100 double-indirect blocks.
+    let body = pattern(368 * 1024 - 100, 1);
+    let ino = add_file(&mut ext, &mut dev, "big", &body);
+    ext.flush(&mut dev).unwrap();
+    let ext = Ext::open(&mut dev).unwrap();
+    assert_runs_match_file_block(&ext, &mut dev, ino);
+
+    dev.reset();
+    let got = read_whole(&ext, &mut dev, ino, body.len());
+    assert_eq!(got, body);
+    // inode + (direct run) + (ind block + run) + (dind + sub + run),
+    // with slack for runs split at pointer-block boundaries.
+    assert!(dev.reads <= 12, "{} device reads for 368 blocks", dev.reads);
+}
+
+/// One-extent ext4 file: a single bulk read after the inode.
+#[test]
+fn ext4_sequential_read_is_bulk() {
+    let (mut ext, mut dev) = format(FsKind::Ext4, 4096, 4096, 256);
+    let body = pattern(2 * 1024 * 1024 + 123, 2);
+    let ino = add_file(&mut ext, &mut dev, "big", &body);
+    ext.flush(&mut dev).unwrap();
+    let ext = Ext::open(&mut dev).unwrap();
+
+    dev.reset();
+    let got = read_whole(&ext, &mut dev, ino, body.len());
+    assert_eq!(got, body);
+    assert!(dev.reads <= 3, "{} device reads for 513 blocks", dev.reads);
+}
+
+/// A sparse ext4 file with alternating data / hole stretches has more
+/// extents than fit inline (a depth-1 tree). Every block maps as before,
+/// holes read as zeroes, and the leaf block is no longer re-read for
+/// every data block.
+#[test]
+fn ext4_fragmented_sparse_read_matches_and_is_bulk() {
+    let (mut ext, mut dev) = format(FsKind::Ext4, 4096, 4096, 256);
+    ext.set_sparse(true);
+    let bs = 4096usize;
+    let mut body = Vec::new();
+    for i in 0..24u32 {
+        // 3 data blocks, then 2 zero blocks (holes in sparse mode).
+        body.extend_from_slice(&pattern(3 * bs, 100 + i));
+        body.extend(std::iter::repeat_n(0u8, 2 * bs));
+    }
+    body.truncate(body.len() - 777);
+    let ino = add_file(&mut ext, &mut dev, "sparse", &body);
+    ext.flush(&mut dev).unwrap();
+    let ext = Ext::open(&mut dev).unwrap();
+    let inode = ext.read_inode(&mut dev, ino).unwrap();
+    let hdr = extent::decode_header(&extent::iblock_to_bytes(&inode.block)[..12]).unwrap();
+    assert!(hdr.depth >= 1, "expected an on-disk extent tree");
+    assert_runs_match_file_block(&ext, &mut dev, ino);
+
+    dev.reset();
+    let got = read_whole(&ext, &mut dev, ino, body.len());
+    assert_eq!(got, body);
+    // Per data run: one leaf walk + one data read; holes cost a walk.
+    // Per-block resolution was 2 reads per data block (24 * 3 * 2 = 144).
+    assert!(dev.reads <= 2 * 48 + 2, "{} device reads", dev.reads);
+}
+
+/// Small, unaligned reads and seeks still return the right bytes.
+#[test]
+fn small_unaligned_reads_round_trip() {
+    let (mut ext, mut dev) = format(FsKind::Ext2, 1024, 8192, 256);
+    let body = pattern(40 * 1024 + 17, 3);
+    let ino = add_file(&mut ext, &mut dev, "f", &body);
+    ext.flush(&mut dev).unwrap();
+    let mut r = ext.open_file_reader(&mut dev, ino).unwrap();
+    let mut got = Vec::new();
+    let mut chunk = [0u8; 700];
+    loop {
+        let n = r.read(&mut chunk).unwrap();
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(got, body);
+    r.seek(SeekFrom::Start(5000)).unwrap();
+    let mut buf = vec![0u8; 3000];
+    r.read_exact(&mut buf).unwrap();
+    assert_eq!(buf, body[5000..8000]);
+    r.seek(SeekFrom::Start(2048)).unwrap();
+    let mut buf = vec![0u8; 4096];
+    r.read_exact(&mut buf).unwrap();
+    assert_eq!(buf, body[2048..2048 + 4096]);
+}

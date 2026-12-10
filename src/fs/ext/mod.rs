@@ -33,6 +33,9 @@ pub mod rw;
 pub mod superblock;
 pub mod xattr;
 
+mod map;
+#[cfg(test)]
+mod perf_tests;
 #[cfg(test)]
 mod regress;
 
@@ -4485,87 +4488,13 @@ impl Ext {
     /// extent tree of any depth. Depth-0 reads the inline leaf extents;
     /// deeper trees descend index level by index level — at each level
     /// picking the last idx entry whose `ei_block <= n` — until a depth-0
-    /// leaf block is reached, then resolves `n` within its extents.
-    #[allow(clippy::needless_pass_by_ref_mut)]
+    /// leaf block is reached, then resolves `n` within its extents. An
+    /// *unwritten* extent (`ee_len > 32768`) is preallocated but never
+    /// written: the kernel zero-fills it on read, so it resolves to a
+    /// hole here too. Shares its walk (and every hardening check) with
+    /// [`Self::file_block_run_extent`].
     fn file_block_extent(&self, dev: &mut dyn BlockDevice, ino: &Inode, n: u32) -> Result<u32> {
-        let iblock = extent::iblock_to_bytes(&ino.block);
-        let header = extent::decode_header(&iblock[..12])?;
-        if header.depth == 0 {
-            let (_, runs) = extent::decode_depth0_iblock(&iblock)?;
-            return Ok(resolve_logical_in_runs(&runs, n));
-        }
-        // Pick the child subtree from the inline (`i_block`) index node.
-        let (_, indices) = extent::decode_idx_iblock(&iblock)?;
-        let Some(mut child) = pick_idx_for_logical(&indices, n) else {
-            return Ok(0);
-        };
-
-        // Descend through any further index levels, then the leaf. A
-        // malicious image can craft an extent tree whose internal nodes don't
-        // decrease in depth (or that points back at an ancestor block),
-        // producing an unbounded loop. Bound the descent by the declared
-        // inline depth (ext4 caps at 5), require each child's depth to be
-        // strictly one less than its parent's, validate the entry count
-        // against the per-block index capacity before iterating, and track
-        // visited physical blocks to reject cycles.
-        let bs = self.layout.block_size as usize;
-        // Index entries are 12 bytes each after the 12-byte header.
-        let max_entries_per_block = (bs.saturating_sub(12) / 12) as u16;
-        let mut parent_depth = header.depth;
-        let mut visited: Vec<u32> = Vec::new();
-        let mut buf = vec![0u8; bs];
-        loop {
-            if visited.len() > header.depth as usize {
-                return Err(crate::Error::InvalidImage(
-                    "ext4: extent tree deeper than declared depth".into(),
-                ));
-            }
-            if visited.contains(&child) {
-                return Err(crate::Error::InvalidImage(format!(
-                    "ext4: extent tree cycle through physical block {child}"
-                )));
-            }
-            visited.push(child);
-
-            self.read_block(dev, child, &mut buf)?;
-            let h = extent::decode_header(&buf[..12])?;
-            // Child depth must strictly decrease by exactly one toward the
-            // leaf; anything else means a forged or circular tree.
-            if parent_depth == 0 || h.depth != parent_depth - 1 {
-                return Err(crate::Error::InvalidImage(format!(
-                    "ext4: extent node depth {} not one less than parent {parent_depth}",
-                    h.depth
-                )));
-            }
-            if h.depth == 0 {
-                let (_, runs) = extent::decode_leaf_block(&buf)?;
-                return Ok(resolve_logical_in_runs(&runs, n));
-            }
-            // Internal index block: bound the entry count to what the block
-            // can hold before walking it (each entry reads `buf[off..off+12]`).
-            if h.entries > max_entries_per_block {
-                return Err(crate::Error::InvalidImage(format!(
-                    "ext4: extent index claims {} entries, block holds at most {max_entries_per_block}",
-                    h.entries
-                )));
-            }
-            // Parse its idx entries and pick the subtree covering `n`.
-            let mut chosen: Option<u32> = None;
-            for i in 0..h.entries as usize {
-                let off = 12 + i * 12;
-                let idx = extent::decode_idx(&buf[off..off + 12]);
-                if idx.block <= n {
-                    chosen = Some(idx.leaf as u32);
-                } else {
-                    break;
-                }
-            }
-            match chosen {
-                Some(c) => child = c,
-                None => return Ok(0),
-            }
-            parent_depth = h.depth;
-        }
+        Ok(self.file_block_run_extent(dev, ino, n)?.phys)
     }
 
     /// List the entries of the directory inode `ino`. Returns
@@ -4906,6 +4835,8 @@ impl Ext {
             pos: 0,
             block_buf: vec![0u8; self.layout.block_size as usize],
             cached_block: u32::MAX,
+            run_start: 0,
+            run: None,
             inline: None,
         };
         let mut buf = Vec::with_capacity(size);
@@ -4941,6 +4872,8 @@ impl Ext {
             pos: 0,
             block_buf: vec![0u8; self.layout.block_size as usize],
             cached_block: u32::MAX,
+            run_start: 0,
+            run: None,
             inline,
         })
     }
@@ -4982,8 +4915,10 @@ impl Ext {
 }
 
 /// Streaming reader over a regular file's data blocks. Constructed via
-/// [`Ext::open_file_reader`]. Reads pull one FS block at a time from the
-/// device into an internal buffer; no full-file allocation.
+/// [`Ext::open_file_reader`]. A block-aligned read of at least one block
+/// goes straight from the device into the caller's buffer, as one device
+/// read per physically-contiguous run; unaligned and sub-block reads go
+/// through an internal one-block buffer. No full-file allocation.
 pub struct FileReader<'a> {
     ext: &'a Ext,
     dev: &'a mut dyn BlockDevice,
@@ -4992,6 +4927,11 @@ pub struct FileReader<'a> {
     block_buf: Vec<u8>,
     /// Block number currently in `block_buf`, or `u32::MAX` if empty.
     cached_block: u32,
+    /// Logical block `run` starts at.
+    run_start: u32,
+    /// The last mapping resolved, so the blocks after the first of a run
+    /// need no tree walk (each walk re-reads indirect / extent blocks).
+    run: Option<map::BlockRun>,
     /// The whole body of an inline-data inode (`i_block` + `system.data`),
     /// assembled at open; `None` for block-mapped files.
     inline: Option<Vec<u8>>,
@@ -5014,11 +4954,28 @@ impl<'a> Read for FileReader<'a> {
         let bs = self.ext.layout.block_size as u64;
         let block_idx = (self.pos / bs) as u32;
         let block_off = (self.pos % bs) as usize;
+        let remaining_in_file = total - self.pos;
+        // Bulk path: a block-aligned read that covers at least one whole
+        // block (or the whole tail of the file) is served straight into
+        // `out`, one device read for as much of the contiguous run as
+        // `out` holds.
+        if block_off == 0 && out.len() as u64 >= bs.min(remaining_in_file) {
+            let (phys, left) = self.mapped(block_idx)?;
+            let n = (out.len() as u64)
+                .min(remaining_in_file)
+                .min(left as u64 * bs) as usize;
+            if phys == 0 {
+                out[..n].fill(0);
+            } else {
+                self.dev
+                    .read_at(phys as u64 * bs, &mut out[..n])
+                    .map_err(std::io::Error::other)?;
+            }
+            self.pos += n as u64;
+            return Ok(n);
+        }
         if self.cached_block != block_idx {
-            let abs = self
-                .ext
-                .file_block(self.dev, &self.inode, block_idx)
-                .map_err(std::io::Error::other)?;
+            let (abs, _) = self.mapped(block_idx)?;
             if abs == 0 {
                 self.block_buf.fill(0);
             } else {
@@ -5029,11 +4986,35 @@ impl<'a> Read for FileReader<'a> {
             self.cached_block = block_idx;
         }
         let remaining_in_block = bs as usize - block_off;
-        let remaining_in_file = (total - self.pos) as usize;
-        let n = out.len().min(remaining_in_block).min(remaining_in_file);
+        let n = out
+            .len()
+            .min(remaining_in_block)
+            .min(remaining_in_file as usize);
         out[..n].copy_from_slice(&self.block_buf[block_off..block_off + n]);
         self.pos += n as u64;
         Ok(n)
+    }
+}
+
+impl FileReader<'_> {
+    /// Physical block of logical block `n` (0 for a hole) and how many
+    /// blocks from `n` on stay contiguous with it. Served from the cached
+    /// run when `n` falls inside it; otherwise one tree walk.
+    fn mapped(&mut self, n: u32) -> std::io::Result<(u32, u32)> {
+        if let Some(run) = self.run
+            && n >= self.run_start
+            && n - self.run_start < run.len
+        {
+            let k = n - self.run_start;
+            return Ok((run.phys_at(k), run.len - k));
+        }
+        let run = self
+            .ext
+            .file_block_run(self.dev, &self.inode, n)
+            .map_err(std::io::Error::other)?;
+        self.run_start = n;
+        self.run = Some(run);
+        Ok((run.phys, run.len))
     }
 }
 
@@ -5677,45 +5658,6 @@ impl crate::fs::Filesystem for Ext {
             name_max: 255,
         })
     }
-}
-
-/// Scan a leaf-extent list for the run containing logical block `n` and
-/// return the corresponding physical block. Returns 0 if `n` falls in a
-/// hole (no extent covers it).
-/// Pick the child physical block for logical block `n` from a sorted
-/// (ascending `ei_block`) index array: the last entry whose `block <= n`.
-/// `None` when `n` precedes the first entry (a hole before any extent).
-fn pick_idx_for_logical(indices: &[extent::ExtentIdx], n: u32) -> Option<u32> {
-    let mut chosen = None;
-    for idx in indices {
-        if idx.block <= n {
-            chosen = Some(idx.leaf as u32);
-        } else {
-            break;
-        }
-    }
-    chosen
-}
-
-fn resolve_logical_in_runs(runs: &[extent::ExtentRun], n: u32) -> u32 {
-    for r in runs {
-        let len = r.actual_len();
-        if n >= r.logical && n < r.logical + len as u32 {
-            // An *unwritten* extent (`ee_len > 32768`) is preallocated
-            // but never written: the kernel zero-fills it on read and
-            // never exposes the underlying blocks
-            // (`ext4_ext_handle_unwritten_extents`). Report it as a hole
-            // so every caller serves zeroes instead of stale disk
-            // contents — which, for a preallocated range, can be another
-            // file's freed data.
-            if r.is_unwritten() {
-                return 0;
-            }
-            let phys = r.physical + (n - r.logical) as u64;
-            return phys as u32;
-        }
-    }
-    0
 }
 
 /// Translate an ext mode word into a [`crate::fs::EntryKind`].
