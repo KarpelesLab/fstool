@@ -727,3 +727,44 @@ fn allocator_skips_exhausted_groups_but_reuses_freed_blocks() {
     assert_eq!(ext.alloc_data_block().unwrap(), a);
     assert_eq!(ext.alloc_data_block().unwrap(), last + 1);
 }
+
+/// An `open_file_rw` handle on an indirect-mapped (ext2) file wrote the
+/// whole single- / double-indirect block back to the device every time
+/// it linked one new data block into it. Tree blocks are now staged and
+/// land once, at the flush.
+#[test]
+fn rw_handle_defers_indirect_block_writes() {
+    use crate::fs::{Filesystem as _, OpenFlags};
+    use std::io::Write as _;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let (mut ext, mut dev) = format(FsKind::Ext2, 1024, 8192, 256);
+    // 12 direct + 256 single-indirect + some double-indirect blocks.
+    let body = pattern(400 * 1024, 23);
+    let writes = dev.live_writes.clone();
+    {
+        let mut h = ext
+            .open_file_rw(
+                &mut dev,
+                std::path::Path::new("/ind.bin"),
+                OpenFlags {
+                    create: true,
+                    ..OpenFlags::default()
+                },
+                Some(FileMeta::with_mode(0o644)),
+            )
+            .unwrap();
+        let w0 = writes.load(Relaxed);
+        h.write_all(&body).unwrap();
+        let w = writes.load(Relaxed) - w0;
+        // A few runs of data blocks, split where tree blocks were
+        // allocated; was one more write per block past the 12th.
+        assert!(w <= 12, "{w} device writes for 400 blocks");
+        h.sync().unwrap();
+    }
+    ext.flush(&mut dev).unwrap();
+    let re = Ext::open(&mut dev).unwrap();
+    let ino = re.path_to_inode(&mut dev, "/ind.bin").unwrap();
+    assert_eq!(read_whole(&re, &mut dev, ino, body.len()), body);
+    assert_runs_match_file_block(&re, &mut dev, ino);
+}

@@ -721,19 +721,39 @@ impl<'a> Ext2FileHandle<'a> {
         Ok(buf)
     }
 
-    /// Stage a write to an indirect-tree block. Updates the in-memory
-    /// copy so subsequent reads see the change; also writes through to
-    /// the device so the new pointer is durable on a clean unmount even
-    /// without an explicit sync (ext2's existing best-effort model).
+    /// Stage a write to an indirect-tree block. Updates the staged copy
+    /// only: the block reaches the device with the rest of the staged
+    /// metadata at the next [`Ext::flush`] (inside the JBD2 transaction
+    /// on a journalled image). Writing it through on every update cost
+    /// one whole-block device write per allocated data block — and put
+    /// metadata in place ahead of its journal commit. The pointer it
+    /// carries is useless without the inode and block bitmap, which are
+    /// themselves staged until the flush, so nothing is lost by waiting.
     fn write_indirect_block(&mut self, blk: u32, bytes: &[u8]) -> Result<()> {
-        let bs = self.ext.layout.block_size as u64;
         // `push_data_block` replaces any image already staged for this
         // block and keeps `data_block_idx` in sync — pushing straight
         // onto `data_blocks` (as this did) left the index stale and
         // cost a linear scan of every staged block per write.
         self.ext.push_data_block(blk, bytes.to_vec());
-        self.dev.write_at(blk as u64 * bs, bytes)?;
         Ok(())
+    }
+
+    /// Free an indirect-tree block and drop its staged image: the flush
+    /// must not write a stale pointer block over whatever the freed block
+    /// is reused for (file data goes straight to the device).
+    fn free_tree_block(&mut self, blk: u32) {
+        self.ext.free_block(blk);
+        self.ext.remove_data_block(blk);
+    }
+
+    /// Start a freshly allocated tree (indirect) block as all zeros. The
+    /// image is staged, not written: the caller links a pointer into it
+    /// at once, and the flush persists it. (The block is new to this
+    /// session, so nothing on disk may be read through it before then —
+    /// reads go through the staged copy.)
+    fn stage_new_tree_block(&mut self, blk: u32) {
+        let bs = self.ext.layout.block_size as usize;
+        self.ext.push_data_block(blk, vec![0u8; bs]);
     }
 
     /// Resolve logical block `n` to its physical block number, allocating
@@ -764,7 +784,7 @@ impl<'a> Ext2FileHandle<'a> {
             let mut ind = self.staged_inode().block[IDX_INDIRECT];
             if ind == 0 {
                 ind = self.ext.alloc_data_block()?;
-                self.zero_block_on_disk(ind)?;
+                self.stage_new_tree_block(ind);
                 self.staged_inode_mut().block[IDX_INDIRECT] = ind;
             }
             let mut buf = self.read_indirect_block(ind)?;
@@ -785,7 +805,7 @@ impl<'a> Ext2FileHandle<'a> {
             let mut dind = self.staged_inode().block[IDX_DOUBLE_INDIRECT];
             if dind == 0 {
                 dind = self.ext.alloc_data_block()?;
-                self.zero_block_on_disk(dind)?;
+                self.stage_new_tree_block(dind);
                 self.staged_inode_mut().block[IDX_DOUBLE_INDIRECT] = dind;
             }
             let mut outer = self.read_indirect_block(dind)?;
@@ -793,7 +813,7 @@ impl<'a> Ext2FileHandle<'a> {
             let mut sub = read_u32_le(&outer, outer_slot);
             if sub == 0 {
                 sub = self.ext.alloc_data_block()?;
-                self.zero_block_on_disk(sub)?;
+                self.stage_new_tree_block(sub);
                 write_u32_le(&mut outer, outer_slot, sub);
                 self.write_indirect_block(dind, &outer)?;
             }
@@ -817,7 +837,7 @@ impl<'a> Ext2FileHandle<'a> {
             let mut tind = self.staged_inode().block[IDX_TRIPLE_INDIRECT];
             if tind == 0 {
                 tind = self.ext.alloc_data_block()?;
-                self.zero_block_on_disk(tind)?;
+                self.stage_new_tree_block(tind);
                 self.staged_inode_mut().block[IDX_TRIPLE_INDIRECT] = tind;
             }
             let mut l1 = self.read_indirect_block(tind)?;
@@ -825,7 +845,7 @@ impl<'a> Ext2FileHandle<'a> {
             let mut dind = read_u32_le(&l1, l1_slot);
             if dind == 0 {
                 dind = self.ext.alloc_data_block()?;
-                self.zero_block_on_disk(dind)?;
+                self.stage_new_tree_block(dind);
                 write_u32_le(&mut l1, l1_slot, dind);
                 self.write_indirect_block(tind, &l1)?;
             }
@@ -835,7 +855,7 @@ impl<'a> Ext2FileHandle<'a> {
             let mut sub = read_u32_le(&l2, l2_slot);
             if sub == 0 {
                 sub = self.ext.alloc_data_block()?;
-                self.zero_block_on_disk(sub)?;
+                self.stage_new_tree_block(sub);
                 write_u32_le(&mut l2, l2_slot, sub);
                 self.write_indirect_block(dind, &l2)?;
             }
@@ -968,7 +988,7 @@ impl<'a> Ext2FileHandle<'a> {
                     self.write_indirect_block(ind, &buf)?;
                 } else {
                     // Indirect block no longer needed.
-                    self.ext.free_block(ind);
+                    self.free_tree_block(ind);
                     self.staged_inode_mut().block[IDX_INDIRECT] = 0;
                 }
             }
@@ -1015,14 +1035,14 @@ impl<'a> Ext2FileHandle<'a> {
                         self.write_indirect_block(sub, &inner)?;
                         any_outer = true;
                     } else {
-                        self.ext.free_block(sub);
+                        self.free_tree_block(sub);
                         write_u32_le(&mut outer, i * 4, 0);
                     }
                 }
                 if any_outer {
                     self.write_indirect_block(dind, &outer)?;
                 } else {
-                    self.ext.free_block(dind);
+                    self.free_tree_block(dind);
                     self.staged_inode_mut().block[IDX_DOUBLE_INDIRECT] = 0;
                 }
             }
@@ -1084,7 +1104,7 @@ impl<'a> Ext2FileHandle<'a> {
                             self.write_indirect_block(sub, &inner)?;
                             any_l2 = true;
                         } else {
-                            self.ext.free_block(sub);
+                            self.free_tree_block(sub);
                             write_u32_le(&mut l2, j * 4, 0);
                         }
                     }
@@ -1092,14 +1112,14 @@ impl<'a> Ext2FileHandle<'a> {
                         self.write_indirect_block(dind, &l2)?;
                         any_l1 = true;
                     } else {
-                        self.ext.free_block(dind);
+                        self.free_tree_block(dind);
                         write_u32_le(&mut l1, i * 4, 0);
                     }
                 }
                 if any_l1 {
                     self.write_indirect_block(tind, &l1)?;
                 } else {
-                    self.ext.free_block(tind);
+                    self.free_tree_block(tind);
                     self.staged_inode_mut().block[IDX_TRIPLE_INDIRECT] = 0;
                 }
             }
