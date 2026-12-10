@@ -16,6 +16,8 @@ pub(super) struct CountingDev {
     pub write_bytes: u64,
     /// `(offset, len)` of every positional read since the last reset.
     pub read_log: Vec<(u64, usize)>,
+    /// `(offset, len)` of every positional write since the last reset.
+    pub write_log: Vec<(u64, usize)>,
     /// Running totals of positional reads / writes that a test can watch
     /// while a file handle holds the device borrowed. Never reset.
     pub live_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -31,6 +33,7 @@ impl CountingDev {
             writes: 0,
             write_bytes: 0,
             read_log: Vec::new(),
+            write_log: Vec::new(),
             live_reads: Default::default(),
             live_writes: Default::default(),
         }
@@ -42,6 +45,7 @@ impl CountingDev {
         self.writes = 0;
         self.write_bytes = 0;
         self.read_log.clear();
+        self.write_log.clear();
     }
 }
 
@@ -96,6 +100,7 @@ impl BlockDevice for CountingDev {
     fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
         self.writes += 1;
         self.write_bytes += buf.len() as u64;
+        self.write_log.push((offset, buf.len()));
         self.live_writes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.write_at(offset, buf)
@@ -573,4 +578,84 @@ fn rw_handle_bulk_write_and_read() {
     let re = Ext::open(&mut dev).unwrap();
     let ino = re.path_to_inode(&mut dev, "/w.bin").unwrap();
     assert_eq!(read_whole(&re, &mut dev, ino, expect.len()), expect);
+}
+
+/// Every flush rewrote (and, with a journal, journaled) both bitmaps of
+/// every group and every GDT copy, however small the change. Only the
+/// groups that changed are written now, and what lands on disk still
+/// matches the in-memory state exactly.
+#[test]
+fn flush_writes_only_dirty_groups() {
+    // 1 KiB blocks: 8192 blocks per group, so 8 groups.
+    let (mut ext, mut dev) = format(FsKind::Ext2, 1024, 65536, 2048);
+    assert_eq!(ext.layout.groups.len(), 8);
+    for round in 0..3u32 {
+        add_file(
+            &mut ext,
+            &mut dev,
+            &format!("r{round}"),
+            &pattern(3000, round),
+        );
+        dev.reset();
+        ext.flush(&mut dev).unwrap();
+        let ino = ext.inode_location(12 + round).0 as usize;
+        for (gi, g) in ext.layout.groups.iter().enumerate() {
+            if gi == 0 || gi == ino {
+                continue;
+            }
+            for blk in [g.block_bitmap, g.inode_bitmap] {
+                let (lo, hi) = (blk as u64 * 1024, blk as u64 * 1024 + 1024);
+                assert!(
+                    !dev.write_log
+                        .iter()
+                        .any(|&(off, len)| off < hi && off + len as u64 > lo),
+                    "round {round}: clean group {gi}'s bitmap block {blk} rewritten"
+                );
+            }
+        }
+        // Group 0's bitmaps, GDT copies, inode table, dir block, SBs.
+        assert!(
+            dev.write_bytes <= 24 * 1024,
+            "round {round}: {} bytes written",
+            dev.write_bytes
+        );
+    }
+    // A removal frees blocks and an inode: those groups get rewritten.
+    ext.remove_path(&mut dev, "/r1").unwrap();
+    ext.flush(&mut dev).unwrap();
+
+    let re = Ext::open(&mut dev).unwrap();
+    for (gi, (a, b)) in ext.groups.iter().zip(&re.groups).enumerate() {
+        assert_eq!(a.block_bitmap, b.block_bitmap, "group {gi} block bitmap");
+        assert_eq!(a.inode_bitmap, b.inode_bitmap, "group {gi} inode bitmap");
+        assert_eq!(a.desc.encode(), b.desc.encode(), "group {gi} descriptor");
+    }
+    assert_eq!(re.sb.free_blocks_count, ext.sb.free_blocks_count);
+    assert_eq!(re.sb.free_inodes_count, ext.sb.free_inodes_count);
+}
+
+#[test]
+fn bit_helpers_match_bit_by_bit() {
+    let bm = pattern(64, 5);
+    for (start, end) in [
+        (0u32, 512u32),
+        (3, 5),
+        (3, 20),
+        (0, 10),
+        (7, 9),
+        (8, 16),
+        (100, 100),
+    ] {
+        let slow = (start..end).filter(|&i| test_bit(&bm, i)).count() as u32;
+        assert_eq!(popcount_bits(&bm, start, end), slow, "{start}..{end}");
+    }
+    for end in [0u32, 1, 7, 8, 9, 63, 64, 300, 512] {
+        let slow = (0..end).rev().find(|&i| test_bit(&bm, i));
+        assert_eq!(last_set_bit(&bm, end), slow, "end {end}");
+    }
+    let mut sparse = vec![0u8; 16];
+    assert_eq!(last_set_bit(&sparse, 128), None);
+    sparse[3] = 0b0001_0000;
+    assert_eq!(last_set_bit(&sparse, 128), Some(28));
+    assert_eq!(last_set_bit(&sparse, 28), None);
 }

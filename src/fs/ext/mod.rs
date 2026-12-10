@@ -339,6 +339,14 @@ struct GroupState {
     /// that stages an inode into the group writes that tail as zeros
     /// (what the kernel's lazy-init thread would do) and sets the flag.
     zero_itable_from: Option<u32>,
+    /// The bitmaps or descriptor changed since the last flush (or were
+    /// never flushed by this handle). Only dirty groups' bitmaps — and
+    /// only the GDT blocks holding a dirty group's descriptor — are
+    /// written (and journaled) by the next flush; rewriting every
+    /// group's metadata on every flush cost two blocks per group, which
+    /// on a large image dwarfs the actual change. Set by every bitmap /
+    /// descriptor mutation, cleared once a flush has landed.
+    dirty: bool,
 }
 
 /// An open / under-construction ext filesystem.
@@ -408,6 +416,12 @@ pub struct Ext {
     /// directory by every path that frees space in, rewrites, or releases
     /// its existing blocks; see [`Self::forget_dir_fill`].
     dir_fill_hints: std::collections::HashMap<u32, DirFillHint>,
+    /// Everything besides a group's own state that its encoded descriptor
+    /// depends on (checksum seed, UUID, checksum flavour), as of the last
+    /// flush. If any of it changed since — `sb` is a public field — every
+    /// group is treated as dirty, since even clean descriptors would now
+    /// encode differently.
+    gdt_ctx: Option<GdtCtx>,
     /// Set of block numbers present in `dir_blocks`, for O(1) membership
     /// checks. Cleared with `dir_blocks` at each flush.
     dir_block_set: std::collections::HashSet<u32>,
@@ -418,6 +432,10 @@ pub struct Ext {
     /// image with a journal go through the JBD2 commit/checkpoint path.
     bootstrap: bool,
 }
+
+/// See [`Ext::gdt_ctx`]: checksum seed, UUID, metadata_csum, gdt_csum,
+/// descriptor size.
+type GdtCtx = (u32, [u8; 16], bool, bool, usize);
 
 /// What [`Ext::add_entry_to_dir_block_for`] learnt the last time every
 /// block of a directory was full: logical blocks `0..blocks` each had at
@@ -595,6 +613,7 @@ impl Ext {
                 desc,
                 next_free_block_bit: 0,
                 zero_itable_from: None,
+                dirty: true,
             });
         }
 
@@ -615,6 +634,7 @@ impl Ext {
             inode_tails: std::collections::HashMap::new(),
             data_block_idx: std::collections::HashMap::new(),
             dir_fill_hints: std::collections::HashMap::new(),
+            gdt_ctx: None,
             dir_block_set: std::collections::HashSet::new(),
             // During format the journal SB is staged in `data_blocks`
             // and the file system as a whole is being assembled fresh;
@@ -1160,6 +1180,7 @@ impl Ext {
     fn create_root(&mut self, mtime: u32) -> Result<()> {
         let ino = INO_ROOT_DIR;
         set_bit(&mut self.groups[0].inode_bitmap, ino - 1);
+        self.groups[0].dirty = true;
 
         let blk = self.alloc_data_block()?;
         let csum_tail = self.has_metadata_csum();
@@ -2169,6 +2190,7 @@ impl Ext {
             }
             if !test_bit(bm, idx) {
                 set_bit(&mut self.groups[g].inode_bitmap, idx);
+                self.groups[g].dirty = true;
                 self.next_inode = ino + 1;
                 return Some(ino);
             }
@@ -2192,11 +2214,13 @@ impl Ext {
     fn bump_used_dirs(&mut self, ino: u32) {
         let g = self.inode_group(ino);
         self.groups[g].desc.used_dirs_count += 1;
+        self.groups[g].dirty = true;
     }
 
     /// Release one directory from `ino`'s own block group.
     fn drop_used_dirs(&mut self, ino: u32) {
         let g = self.inode_group(ino);
+        self.groups[g].dirty = true;
         let d = &mut self.groups[g].desc;
         d.used_dirs_count = d.used_dirs_count.saturating_sub(1);
     }
@@ -2223,6 +2247,7 @@ impl Ext {
                 if !test_bit(bitmap, bit) {
                     set_bit(bitmap, bit);
                     self.groups[gi].next_free_block_bit = bit + 1;
+                    self.groups[gi].dirty = true;
                     return Ok(layout_g.start_block + bit);
                 }
             }
@@ -2248,8 +2273,14 @@ impl Ext {
                 self.layout.inodes_per_group,
             );
             let free_inodes = self.layout.inodes_per_group - used_inodes;
-            self.groups[i].desc.free_blocks_count = free_blocks as u16;
-            self.groups[i].desc.free_inodes_count = free_inodes as u16;
+            let d = &mut self.groups[i].desc;
+            if d.free_blocks_count != free_blocks as u16
+                || d.free_inodes_count != free_inodes as u16
+            {
+                d.free_blocks_count = free_blocks as u16;
+                d.free_inodes_count = free_inodes as u16;
+                self.groups[i].dirty = true;
+            }
             total_free_blocks += free_blocks as u64;
             total_free_inodes += free_inodes as u64;
         }
@@ -2297,12 +2328,15 @@ impl Ext {
         // Subsequent flushes (e.g. from open_file_rw) ride the journal.
         self.bootstrap = false;
 
-        // Inode-table tails zeroed in this flush are zeroed for good.
+        // Inode-table tails zeroed in this flush are zeroed for good, and
+        // every group's bitmaps / descriptor now match the disk.
         for g in &mut self.groups {
             if g.desc.flags & group::BG_INODE_ZEROED != 0 {
                 g.zero_itable_from = None;
             }
+            g.dirty = false;
         }
+        self.gdt_ctx = Some(self.current_gdt_ctx());
 
         // The staged dir / extent leaf / indirect data blocks have
         // landed on disk; drop them so the next flush only journals
@@ -2337,7 +2371,8 @@ impl Ext {
             touched[g as usize] = true;
         }
         for (gi, g) in self.groups.iter_mut().enumerate() {
-            let last_used = (0..ipg).rev().find(|&bit| test_bit(&g.inode_bitmap, bit));
+            let before = g.desc.encode();
+            let last_used = last_set_bit(&g.inode_bitmap, ipg);
             let used = last_used.map_or(0, |b| b + 1);
             g.desc.itable_unused = (ipg - used).min(u16::MAX as u32) as u16;
             if touched[gi] && g.zero_itable_from.is_some() {
@@ -2346,6 +2381,9 @@ impl Ext {
             // Never write a descriptor that still claims an uninitialised
             // bitmap: the bitmaps we flush are the real ones.
             g.desc.flags &= !(group::BG_BLOCK_UNINIT | group::BG_INODE_UNINIT);
+            if g.desc.encode() != before {
+                g.dirty = true;
+            }
         }
     }
 
@@ -2502,14 +2540,32 @@ impl Ext {
             }
         }
 
-        // Every copy of each GDT block (the SB backups are handled by
-        // write_superblocks), then the bitmaps, per group.
+        // Every copy of each GDT block holding a dirty group's descriptor
+        // (the SB backups are handled by write_superblocks), then the
+        // dirty groups' bitmaps. A clean group's descriptor and bitmaps
+        // are byte-for-byte what the last flush left on disk.
+        let all_dirty = self.gdt_ctx != Some(self.current_gdt_ctx());
+        let descs_per_block = (bs as usize / desc_size).max(1);
+        let mut gdt_dirty = vec![false; self.layout.gdt_blocks as usize];
+        for (i, g) in self.groups.iter().enumerate() {
+            if (all_dirty || g.dirty)
+                && let Some(d) = gdt_dirty.get_mut(i / descs_per_block)
+            {
+                *d = true;
+            }
+        }
         for (i, chunk) in gdt.chunks(bs as usize).enumerate() {
+            if !gdt_dirty.get(i).copied().unwrap_or(true) {
+                continue;
+            }
             for blk in self.layout.gdt_block_locations(i as u32) {
                 out.push((blk, chunk.to_vec()));
             }
         }
         for (i, g) in self.layout.groups.iter().enumerate() {
+            if !all_dirty && !self.groups[i].dirty {
+                continue;
+            }
             out.push((g.block_bitmap, self.groups[i].block_bitmap.clone()));
             out.push((g.inode_bitmap, self.groups[i].inode_bitmap.clone()));
         }
@@ -2738,6 +2794,17 @@ impl Ext {
         jbd2::set_sequence(&mut jsb_buf, tid.wrapping_add(1));
         dev.write_at(jsb_phys as u64 * bs as u64, &jsb_buf)?;
         Ok(())
+    }
+
+    /// The descriptor-encoding inputs [`Self::gdt_ctx`] tracks.
+    fn current_gdt_ctx(&self) -> GdtCtx {
+        (
+            self.csum_seed(),
+            self.sb.uuid,
+            self.has_metadata_csum(),
+            self.has_gdt_csum(),
+            self.layout.desc_size,
+        )
     }
 
     /// Write every group's superblock copy (primary and any backups).
@@ -4095,6 +4162,7 @@ impl Ext {
             if blk >= g.start_block && blk <= g.end_block {
                 let bit = blk - g.start_block;
                 group::clear_bit(&mut self.groups[gi].block_bitmap, bit);
+                self.groups[gi].dirty = true;
                 // Rewind the per-group allocation cursor so the next
                 // `alloc_data_block` can reuse this freed bit. Without
                 // this, append-only workloads stay O(1) but anything
@@ -4115,6 +4183,7 @@ impl Ext {
         self.forget_dir_fill(ino);
         let (g, idx) = self.inode_location(ino);
         group::clear_bit(&mut self.groups[g as usize].inode_bitmap, idx);
+        self.groups[g as usize].dirty = true;
         if ino < self.next_inode {
             self.next_inode = ino;
         }
@@ -4444,6 +4513,7 @@ impl Ext {
             inode_tails: std::collections::HashMap::new(),
             data_block_idx: std::collections::HashMap::new(),
             dir_fill_hints: std::collections::HashMap::new(),
+            gdt_ctx: None,
             dir_block_set: std::collections::HashSet::new(),
             // Opened (vs. just-formatted) images go through the journal
             // path on flush. `open()` itself runs JBD2 replay before
@@ -5297,6 +5367,9 @@ fn load_group_states(
             desc,
             next_free_block_bit: 0,
             zero_itable_from,
+            // Freshly loaded (open, or reload after a journal replay):
+            // what is on disk may differ from what was synthesised here.
+            dirty: true,
         });
     }
     Ok(groups)
@@ -5945,8 +6018,30 @@ fn write_block_images(
     Ok(())
 }
 
+/// Number of set bits in `bm[start..end)` (bit `i` is `bm[i / 8] >> (i % 8)`),
+/// counted a byte at a time for the whole bytes in the range.
 fn popcount_bits(bm: &[u8], start: u32, end: u32) -> u32 {
-    (start..end).filter(|&i| test_bit(bm, i)).count() as u32
+    if start >= end {
+        return 0;
+    }
+    let head_end = start.next_multiple_of(8).min(end);
+    let body_end = head_end.max(end - end % 8);
+    let mut count = (start..head_end).filter(|&i| test_bit(bm, i)).count() as u32;
+    count += bm[(head_end / 8) as usize..(body_end / 8) as usize]
+        .iter()
+        .map(|b| b.count_ones())
+        .sum::<u32>();
+    count + (body_end..end).filter(|&i| test_bit(bm, i)).count() as u32
+}
+
+/// Highest set bit below `end` in `bm`, scanning whole bytes from the top.
+fn last_set_bit(bm: &[u8], end: u32) -> Option<u32> {
+    let whole = end / 8;
+    if let Some(i) = (whole * 8..end).rev().find(|&i| test_bit(bm, i)) {
+        return Some(i);
+    }
+    let k = bm[..whole as usize].iter().rposition(|&b| b != 0)?;
+    Some(k as u32 * 8 + 7 - bm[k].leading_zeros())
 }
 
 /// Walk a dx_root or dx_node's dx_entry table to find the child block
