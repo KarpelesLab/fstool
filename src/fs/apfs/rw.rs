@@ -337,20 +337,25 @@ impl<'a> MutatorCx<'a> {
         }
         let bs = self.block_size as usize;
         let bs_u64 = bs as u64;
-        let blocks = bytes.len().div_ceil(bs);
-        let mut blk = vec![0u8; bs];
-        for i in 0..blocks {
-            let off = i * bs;
-            let end = (off + bs).min(bytes.len());
-            blk.fill(0);
-            blk[..end - off].copy_from_slice(&bytes[off..end]);
-            self.dev.write_at((paddr + i as u64) * bs_u64, &blk)?;
+        let base = paddr
+            .checked_mul(bs_u64)
+            .ok_or_else(|| crate::Error::InvalidArgument("apfs: extent offset overflows".into()))?;
+        // Whole blocks go straight from `bytes` in one write; only the
+        // partial tail block is copied out to be zero-padded.
+        let full = bytes.len() / bs * bs;
+        if full > 0 {
+            self.dev.write_at(base, &bytes[..full])?;
+        }
+        if full < bytes.len() {
+            let mut blk = vec![0u8; bs];
+            blk[..bytes.len() - full].copy_from_slice(&bytes[full..]);
+            self.dev.write_at(base + full as u64, &blk)?;
         }
         Ok(())
     }
 
     /// Stream exactly `len` bytes forward from `reader` into the extent
-    /// starting at `paddr`, writing one block at a time — the whole body
+    /// starting at `paddr`, in multi-block chunks — the whole body
     /// is never held in memory. A short read (the reader yields fewer
     /// than `len` bytes) zero-pads the remaining blocks so the extent's
     /// on-disk size still matches `len`, mirroring
@@ -366,28 +371,15 @@ impl<'a> MutatorCx<'a> {
         if len == 0 {
             return Ok(());
         }
-        let bs = self.block_size as usize;
-        let bs_u64 = bs as u64;
-        let blocks = len.div_ceil(bs_u64);
-        let mut blk = vec![0u8; bs];
-        let mut remaining = len;
-        for i in 0..blocks {
-            let want = (remaining as usize).min(bs);
-            blk.fill(0);
-            // Fill `blk[..want]`, tolerating short reads; anything the
-            // reader doesn't supply stays zero (block is re-zeroed above).
-            let mut got = 0;
-            while got < want {
-                let n = reader.read(&mut blk[got..want]).map_err(crate::Error::Io)?;
-                if n == 0 {
-                    break;
-                }
-                got += n;
-            }
-            self.dev.write_at((paddr + i) * bs_u64, &blk)?;
-            remaining -= want as u64;
-        }
-        Ok(())
+        let blocks = len.div_ceil(u64::from(self.block_size));
+        super::write::stream_into_extent(
+            &mut *self.dev,
+            self.block_size,
+            paddr,
+            blocks,
+            reader,
+            len,
+        )
     }
 
     /// Reserve and return the next free APFS object id. Bumps the

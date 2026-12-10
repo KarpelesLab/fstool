@@ -133,8 +133,49 @@ use super::superblock::{APFS_MAGIC, NX_MAGIC, NX_MAX_FILE_SYSTEMS};
 const OBJ_PHYSICAL: u32 = 0x4000_0000;
 const OBJ_EPHEMERAL: u32 = 0x8000_0000;
 
-/// 64 KiB scratch buffer for streamed file copies.
-const COPY_BUF: usize = 64 * 1024;
+/// Largest single device write when streaming file data into an extent.
+const DATA_CHUNK: usize = 1 << 20;
+
+/// Stream file data into the `blocks`-block contiguous extent at
+/// `paddr`: the first `len` bytes come from `reader`, everything after
+/// them (the tail of the last block, or the rest of the extent if the
+/// reader ends early) is zero. Writes whole blocks, up to [`DATA_CHUNK`]
+/// bytes per device call, instead of one call per block.
+pub(crate) fn stream_into_extent(
+    dev: &mut dyn BlockDevice,
+    block_size: u32,
+    paddr: u64,
+    blocks: u64,
+    reader: &mut dyn Read,
+    len: u64,
+) -> Result<()> {
+    let bs = u64::from(block_size);
+    let oob = || crate::Error::InvalidArgument("apfs writer: extent offset overflows".into());
+    let total = blocks.checked_mul(bs).ok_or_else(oob)?;
+    let base = paddr.checked_mul(bs).ok_or_else(oob)?;
+    base.checked_add(total).ok_or_else(oob)?;
+    let chunk = (DATA_CHUNK as u64 / bs).max(1) * bs;
+    let mut buf = vec![0u8; total.min(chunk) as usize];
+    let mut data_left = len.min(total);
+    let mut eof = false;
+    let mut done = 0u64;
+    while done < total {
+        let n = (total - done).min(buf.len() as u64) as usize;
+        let want = data_left.min(n as u64) as usize;
+        let mut got = 0;
+        while got < want && !eof {
+            match reader.read(&mut buf[got..want]).map_err(crate::Error::Io)? {
+                0 => eof = true,
+                k => got += k,
+            }
+        }
+        buf[got..n].fill(0);
+        data_left -= want as u64;
+        dev.write_at(base + done, &buf[..n])?;
+        done += n as u64;
+    }
+    Ok(())
+}
 
 /// Magic xid we use for every object we write. Larger than any plausible
 /// label-NXSB xid (1) so our blocks "win" the most-recent-checkpoint
@@ -949,66 +990,17 @@ impl<'a> ApfsWriter<'a> {
         let extent_paddr = self.allocate_extent_for_size(size)?;
         let blocks = self.bytes_to_blocks(size);
 
-        // Stream the file into the allocated extent, block at a time.
-        let mut block_buf = vec![0u8; self.block_size as usize];
-        let mut scratch = vec![0u8; COPY_BUF];
-        let mut bytes_left = size;
-        let mut block_idx: u64 = 0;
-        let mut block_off: usize = 0;
-        block_buf.fill(0);
-        while bytes_left > 0 {
-            let want = scratch.len().min(bytes_left as usize);
-            // Fully fill `scratch[..want]` even if reader returns short.
-            let mut got = 0;
-            while got < want {
-                let n = reader
-                    .read(&mut scratch[got..want])
-                    .map_err(crate::Error::Io)?;
-                if n == 0 {
-                    break;
-                }
-                got += n;
-            }
-            if got == 0 {
-                // Reader truncated — pad remaining file with zeros so
-                // the on-disk size matches `size`.
-                break;
-            }
-            // Copy `got` bytes into the per-block buffer, flushing when
-            // it fills.
-            let mut consumed = 0;
-            while consumed < got {
-                let space = self.block_size as usize - block_off;
-                let n = space.min(got - consumed);
-                block_buf[block_off..block_off + n]
-                    .copy_from_slice(&scratch[consumed..consumed + n]);
-                block_off += n;
-                consumed += n;
-                bytes_left -= n as u64;
-                if block_off == self.block_size as usize {
-                    self.write_block(extent_paddr + block_idx, &block_buf)?;
-                    block_idx += 1;
-                    block_off = 0;
-                    block_buf.fill(0);
-                }
-            }
-        }
-        // Flush the partial trailing block.
-        if block_off > 0 {
-            // Zero-pad the rest of the buffer (already zeroed since we
-            // call fill(0) each cycle, but be explicit).
-            for b in &mut block_buf[block_off..] {
-                *b = 0;
-            }
-            self.write_block(extent_paddr + block_idx, &block_buf)?;
-            block_idx += 1;
-        }
-        // If we still owe more blocks (reader truncated), zero them.
-        while block_idx < blocks {
-            block_buf.fill(0);
-            self.write_block(extent_paddr + block_idx, &block_buf)?;
-            block_idx += 1;
-        }
+        // Stream the file into the allocated extent in multi-block
+        // chunks. A reader that ends early leaves the rest zeroed so the
+        // on-disk size still matches `size`.
+        stream_into_extent(
+            &mut *self.dev,
+            self.block_size,
+            extent_paddr,
+            blocks,
+            reader,
+            size,
+        )?;
 
         self.add_file_extent(oid, 0, size, extent_paddr)?;
         self.add_inode_record(oid, parent_oid, mode_reg(mode), size, mtime_ns)?;
@@ -2525,6 +2517,69 @@ mod tests {
     use super::*;
     use crate::block::MemoryBackend;
     use std::io::{Cursor, Read};
+
+    /// File data goes to the device in multi-block chunks (up to 1 MiB),
+    /// not one write per 4 KiB block, and still reads back byte for byte —
+    /// including a reader that ends before the declared size.
+    #[test]
+    fn file_data_is_written_in_multi_block_chunks() {
+        use super::super::counting::CountingDev;
+        let total_blocks = 2048u64;
+        let bs = 4096u32;
+        let mut dev = CountingDev::new(MemoryBackend::new(total_blocks * bs as u64));
+        let c = dev.counters();
+        let small: Vec<u8> = (0..300 * 1024 + 17).map(|i| (i % 251) as u8).collect();
+        let big: Vec<u8> = (0..(5 << 19) + 5).map(|i| (i % 241) as u8).collect();
+        let short_len = 3 * u64::from(bs);
+        {
+            let mut w = ApfsWriter::new(&mut dev, total_blocks, bs, "Vol").unwrap();
+            let before = c.writes();
+            w.add_file_from_reader(
+                2,
+                "small",
+                0o644,
+                &mut Cursor::new(&small),
+                small.len() as u64,
+            )
+            .unwrap();
+            assert_eq!(c.writes() - before, 1, "76-block file: one write");
+
+            let before = c.writes();
+            w.add_file_from_reader(2, "big", 0o644, &mut Cursor::new(&big), big.len() as u64)
+                .unwrap();
+            // 2.5 MiB + 5 bytes = 641 blocks: 1 MiB + 1 MiB + the rest.
+            assert_eq!(c.writes() - before, 3, "641-block file: three writes");
+
+            let before = c.writes();
+            w.add_file_from_reader(
+                2,
+                "short",
+                0o644,
+                &mut Cursor::new(b"0123456789".to_vec()),
+                short_len,
+            )
+            .unwrap();
+            assert_eq!(c.writes() - before, 1);
+            w.finish().unwrap();
+        }
+        let apfs = Apfs::open(&mut dev).unwrap();
+        for (path, want) in [("/small", small.clone()), ("/big", big.clone())] {
+            let mut out = Vec::new();
+            apfs.open_file_reader(&mut dev, path)
+                .unwrap()
+                .read_to_end(&mut out)
+                .unwrap();
+            assert_eq!(out, want, "{path}");
+        }
+        let mut out = Vec::new();
+        apfs.open_file_reader(&mut dev, "/short")
+            .unwrap()
+            .read_to_end(&mut out)
+            .unwrap();
+        let mut want = b"0123456789".to_vec();
+        want.resize(short_len as usize, 0);
+        assert_eq!(out, want);
+    }
 
     /// Build a small image with one regular file and round-trip it
     /// through the read path.

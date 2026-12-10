@@ -1666,8 +1666,14 @@ impl Apfs {
         Ok(cur)
     }
 
-    /// Find the child named `name` under directory inode `parent_oid`
-    /// using a range scan over the drec records under that parent.
+    /// Find the child named `name` under directory inode `parent_oid`.
+    ///
+    /// Tries a point lookup first — the exact key on plain-key volumes,
+    /// the name's hash bucket on hashed-key ones — which costs one
+    /// root-to-leaf descent. On a miss it falls back to a range scan
+    /// over every drec under the parent, so a name whose on-disk key we
+    /// can't reproduce (a hash computed differently from the kernel's,
+    /// a non-conforming writer) is still found exactly as before.
     fn find_drec_child(
         &self,
         dev: &mut dyn BlockDevice,
@@ -1677,14 +1683,51 @@ impl Apfs {
         let rs = self.read_state()?;
         let layout = rs.drec_layout;
         let case_fold = rs.drec_case_fold;
+        let block_size = self.block_size;
+        let mut ctx = rs.fs_ctx.borrow_mut();
+        let fast = match layout {
+            DrecKeyLayout::Plain => {
+                let tail = fstree::make_drec_target_tail(name, layout);
+                let exact = FsKeyTarget {
+                    oid: parent_oid,
+                    kind: APFS_TYPE_DIR_REC,
+                    tail: &tail,
+                    drec_layout: layout,
+                };
+                fstree::lookup(&rs.fsroot_block, &exact, &mut ctx, &mut |paddr, buf| {
+                    read_at_paddr(dev, paddr, block_size, buf)
+                })?
+                .map(|vb| DrecVal::decode(&vb).map(|v| v.file_id))
+                .transpose()?
+            }
+            DrecKeyLayout::Hashed => {
+                let nh = write::apfs_drec_name_len_and_hash(name, case_fold);
+                fstree::find_hashed_drec(
+                    &rs.fsroot_block,
+                    parent_oid,
+                    nh,
+                    &mut ctx,
+                    &mut |paddr, buf| read_at_paddr(dev, paddr, block_size, buf),
+                    |kb, vb| {
+                        let key = decode_drec_key(kb, layout)?;
+                        if drec_names_match(&key.name, name, layout, case_fold) {
+                            Ok(Some(DrecVal::decode(vb)?.file_id))
+                        } else {
+                            Ok(None)
+                        }
+                    },
+                )?
+            }
+        };
+        if fast.is_some() {
+            return Ok(fast);
+        }
         let target = FsKeyTarget {
             oid: parent_oid,
             kind: APFS_TYPE_DIR_REC,
             tail: &[],
             drec_layout: layout,
         };
-        let block_size = self.block_size;
-        let mut ctx = rs.fs_ctx.borrow_mut();
         let mut scan = RangeScan::start(&rs.fsroot_block, &target, &mut ctx, &mut |paddr, buf| {
             read_at_paddr(dev, paddr, block_size, buf)
         })?;
@@ -3191,6 +3234,105 @@ fn split_path(path: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Test-only block device that counts positional reads and writes. The
+/// counters are shared (`Arc`), so a test can read them while a writer
+/// still holds the device borrow.
+#[cfg(test)]
+pub(crate) mod counting {
+    use crate::Result;
+    use crate::block::{BlockDevice, MemoryBackend};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    pub(crate) struct Counters {
+        reads: AtomicUsize,
+        writes: AtomicUsize,
+    }
+
+    impl Counters {
+        pub(crate) fn reads(&self) -> usize {
+            self.reads.load(Ordering::Relaxed)
+        }
+
+        pub(crate) fn writes(&self) -> usize {
+            self.writes.load(Ordering::Relaxed)
+        }
+    }
+
+    pub(crate) struct CountingDev {
+        inner: MemoryBackend,
+        counters: Arc<Counters>,
+    }
+
+    impl CountingDev {
+        pub(crate) fn new(inner: MemoryBackend) -> Self {
+            Self {
+                inner,
+                counters: Arc::default(),
+            }
+        }
+
+        pub(crate) fn counters(&self) -> Arc<Counters> {
+            Arc::clone(&self.counters)
+        }
+    }
+
+    impl Read for CountingDev {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.counters.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read(buf)
+        }
+    }
+
+    impl Write for CountingDev {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.counters.writes.fetch_add(1, Ordering::Relaxed);
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl Seek for CountingDev {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    impl BlockDevice for CountingDev {
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+
+        fn total_size(&self) -> u64 {
+            self.inner.total_size()
+        }
+
+        fn zero_range(&mut self, offset: u64, len: u64) -> Result<()> {
+            self.counters.writes.fetch_add(1, Ordering::Relaxed);
+            self.inner.zero_range(offset, len)
+        }
+
+        fn sync(&mut self) -> Result<()> {
+            self.inner.sync()
+        }
+
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            self.counters.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_at(offset, buf)
+        }
+
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
+            self.counters.writes.fetch_add(1, Ordering::Relaxed);
+            self.inner.write_at(offset, buf)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3650,6 +3792,140 @@ mod tests {
             .read_to_end(&mut buf)
             .unwrap();
         assert_eq!(buf, new_payload);
+    }
+
+    /// A checkpointed create streams the body in multi-block chunks: a
+    /// 641-block file adds a handful of device writes to the commit, not
+    /// one per block. Overwrites through `open_file_rw` (whole blocks
+    /// written straight from the buffer, tail block padded) read back
+    /// exactly, for both a ragged and a block-aligned length.
+    #[test]
+    fn rw_file_data_is_written_in_chunks() {
+        use crate::fs::{Filesystem, OpenFlags};
+        use counting::CountingDev;
+        use std::io::{Read, Write};
+        let total_blocks = 2048u64;
+        let bs = 4096u32;
+        let mut dev = CountingDev::new(MemoryBackend::new(total_blocks * bs as u64));
+        let c = dev.counters();
+        let mut apfs = Apfs::format(&mut dev, total_blocks, bs, "Vol").unwrap();
+        apfs.flush(&mut dev).unwrap();
+        drop(apfs);
+
+        let mut apfs = Apfs::open_writable(&mut dev).unwrap();
+        let before = c.writes();
+        apfs.create_file_at(&mut dev, "/empty", &[], 0o644, 0)
+            .unwrap();
+        let metadata_only = c.writes() - before;
+
+        let big: Vec<u8> = (0..(5 << 19) + 5).map(|i| (i % 239) as u8).collect();
+        let before = c.writes();
+        apfs.create_file_at_streaming(
+            &mut dev,
+            "/big",
+            &mut std::io::Cursor::new(&big),
+            big.len() as u64,
+            0o644,
+            0,
+        )
+        .unwrap();
+        let with_data = c.writes() - before;
+        assert!(
+            with_data <= metadata_only + 12,
+            "641-block create took {with_data} writes vs {metadata_only} for an empty one"
+        );
+
+        for len in [3 * bs as usize + 123, 2 * bs as usize] {
+            let payload: Vec<u8> = (0..len).map(|i| (i % 233) as u8 ^ 0x5a).collect();
+            {
+                let mut h = apfs
+                    .open_file_rw(
+                        &mut dev,
+                        std::path::Path::new("/empty"),
+                        OpenFlags {
+                            truncate: true,
+                            ..OpenFlags::default()
+                        },
+                        None,
+                    )
+                    .unwrap();
+                h.write_all(&payload).unwrap();
+                h.sync().unwrap();
+            }
+            let mut buf = Vec::new();
+            apfs.read_file(&mut dev, std::path::Path::new("/empty"))
+                .unwrap()
+                .read_to_end(&mut buf)
+                .unwrap();
+            assert_eq!(buf, payload, "overwrite of {len} bytes");
+        }
+        drop(apfs);
+
+        let apfs = Apfs::open(&mut dev).unwrap();
+        let mut out = Vec::new();
+        apfs.open_file_reader(&mut dev, "/big")
+            .unwrap()
+            .read_to_end(&mut out)
+            .unwrap();
+        assert_eq!(out, big);
+    }
+
+    /// Path lookups find a directory entry with one root-to-leaf descent
+    /// instead of scanning every entry of the directory; a name that
+    /// isn't there still falls back to the full scan and reports absent.
+    #[test]
+    fn path_lookup_is_a_point_lookup_not_a_directory_scan() {
+        use counting::CountingDev;
+        let total_blocks = 1024u64;
+        let bs = 4096u32;
+        let mut dev = CountingDev::new(MemoryBackend::new(total_blocks * bs as u64));
+        let c = dev.counters();
+        let name = |i: usize| format!("a-file-with-a-fairly-long-name-{i:04}.txt");
+        let mut oids = Vec::new();
+        {
+            let mut w = write::ApfsWriter::new(&mut dev, total_blocks, bs, "Vol").unwrap();
+            let dir = w.add_dir(2, "big", 0o755).unwrap();
+            for i in 0..400 {
+                let oid = w
+                    .add_file_from_reader(dir, &name(i), 0o644, &mut std::io::empty(), 0)
+                    .unwrap();
+                oids.push(oid);
+            }
+            w.finish().unwrap();
+        }
+
+        // Every name resolves to the oid it was created with.
+        let apfs = Apfs::open(&mut dev).unwrap();
+        for (i, &oid) in oids.iter().enumerate() {
+            let got = apfs
+                .resolve_path_to_oid(&mut dev, &format!("/big/{}", name(i)))
+                .unwrap();
+            assert_eq!(got, oid, "{}", name(i));
+        }
+
+        // Cold caches: a hit costs a descent per path component.
+        let apfs = Apfs::open(&mut dev).unwrap();
+        let before = c.reads();
+        let got = apfs
+            .resolve_path_to_oid(&mut dev, &format!("/big/{}", name(399)))
+            .unwrap();
+        assert_eq!(got, oids[399]);
+        let hit = c.reads() - before;
+
+        // Cold caches: a miss scans the whole directory.
+        let apfs = Apfs::open(&mut dev).unwrap();
+        let before = c.reads();
+        assert!(
+            apfs.resolve_path_to_oid(&mut dev, "/big/not-there.txt")
+                .is_err()
+        );
+        let miss = c.reads() - before;
+
+        assert!(hit <= 4, "point lookup took {hit} reads");
+        assert!(
+            miss >= hit + 3,
+            "directory should span several leaves (miss {miss}, hit {hit})"
+        );
     }
 
     /// Multi-session write: each `open_writable` consumes exactly one

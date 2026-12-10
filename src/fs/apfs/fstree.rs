@@ -528,6 +528,49 @@ impl RangeScan {
     }
 }
 
+/// Point lookup in a hashed-drec directory: visit only the drecs of
+/// `parent_oid` whose 22-bit name hash equals the one in
+/// `name_len_and_hash` — the bucket a name with that hash must sort
+/// into — calling `pick` on each `(key, value)` until it returns
+/// `Some`. Costs one root-to-leaf descent (plus the rare bucket that
+/// straddles a leaf boundary) instead of a scan over the whole
+/// directory.
+pub(crate) fn find_hashed_drec<F, T>(
+    fsroot_block: &[u8],
+    parent_oid: u64,
+    name_len_and_hash: u32,
+    ctx: &mut FsTreeCtx,
+    read_block: &mut F,
+    mut pick: impl FnMut(&[u8], &[u8]) -> crate::Result<Option<T>>,
+) -> crate::Result<Option<T>>
+where
+    F: FnMut(u64, &mut [u8]) -> crate::Result<()>,
+{
+    let hash = name_len_and_hash & !J_DREC_LEN_MASK;
+    // Hash with a zero length and an empty name sorts before every
+    // stored key in the bucket, so the scan starts at its first record.
+    let tail = hash.to_le_bytes();
+    let target = FsKeyTarget {
+        oid: parent_oid,
+        kind: APFS_TYPE_DIR_REC,
+        tail: &tail,
+        drec_layout: DrecKeyLayout::Hashed,
+    };
+    let mut scan = RangeScan::start(fsroot_block, &target, ctx, read_block)?;
+    while let Some((kb, vb)) = scan.next(ctx, read_block)? {
+        let Some(nh) = kb.get(8..12) else {
+            break;
+        };
+        if u32::from_le_bytes(nh.try_into().unwrap()) & !J_DREC_LEN_MASK != hash {
+            break;
+        }
+        if let Some(found) = pick(&kb, &vb)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
 fn read_root_kv_sizes(root_block: &[u8]) -> (usize, bool) {
     if let Ok(root) = BTreeNode::decode(root_block) {
         let fixed_kv = root.fixed_kv;
@@ -994,5 +1037,85 @@ mod tests {
         // For variable-KV trees the trailing btree_info_t still records
         // key/val sizes — set them to 0 since they're not used.
         block
+    }
+
+    /// Variable-KV internal root over full (raw) child keys.
+    fn build_var_internal_raw(block_size: usize, entries: &[(Vec<u8>, u64)]) -> Vec<u8> {
+        let mut block = build_var_leaf(
+            block_size,
+            &entries
+                .iter()
+                .map(|(k, vid)| (k.clone(), vid.to_le_bytes().to_vec()))
+                .collect::<Vec<_>>(),
+            true,
+        );
+        // Same layout as a root leaf, but internal at level 1.
+        block[32..34].copy_from_slice(&BTNODE_ROOT.to_le_bytes());
+        block[34..36].copy_from_slice(&1u16.to_le_bytes());
+        block
+    }
+
+    /// A hashed-drec point lookup reads only the leaf holding the name's
+    /// hash bucket, walks a bucket that straddles two leaves, and gives up
+    /// at the end of the bucket instead of scanning the directory.
+    #[test]
+    fn hashed_drec_lookup_reads_only_the_bucket() {
+        let bs = 1024usize;
+        let leaf_a = vec![
+            (drec_hashed_key(5, "a", 0x100), drec_val(0x21, 1)),
+            (drec_hashed_key(5, "b", 0x200), drec_val(0x22, 1)),
+            (drec_hashed_key(5, "c", 0x300), drec_val(0x23, 1)),
+        ];
+        let leaf_b = vec![
+            // Same hash as "c": the 0x300 bucket spans leaves A and B.
+            (drec_hashed_key(5, "x", 0x300), drec_val(0x24, 1)),
+            (drec_hashed_key(5, "d", 0x400), drec_val(0x25, 1)),
+        ];
+        let leaf_c = vec![
+            (drec_hashed_key(5, "e", 0x500), drec_val(0x26, 1)),
+            (drec_hashed_key(5, "f", 0x600), drec_val(0x27, 1)),
+        ];
+        let fs_root = build_var_internal_raw(
+            bs,
+            &[
+                (leaf_a[0].0.clone(), 100),
+                (leaf_b[0].0.clone(), 101),
+                (leaf_c[0].0.clone(), 102),
+            ],
+        );
+        let omap_root = build_omap_leaf_root(bs, &[(100, 1, 0x10), (101, 1, 0x11), (102, 1, 0x12)]);
+        let mut device: std::collections::HashMap<u64, Vec<u8>> = Default::default();
+        device.insert(0x10, build_var_leaf(bs, &leaf_a, false));
+        device.insert(0x11, build_var_leaf(bs, &leaf_b, false));
+        device.insert(0x12, build_var_leaf(bs, &leaf_c, false));
+
+        let lookup = |hash: u32, want: &str| -> (Option<u64>, Vec<u64>) {
+            let mut ctx = FsTreeCtx::new(omap_root.clone(), 5, bs);
+            let mut reads = Vec::new();
+            let mut read = |paddr: u64, buf: &mut [u8]| -> crate::Result<()> {
+                reads.push(paddr);
+                buf.copy_from_slice(&device[&paddr]);
+                Ok(())
+            };
+            let got = find_hashed_drec(&fs_root, 5, hash << 10, &mut ctx, &mut read, |kb, vb| {
+                let k = super::super::jrec::DrecKey::decode_hashed(kb)?;
+                Ok((k.name == want).then(|| u64::from_le_bytes(vb[0..8].try_into().unwrap())))
+            })
+            .unwrap();
+            (got, reads)
+        };
+
+        // Bucket inside the last leaf: one read, of that leaf only.
+        assert_eq!(lookup(0x600, "f"), (Some(0x27), vec![0x12]));
+        // Bucket opening a leaf: its separator sorts after the empty-name
+        // start key, so the descent lands one leaf early.
+        assert_eq!(lookup(0x500, "e"), (Some(0x26), vec![0x11, 0x12]));
+        // Bucket straddling A and B: the second name is found in B.
+        assert_eq!(lookup(0x300, "x"), (Some(0x24), vec![0x10, 0x11]));
+        assert_eq!(lookup(0x300, "c"), (Some(0x23), vec![0x10]));
+        // Right bucket, wrong name: stops at the bucket's end.
+        assert_eq!(lookup(0x200, "zz"), (None, vec![0x10]));
+        // Empty bucket: stops at the first larger hash.
+        assert_eq!(lookup(0x450, "q"), (None, vec![0x11, 0x12]));
     }
 }
