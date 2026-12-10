@@ -304,7 +304,7 @@ impl SourceTree {
             if n.kind != SourceKind::Dir {
                 return None;
             }
-            cur = *n.children.iter().find(|&&c| self.nodes[c].name == comp)?;
+            cur = self.child(cur, comp)?;
         }
         Some(cur)
     }
@@ -381,12 +381,9 @@ impl SourceTree {
             xattrs: Vec::new(),
             children: Vec::new(),
         });
-        let names: Vec<&str> = self.nodes[parent]
+        let at = self.nodes[parent]
             .children
-            .iter()
-            .map(|&c| self.nodes[c].name.as_str())
-            .collect();
-        let at = names.partition_point(|n| *n < name);
+            .partition_point(|&c| self.nodes[c].name.as_str() < name);
         self.nodes[parent].children.insert(at, id);
         id
     }
@@ -739,5 +736,36 @@ mod tests {
         assert_eq!(links[0].len(), 2);
         let order: Vec<String> = t.preorder().iter().map(|&n| t.path_of(n)).collect();
         assert_eq!(order, ["/", "/a", "/a/b", "/a/b/c.txt", "/a/link", "/s"]);
+    }
+
+    #[test]
+    fn children_stay_sorted_and_lookups_find_every_name() {
+        // Inserted out of order; lookups binary-search the sorted children.
+        let mut t = SourceTree::new();
+        let n = 500u32;
+        for i in 0..n {
+            let k = i.wrapping_mul(7919) % n;
+            t.add_file(
+                &format!("/d/f{k:04}"),
+                Payload::Zero,
+                0,
+                EntryMeta::default(),
+            )
+            .unwrap();
+        }
+        let d = t.lookup("/d").unwrap();
+        let names: Vec<&str> = t
+            .children(d)
+            .iter()
+            .map(|&c| t.node(c).name.as_str())
+            .collect();
+        assert!(names.windows(2).all(|w| w[0] < w[1]), "children unsorted");
+        assert_eq!(names.len(), n as usize);
+        for k in 0..n {
+            let p = format!("/d/f{k:04}");
+            assert_eq!(t.path_of(t.lookup(&p).unwrap()), p);
+        }
+        assert!(t.lookup("/d/absent").is_none());
+        assert!(t.lookup("/d/f0001/x").is_none());
     }
 }

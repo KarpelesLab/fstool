@@ -605,6 +605,7 @@ impl HybridView for HfsView {
         }
         let mut a = vec![0u8; 65536];
         let mut b = vec![0u8; 65536];
+        let mut raw = vec![0u8; 65536];
         for (path, (kind, _, node)) in &expect {
             let Some(&(got_kind, size)) = seen.get(path) else {
                 return Err(fail(format!("{path:?} is missing")));
@@ -639,15 +640,15 @@ impl HybridView for HfsView {
                 r.read_exact(&mut b[..n])?;
             }
             let base = u64::from(lba - w.start) * SECTOR;
-            let mut raw = vec![0u8; n];
-            slice.read_at(base, &mut raw)?;
-            if raw != a[..n] {
+            let raw = &mut raw[..n];
+            slice.read_at(base, raw)?;
+            if raw[..] != a[..n] {
                 return Err(fail(format!(
                     "{path:?}: HFS+ data is not the shared payload"
                 )));
             }
-            slice.read_at(base + tail_off, &mut raw)?;
-            if raw != b[..n] {
+            slice.read_at(base + tail_off, raw)?;
+            if raw[..] != b[..n] {
                 return Err(fail(format!(
                     "{path:?}: HFS+ data is not the shared payload"
                 )));
