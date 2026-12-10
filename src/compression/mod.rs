@@ -1200,8 +1200,11 @@ mod tests {
                         plain.len()
                     );
                 }
-                // The allocating decoder agrees, at the exact cap.
-                assert!(decompress(algo, &enc, plain.len()).unwrap() == plain);
+                // The allocating decoder agrees, at the exact cap (an empty
+                // payload gets room to spare: a zero budget is not the case
+                // under test).
+                let cap = plain.len().max(1);
+                assert!(decompress(algo, &enc, cap).unwrap() == plain);
             }
         }
     }

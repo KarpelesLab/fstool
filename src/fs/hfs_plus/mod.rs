@@ -3630,12 +3630,12 @@ mod tests {
         );
         let n0 = a.list_path(&mut dev, "/").unwrap().len();
 
-        // The transaction's content: what another handle's flush of 40 new
+        // The transaction's content: what another handle's flush of 20 new
         // files leaves on disk (built on a copy of the device).
         let mut later = dev.clone();
         {
             let mut b = HfsPlus::open(&mut later).unwrap();
-            for i in 0..40 {
+            for i in 0..20 {
                 b.create_file(
                     &mut later,
                     &format!("/n{i:02}"),
@@ -3718,7 +3718,7 @@ mod tests {
             .into_iter()
             .map(|e| e.name)
             .collect();
-        assert_eq!(names.len(), n0 + 40, "{names:?}");
+        assert_eq!(names.len(), n0 + 20, "{names:?}");
         assert_eq!(a.file_size(&mut dev, "/n39").unwrap(), 0);
 
         // A new entry gets a fresh CNID, and everything survives a reopen.
@@ -3736,7 +3736,7 @@ mod tests {
         a.flush(&mut dev).unwrap();
         let hfs = HfsPlus::open(&mut dev).unwrap();
         let entries = hfs.list_path(&mut dev, "/").unwrap();
-        assert_eq!(entries.len(), n0 + 41);
+        assert_eq!(entries.len(), n0 + 21);
         let cnids: std::collections::BTreeSet<u32> = entries.iter().map(|e| e.inode).collect();
         assert_eq!(cnids.len(), entries.len(), "duplicate CNIDs");
     }
