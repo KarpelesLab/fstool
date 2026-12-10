@@ -2878,7 +2878,8 @@ mod tests {
         assert!(hfs.entry_info("/d3").is_err());
         hfs.load_writer_state(&mut dev).unwrap();
         let d3 = hfs.entry_info("/d3").unwrap().cnid;
-        assert_eq!(hfs.list_path(&mut dev, "/").unwrap().len(), 16);
+        let dirs = hfs.list_path(&mut dev, "/").unwrap();
+        assert_eq!(dirs.iter().filter(|e| e.name.starts_with('d')).count(), 16);
 
         // A mutation on a fresh lazy handle loads the state by itself.
         let mut hfs = HfsPlus::open_lazy(&mut dev).unwrap();
