@@ -315,7 +315,17 @@ pub struct DmgBackend {
     /// re-inflate each on every switch. Bounded by [`DECODED_CACHE_CHUNKS`]
     /// entries and [`DECODED_CACHE_BYTES`] of plaintext.
     decoded: Vec<(usize, Vec<u8>)>,
+    /// A plaintext buffer evicted from `decoded`, kept to decode the next
+    /// chunk into (at most [`SPARE_CHUNK_BYTES`]).
+    spare: Vec<u8>,
+    /// Compressed bytes of the chunk being decoded, reused from chunk to
+    /// chunk (at most [`SPARE_CHUNK_BYTES`] kept between decodes).
+    payload: Vec<u8>,
 }
+
+/// Largest buffer [`DmgBackend`] keeps around for reuse between chunk
+/// decodes; real chunks are 1–2 MiB of plaintext, and less compressed.
+const SPARE_CHUNK_BYTES: usize = 8 << 20;
 
 /// Most chunks [`DmgBackend`] keeps decoded.
 const DECODED_CACHE_CHUNKS: usize = 8;
@@ -409,6 +419,8 @@ impl DmgBackend {
             cursor: 0,
             chunks,
             decoded: Vec::new(),
+            spare: Vec::new(),
+            payload: Vec::new(),
         })
     }
 
@@ -434,27 +446,47 @@ impl DmgBackend {
         self.container.read_fork(off, buf)
     }
 
-    /// Read the raw on-disk bytes of a single chunk's compressed
-    /// payload. Splits out of [`read_chunk_into`] so the latter can
-    /// hand the buffer to a codec without re-reading.
-    fn read_compressed_payload(&mut self, chunk: &Chunk) -> Result<Vec<u8>> {
+    /// Read the raw on-disk bytes of a single chunk's compressed payload
+    /// into `buf` (resized to fit, keeping its allocation). The length is
+    /// bounded by the data fork: `resolve_offsets` checked every chunk's
+    /// extent against it.
+    fn read_compressed_payload(&mut self, chunk: &Chunk, buf: &mut Vec<u8>) -> Result<()> {
         let len = usize::try_from(chunk.compressed_length).map_err(|_| {
             crate::Error::InvalidImage("dmg: chunk compressed length overflows usize".into())
         })?;
-        let mut buf = vec![0u8; len];
+        buf.resize(len, 0);
         self.container
-            .read_fork(chunk.compressed_offset_in_fork, &mut buf)?;
-        Ok(buf)
+            .read_fork(chunk.compressed_offset_in_fork, buf)
     }
 
-    /// Decode a single chunk into a full-sized byte buffer (the
-    /// uncompressed length is `sector_count * 512`).
+    /// Decode a single chunk into `out`, which ends up holding exactly its
+    /// plaintext (`sector_count * 512` bytes).
     ///
     /// We materialise the whole chunk because chunks are intentionally
     /// small (typically 2 MiB / 4096 sectors at most) — peeking into
     /// arbitrary byte ranges of a deflate stream isn't possible without
     /// running the inflate state machine to that point anyway.
-    pub(crate) fn decode_chunk(&mut self, chunk: &Chunk) -> Result<Vec<u8>> {
+    ///
+    /// `out` keeps its allocation and the compressed bytes are staged in
+    /// the backend's reused payload buffer, so decoding chunk after chunk
+    /// of the same size allocates nothing. On error `out`'s contents are
+    /// unspecified.
+    pub(crate) fn decode_chunk_into(&mut self, chunk: &Chunk, out: &mut Vec<u8>) -> Result<()> {
+        let mut payload = std::mem::take(&mut self.payload);
+        let r = self.decode_chunk_with(chunk, &mut payload, out);
+        // Keep the payload buffer unless an outsized chunk grew it.
+        if payload.capacity() <= SPARE_CHUNK_BYTES {
+            self.payload = payload;
+        }
+        r
+    }
+
+    fn decode_chunk_with(
+        &mut self,
+        chunk: &Chunk,
+        payload: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         // `sector_count` is attacker-controlled with no magnitude bound in the
         // on-disk format. A single tiny chunk could otherwise request a ~512
         // TiB allocation on the first read. Real chunks are small (typically
@@ -472,39 +504,34 @@ impl DmgBackend {
                 crate::Error::InvalidImage("dmg: chunk plain length overflows usize".into())
             })?;
 
-        match chunk.kind {
-            ChunkType::Zero | ChunkType::Ignored => Ok(vec![0u8; plain_len]),
+        let decode: fn(&[u8], &mut [u8]) -> Result<()> = match chunk.kind {
+            // Comment / Terminator are filtered during mish parsing.
+            ChunkType::Zero | ChunkType::Ignored | ChunkType::Comment | ChunkType::Terminator => {
+                out.clear();
+                out.resize(plain_len, 0);
+                return Ok(());
+            }
             ChunkType::Raw => {
-                let buf = self.read_compressed_payload(chunk)?;
-                if buf.len() != plain_len {
+                // Check before reading, so a bogus length allocates nothing.
+                if chunk.compressed_length != plain_len as u64 {
                     return Err(crate::Error::InvalidImage(format!(
                         "dmg: raw chunk has compressed_length {} but sector_count*512 = {}",
-                        buf.len(),
-                        plain_len
+                        chunk.compressed_length, plain_len
                     )));
                 }
-                Ok(buf)
+                return self.read_compressed_payload(chunk, out);
             }
-            ChunkType::Zlib => decode_zlib(&self.read_compressed_payload(chunk)?, plain_len),
-            ChunkType::Adc => {
-                let buf = self.read_compressed_payload(chunk)?;
-                codec::decode_adc_chunk(&buf, plain_len)
-            }
-            ChunkType::Bz2 => {
-                let buf = self.read_compressed_payload(chunk)?;
-                codec::decode_bzip2(&buf, plain_len)
-            }
-            ChunkType::Lzfse => {
-                let buf = self.read_compressed_payload(chunk)?;
-                codec::decode_lzfse(&buf, plain_len)
-            }
-            ChunkType::Lzma => {
-                let buf = self.read_compressed_payload(chunk)?;
-                codec::decode_lzma(&buf, plain_len)
-            }
-            // Comment / Terminator are filtered during mish parsing.
-            ChunkType::Comment | ChunkType::Terminator => Ok(vec![0u8; plain_len]),
-        }
+            ChunkType::Zlib => decode_zlib,
+            ChunkType::Adc => codec::decode_adc_chunk_into,
+            ChunkType::Bz2 => codec::decode_bzip2_into,
+            ChunkType::Lzfse => codec::decode_lzfse_into,
+            ChunkType::Lzma => codec::decode_lzma_into,
+        };
+        self.read_compressed_payload(chunk, payload)?;
+        // A recycled buffer of the same size needs no zero-fill: the
+        // decoder overwrites every byte (it must fill `out` exactly).
+        out.resize(plain_len, 0);
+        decode(payload, out)
     }
 
     /// The plaintext of chunk `idx`, from the decoded-chunk cache or
@@ -515,21 +542,44 @@ impl DmgBackend {
             self.decoded[..=pos].rotate_right(1);
         } else {
             let chunk = self.chunks[idx];
-            let plain = self.decode_chunk(&chunk)?;
+            // Decode into the buffer of a previously evicted chunk when it
+            // suits the size (same-sized chunks, the usual case, then
+            // reuse it as is, with no allocation or zero-fill); one far
+            // larger than needed stays spare rather than being pinned by
+            // a small chunk.
+            let need = chunk.sector_count.saturating_mul(512);
+            let mut plain = if self.spare.capacity() as u64 <= need.saturating_mul(2) {
+                std::mem::take(&mut self.spare)
+            } else {
+                Vec::new()
+            };
+            if let Err(e) = self.decode_chunk_into(&chunk, &mut plain) {
+                if self.spare.capacity() == 0 {
+                    self.spare = plain;
+                }
+                return Err(e);
+            }
             debug_assert_eq!(plain.len() as u64, chunk.sector_count * 512);
             self.decoded.insert(0, (idx, plain));
             // Evict from the back past either bound, always keeping the
-            // chunk just decoded.
+            // chunk just decoded. Bytes are counted by allocation, which
+            // a reused buffer may hold a little more of than its chunk.
             let mut bytes = 0usize;
             let mut keep = 0usize;
             for (_, p) in &self.decoded {
-                bytes += p.len();
+                bytes += p.capacity();
                 if keep > 0 && (keep >= DECODED_CACHE_CHUNKS || bytes > DECODED_CACHE_BYTES) {
                     break;
                 }
                 keep += 1;
             }
-            self.decoded.truncate(keep);
+            // Keep the largest evicted buffer for the next decode, unless
+            // it is outsized: one huge chunk must not pin its memory.
+            for (_, p) in self.decoded.drain(keep..) {
+                if p.capacity() <= SPARE_CHUNK_BYTES && p.capacity() > self.spare.capacity() {
+                    self.spare = p;
+                }
+            }
         }
         Ok(&self.decoded[0].1)
     }
@@ -575,20 +625,21 @@ impl DmgBackend {
 /// SquashFS gzip / zlib reads, so any build that can open a SquashFS can
 /// also open a zlib DMG.
 #[cfg(feature = "gzip")]
-fn decode_zlib(src: &[u8], plain_len: usize) -> Result<Vec<u8>> {
-    let out = crate::compression::decompress(crate::compression::Algo::Zlib, src, plain_len)?;
-    if out.len() != plain_len {
+fn decode_zlib(src: &[u8], out: &mut [u8]) -> Result<()> {
+    // Straight into `out`, whose length is the cap: a stream expanding
+    // past `plain_len` is an error, never a larger allocation.
+    let n = crate::compression::decompress_into(crate::compression::Algo::Zlib, src, out)?;
+    if n != out.len() {
         return Err(crate::Error::InvalidImage(format!(
-            "dmg: zlib chunk inflated to {} bytes but sector_count*512 = {}",
-            out.len(),
-            plain_len
+            "dmg: zlib chunk inflated to {n} bytes but sector_count*512 = {}",
+            out.len()
         )));
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(not(feature = "gzip"))]
-fn decode_zlib(_src: &[u8], _plain_len: usize) -> Result<Vec<u8>> {
+fn decode_zlib(_src: &[u8], _out: &mut [u8]) -> Result<()> {
     Err(crate::Error::Unsupported(
         "dmg: zlib chunks require the `gzip` Cargo feature (the same one that gates SquashFS gzip)"
             .into(),
@@ -1422,6 +1473,80 @@ mod tests {
             assert_eq!(out, b[o as usize..o as usize + 16]);
         }
         assert_eq!(read.load(Ordering::Relaxed), (za.len() + zb.len()) as u64);
+    }
+
+    /// Reading through more compressed chunks than the decoded cache
+    /// holds returns every chunk's bytes, and once the cache is full a
+    /// new chunk is decoded into the buffer of the one just evicted
+    /// rather than a fresh allocation.
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn evicted_chunk_buffers_are_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = DECODED_CACHE_CHUNKS + 4;
+        let plains: Vec<Vec<u8>> = (0..n)
+            .map(|c| (0..1024u32).map(|i| (i % (7 + c as u32)) as u8).collect())
+            .collect();
+        let mut fork = Vec::new();
+        let mut chunks = Vec::new();
+        for (c, p) in plains.iter().enumerate() {
+            let z = crate::compression::compress(crate::compression::Algo::Zlib, p).unwrap();
+            chunks.push(Chunk {
+                kind: ChunkType::Zlib,
+                virtual_sector_start: 2 * c as u64,
+                sector_count: 2,
+                compressed_offset_in_fork: fork.len() as u64,
+                compressed_length: z.len() as u64,
+            });
+            fork.extend_from_slice(&z);
+        }
+        let p = build_test_dmg(dir.path(), 2 * n as u64, &chunks, &fork);
+        let mut dmg = DmgBackend::open(&p).unwrap();
+        let mut out = vec![0u8; 1024];
+        let mut first_ptr = None;
+        for (c, plain) in plains.iter().enumerate() {
+            dmg.read_at(c as u64 * 1024, &mut out).unwrap();
+            assert!(out == *plain, "chunk {c}");
+            let ptr = dmg.decoded[0].1.as_ptr();
+            match c {
+                0 => first_ptr = Some(ptr),
+                // Chunk DECODED_CACHE_CHUNKS evicted chunk 0; the next
+                // decode takes over its buffer.
+                c if c == DECODED_CACHE_CHUNKS + 1 => {
+                    assert_eq!(Some(ptr), first_ptr, "evicted buffer not reused");
+                }
+                _ => {}
+            }
+        }
+        // The whole image still reads back in one go.
+        let mut all = vec![0u8; 1024 * n];
+        dmg.read_at(0, &mut all).unwrap();
+        assert!(all == plains.concat());
+    }
+
+    /// A zlib chunk that inflates past its `sector_count * 512` is
+    /// refused (the plain length caps the decode), and so is one that
+    /// comes up short.
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn zlib_chunk_of_the_wrong_size_is_rejected() {
+        let plain: Vec<u8> = (0..1024u32).map(|i| (i % 13) as u8).collect();
+        let z = crate::compression::compress(crate::compression::Algo::Zlib, &plain).unwrap();
+        for sectors in [1u64, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let chunks = vec![Chunk {
+                kind: ChunkType::Zlib,
+                virtual_sector_start: 0,
+                sector_count: sectors,
+                compressed_offset_in_fork: 0,
+                compressed_length: z.len() as u64,
+            }];
+            let p = build_test_dmg(dir.path(), sectors, &chunks, &z);
+            let mut dmg = DmgBackend::open(&p).unwrap();
+            let mut out = vec![0u8; 512];
+            let err = dmg.read_at(0, &mut out).unwrap_err();
+            assert!(matches!(err, crate::Error::InvalidImage(_)), "{err}");
+        }
     }
 
     /// Out-of-bounds reads must return `OutOfBounds` rather than

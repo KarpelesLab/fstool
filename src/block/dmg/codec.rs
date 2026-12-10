@@ -229,108 +229,120 @@ pub fn encode_adc(src: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Decode an in-memory compcol-codec chunk into a `Vec`, refusing to expand
-/// past `plain_len` (a decompression-bomb guard for the bounded per-chunk
-/// case). A manual `decode`/`finish` loop with an explicit size check —
-/// rather than `LimitedDecoder`, which stalls codecs (e.g. bzip2) that need
-/// a post-output call to consume their trailer when the cap is exact.
+/// Decode an in-memory compcol-codec chunk straight into `out`, refusing
+/// to expand past its length (a decompression-bomb guard for the bounded
+/// per-chunk case); returns the bytes written. A manual `decode`/`finish`
+/// loop rather than `LimitedDecoder`, which stalls codecs (e.g. bzip2)
+/// that need a post-output call to consume their trailer when the cap is
+/// exact: near the end of `out` the decoder writes into a small stack
+/// buffer instead, so it always has room, and whatever lands past the
+/// end of `out` is the overflow error.
 #[cfg(any(feature = "dmg-bzip2", feature = "dmg-lzfse"))]
-fn decode_chunk<A: compcol::Algorithm>(
+fn decode_chunk_into<A: compcol::Algorithm>(
     src: &[u8],
-    plain_len: usize,
+    out: &mut [u8],
     label: &str,
-) -> Result<Vec<u8>> {
+) -> Result<usize> {
     use compcol::{Decoder, Status};
+    let cap = out.len();
     let mut dec = A::decoder();
-    let mut out = Vec::with_capacity(plain_len);
-    let mut scratch = vec![0u8; 64 * 1024];
-    let mut consumed = 0usize;
+    let mut spare = [0u8; 4096];
+    let (mut written, mut consumed) = (0usize, 0usize);
+    let mut finishing = false;
     let err = |e| crate::Error::InvalidImage(format!("dmg: {label} chunk decode failed: {e}"));
-    let overflow = || {
-        crate::Error::InvalidImage(format!(
-            "dmg: {label} chunk expanded past {plain_len} bytes"
-        ))
-    };
     loop {
-        let (p, status) = dec.decode(&src[consumed..], &mut scratch).map_err(err)?;
-        out.extend_from_slice(&scratch[..p.written]);
+        let room = cap - written;
+        let direct = room >= spare.len();
+        let dst: &mut [u8] = if direct {
+            &mut out[written..]
+        } else {
+            &mut spare[..]
+        };
+        let (p, status) = if finishing {
+            dec.finish(dst)
+        } else {
+            dec.decode(&src[consumed..], dst)
+        }
+        .map_err(err)?;
+        if !direct {
+            if p.written > room {
+                return Err(crate::Error::InvalidImage(format!(
+                    "dmg: {label} chunk expanded past {cap} bytes"
+                )));
+            }
+            out[written..written + p.written].copy_from_slice(&spare[..p.written]);
+        }
+        written += p.written;
         consumed += p.consumed;
-        if out.len() > plain_len {
-            return Err(overflow());
-        }
         match status {
-            Status::StreamEnd => return Ok(out),
-            Status::OutputFull => continue,
-            Status::InputEmpty => break,
+            Status::StreamEnd => return Ok(written),
+            // A finish call that produced nothing: the stream ends here
+            // (short output is caught by the caller's length check).
+            _ if finishing && p.written == 0 => return Ok(written),
+            Status::OutputFull if p.written == 0 && p.consumed == 0 => {
+                return Err(crate::Error::InvalidImage(format!(
+                    "dmg: {label} chunk decode made no progress"
+                )));
+            }
+            Status::InputEmpty => finishing = true,
+            Status::OutputFull => {}
         }
     }
-    loop {
-        let (p, status) = dec.finish(&mut scratch).map_err(err)?;
-        out.extend_from_slice(&scratch[..p.written]);
-        if out.len() > plain_len {
-            return Err(overflow());
-        }
-        if matches!(status, Status::StreamEnd) || p.written == 0 {
-            break;
-        }
-    }
-    Ok(out)
 }
 
-/// Decode a bzip2 chunk payload into a vector of exactly `plain_len`
-/// bytes. DMG bz2 chunks are standalone bzip2 streams (BZh magic,
-/// no additional framing).
+/// The "decoded to the wrong size" error shared by the chunk codecs.
+fn wrong_size(label: &str, got: usize, plain_len: usize) -> crate::Error {
+    crate::Error::InvalidImage(format!(
+        "dmg: {label} chunk inflated to {got} bytes but sector_count*512 = {plain_len}"
+    ))
+}
+
+/// Decode a bzip2 chunk payload into `out`, which it must fill exactly
+/// (`out.len()` is the chunk's plain length). DMG bz2 chunks are
+/// standalone bzip2 streams (BZh magic, no additional framing).
 #[cfg(feature = "dmg-bzip2")]
-pub fn decode_bzip2(src: &[u8], plain_len: usize) -> Result<Vec<u8>> {
-    let out = decode_chunk::<compcol::bzip2::Bzip2>(src, plain_len, "bzip2")?;
-    if out.len() != plain_len {
-        return Err(crate::Error::InvalidImage(format!(
-            "dmg: bzip2 chunk inflated to {} bytes but sector_count*512 = {}",
-            out.len(),
-            plain_len
-        )));
+pub fn decode_bzip2_into(src: &[u8], out: &mut [u8]) -> Result<()> {
+    let n = decode_chunk_into::<compcol::bzip2::Bzip2>(src, out, "bzip2")?;
+    if n != out.len() {
+        return Err(wrong_size("bzip2", n, out.len()));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Stub when the bzip2 dep was compiled out.
 #[cfg(not(feature = "dmg-bzip2"))]
-pub fn decode_bzip2(_src: &[u8], _plain_len: usize) -> Result<Vec<u8>> {
+pub fn decode_bzip2_into(_src: &[u8], _out: &mut [u8]) -> Result<()> {
     Err(crate::Error::Unsupported(
         "dmg: bzip2 chunks require the `dmg-bzip2` Cargo feature".into(),
     ))
 }
 
-/// Decode an LZFSE chunk payload into a vector of exactly `plain_len`
-/// bytes. DMG LZFSE chunks are standalone bvxN/bvx2/bvx1/bvx- framed
-/// blocks; decoded via `compcol::lzfse`.
+/// Decode an LZFSE chunk payload into `out`, which it must fill exactly.
+/// DMG LZFSE chunks are standalone bvxN/bvx2/bvx1/bvx- framed blocks;
+/// decoded via `compcol::lzfse`.
 #[cfg(feature = "dmg-lzfse")]
-pub fn decode_lzfse(src: &[u8], plain_len: usize) -> Result<Vec<u8>> {
-    let out = decode_chunk::<compcol::lzfse::Lzfse>(src, plain_len, "lzfse")?;
-    if out.len() != plain_len {
-        return Err(crate::Error::InvalidImage(format!(
-            "dmg: lzfse chunk inflated to {} bytes but sector_count*512 = {}",
-            out.len(),
-            plain_len
-        )));
+pub fn decode_lzfse_into(src: &[u8], out: &mut [u8]) -> Result<()> {
+    let n = decode_chunk_into::<compcol::lzfse::Lzfse>(src, out, "lzfse")?;
+    if n != out.len() {
+        return Err(wrong_size("lzfse", n, out.len()));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Stub when the LZFSE dep was compiled out.
 #[cfg(not(feature = "dmg-lzfse"))]
-pub fn decode_lzfse(_src: &[u8], _plain_len: usize) -> Result<Vec<u8>> {
+pub fn decode_lzfse_into(_src: &[u8], _out: &mut [u8]) -> Result<()> {
     Err(crate::Error::Unsupported(
         "dmg: LZFSE chunks require the `dmg-lzfse` Cargo feature".into(),
     ))
 }
 
-/// Decode an LZMA chunk (ULMO) payload into a vector of exactly
-/// `plain_len` bytes. Current `hdiutil` writes each chunk as an XZ
-/// container; the raw LZMA1 frame (the legacy `.lzma` shape: a 13-byte
-/// header with properties, dictionary size and length) is accepted too.
-/// Which one it is follows from the XZ magic.
-pub fn decode_lzma(src: &[u8], plain_len: usize) -> Result<Vec<u8>> {
+/// Decode an LZMA chunk (ULMO) payload into `out`, which it must fill
+/// exactly. Current `hdiutil` writes each chunk as an XZ container; the
+/// raw LZMA1 frame (the legacy `.lzma` shape: a 13-byte header with
+/// properties, dictionary size and length) is accepted too. Which one it
+/// is follows from the XZ magic.
+pub fn decode_lzma_into(src: &[u8], out: &mut [u8]) -> Result<()> {
     use crate::compression::Algo;
     let (algo, feature) = if src.starts_with(b"\xFD7zXZ\x00") {
         (Algo::Xz, "xz")
@@ -343,29 +355,48 @@ pub fn decode_lzma(src: &[u8], plain_len: usize) -> Result<Vec<u8>> {
             algo.name()
         )));
     }
-    let out = crate::compression::decompress(algo, src, plain_len)?;
-    if out.len() != plain_len {
+    // `out`'s length is the cap: expanding past it is an error.
+    let n = crate::compression::decompress_into(algo, src, out)?;
+    if n != out.len() {
+        return Err(wrong_size("lzma", n, out.len()));
+    }
+    Ok(())
+}
+
+/// Decode an ADC chunk into `out`, which it must fill exactly. Wraps
+/// [`decode_adc`] so the call site mirrors the other codec helpers.
+pub fn decode_adc_chunk_into(src: &[u8], out: &mut [u8]) -> Result<()> {
+    let n = decode_adc(src, out)?;
+    if n != out.len() {
         return Err(crate::Error::InvalidImage(format!(
-            "dmg: lzma chunk inflated to {} bytes but sector_count*512 = {}",
-            out.len(),
-            plain_len
+            "dmg: ADC chunk produced {n} bytes but sector_count*512 = {}",
+            out.len()
         )));
     }
+    Ok(())
+}
+
+/// `Vec`-returning forms of the `*_into` decoders, for the tests.
+#[cfg(test)]
+fn into_vec(plain_len: usize, f: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<Vec<u8>> {
+    let mut out = vec![0u8; plain_len];
+    f(&mut out)?;
     Ok(out)
 }
 
-/// Decode an ADC chunk into a vector of exactly `plain_len` bytes.
-/// Wraps [`decode_adc`] so the call site mirrors the other codec
-/// helpers.
+#[cfg(all(test, feature = "dmg-bzip2"))]
+pub fn decode_bzip2(src: &[u8], plain_len: usize) -> Result<Vec<u8>> {
+    into_vec(plain_len, |o| decode_bzip2_into(src, o))
+}
+
+#[cfg(all(test, any(feature = "xz", feature = "lzma")))]
+pub fn decode_lzma(src: &[u8], plain_len: usize) -> Result<Vec<u8>> {
+    into_vec(plain_len, |o| decode_lzma_into(src, o))
+}
+
+#[cfg(test)]
 pub fn decode_adc_chunk(src: &[u8], plain_len: usize) -> Result<Vec<u8>> {
-    let mut out = vec![0u8; plain_len];
-    let n = decode_adc(src, &mut out)?;
-    if n != plain_len {
-        return Err(crate::Error::InvalidImage(format!(
-            "dmg: ADC chunk produced {n} bytes but sector_count*512 = {plain_len}"
-        )));
-    }
-    Ok(out)
+    into_vec(plain_len, |o| decode_adc_chunk_into(src, o))
 }
 
 #[cfg(test)]
@@ -549,6 +580,39 @@ mod tests {
         assert!(decode_adc(&[0x81, b'A', b'B', 0x00, 0x01], &mut small).is_err());
         // Short output via decode_adc_chunk is also an error.
         assert!(decode_adc_chunk(&[0x81, b'A', b'B'], 512).is_err());
+    }
+
+    /// `decode_chunk_into` decodes straight into the caller's buffer:
+    /// payloads from one sector to past the codec's 64 KiB window decode
+    /// exactly, and a buffer a sector too short or too long is an error
+    /// (expansion past the plain length, or a short chunk).
+    #[cfg(any(feature = "dmg-bzip2", feature = "dmg-lzfse"))]
+    fn chunk_codec_round_trips<A: compcol::Algorithm>(decode: fn(&[u8], &mut [u8]) -> Result<()>) {
+        for sectors in [1usize, 8, 130] {
+            let plain: Vec<u8> = (0..sectors * 512)
+                .map(|i| ((i / 3) % 251) as u8 ^ (i % 7) as u8)
+                .collect();
+            let z = compcol::vec::compress_to_vec::<A>(&plain).unwrap();
+            let mut out = vec![0xA5u8; plain.len()];
+            decode(&z, &mut out).unwrap();
+            assert!(out == plain, "{} x{sectors}", A::NAME);
+            let mut short = vec![0u8; plain.len() - 512];
+            assert!(decode(&z, &mut short).is_err(), "{} short", A::NAME);
+            let mut long = vec![0u8; plain.len() + 512];
+            assert!(decode(&z, &mut long).is_err(), "{} long", A::NAME);
+        }
+    }
+
+    #[cfg(feature = "dmg-lzfse")]
+    #[test]
+    fn lzfse_chunks_decode_in_place() {
+        chunk_codec_round_trips::<compcol::lzfse::Lzfse>(decode_lzfse_into);
+    }
+
+    #[cfg(feature = "dmg-bzip2")]
+    #[test]
+    fn bzip2_chunks_decode_in_place() {
+        chunk_codec_round_trips::<compcol::bzip2::Bzip2>(decode_bzip2_into);
     }
 
     #[cfg(feature = "dmg-bzip2")]

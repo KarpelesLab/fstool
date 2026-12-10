@@ -145,6 +145,8 @@ pub fn verify_udif(path: &Path) -> Result<UdifVerifyReport> {
 pub(crate) fn verify_backend(dev: &mut DmgBackend) -> Result<UdifVerifyReport> {
     let blkx = dev.info().blkx.clone();
     let mut partitions = Vec::with_capacity(blkx.len());
+    // One plaintext buffer for every chunk checksummed.
+    let mut plain = Vec::new();
     for (i, b) in blkx.iter().enumerate() {
         let label = if b.name.is_empty() {
             format!("blkx {i} (ID {})", b.id)
@@ -167,7 +169,7 @@ pub(crate) fn verify_backend(dev: &mut DmgBackend) -> Result<UdifVerifyReport> {
                             h.update_zeros(c.sector_count * 512 + extra);
                         }
                         _ => {
-                            let plain = dev.decode_chunk(c)?;
+                            dev.decode_chunk_into(c, &mut plain)?;
                             h.update(&plain);
                         }
                     }
