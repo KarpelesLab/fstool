@@ -518,6 +518,50 @@ mod tests {
         assert_eq!(read_file(&cab, "/b.txt").unwrap(), b);
     }
 
+    /// Reading a folder of many CFDATA blocks fetches them through the
+    /// read window: a handful of device reads, not one per block, and
+    /// never more bytes than the folder spans (plus the header reads).
+    #[test]
+    fn folder_blocks_read_through_window() {
+        use crate::block::test_util::Counting;
+        let read_counted = |cab: &[u8], path: &str| {
+            let mut dev = Counting::new(dev_from(cab));
+            let mut fs = CabFs::open(&mut dev).unwrap();
+            dev.reset();
+            let mut out = Vec::new();
+            fs.read_file(&mut dev, Path::new(path))
+                .unwrap()
+                .read_to_end(&mut out)
+                .unwrap();
+            (out, dev.reads, dev.read_bytes)
+        };
+
+        // Store: 64 blocks of 4000 bytes (~256 KiB of payload).
+        let content: Vec<u8> = (0..64 * 4000u32).map(|i| (i % 251) as u8).collect();
+        let blocks: Vec<_> = content
+            .chunks(4000)
+            .map(|c| (c.to_vec(), c.len() as u16))
+            .collect();
+        let cab = build_cab(0, &blocks, content.len() as u32, "s.bin");
+        let (out, reads, bytes) = read_counted(&cab, "/s.bin");
+        assert_eq!(out, content);
+        assert!(reads <= 4, "store folder: {reads} reads for 64 blocks");
+        assert!(bytes <= cab.len() as u64, "store folder read {bytes} bytes");
+
+        // MSZIP: 40 blocks, each its own CK + deflate stream.
+        let mut content = Vec::new();
+        let mut blocks = Vec::new();
+        for i in 0..40u32 {
+            let chunk = format!("mszip block {i} payload, repeated. ").repeat(60);
+            blocks.push((mszip_block(chunk.as_bytes()), chunk.len() as u16));
+            content.extend_from_slice(chunk.as_bytes());
+        }
+        let cab = build_cab(1, &blocks, content.len() as u32, "m.bin");
+        let (out, reads, _) = read_counted(&cab, "/m.bin");
+        assert_eq!(out, content);
+        assert!(reads <= 4, "mszip folder: {reads} reads for 40 blocks");
+    }
+
     #[test]
     fn lists_the_file() {
         let content = b"x".repeat(10);

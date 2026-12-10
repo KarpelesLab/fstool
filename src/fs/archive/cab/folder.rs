@@ -7,7 +7,8 @@
 //! length — rather than materialising the whole folder.
 //!
 //! Method support:
-//! - **None** — the CFDATA payloads concatenated, read block by block.
+//! - **None** — the CFDATA payloads concatenated, read through a window
+//!   spanning several blocks.
 //! - **LZX** — the payloads framed with compcol's 5-byte header (window bits
 //!   + total length) and run through `compcol::lzx` via `compcol::io`.
 //! - **Quantum** — payloads through `compcol::quantum` with the folder's
@@ -41,6 +42,7 @@ pub fn decode_folder_reader<'a>(
             started: false,
             out: Vec::new(),
             pos: 0,
+            scratch: Vec::new(),
         })),
 
         CabMethod::Lzx { window_bits } => {
@@ -89,44 +91,98 @@ pub fn skip_exact(r: &mut dyn Read, mut n: u64) -> Result<()> {
     Ok(())
 }
 
-/// `Read` over a folder's CFDATA payloads concatenated, fetched one block at
-/// a time from the device.
+/// Bytes the folder readers fetch from the device per read: CFDATA blocks
+/// are at most ~38 KiB and sit back to back, so a window this size serves
+/// several of them per device read instead of one read per block.
+const PAYLOAD_WINDOW: u64 = 256 * 1024;
+
+/// `Read` over a folder's CFDATA payloads concatenated. Blocks are served
+/// out of a read window covering several consecutive blocks (never past
+/// the folder's last block or the device end), so a folder of N blocks
+/// costs about `N * block / PAYLOAD_WINDOW` device reads, not N.
 struct PayloadReader<'a> {
     dev: &'a mut dyn BlockDevice,
     blocks: Vec<CfData>,
     idx: usize,
-    buf: Vec<u8>,
+    /// End of the furthest-reaching block: the window never reads past it.
+    span_end: u64,
+    /// Device size, so a window near the end doesn't over-read.
+    total: u64,
+    /// Read window: `win[..]` holds the device bytes at `win_base..`.
+    win: Vec<u8>,
+    win_base: u64,
+    /// The current block's unconsumed payload, as the range `pos..end`
+    /// of `win`.
     pos: usize,
+    end: usize,
 }
 
 impl<'a> PayloadReader<'a> {
     fn new(dev: &'a mut dyn BlockDevice, blocks: Vec<CfData>) -> Self {
+        let span_end = blocks
+            .iter()
+            .map(|b| b.offset.saturating_add(b.comp_len as u64))
+            .max()
+            .unwrap_or(0);
+        let total = dev.total_size();
         Self {
             dev,
             blocks,
             idx: 0,
-            buf: Vec::new(),
+            span_end,
+            total,
+            win: Vec::new(),
+            win_base: 0,
             pos: 0,
+            end: 0,
         }
+    }
+
+    /// Advance to the next block, making its payload `win[pos..end]`.
+    /// `false` once every block has been served.
+    fn next_block(&mut self) -> io::Result<bool> {
+        let Some(&b) = self.blocks.get(self.idx) else {
+            return Ok(false);
+        };
+        self.idx += 1;
+        let need = b.comp_len as u64;
+        let win_end = self.win_base + self.win.len() as u64;
+        if b.offset < self.win_base || b.offset.saturating_add(need) > win_end {
+            // Refill: the block plus as many following ones as fit in the
+            // window, bounded by the folder's span and the device end. A
+            // block running past the device still fails like a direct read.
+            let ahead = PAYLOAD_WINDOW
+                .min(self.span_end.saturating_sub(b.offset))
+                .min(self.total.saturating_sub(b.offset));
+            let want = ahead.max(need) as usize;
+            self.win.clear();
+            self.win.resize(want, 0);
+            if let Err(e) = self.dev.read_at(b.offset, &mut self.win) {
+                self.win.clear();
+                return Err(io::Error::other(e));
+            }
+            self.win_base = b.offset;
+        }
+        self.pos = (b.offset - self.win_base) as usize;
+        self.end = self.pos + need as usize;
+        Ok(true)
+    }
+
+    /// The current block's (unconsumed) payload.
+    fn current(&self) -> &[u8] {
+        &self.win[self.pos..self.end]
     }
 }
 
 impl Read for PayloadReader<'_> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        while self.pos >= self.buf.len() {
-            if self.idx >= self.blocks.len() {
+        while self.pos >= self.end {
+            if !self.next_block()? {
                 return Ok(0);
             }
-            let b = self.blocks[self.idx];
-            self.idx += 1;
-            self.buf = vec![0u8; b.comp_len as usize];
-            self.dev
-                .read_at(b.offset, &mut self.buf)
-                .map_err(io::Error::other)?;
-            self.pos = 0;
         }
-        let n = (self.buf.len() - self.pos).min(out.len());
-        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        let n = (self.end - self.pos).min(out.len());
+        out[..n].copy_from_slice(&self.win[self.pos..self.pos + n]);
         self.pos += n;
         Ok(n)
     }
@@ -141,32 +197,17 @@ struct MsZipReader<'a> {
     started: bool,
     out: Vec<u8>,
     pos: usize,
-}
-
-impl MsZipReader<'_> {
-    /// Pull the next CFDATA block's compressed payload (raw, with its `CK`
-    /// prefix) using the inner [`PayloadReader`]'s block boundaries.
-    fn next_block(&mut self) -> io::Result<Option<Vec<u8>>> {
-        let p = &mut self.payloads;
-        if p.idx >= p.blocks.len() {
-            return Ok(None);
-        }
-        let b = p.blocks[p.idx];
-        p.idx += 1;
-        let mut payload = vec![0u8; b.comp_len as usize];
-        p.dev
-            .read_at(b.offset, &mut payload)
-            .map_err(io::Error::other)?;
-        Ok(Some(payload))
-    }
+    /// Decode scratch, reused across blocks.
+    scratch: Vec<u8>,
 }
 
 impl Read for MsZipReader<'_> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         while self.pos >= self.out.len() {
-            let Some(payload) = self.next_block()? else {
+            if !self.payloads.next_block()? {
                 return Ok(0);
-            };
+            }
+            let payload = self.payloads.current();
             if payload.len() < 2 || &payload[0..2] != b"CK" {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -179,7 +220,15 @@ impl Read for MsZipReader<'_> {
             self.started = true;
             self.out.clear();
             self.pos = 0;
-            decode_deflate_block(&mut self.dec, &payload[2..], &mut self.out)?;
+            if self.scratch.is_empty() {
+                self.scratch = vec![0u8; 64 * 1024];
+            }
+            decode_deflate_block(
+                &mut self.dec,
+                &payload[2..],
+                &mut self.out,
+                &mut self.scratch,
+            )?;
         }
         let n = (self.out.len() - self.pos).min(out.len());
         out[..n].copy_from_slice(&self.out[self.pos..self.pos + n]);
@@ -193,8 +242,8 @@ fn decode_deflate_block(
     dec: &mut compcol::deflate::Decoder,
     input: &[u8],
     out: &mut Vec<u8>,
+    scratch: &mut [u8],
 ) -> io::Result<()> {
-    let mut scratch = vec![0u8; 64 * 1024];
     let mut consumed = 0usize;
     let err = |e| {
         io::Error::new(
@@ -203,7 +252,7 @@ fn decode_deflate_block(
         )
     };
     loop {
-        let (p, status) = dec.decode(&input[consumed..], &mut scratch).map_err(err)?;
+        let (p, status) = dec.decode(&input[consumed..], scratch).map_err(err)?;
         out.extend_from_slice(&scratch[..p.written]);
         consumed += p.consumed;
         match status {
@@ -213,7 +262,7 @@ fn decode_deflate_block(
         }
     }
     loop {
-        let (p, status) = dec.finish(&mut scratch).map_err(err)?;
+        let (p, status) = dec.finish(scratch).map_err(err)?;
         out.extend_from_slice(&scratch[..p.written]);
         if matches!(status, Status::StreamEnd) || p.written == 0 {
             break;
