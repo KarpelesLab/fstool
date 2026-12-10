@@ -1036,12 +1036,16 @@ impl WriteState {
         // their sizes then don't depend on what's in them, and the next round
         // settles.
         let mut meta_compression = self.compression;
+        // Rounds re-chunk both tables; only the slices a round changed
+        // are compressed again.
+        let mut inode_chunker = MetablockChunker::default();
+        let mut dir_chunker = MetablockChunker::default();
         for iter in 0..MAX_META_ITERS {
             if iter == MAX_META_ITERS / 2 {
                 meta_compression = Compression::Unknown(0);
             }
             let (inode_block_rel_map, _) =
-                chunk_raw_to_metablocks(&inode_table_raw, meta_compression)?;
+                inode_chunker.chunk(&inode_table_raw, meta_compression)?;
             let raw_to_pos = |raw_off: usize| -> (u32, u16) {
                 (inode_block_rel_map[raw_off / 8192], (raw_off % 8192) as u16)
             };
@@ -1133,7 +1137,7 @@ impl WriteState {
 
             // ---- 9) Chunk directory raw into metablocks. ----
             let (dir_block_rel_map, payload) =
-                chunk_raw_to_metablocks(&dir_table_raw, meta_compression)?;
+                dir_chunker.chunk(&dir_table_raw, meta_compression)?;
             dir_disk_payload = payload;
             let dir_raw_to_pos = |raw_off: usize| -> (u32, u16) {
                 // An image whose every directory is empty has no directory
@@ -1228,7 +1232,7 @@ impl WriteState {
         // `inode_table_raw` is now the converged content (the last fixpoint
         // round rewrote nothing), so this chunking reproduces exactly the
         // `block_rel` offsets baked into `inode_positions` above.
-        let (_, inode_disk_payload) = chunk_raw_to_metablocks(&inode_table_raw, meta_compression)?;
+        let (_, inode_disk_payload) = inode_chunker.chunk(&inode_table_raw, meta_compression)?;
         let inode_table_start = next_disk_offset;
         ensure_size(dev, next_disk_offset + inode_disk_payload.len() as u64)?;
         dev.write_at(inode_table_start, &inode_disk_payload)?;
@@ -1440,21 +1444,52 @@ impl WriteState {
 /// vector of *relative* block offsets — one per metablock, indexed by
 /// `raw_offset / 8192`. The relative offsets are the bytes of the on-disk
 /// payload (header + payload) preceding each metablock.
-fn chunk_raw_to_metablocks(raw: &[u8], compression: Compression) -> Result<(Vec<u32>, Vec<u8>)> {
-    let mut rel_offsets: Vec<u32> = Vec::new();
-    let mut out: Vec<u8> = Vec::new();
-    let mut pos = 0usize;
-    if raw.is_empty() {
-        return Ok((rel_offsets, out));
+///
+/// The metadata fixpoint in `flush` re-chunks the inode and directory
+/// tables every round, but a round only rewrites the directory inodes and
+/// the listing refs — most 8 KiB slices come back byte-identical. The
+/// chunker remembers each slice it encoded and reuses the encoded block
+/// when the slice is unchanged, so only the slices that moved are
+/// compressed again (and the final chunking after convergence compresses
+/// nothing). Encoding is deterministic, so the output is the same as
+/// encoding every slice afresh.
+#[derive(Default)]
+struct MetablockChunker {
+    compression: Option<Compression>,
+    /// Per metablock index: the raw slice it was encoded from, and the
+    /// encoded block.
+    blocks: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Metablocks actually encoded (not reused).
+    #[cfg_attr(not(test), allow(dead_code))]
+    encoded: usize,
+}
+
+impl MetablockChunker {
+    fn chunk(&mut self, raw: &[u8], compression: Compression) -> Result<(Vec<u32>, Vec<u8>)> {
+        if self.compression != Some(compression) {
+            self.blocks.clear();
+            self.compression = Some(compression);
+        }
+        let mut rel_offsets: Vec<u32> = Vec::with_capacity(raw.len().div_ceil(8192));
+        let mut out: Vec<u8> = Vec::with_capacity(raw.len() + raw.len() / 4096 + 2);
+        for (i, piece) in raw.chunks(8192).enumerate() {
+            rel_offsets.push(out.len() as u32);
+            let hit = self.blocks.get(i).is_some_and(|(r, _)| r[..] == *piece);
+            if !hit {
+                let mb = encode_metablock(piece, compression)?;
+                self.encoded += 1;
+                let slot = (piece.to_vec(), mb);
+                if i < self.blocks.len() {
+                    self.blocks[i] = slot;
+                } else {
+                    self.blocks.push(slot);
+                }
+            }
+            out.extend_from_slice(&self.blocks[i].1);
+        }
+        self.blocks.truncate(rel_offsets.len());
+        Ok((rel_offsets, out))
     }
-    while pos < raw.len() {
-        rel_offsets.push(out.len() as u32);
-        let end = (pos + 8192).min(raw.len());
-        let mb = encode_metablock(&raw[pos..end], compression)?;
-        out.extend_from_slice(&mb);
-        pos = end;
-    }
-    Ok((rel_offsets, out))
 }
 
 /// Compress one data/fragment block. Returns the payload to write and
@@ -2022,6 +2057,49 @@ mod tests {
         assert_eq!(buf, b"hello");
         let tgt = s.read_symlink(&mut dev, "/lnk").unwrap();
         assert_eq!(tgt, "etc/hello.txt");
+    }
+
+    /// The fixpoint chunker re-encodes only the 8 KiB slices that changed
+    /// since the previous round, and its output matches encoding every
+    /// slice afresh.
+    #[test]
+    fn metablock_chunker_reencodes_only_changed_slices() {
+        let fresh = |raw: &[u8], c: Compression| -> (Vec<u32>, Vec<u8>) {
+            let mut rel = Vec::new();
+            let mut out = Vec::new();
+            for piece in raw.chunks(8192) {
+                rel.push(out.len() as u32);
+                out.extend_from_slice(&encode_metablock(piece, c).unwrap());
+            }
+            (rel, out)
+        };
+        let gz = Compression::Gzip;
+        let raw: Vec<u8> = (0..5 * 8192 + 100).map(|i| (i % 97) as u8).collect();
+        let mut ch = MetablockChunker::default();
+        assert_eq!(ch.chunk(&raw, gz).unwrap(), fresh(&raw, gz));
+        assert_eq!(ch.encoded, 6);
+
+        // One changed byte: one slice re-encoded.
+        let mut raw2 = raw.clone();
+        raw2[3 * 8192 + 5] ^= 0xff;
+        assert_eq!(ch.chunk(&raw2, gz).unwrap(), fresh(&raw2, gz));
+        assert_eq!(ch.encoded, 7);
+        // Unchanged: nothing re-encoded.
+        assert_eq!(ch.chunk(&raw2, gz).unwrap(), fresh(&raw2, gz));
+        assert_eq!(ch.encoded, 7);
+        // A shorter table, then a compression switch.
+        assert_eq!(
+            ch.chunk(&raw2[..8192 + 7], gz).unwrap(),
+            fresh(&raw2[..8192 + 7], gz)
+        );
+        assert_eq!(ch.encoded, 8);
+        let plain = Compression::Unknown(0);
+        assert_eq!(
+            ch.chunk(&raw2[..8192 + 7], plain).unwrap(),
+            fresh(&raw2[..8192 + 7], plain)
+        );
+        assert_eq!(ch.encoded, 10);
+        assert_eq!(ch.chunk(&[], gz).unwrap(), (Vec::new(), Vec::new()));
     }
 
     /// An image with nothing but the root directory has an empty directory
