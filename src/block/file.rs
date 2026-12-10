@@ -336,8 +336,9 @@ fn pwrite(file: &File, buf: &[u8], offset: u64) -> io::Result<usize> {
     }
 }
 
-/// Positional `read_exact`.
-fn pread_exact(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+/// Positional `read_exact`: fills `buf` from `offset` without using or
+/// moving the file cursor (on Windows the cursor does move).
+pub(crate) fn pread_exact(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
     while !buf.is_empty() {
         match pread(file, buf, offset) {
             Ok(0) => {
@@ -357,8 +358,8 @@ fn pread_exact(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<(
     Ok(())
 }
 
-/// Positional `write_all`.
-fn pwrite_all(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+/// Positional `write_all`; see `pread_exact`.
+pub(crate) fn pwrite_all(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
     while !buf.is_empty() {
         match pwrite(file, buf, offset) {
             Ok(0) => {

@@ -103,6 +103,9 @@ pub struct Qcow2Backend {
     /// encrypted; metadata never is.
     #[cfg(feature = "qcow2-crypto")]
     crypt: Option<crypto::Qcow2Crypt>,
+    /// Host reads of plain cluster data, for tests that bound them.
+    #[cfg(test)]
+    data_reads: usize,
 }
 
 impl std::fmt::Debug for Qcow2Backend {
@@ -230,6 +233,8 @@ impl Qcow2Backend {
             backing_format,
             #[cfg(feature = "qcow2-crypto")]
             crypt,
+            #[cfg(test)]
+            data_reads: 0,
         })
     }
 
@@ -717,6 +722,8 @@ impl Qcow2Backend {
             backing_format,
             #[cfg(feature = "qcow2-crypto")]
             crypt,
+            #[cfg(test)]
+            data_reads: 0,
         })
     }
 
@@ -1032,6 +1039,18 @@ impl Qcow2Backend {
         Ok(new_data_off)
     }
 
+    /// True when cluster data is encrypted.
+    fn encrypted(&self) -> bool {
+        #[cfg(feature = "qcow2-crypto")]
+        {
+            self.crypt.is_some()
+        }
+        #[cfg(not(feature = "qcow2-crypto"))]
+        {
+            false
+        }
+    }
+
     /// Ensure `decomp_cache` holds the decompressed bytes of the compressed
     /// cluster at virtual `cluster_start`. Reads `byte_len` compressed bytes
     /// from `host_offset`, decodes them with the image's codec, and pads the
@@ -1176,9 +1195,38 @@ impl Qcow2Backend {
         while !buf.is_empty() {
             let in_cluster = offset & (cs - 1);
             let take = ((cs - in_cluster) as usize).min(buf.len());
-            let (chunk, rest) = buf.split_at_mut(take);
             let cluster_start = offset - in_cluster;
-            match self.l1l2.map(&mut self.file, cluster_start)? {
+            let mapping = self.l1l2.map(&mut self.file, cluster_start)?;
+            if let Mapping::Normal(phys) = mapping
+                && !self.encrypted()
+            {
+                // Plain clusters laid out back to back on the host (the
+                // usual result of sequential allocation) are read with one
+                // positional read rather than one per cluster.
+                let mut run = take;
+                let mut next_virt = cluster_start + cs;
+                let mut next_phys = phys + cs;
+                while run < buf.len() {
+                    match self.l1l2.map(&mut self.file, next_virt)? {
+                        Mapping::Normal(p) if p == next_phys => {}
+                        _ => break,
+                    }
+                    run += (cs as usize).min(buf.len() - run);
+                    next_virt += cs;
+                    next_phys += cs;
+                }
+                let (head, tail) = buf.split_at_mut(run);
+                crate::block::file::pread_exact(&self.file, head, phys + in_cluster)?;
+                #[cfg(test)]
+                {
+                    self.data_reads += 1;
+                }
+                offset += run as u64;
+                buf = tail;
+                continue;
+            }
+            let (chunk, rest) = buf.split_at_mut(take);
+            match mapping {
                 Mapping::Normal(phys) => {
                     self.read_cluster_bytes(phys, cluster_start, in_cluster, chunk)?;
                 }
@@ -1560,5 +1608,43 @@ mod tests {
             peek.read_at(8 * 1024 * 1024, &mut got).unwrap();
             assert_eq!(&got, b"flushed");
         }
+    }
+
+    /// Host-contiguous plain clusters are read in one go; a gap in the
+    /// physical layout splits the read, and the bytes stay right.
+    #[test]
+    fn contiguous_clusters_are_read_with_one_host_read() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let cs = 4096u64;
+        let mut back = Qcow2Backend::create(tmp.path(), 4 * 1024 * 1024, cs as u32).unwrap();
+        let data: Vec<u8> = (0..256 * 1024u32).map(|i| (i % 241) as u8 | 1).collect();
+        back.write_at(0, &data).unwrap();
+        // Allocated in order, so the 64 data clusters sit back to back.
+        back.data_reads = 0;
+        let mut got = vec![0u8; data.len()];
+        back.read_at(0, &mut got).unwrap();
+        assert_eq!(got, data);
+        assert_eq!(back.data_reads, 1);
+
+        // Unaligned, starting and ending mid-cluster: still one read.
+        back.data_reads = 0;
+        let mut mid = vec![0u8; 100_000];
+        back.read_at(1000, &mut mid).unwrap();
+        assert_eq!(mid, data[1000..101_000]);
+        assert_eq!(back.data_reads, 1);
+
+        // Cluster 100 is allocated next on the host, right after cluster
+        // 63, but it is not virtually adjacent: two reads, with the
+        // unallocated clusters between them reading as zeros.
+        back.write_at(100 * cs, &[0xee; 10]).unwrap();
+        back.data_reads = 0;
+        let mut span = vec![0xffu8; 101 * cs as usize];
+        back.read_at(0, &mut span).unwrap();
+        assert_eq!(&span[..data.len()], &data[..]);
+        let at = 100 * cs as usize;
+        assert!(span[data.len()..at].iter().all(|&b| b == 0));
+        assert_eq!(&span[at..at + 10], &[0xee; 10]);
+        assert!(span[at + 10..].iter().all(|&b| b == 0));
+        assert_eq!(back.data_reads, 2);
     }
 }
