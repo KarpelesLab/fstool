@@ -380,8 +380,10 @@ pub struct Ext {
     dir_blocks: Vec<(u32, u32)>,
     /// Extent-tree leaf blocks staged in `data_blocks`, tagged with their
     /// owning inode. Used at flush time to stamp the 4-byte
-    /// `ext4_extent_tail` CRC32C when `metadata_csum` is active.
-    extent_leaf_blocks: Vec<(u32, u32)>,
+    /// `ext4_extent_tail` CRC32C when `metadata_csum` is active. Keyed by
+    /// block so registering a leaf (once per extent append) is O(1)
+    /// instead of a scan of every leaf staged since the last flush.
+    extent_leaf_blocks: std::collections::HashMap<u32, u32>,
     /// HTree dx_root blocks staged in `data_blocks`. Tuple is
     /// (block, owning_inode, dx_entry_count). The CRC at flush time
     /// covers only the in-use prefix (count_offset + count * 8 bytes)
@@ -640,7 +642,7 @@ impl Ext {
             inodes: Vec::new(),
             data_blocks: Vec::new(),
             dir_blocks: Vec::new(),
-            extent_leaf_blocks: Vec::new(),
+            extent_leaf_blocks: std::collections::HashMap::new(),
             dx_root_blocks: Vec::new(),
             dx_node_blocks: Vec::new(),
             inode_idx: std::collections::HashMap::new(),
@@ -2455,10 +2457,7 @@ impl Ext {
         for &(b, ino) in &self.dir_blocks {
             dirs.entry(b).or_insert(ino);
         }
-        let mut leaves: HashMap<u32, u32> = HashMap::with_capacity(self.extent_leaf_blocks.len());
-        for &(b, ino) in &self.extent_leaf_blocks {
-            leaves.entry(b).or_insert(ino);
-        }
+        let leaves = &self.extent_leaf_blocks;
         let inodes = &self.inodes;
         let inode_idx = &self.inode_idx;
         let generation_of = |ino: u32| -> u32 {
@@ -2519,15 +2518,13 @@ impl Ext {
     /// At flush time the per-block `ext4_extent_tail` CRC32C is stamped
     /// against this inode's number + generation. Idempotent.
     pub(crate) fn track_extent_leaf_block(&mut self, blk: u32, inode_no: u32) {
-        if !self.extent_leaf_blocks.iter().any(|(b, _)| *b == blk) {
-            self.extent_leaf_blocks.push((blk, inode_no));
-        }
+        self.extent_leaf_blocks.entry(blk).or_insert(inode_no);
     }
 
     /// Reverse of [`track_extent_leaf_block`]: drop the record so a freed
     /// leaf block is no longer stamped on flush.
     pub(crate) fn untrack_extent_leaf_block(&mut self, blk: u32) {
-        self.extent_leaf_blocks.retain(|(b, _)| *b != blk);
+        self.extent_leaf_blocks.remove(&blk);
     }
 
     /// Build the block-aligned metadata image set (block_no, full-block
@@ -4548,7 +4545,7 @@ impl Ext {
             inodes: Vec::new(),
             data_blocks: Vec::new(),
             dir_blocks: Vec::new(),
-            extent_leaf_blocks: Vec::new(),
+            extent_leaf_blocks: std::collections::HashMap::new(),
             dx_root_blocks: Vec::new(),
             dx_node_blocks: Vec::new(),
             inode_idx: std::collections::HashMap::new(),

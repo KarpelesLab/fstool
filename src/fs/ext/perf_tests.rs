@@ -768,3 +768,17 @@ fn rw_handle_defers_indirect_block_writes() {
     assert_eq!(read_whole(&re, &mut dev, ino, body.len()), body);
     assert_runs_match_file_block(&re, &mut dev, ino);
 }
+
+/// Extent-leaf registration is a map: idempotent, first owner wins, and
+/// untracking drops exactly the one block.
+#[test]
+fn extent_leaf_tracking_is_keyed_by_block() {
+    let (mut ext, _dev) = format(FsKind::Ext4, 1024, 4096, 256);
+    ext.track_extent_leaf_block(500, 12);
+    ext.track_extent_leaf_block(500, 13);
+    ext.track_extent_leaf_block(501, 13);
+    assert_eq!(ext.extent_leaf_blocks.get(&500), Some(&12));
+    ext.untrack_extent_leaf_block(500);
+    assert_eq!(ext.extent_leaf_blocks.get(&500), None);
+    assert_eq!(ext.extent_leaf_blocks.get(&501), Some(&13));
+}
