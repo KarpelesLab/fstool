@@ -214,15 +214,14 @@ struct InodeChunk {
 }
 
 impl InodeChunk {
+    /// Take the lowest free slot.
     fn alloc(&mut self) -> Option<u32> {
-        for i in 0..64 {
-            let mask = 1u64 << i;
-            if (self.ir_free & mask) != 0 {
-                self.ir_free &= !mask;
-                return Some(self.startino_ag + i);
-            }
+        if self.ir_free == 0 {
+            return None;
         }
-        None
+        let i = self.ir_free.trailing_zeros();
+        self.ir_free &= !(1u64 << i);
+        Some(self.startino_ag + i)
     }
 
     fn freecount(&self) -> u32 {
@@ -265,6 +264,11 @@ struct AgState {
     /// same blocks out twice. Empty for a single-leaf INOBT, whose leaf
     /// is the pre-reserved block 6.
     inobt_leaves: Vec<u32>,
+    /// Every chunk before this index is full, so inode allocation starts
+    /// its first-fit scan here instead of at chunk 0 (which made a bulk
+    /// build quadratic in the number of chunks). Only ever a lower
+    /// bound: `0` is always valid.
+    first_free_chunk: usize,
 }
 
 /// The AG's free space as BNO/CNT leaf records: every explicitly freed
@@ -326,6 +330,11 @@ pub struct WriteState {
     /// N children). Serialized once on eviction or at flush; path lookups
     /// read it as an in-memory overlay so staged children stay visible.
     dir_batch: DirBatch<u64, (String, u64, u8)>,
+    /// `dir_batch` indexed by name: parent inode → (name → first staged
+    /// child inode). Kept in step with every stage / take / drain so
+    /// [`Xfs::pending_child_ino`] is a hash probe rather than a scan of
+    /// a batch that can hold thousands of entries.
+    pending_names: std::collections::HashMap<u64, std::collections::HashMap<String, u64>>,
 }
 
 impl WriteState {
@@ -359,6 +368,7 @@ impl WriteState {
                 chunks,
                 freed_extents: Vec::new(),
                 inobt_leaves: Vec::new(),
+                first_free_chunk: 0,
             });
         }
         Self {
@@ -369,6 +379,7 @@ impl WriteState {
             inodes_used: 3,
             inodes_free: 61,
             dir_batch: DirBatch::new(DEFAULT_CAPACITY),
+            pending_names: std::collections::HashMap::new(),
         }
     }
 
@@ -563,6 +574,7 @@ impl Xfs {
                 chunks,
                 freed_extents,
                 inobt_leaves: Vec::new(),
+                first_free_chunk: 0,
             });
         }
 
@@ -574,6 +586,7 @@ impl Xfs {
             inodes_used,
             inodes_free,
             dir_batch: DirBatch::new(DEFAULT_CAPACITY),
+            pending_names: std::collections::HashMap::new(),
         });
         Ok(())
     }
@@ -816,11 +829,16 @@ impl Xfs {
                 let ag = (ws.next_inode_ag + offset) % agcount;
                 let ag_state = &mut ws.ags[ag as usize];
                 let mut found = None;
-                for chunk in &mut ag_state.chunks {
+                let from = ag_state.first_free_chunk.min(ag_state.chunks.len());
+                for (i, chunk) in ag_state.chunks.iter_mut().enumerate().skip(from) {
                     if let Some(rel) = chunk.alloc() {
                         found = Some(rel);
+                        ag_state.first_free_chunk = i;
                         break;
                     }
+                }
+                if found.is_none() {
+                    ag_state.first_free_chunk = ag_state.chunks.len();
                 }
                 found.map(|rel| (ag, rel))
             };
@@ -955,10 +973,11 @@ impl Xfs {
         }
         // Find the chunk that owns this ino (relative to AG).
         let ag_state = &mut ws.ags[ag as usize];
-        for chunk in &mut ag_state.chunks {
+        for (i, chunk) in ag_state.chunks.iter_mut().enumerate() {
             if agrel_ino >= chunk.startino_ag && agrel_ino < chunk.startino_ag + 64 {
                 let slot_in_chunk = agrel_ino - chunk.startino_ag;
                 if chunk.free_slot(slot_in_chunk) {
+                    ag_state.first_free_chunk = ag_state.first_free_chunk.min(i);
                     ws.inodes_used -= 1;
                     ws.inodes_free += 1;
                     return Ok((ag, slot));
@@ -1093,10 +1112,18 @@ impl Xfs {
         ftype: u8,
     ) -> Result<()> {
         self.ensure_write_state(dev)?;
-        let victim = self
-            .ws_mut()?
+        let ws = self.ws_mut()?;
+        let victim = ws
             .dir_batch
             .stage(parent_ino, (name.to_string(), child_ino, ftype));
+        if let Some((victim_ino, _)) = &victim {
+            ws.pending_names.remove(victim_ino);
+        }
+        ws.pending_names
+            .entry(parent_ino)
+            .or_default()
+            .entry(name.to_string())
+            .or_insert(child_ino);
         if let Some((victim_ino, entries)) = victim {
             self.serialize_dir(dev, victim_ino, &entries)?;
         }
@@ -1402,7 +1429,10 @@ impl Xfs {
     /// state.
     pub(crate) fn flush_dir_batches(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
         let pending = match self.write_state.as_mut() {
-            Some(ws) => ws.dir_batch.drain_all(),
+            Some(ws) => {
+                ws.pending_names.clear();
+                ws.dir_batch.drain_all()
+            }
             None => return Ok(()),
         };
         for (dir_ino, entries) in pending {
@@ -1420,7 +1450,10 @@ impl Xfs {
         dir_ino: u64,
     ) -> Result<()> {
         let entries = match self.write_state.as_mut() {
-            Some(ws) => ws.dir_batch.take(&dir_ino),
+            Some(ws) => {
+                ws.pending_names.remove(&dir_ino);
+                ws.dir_batch.take(&dir_ino)
+            }
             None => None,
         };
         if let Some(entries) = entries {
@@ -1435,11 +1468,10 @@ impl Xfs {
     pub(crate) fn pending_child_ino(&self, dir_ino: u64, name: &str) -> Option<u64> {
         self.write_state
             .as_ref()?
-            .dir_batch
-            .peek(&dir_ino)?
-            .iter()
-            .find(|(n, _, _)| n == name)
-            .map(|(_, ino, _)| *ino)
+            .pending_names
+            .get(&dir_ino)?
+            .get(name)
+            .copied()
     }
 
     /// Convenience: return the UUID we use for new metadata blocks.
@@ -3863,5 +3895,195 @@ mod tests {
             snapshot(&mut dev) == before,
             "flush_writes modified the image before reporting the failure"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // Bulk-build scaling: inode allocation starts at the first chunk
+    // with a free slot, staged directory children are found by name.
+    // -----------------------------------------------------------------
+
+    /// Every chunk below an AG's `first_free_chunk` hint is full, so
+    /// starting the first-fit scan there picks what a scan from chunk 0
+    /// would.
+    fn assert_chunk_hints(xfs: &super::super::Xfs) {
+        for (ag, st) in xfs.write_state.as_ref().unwrap().ags.iter().enumerate() {
+            let hint = st.first_free_chunk.min(st.chunks.len());
+            for (i, c) in st.chunks[..hint].iter().enumerate() {
+                assert_eq!(
+                    c.ir_free, 0,
+                    "ag {ag}: chunk {i} below hint {hint} has free slots"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inode_alloc_hint_keeps_first_fit_order() {
+        let mut dev = MemoryBackend::new(64 * 1024 * 1024);
+        let opts = super::super::FormatOpts::default();
+        let mut xfs = super::super::format(&mut dev, &opts).unwrap();
+        xfs.begin_writes([0u8; 16]);
+        let root = xfs.superblock().rootino;
+        // 10 directories of 40 files: small enough to stay block-format,
+        // which is what `remove` supports.
+        let mut dirs = Vec::new();
+        let mut inos = Vec::new();
+        for d in 0..10 {
+            let dir = xfs
+                .add_dir(&mut dev, root, &format!("d{d}"), EntryMeta::default())
+                .unwrap();
+            dirs.push(dir);
+            for i in 0..40 {
+                let mut src = std::io::Cursor::new(vec![b'x']);
+                let ino = xfs
+                    .add_file(
+                        &mut dev,
+                        dir,
+                        &format!("f{i}"),
+                        EntryMeta::default(),
+                        1,
+                        &mut src,
+                    )
+                    .unwrap();
+                if d == 0 {
+                    inos.push(ino);
+                }
+                assert_chunk_hints(&xfs);
+            }
+        }
+        let ws = xfs.write_state.as_ref().unwrap();
+        let chunks: usize = ws.ags.iter().map(|a| a.chunks.len()).sum();
+        assert!(chunks >= 410 / 64, "only {chunks} chunks for 410 inodes");
+        // Every AG's hint sits on (or past) its last chunk: earlier ones
+        // are full and are no longer rescanned.
+        for st in &ws.ags {
+            assert!(st.first_free_chunk + 1 >= st.chunks.len());
+        }
+        // Freeing a slot in an early chunk lowers the hint; the slot is
+        // handed out again (lowest-first) before any later free slot of
+        // that AG.
+        let victim = inos[3];
+        assert_eq!(xfs.remove(&mut dev, dirs[0], "f3").unwrap(), victim);
+        assert_chunk_hints(&xfs);
+        let agcount = xfs.write_state.as_ref().unwrap().ags.len();
+        let mut again = Vec::new();
+        for i in 0..agcount {
+            let mut src = std::io::Cursor::new(vec![b'y']);
+            again.push(
+                xfs.add_file(
+                    &mut dev,
+                    dirs[0],
+                    &format!("g{i}"),
+                    EntryMeta::default(),
+                    1,
+                    &mut src,
+                )
+                .unwrap(),
+            );
+            assert_chunk_hints(&xfs);
+        }
+        assert!(again.contains(&victim), "{victim} not reused: {again:?}");
+        xfs.flush_writes(&mut dev).unwrap();
+        let ro = super::super::Xfs::open(&mut dev).unwrap();
+        let user_entries = |dev: &mut MemoryBackend, p: &str| {
+            ro.list_path(dev, p)
+                .unwrap()
+                .iter()
+                .filter(|e| e.name != "." && e.name != "..")
+                .count()
+        };
+        assert_eq!(user_entries(&mut dev, "/d0"), 40 - 1 + agcount);
+        assert_eq!(user_entries(&mut dev, "/d9"), 40);
+    }
+
+    /// The staged-entry name index answers exactly what a scan of the
+    /// directory's batch would, through staging, eviction (more than
+    /// `DEFAULT_CAPACITY` directories staged), per-directory take and
+    /// drain at flush.
+    #[test]
+    fn staged_children_resolve_through_the_name_index() {
+        fn scan(xfs: &super::super::Xfs, dir: u64, name: &str) -> Option<u64> {
+            xfs.write_state
+                .as_ref()?
+                .dir_batch
+                .peek(&dir)?
+                .iter()
+                .find(|(n, _, _)| n == name)
+                .map(|(_, ino, _)| *ino)
+        }
+
+        let mut dev = MemoryBackend::new(64 * 1024 * 1024);
+        let opts = super::super::FormatOpts::default();
+        let mut xfs = super::super::format(&mut dev, &opts).unwrap();
+        xfs.add_dir_path(&mut dev, "/big", EntryMeta::default())
+            .unwrap();
+        let big = xfs.lookup_path_ino(&mut dev, "/big").unwrap();
+        let n = 300usize;
+        let mut dirs = Vec::new();
+        for i in 0..n {
+            dirs.push(
+                xfs.add_dir_path(&mut dev, &format!("/big/d{i}"), EntryMeta::default())
+                    .unwrap(),
+            );
+        }
+        // All of /big's children are staged: the index agrees with the
+        // batch, and lookups resolve through it.
+        for (i, &d) in dirs.iter().enumerate() {
+            let name = format!("d{i}");
+            assert_eq!(xfs.pending_child_ino(big, &name), scan(&xfs, big, &name));
+            assert_eq!(xfs.pending_child_ino(big, &name), Some(d));
+        }
+        assert_eq!(xfs.pending_child_ino(big, "nope"), None);
+        // One file in every subdirectory stages entries under 300 other
+        // directory keys, evicting /big's batch (and most of the others).
+        for i in 0..n {
+            let mut src = std::io::Cursor::new(vec![b'z'; 3]);
+            xfs.add_file_path(
+                &mut dev,
+                &format!("/big/d{i}/f"),
+                EntryMeta::default(),
+                3,
+                &mut src,
+            )
+            .unwrap();
+        }
+        for (i, &d) in dirs.iter().enumerate() {
+            let name = format!("d{i}");
+            assert_eq!(xfs.pending_child_ino(big, &name), scan(&xfs, big, &name));
+            assert_eq!(xfs.pending_child_ino(d, "f"), scan(&xfs, d, "f"));
+            assert_eq!(
+                xfs.lookup_path_ino(&mut dev, &format!("/big/{name}"))
+                    .unwrap(),
+                d
+            );
+            assert!(
+                xfs.lookup_path_ino(&mut dev, &format!("/big/{name}/f"))
+                    .is_ok()
+            );
+        }
+        xfs.flush_one_dir_batch(&mut dev, dirs[n - 1]).unwrap();
+        assert_eq!(xfs.pending_child_ino(dirs[n - 1], "f"), None);
+        assert!(
+            xfs.lookup_path_ino(&mut dev, &format!("/big/d{}/f", n - 1))
+                .is_ok()
+        );
+        xfs.flush_writes(&mut dev).unwrap();
+        assert_eq!(xfs.pending_child_ino(dirs[0], "f"), None);
+
+        let ro = super::super::Xfs::open(&mut dev).unwrap();
+        let listed = ro.list_path(&mut dev, "/big").unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .filter(|e| e.name != "." && e.name != "..")
+                .count(),
+            n
+        );
+        for i in 0..n {
+            assert!(
+                ro.lookup_path_ino(&mut dev, &format!("/big/d{i}/f"))
+                    .is_ok()
+            );
+        }
     }
 }
