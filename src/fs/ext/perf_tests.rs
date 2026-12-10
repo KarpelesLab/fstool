@@ -253,3 +253,133 @@ fn small_unaligned_reads_round_trip() {
     r.read_exact(&mut buf).unwrap();
     assert_eq!(buf, body[2048..2048 + 4096]);
 }
+
+fn add_file_in(ext: &mut Ext, dev: &mut CountingDev, dir: u32, name: &str, body: &[u8]) -> u32 {
+    ext.add_file_to_streaming(
+        dev,
+        dir,
+        name.as_bytes(),
+        &mut std::io::Cursor::new(body.to_vec()),
+        body.len() as u64,
+        FileMeta::default(),
+    )
+    .expect("add file")
+}
+
+/// Listing a directory read every child's inode with its own 128-byte
+/// device read. Children with neighbouring inode numbers share an
+/// inode-table block, now read once.
+#[test]
+fn list_reads_each_inode_table_block_once() {
+    let (mut ext, mut dev) = format(FsKind::Ext4, 4096, 4096, 1024);
+    let mut expected = Vec::new();
+    for i in 0..400u32 {
+        let name = format!("file_{i:04}");
+        let body = vec![b'x'; (i % 7) as usize + 1];
+        let ino = add_file(&mut ext, &mut dev, &name, &body);
+        expected.push((name, ino, body.len() as u64));
+    }
+    ext.flush(&mut dev).unwrap();
+    // Fresh handle: nothing staged, every inode comes from the device.
+    let ext = Ext::open(&mut dev).unwrap();
+    dev.reset();
+    let listed = ext.list_inode(&mut dev, constants::INO_ROOT_DIR).unwrap();
+    for (name, ino, size) in &expected {
+        let e = listed
+            .iter()
+            .find(|e| &e.name == name)
+            .unwrap_or_else(|| panic!("{name} not listed"));
+        assert_eq!(e.inode, *ino);
+        assert_eq!(e.size, *size);
+        assert!(matches!(e.kind, crate::fs::EntryKind::Regular));
+    }
+    assert_eq!(listed.len(), 400 + 3, "., .., lost+found and the files");
+    // 400 inodes at 256 bytes = 25 table blocks, plus the directory's
+    // own inode and blocks. Per-entry reads would be > 400.
+    assert!(
+        dev.reads <= 40,
+        "{} device reads to list 400 entries",
+        dev.reads
+    );
+}
+
+/// A name in an HTree-indexed directory is found by reading the dx_root
+/// and the one leaf its hash routes to, not by scanning every block.
+/// Names that aren't there still fall back to the linear scan.
+#[test]
+fn indexed_lookup_reads_one_leaf() {
+    let (mut ext, mut dev) = format(FsKind::Ext4, 4096, 8192, 2048);
+    let names: Vec<String> = (0..1200).map(|i| format!("entry-number-{i:05}")).collect();
+    let refs: Vec<&[u8]> = names.iter().map(|n| n.as_bytes()).collect();
+    let dir = ext
+        .add_dir_indexed(
+            &mut dev,
+            constants::INO_ROOT_DIR,
+            b"idx",
+            FileMeta::with_mode(0o755),
+            &refs,
+        )
+        .unwrap();
+    let mut inos = Vec::new();
+    for n in &names {
+        inos.push(add_file_in(&mut ext, &mut dev, dir, n, b"z"));
+    }
+    ext.flush(&mut dev).unwrap();
+    let ext = Ext::open(&mut dev).unwrap();
+    let dir_inode = ext.read_inode(&mut dev, dir).unwrap();
+    assert_ne!(dir_inode.flags & constants::EXT4_INDEX_FL, 0);
+    let dir_blocks = dir_inode.file_size() / 4096;
+    assert!(dir_blocks >= 8, "want a multi-leaf index, got {dir_blocks}");
+
+    for i in (0..names.len()).step_by(97) {
+        dev.reset();
+        let got = ext
+            .lookup_dir_entry(&mut dev, dir, names[i].as_bytes())
+            .unwrap();
+        assert_eq!(got, Some(inos[i]), "{}", names[i]);
+        // Directory inode + dx_root + one leaf.
+        assert!(
+            dev.read_bytes <= 3 * 4096,
+            "{} bytes read to look up {}",
+            dev.read_bytes,
+            names[i]
+        );
+    }
+    assert_eq!(
+        ext.lookup_dir_entry(&mut dev, dir, b"not-there").unwrap(),
+        None
+    );
+    assert_eq!(
+        ext.path_to_inode(&mut dev, &format!("/idx/{}", names[5]))
+            .unwrap(),
+        inos[5]
+    );
+}
+
+/// Linear lookup in an unindexed multi-block directory still finds every
+/// name (including ones in later blocks) and reports misses.
+#[test]
+fn linear_lookup_finds_names_in_every_block() {
+    let (mut ext, mut dev) = format(FsKind::Ext2, 1024, 8192, 1024);
+    let mut inos = Vec::new();
+    for i in 0..300u32 {
+        inos.push(add_file(&mut ext, &mut dev, &format!("n{i}"), b"q"));
+    }
+    ext.flush(&mut dev).unwrap();
+    let ext = Ext::open(&mut dev).unwrap();
+    for (i, ino) in inos.iter().enumerate() {
+        let got = ext
+            .lookup_dir_entry(
+                &mut dev,
+                constants::INO_ROOT_DIR,
+                format!("n{i}").as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(got, Some(*ino));
+    }
+    assert_eq!(
+        ext.lookup_dir_entry(&mut dev, constants::INO_ROOT_DIR, b"nope")
+            .unwrap(),
+        None
+    );
+}

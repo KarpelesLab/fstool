@@ -33,6 +33,7 @@ pub mod rw;
 pub mod superblock;
 pub mod xattr;
 
+mod dirscan;
 mod map;
 #[cfg(test)]
 mod perf_tests;
@@ -4522,16 +4523,12 @@ impl Ext {
         let metadata_csum =
             self.sb.feature_ro_compat & constants::feature::RO_COMPAT_METADATA_CSUM != 0;
         let indexed = inode.flags & constants::EXT4_INDEX_FL != 0;
-        let mut block_buf = vec![0u8; bs as usize];
-        for n in 0..n_blocks {
-            let blk = self.file_block(dev, &inode, n)?;
-            if blk == 0 {
-                continue;
-            }
-            self.read_block(dev, blk, &mut block_buf)?;
-            let data = dirent_area(&block_buf, indexed && n == 0, metadata_csum);
-            self.decode_directory_entries(data, with_filetype, dev, &mut out)?;
-        }
+        let mut itable = dirscan::InodeBlockCache::default();
+        self.for_each_dir_block(dev, &inode, n_blocks, |dev, n, block| {
+            let data = dirent_area(block, indexed && n == 0, metadata_csum);
+            self.decode_directory_entries(data, with_filetype, dev, &mut itable, &mut out)?;
+            Ok(true)
+        })?;
         Ok(out)
     }
 
@@ -4540,6 +4537,7 @@ impl Ext {
         bytes: &[u8],
         with_filetype: bool,
         dev: &mut dyn BlockDevice,
+        itable: &mut dirscan::InodeBlockCache,
         out: &mut Vec<crate::fs::DirEntry>,
     ) -> Result<()> {
         let mut off = 0usize;
@@ -4567,7 +4565,7 @@ impl Ext {
             let child = if entry.inode > self.sb.inodes_count {
                 None
             } else {
-                self.read_inode(dev, entry.inode).ok()
+                self.read_inode_cached(dev, entry.inode, itable).ok()
             };
             let (kind, size) = match child {
                 Some(child) => {
@@ -4644,19 +4642,19 @@ impl Ext {
         let with_filetype = self.has_filetype();
         let metadata_csum = self.has_metadata_csum();
         let indexed = inode.flags & constants::EXT4_INDEX_FL != 0;
-        let mut block_buf = vec![0u8; bs as usize];
-        for n in 0..n_blocks {
-            let blk = self.file_block(dev, &inode, n)?;
-            if blk == 0 {
-                continue;
-            }
-            self.read_block(dev, blk, &mut block_buf)?;
-            let data = dirent_area(&block_buf, indexed && n == 0, metadata_csum);
-            if let Some(ino) = self.find_name_in_dir_block(data, with_filetype, name)? {
-                return Ok(Some(ino));
-            }
+        // Indexed directory: the hash names the one leaf to search. A
+        // miss there is not trusted (collision chains, entries placed
+        // by an index-unaware writer); the linear scan below decides.
+        if indexed && let Some(ino) = self.htree_find(dev, &inode, n_blocks, name)? {
+            return Ok(Some(ino));
         }
-        Ok(None)
+        let mut found = None;
+        self.for_each_dir_block(dev, &inode, n_blocks, |_, n, block| {
+            let data = dirent_area(block, indexed && n == 0, metadata_csum);
+            found = self.find_name_in_dir_block(data, with_filetype, name)?;
+            Ok(found.is_none())
+        })?;
+        Ok(found)
     }
 
     /// Scan one directory block's dirent list for `name`. Skips free
