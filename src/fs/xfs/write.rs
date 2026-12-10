@@ -2486,6 +2486,18 @@ impl Xfs {
             // level 1); more chunks make block 6 the root node (level 1)
             // over the reserved leaves.
             let n_chunks = ag_state.chunks.len();
+            // INOBT records must be in ascending `startino` order (the
+            // kernel and xfs_repair binary-search them). `chunks` is in
+            // allocation order, which differs once a chunk lands in a
+            // reused extent below existing chunks.
+            let inobt_recs: std::borrow::Cow<'_, [InodeChunk]> =
+                if ag_state.chunks.is_sorted_by_key(|c| c.startino_ag) {
+                    std::borrow::Cow::Borrowed(&ag_state.chunks)
+                } else {
+                    let mut v = ag_state.chunks.clone();
+                    v.sort_by_key(|c| c.startino_ag);
+                    std::borrow::Cow::Owned(v)
+                };
             let inobt_multi = !ag_state.inobt_leaves.is_empty();
             let n_leaves = ag_state.inobt_leaves.len();
 
@@ -2573,7 +2585,7 @@ impl Xfs {
 
             if !inobt_multi {
                 let mut inobt = vec![0u8; XFS_BLOCKSIZE as usize];
-                write_inobt_leaf(&mut inobt, &ag_state.chunks, 6, u32::MAX, u32::MAX);
+                write_inobt_leaf(&mut inobt, &inobt_recs, 6, u32::MAX, u32::MAX);
                 dev.write_at(ag_byte + 6 * bs, &inobt)?;
             } else {
                 // Leaves at inobt_leaf_start + j, chained left↔right; the
@@ -2587,7 +2599,7 @@ impl Xfs {
                 for j in 0..n_leaves {
                     let lo = j * per_leaf;
                     let hi = ((j + 1) * per_leaf).min(n_chunks);
-                    let recs = &ag_state.chunks[lo..hi];
+                    let recs = &inobt_recs[lo..hi];
                     let leaf_agblk = ag_state.inobt_leaves[j];
                     let leftsib = if j > 0 {
                         ag_state.inobt_leaves[j - 1]
@@ -4167,6 +4179,165 @@ mod tests {
         let dup = AgState::new(0, vec![chunk(64), chunk(64)], Vec::new());
         assert!(!dup.chunks_disjoint);
         assert_eq!(dup.chunk_of(70), Some(0));
+    }
+
+    /// INOBT records of AG 0 as `(startino_ag, freecount, ir_free)`,
+    /// read straight from the single-leaf tree at AG block 6.
+    fn inobt_leaf_records(dev: &mut MemoryBackend) -> Vec<(u32, u32, u64)> {
+        let mut blk = vec![0u8; XFS_BLOCKSIZE as usize];
+        dev.read_at(6 * XFS_BLOCKSIZE as u64, &mut blk).unwrap();
+        assert_eq!(
+            u32::from_be_bytes(blk[0..4].try_into().unwrap()),
+            XFS_IBT_CRC_MAGIC
+        );
+        assert_eq!(u16::from_be_bytes(blk[4..6].try_into().unwrap()), 0);
+        let n = u16::from_be_bytes(blk[6..8].try_into().unwrap()) as usize;
+        (0..n)
+            .map(|i| {
+                let o = XFS_BTREE_SBLOCK_V5_SIZE + i * 16;
+                (
+                    u32::from_be_bytes(blk[o..o + 4].try_into().unwrap()),
+                    u32::from_be_bytes(blk[o + 4..o + 8].try_into().unwrap()),
+                    u64::from_be_bytes(blk[o + 8..o + 16].try_into().unwrap()),
+                )
+            })
+            .collect()
+    }
+
+    /// A new inode chunk can land in a freed extent *below* chunks
+    /// allocated earlier; the INOBT must still list its records in
+    /// ascending `startino` order (it used to follow allocation order,
+    /// an invalid B-tree the kernel cannot search).
+    #[test]
+    fn inobt_records_sorted_after_low_chunk_reuse() {
+        let mut dev = MemoryBackend::new(64 * 1024 * 1024);
+        let opts = super::super::FormatOpts::default();
+        let mut xfs = super::super::format(&mut dev, &opts).unwrap();
+        xfs.begin_writes([0u8; 16]);
+        assert_eq!(xfs.ag_count(), 1);
+        let root = xfs.superblock().rootino;
+        fn add(
+            xfs: &mut super::super::Xfs,
+            dev: &mut MemoryBackend,
+            dir: u64,
+            name: &str,
+            body: Vec<u8>,
+        ) -> u64 {
+            let len = body.len() as u64;
+            let mut src = std::io::Cursor::new(body);
+            xfs.add_file(dev, dir, name, EntryMeta::default(), len, &mut src)
+                .unwrap()
+        }
+        // Four 8-block (one inode chunk) files at starts s, s+9, s+18,
+        // s+27 (a 1-block file between each), so one of them starts on
+        // an INODE_CHUNK_ALIGN boundary whatever `s` is.
+        let chunk_bytes =
+            (XFS_INODES_PER_CHUNK as usize / XFS_INOPBLOCK as usize) * XFS_BLOCKSIZE as usize;
+        for i in 0..4 {
+            add(
+                &mut xfs,
+                &mut dev,
+                root,
+                &format!("f{i}"),
+                vec![i as u8; chunk_bytes],
+            );
+            add(
+                &mut xfs,
+                &mut dev,
+                root,
+                &format!("g{i}"),
+                vec![b'g', i as u8],
+            );
+        }
+        // Fill the root chunk so the next chunk is bump-allocated above
+        // the four files.
+        let e = xfs
+            .add_dir(&mut dev, root, "e", EntryMeta::default())
+            .unwrap();
+        for i in 0..60 {
+            add(&mut xfs, &mut dev, e, &format!("e{i}"), Vec::new());
+        }
+        assert_eq!(xfs.write_state.as_ref().unwrap().ags[0].chunks.len(), 2);
+        // Free the four extents, then use up every free inode so a third
+        // chunk is needed: it takes the aligned freed extent.
+        for i in 0..4 {
+            xfs.remove(&mut dev, root, &format!("f{i}")).unwrap();
+        }
+        let h = xfs
+            .add_dir(&mut dev, root, "h", EntryMeta::default())
+            .unwrap();
+        let mut h_inos = Vec::new();
+        for i in 0..70 {
+            h_inos.push(add(&mut xfs, &mut dev, h, &format!("h{i}"), vec![b'h'; 3]));
+        }
+        {
+            let chunks = &xfs.write_state.as_ref().unwrap().ags[0].chunks;
+            assert_eq!(chunks.len(), 3);
+            assert!(
+                chunks[2].startino_ag < chunks[1].startino_ag,
+                "scenario did not reuse a low extent for the new chunk: {chunks:?}"
+            );
+        }
+        let mut expect: Vec<(u32, u64)> = xfs.write_state.as_ref().unwrap().ags[0]
+            .chunks
+            .iter()
+            .map(|c| (c.startino_ag, c.ir_free))
+            .collect();
+        expect.sort();
+        xfs.flush_writes(&mut dev).unwrap();
+
+        let recs = inobt_leaf_records(&mut dev);
+        assert!(
+            recs.windows(2).all(|w| w[0].0 < w[1].0),
+            "INOBT records out of order: {recs:?}"
+        );
+        let got: Vec<(u32, u64)> = recs.iter().map(|r| (r.0, r.2)).collect();
+        assert_eq!(got, expect);
+        for r in &recs {
+            assert_eq!(r.1, r.2.count_ones());
+        }
+
+        // Every inode is reachable: through the directories, and through
+        // the INOBT the writer state is rebuilt from.
+        let ro = super::super::Xfs::open(&mut dev).unwrap();
+        let count = |dev: &mut MemoryBackend, p: &str| {
+            ro.list_path(dev, p)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.name != "." && e.name != "..")
+                .count()
+        };
+        assert_eq!(count(&mut dev, "/"), 6);
+        assert_eq!(count(&mut dev, "/e"), 60);
+        assert_eq!(count(&mut dev, "/h"), 70);
+        for (i, &ino) in h_inos.iter().enumerate() {
+            assert_eq!(
+                ro.lookup_path_ino(&mut dev, &format!("/h/h{i}")).unwrap(),
+                ino
+            );
+            let mut out = Vec::new();
+            let mut r = ro.open_file_reader(&mut dev, &format!("/h/h{i}")).unwrap();
+            std::io::Read::read_to_end(&mut r, &mut out).unwrap();
+            assert_eq!(out, b"hhh");
+        }
+        let mut rw = super::super::Xfs::open(&mut dev).unwrap();
+        rw.resume_writes(&mut dev).unwrap();
+        let st = &rw.write_state.as_ref().unwrap().ags[0];
+        let inopblog = rw.sb.inopblog as u32;
+        let agblklog = rw.sb.agblklog as u32;
+        let agrel_mask = (1u64 << (inopblog + agblklog)) - 1;
+        for &ino in &h_inos {
+            let agrel = (ino & agrel_mask) as u32;
+            let c = st
+                .chunk_of(agrel)
+                .unwrap_or_else(|| panic!("inode {ino} not in INOBT"));
+            let slot = agrel - st.chunks[c].startino_ag;
+            assert_eq!(
+                st.chunks[c].ir_free & (1u64 << slot),
+                0,
+                "inode {ino} marked free"
+            );
+        }
     }
 
     /// A bulk remove frees every inode through the chunk index and the

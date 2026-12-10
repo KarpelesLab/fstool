@@ -848,3 +848,88 @@ fn xfs_writer_large_directory_leaf_and_node() {
         assert_eq!(files, n, "directory of {n} files: listed {files} back");
     }
 }
+
+/// A new inode chunk placed in a freed extent *below* earlier chunks
+/// must still leave the inode B-tree in `startino` order: remove four
+/// chunk-sized files (one of them chunk-aligned), then allocate enough
+/// inodes to need a fresh chunk, which reuses that low extent.
+/// `xfs_repair -n` must not report out-of-order INOBT records.
+#[cfg(unix)]
+#[test]
+fn xfs_writer_inobt_sorted_after_low_chunk_reuse() {
+    let Some(_) = which("xfs_repair") else {
+        eprintln!("skipping: xfs_repair not installed");
+        return;
+    };
+    fn add(x: &mut Xfs, dev: &mut dyn BlockDevice, dir: u64, name: &str, body: Vec<u8>) {
+        let len = body.len() as u64;
+        let mut src = std::io::Cursor::new(body);
+        x.add_file(dev, dir, name, EntryMeta::default(), len, &mut src)
+            .unwrap();
+    }
+    let size: u64 = 64 * 1024 * 1024;
+    let tmp = NamedTempFile::new().unwrap();
+    let mut dev = FileBackend::create(tmp.path(), size).unwrap();
+    let mut opts = FormatOpts::default();
+    opts.uuid = [0x5au8; 16];
+    {
+        let mut x = xfs::format(&mut dev, &opts).unwrap();
+        x.begin_writes(opts.uuid);
+        let root = x.superblock().rootino;
+        // 8 blocks = one 64-inode chunk of 512-byte inodes.
+        for i in 0..4 {
+            add(
+                &mut x,
+                &mut dev,
+                root,
+                &format!("f{i}"),
+                vec![1u8; 32 * 1024],
+            );
+            add(&mut x, &mut dev, root, &format!("g{i}"), vec![2u8; 2]);
+        }
+        let e = x
+            .add_dir(&mut dev, root, "e", EntryMeta::default())
+            .unwrap();
+        for i in 0..60 {
+            add(&mut x, &mut dev, e, &format!("e{i}"), Vec::new());
+        }
+        for i in 0..4 {
+            x.remove(&mut dev, root, &format!("f{i}")).unwrap();
+        }
+        let h = x
+            .add_dir(&mut dev, root, "h", EntryMeta::default())
+            .unwrap();
+        for i in 0..70 {
+            add(&mut x, &mut dev, h, &format!("h{i}"), vec![3u8; 3]);
+        }
+        x.flush_writes(&mut dev).unwrap();
+    }
+    dev.sync().unwrap();
+    drop(dev);
+
+    let out = Command::new("xfs_repair")
+        .args(["-n", "-o", "force_geometry"])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !combined.contains("out-of-order"),
+        "xfs_repair flagged out-of-order B-tree records:\n{combined}"
+    );
+    assert_xfs_repair_clean(tmp.path());
+
+    let mut dev = FileBackend::open(tmp.path()).unwrap();
+    let x = Xfs::open(&mut dev).unwrap();
+    let n = x
+        .list_path(&mut dev, "/h")
+        .unwrap()
+        .iter()
+        .filter(|e| e.name != "." && e.name != "..")
+        .count();
+    assert_eq!(n, 70);
+}
