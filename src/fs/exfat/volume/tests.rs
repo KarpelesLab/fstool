@@ -24,6 +24,9 @@ pub(crate) struct RamCard {
     sector_size: u32,
     reads: u32,
     writes: u32,
+    /// `read_sectors` / `write_sectors` calls, however many sectors each.
+    read_calls: u32,
+    write_calls: u32,
 }
 
 impl RamCard {
@@ -33,6 +36,8 @@ impl RamCard {
             sector_size: 512,
             reads: 0,
             writes: 0,
+            read_calls: 0,
+            write_calls: 0,
         }
     }
 }
@@ -57,6 +62,7 @@ impl SectorDriver for RamCard {
         let at = lba as usize * self.sector_size as usize;
         assert!(at + buf.len() <= self.data.len(), "read past the card");
         self.reads += (buf.len() / self.sector_size as usize) as u32;
+        self.read_calls += 1;
         buf.copy_from_slice(&self.data[at..at + buf.len()]);
         Ok(())
     }
@@ -70,6 +76,7 @@ impl SectorDriver for RamCard {
         let at = lba as usize * self.sector_size as usize;
         assert!(at + buf.len() <= self.data.len(), "write past the card");
         self.writes += (buf.len() / self.sector_size as usize) as u32;
+        self.write_calls += 1;
         self.data[at..at + buf.len()].copy_from_slice(buf);
         Ok(())
     }
@@ -354,6 +361,50 @@ fn a_file_spanning_many_clusters_reads_back() {
         out.extend_from_slice(&buf[..n]);
     }
     assert_eq!(out, body);
+}
+
+/// Whole-sector transfers run on across physically consecutive clusters:
+/// a 64-cluster file is written and read back in a handful of device
+/// calls, not one per cluster.
+#[test]
+fn contiguous_clusters_move_in_one_transfer() {
+    let mut vol = fresh();
+    let cb = vol.cluster_bytes() as usize;
+    let body: Vec<u8> = (0..64 * cb + 100).map(|i| (i * 7 % 253) as u8).collect();
+    let mut f = vol.open_or_create_file("/big.bin").unwrap();
+    vol.driver_mut().write_calls = 0;
+    f.write_all(&mut vol, &body).unwrap();
+    let calls = vol.driver().write_calls;
+    f.flush(&mut vol).unwrap();
+    assert!(calls <= 12, "{calls} write calls for 64 clusters");
+
+    let mut vol = remount(vol);
+    let mut f = vol.open_file("/big.bin").unwrap();
+    vol.driver_mut().read_calls = 0;
+    let mut back = vec![0u8; body.len()];
+    f.read_exact(&mut vol, &mut back).unwrap();
+    assert_eq!(back, body);
+    let calls = vol.driver().read_calls;
+    assert!(calls <= 6, "{calls} read calls for 64 clusters");
+
+    // Unaligned reads across cluster seams still land.
+    for (at, len) in [(cb - 3, cb + 10), (5, 3 * cb), (body.len() - 150, 150)] {
+        f.seek(at as u64);
+        let mut part = vec![0u8; len];
+        f.read_exact(&mut vol, &mut part).unwrap();
+        assert_eq!(part, body[at..at + len], "@{at}+{len}");
+    }
+
+    // An in-place overwrite coalesces too.
+    let fresh_body: Vec<u8> = body.iter().map(|b| b ^ 0x5A).collect();
+    f.seek(0);
+    vol.driver_mut().write_calls = 0;
+    f.write_all(&mut vol, &fresh_body).unwrap();
+    let calls = vol.driver().write_calls;
+    assert!(calls <= 6, "{calls} write calls for an overwrite");
+    f.flush(&mut vol).unwrap();
+    let mut vol = remount(vol);
+    assert_eq!(read_all(&mut vol, "/big.bin"), fresh_body);
 }
 
 #[test]

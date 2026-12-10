@@ -75,6 +75,20 @@ impl<'a> ExfatFileHandle<'a> {
         self.fs.boot.cluster_byte_offset(cluster)
     }
 
+    /// Device extents backing the file byte range `[pos, pos + len)`,
+    /// physically consecutive clusters merged: `(device offset, length)`.
+    /// Collected so the caller can then borrow the device mutably.
+    fn extents(&self, pos: u64, len: u64) -> Vec<(u64, u64)> {
+        super::extents(
+            &self.chain,
+            self.cluster_size(),
+            self.fs.boot.cluster_heap_byte_offset(),
+            pos,
+            len,
+        )
+        .collect()
+    }
+
     /// Patch fields of the in-memory entry set so that on `sync` we write
     /// back consistent DataLength / ValidDataLength / FirstCluster /
     /// secondary flags.
@@ -255,28 +269,16 @@ impl<'a> ExfatFileHandle<'a> {
         if from >= to {
             return Ok(());
         }
-        let cb = self.cluster_size();
-        let mut pos = from;
-        // Reusable zero scratch buffer, capped at one cluster.
-        let zero = vec![0u8; cb.min(64 * 1024) as usize];
-        while pos < to {
-            let cluster_idx = (pos / cb) as usize;
-            let cluster_off = pos % cb;
-            if cluster_idx >= self.chain.len() {
-                return Err(crate::Error::InvalidImage(
-                    "exfat: zero_range past chain".into(),
-                ));
-            }
-            let cluster = self.chain[cluster_idx];
-            let in_cluster = (cb - cluster_off).min(to - pos);
-            let mut written: u64 = 0;
-            while written < in_cluster {
-                let n = (in_cluster - written).min(zero.len() as u64) as usize;
-                let disk_off = self.cluster_disk_offset(cluster) + cluster_off + written;
-                self.dev.write_at(disk_off, &zero[..n])?;
-                written += n as u64;
-            }
-            pos += in_cluster;
+        // One `zero_range` per physically contiguous run.
+        let mut done = 0u64;
+        for (off, n) in self.extents(from, to - from) {
+            self.dev.zero_range(off, n)?;
+            done += n;
+        }
+        if done < to - from {
+            return Err(crate::Error::InvalidImage(
+                "exfat: zero_range past chain".into(),
+            ));
         }
         Ok(())
     }
@@ -290,21 +292,31 @@ impl<'a> ExfatFileHandle<'a> {
         }
         let cb = self.cluster_size();
         let avail = self.len - self.pos;
-        let cluster_idx = (self.pos / cb) as usize;
-        let cluster_off = self.pos % cb;
-        if cluster_idx >= self.chain.len() {
+        if (self.pos / cb) as usize >= self.chain.len() {
             return Ok(0);
         }
-        let in_cluster = cb - cluster_off;
-        let mut want = (buf.len() as u64).min(in_cluster).min(avail);
+        let mut want = (buf.len() as u64).min(avail);
         if self.pos < self.valid_len {
+            // As far as one physically contiguous run reaches, stopping at
+            // ValidDataLength so the next call zero-fills from there.
             want = want.min(self.valid_len - self.pos);
-            let cluster = self.chain[cluster_idx];
-            let disk_off = self.cluster_disk_offset(cluster) + cluster_off;
+            let Some((disk_off, n)) = super::first_extent(
+                &self.chain,
+                cb,
+                self.fs.boot.cluster_heap_byte_offset(),
+                self.pos,
+                want,
+            ) else {
+                return Ok(0);
+            };
+            want = n;
             self.dev
                 .read_at(disk_off, &mut buf[..want as usize])
                 .map_err(crate::io::Error::other)?;
         } else {
+            // Zeros up to the end of the allocation the cursor sits in.
+            let in_chain = self.chain.len() as u64 * cb - self.pos;
+            want = want.min(in_chain);
             buf[..want as usize].fill(0);
         }
         self.pos += want;
@@ -351,19 +363,18 @@ impl<'a> ExfatFileHandle<'a> {
         let new_end = self.pos + buf.len() as u64;
         self.ensure_capacity(new_end)?;
 
-        // Phase 3: write the buffer cluster-by-cluster.
-        let cb = self.cluster_size();
+        // Phase 3: write the buffer, one transfer per physically
+        // contiguous run of the chain.
         let mut written: usize = 0;
-        while written < buf.len() {
-            let p = self.pos + written as u64;
-            let cluster_idx = (p / cb) as usize;
-            let cluster_off = p % cb;
-            let cluster = self.chain[cluster_idx];
-            let in_cluster = (cb - cluster_off).min((buf.len() - written) as u64) as usize;
-            let disk_off = self.cluster_disk_offset(cluster) + cluster_off;
-            self.dev
-                .write_at(disk_off, &buf[written..written + in_cluster])?;
-            written += in_cluster;
+        for (disk_off, n) in self.extents(self.pos, buf.len() as u64) {
+            let n = n as usize;
+            self.dev.write_at(disk_off, &buf[written..written + n])?;
+            written += n;
+        }
+        if written != buf.len() {
+            return Err(crate::Error::InvalidImage(
+                "exfat: write past the cluster chain".into(),
+            ));
         }
 
         // Phase 4: update length + entry bytes if we extended past EOF.
@@ -497,25 +508,7 @@ impl Exfat {
             ));
         }
         let (leaf, prefix) = parts.split_last().unwrap();
-        let mut parent_cluster = self.boot.first_cluster_of_root_directory;
-        for part in prefix {
-            let bytes = self.read_dir_bytes(dev, parent_cluster)?;
-            let next = super::iter_file_sets(&bytes)?
-                .into_iter()
-                .find(|e| self.name_matches(&e.name_utf16, part))
-                .ok_or_else(|| {
-                    crate::Error::InvalidArgument(format!(
-                        "exfat: no such entry {part:?} under {path:?}"
-                    ))
-                })?;
-            if !next.is_directory {
-                return Err(crate::Error::InvalidArgument(format!(
-                    "exfat: {part:?} is not a directory"
-                )));
-            }
-            self.note_parent(next.first_cluster, parent_cluster);
-            parent_cluster = next.first_cluster;
-        }
+        let parent_cluster = self.walk_dirs_indexed(dev, prefix, path)?;
 
         // Look up the leaf in the parent directory.
         let found = self.find_entry_in_dir(dev, parent_cluster, leaf)?;
@@ -593,24 +586,7 @@ impl Exfat {
             ));
         }
         let (leaf, prefix) = parts.split_last().unwrap();
-        let mut parent_cluster = self.boot.first_cluster_of_root_directory;
-        for part in prefix {
-            let bytes = self.read_dir_bytes(dev, parent_cluster)?;
-            let next = super::iter_file_sets(&bytes)?
-                .into_iter()
-                .find(|e| self.name_matches(&e.name_utf16, part))
-                .ok_or_else(|| {
-                    crate::Error::InvalidArgument(format!(
-                        "exfat: no such entry {part:?} under {path:?}"
-                    ))
-                })?;
-            if !next.is_directory {
-                return Err(crate::Error::InvalidArgument(format!(
-                    "exfat: {part:?} is not a directory"
-                )));
-            }
-            parent_cluster = next.first_cluster;
-        }
+        let parent_cluster = self.walk_dirs_indexed(dev, prefix, path)?;
         let (pos, set, total) = self
             .find_entry_in_dir(dev, parent_cluster, leaf)?
             .ok_or_else(|| {

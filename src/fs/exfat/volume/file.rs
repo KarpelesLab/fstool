@@ -112,6 +112,41 @@ impl File {
         }
     }
 
+    /// How many whole sectors, up to `whole`, one direct transfer can move
+    /// starting at sector `sector_in_cluster` of `cluster` (block `index`
+    /// of the stream): the rest of this cluster, then on through following
+    /// clusters while they sit right after it on the card.
+    fn run_sectors<D: SectorDriver, const S: usize>(
+        vol: &mut Volume<D, S>,
+        stream: &Stream,
+        index: u32,
+        cluster: u32,
+        sector_in_cluster: u64,
+        whole: usize,
+    ) -> Result<usize, Error<D::Error>> {
+        let spc = vol.geom.sectors_per_cluster as usize;
+        let mut n = whole.min(spc - sector_in_cluster as usize);
+        if n < spc - sector_in_cluster as usize {
+            return Ok(n);
+        }
+        let (mut last, mut at) = (cluster, index);
+        while n < whole {
+            match vol.stream_cluster(stream, at + 1)? {
+                Some(next) if next == last.wrapping_add(1) => {
+                    let more = (whole - n).min(spc);
+                    n += more;
+                    last = next;
+                    at += 1;
+                    if more < spc {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(n)
+    }
+
     /// Read into `buf`, returning how many bytes were read: fewer than asked
     /// for only at the end of the file.
     pub fn read<D: SectorDriver, const S: usize>(
@@ -152,9 +187,16 @@ impl File {
 
             if in_sector == 0 && left as u64 >= bps {
                 // Whole sectors: straight into the caller's buffer, as many
-                // as remain in this cluster.
-                let max = (spc - sector_in_cluster) as usize;
-                let n = (left / bps as usize).min(max);
+                // as remain in this cluster — and on through the clusters
+                // after it while they are physically consecutive.
+                let n = Self::run_sectors(
+                    vol,
+                    &stream,
+                    index,
+                    cluster,
+                    sector_in_cluster,
+                    left / bps as usize,
+                )?;
                 let bytes = n * bps as usize;
                 vol.read_sectors_direct(first, &mut buf[done..done + bytes])?;
                 done += bytes;
@@ -226,8 +268,16 @@ impl File {
             let left = buf.len() - done;
 
             if in_sector == 0 && left as u64 >= bps {
-                let max = (spc - sector_in_cluster) as usize;
-                let n = (left / bps as usize).min(max);
+                // Every cluster is reserved already: run on through the
+                // physically consecutive ones in one transfer.
+                let n = Self::run_sectors(
+                    vol,
+                    &stream,
+                    index,
+                    cluster,
+                    sector_in_cluster,
+                    left / bps as usize,
+                )?;
                 let bytes = n * bps as usize;
                 vol.write_sectors_direct(first, &buf[done..done + bytes])?;
                 done += bytes;

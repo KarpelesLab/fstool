@@ -118,6 +118,75 @@ pub struct Exfat {
     /// entry set still says otherwise. Applied once every batch is on
     /// disk, in [`Exfat::flush_dir_batches`].
     dir_len_patches: BTreeMap<u32, u64>,
+    /// The allocation bitmap as it was last written (or read), so a flush
+    /// rewrites only the bitmap clusters whose bits changed. Empty when
+    /// unknown, which writes the whole bitmap.
+    bitmap_disk: Vec<u8>,
+    /// Name index per directory first cluster: built on the first lookup
+    /// in that directory and kept current as children are staged, so
+    /// creates and path walks stop re-reading (and re-parsing) whole
+    /// directories per path component per operation. Dropped for a
+    /// directory whose entries change behind its back (a remove).
+    dir_index: BTreeMap<u32, DirIndex>,
+}
+
+/// One directory's children, keyed by up-cased UTF-16 name (exFAT's
+/// case-insensitive comparison) — `(first cluster, is directory)`, the
+/// first cluster recorded for directories only (a file's can change under
+/// an open handle; it reads as 0). When several entries share a key, the
+/// first in directory order wins, as an on-disk scan would find it.
+#[derive(Debug, Default)]
+struct DirIndex {
+    names: BTreeMap<Vec<u16>, (u32, bool)>,
+}
+
+impl DirIndex {
+    fn insert(&mut self, key: Vec<u16>, first_cluster: u32, is_dir: bool) {
+        let first_cluster = if is_dir { first_cluster } else { 0 };
+        self.names.entry(key).or_insert((first_cluster, is_dir));
+    }
+}
+
+/// The first device extent backing the file byte range `[pos, pos + len)`
+/// of data laid out on `chain`, physically consecutive clusters merged:
+/// `(device offset, length)`. `None` when `pos` is past the chain.
+pub(super) fn first_extent(
+    chain: &[u32],
+    cluster_bytes: u64,
+    heap_offset: u64,
+    pos: u64,
+    len: u64,
+) -> Option<(u64, u64)> {
+    if len == 0 {
+        return None;
+    }
+    let mut idx = usize::try_from(pos / cluster_bytes).ok()?;
+    let start = *chain.get(idx)?;
+    let in_cluster = pos % cluster_bytes;
+    let mut avail = cluster_bytes - in_cluster;
+    while avail < len && idx + 1 < chain.len() && chain[idx + 1] == chain[idx].wrapping_add(1) {
+        idx += 1;
+        avail += cluster_bytes;
+    }
+    let off = heap_offset + u64::from(start.wrapping_sub(2)) * cluster_bytes + in_cluster;
+    Some((off, avail.min(len)))
+}
+
+/// Every device extent backing `[pos, pos + len)`, in order, each as long
+/// as physical contiguity allows. Stops at the end of the chain.
+pub(super) fn extents(
+    chain: &[u32],
+    cluster_bytes: u64,
+    heap_offset: u64,
+    pos: u64,
+    len: u64,
+) -> impl Iterator<Item = (u64, u64)> + '_ {
+    let mut done = 0u64;
+    core::iter::from_fn(move || {
+        let (off, n) = first_extent(chain, cluster_bytes, heap_offset, pos + done, len - done)?;
+        done += n;
+        Some((off, n))
+    })
 }
 
 impl Exfat {
@@ -195,6 +264,8 @@ impl Exfat {
             dir_batch: DirBatch::new(DEFAULT_CAPACITY),
             dir_parents: BTreeMap::new(),
             dir_len_patches: BTreeMap::new(),
+            bitmap_disk: Vec::new(),
+            dir_index: BTreeMap::new(),
         };
         let root_bytes = tmp.read_chain_bytes(
             dev,
@@ -215,6 +286,7 @@ impl Exfat {
             let bm = tmp.read_chain_bytes(dev, first_cluster, false, Some(data_length))?;
             tmp.bitmap_first_cluster = first_cluster;
             tmp.bitmap_data_length = data_length;
+            tmp.bitmap_disk = bm.clone();
             tmp.bitmap = bm;
         }
         Ok(tmp)
@@ -305,6 +377,9 @@ impl Exfat {
         bs_buf.copy_from_slice(&mb[..boot::BOOT_SECTOR_PARSE_SIZE]);
         let boot = BootSector::decode(&bs_buf)?;
 
+        // Both were just written whole.
+        fat.mark_clean();
+        let bitmap_disk = bitmap.clone();
         Ok(Self {
             boot,
             fat,
@@ -319,6 +394,8 @@ impl Exfat {
             dir_batch: DirBatch::new(DEFAULT_CAPACITY),
             dir_parents: BTreeMap::new(),
             dir_len_patches: BTreeMap::new(),
+            bitmap_disk,
+            dir_index: BTreeMap::new(),
         })
     }
 
@@ -355,6 +432,15 @@ impl Exfat {
         path: &str,
     ) -> Result<Vec<crate::fs::DirEntry>> {
         let dir_cluster = self.resolve_dir(dev, path)?;
+        self.list_dir_cluster(dev, dir_cluster)
+    }
+
+    /// List the directory whose chain starts at `dir_cluster`.
+    fn list_dir_cluster(
+        &self,
+        dev: &mut dyn BlockDevice,
+        dir_cluster: u32,
+    ) -> Result<Vec<crate::fs::DirEntry>> {
         // For directories we don't know the byte length up-front; read
         // the whole cluster chain (directories are not marked NoFatChain
         // in practice — they grow via the FAT).
@@ -389,6 +475,16 @@ impl Exfat {
         path: &str,
     ) -> Result<ExfatFileReader<'a>> {
         let (entry, _parent_cluster) = self.resolve_entry(dev, path)?;
+        self.reader_for_entry(dev, path, entry)
+    }
+
+    /// A streaming reader over the file `entry` (found at `path`).
+    fn reader_for_entry<'a>(
+        &self,
+        dev: &'a mut dyn BlockDevice,
+        path: &str,
+        entry: FileEntrySet,
+    ) -> Result<ExfatFileReader<'a>> {
         if entry.is_directory {
             return Err(crate::Error::InvalidArgument(format!(
                 "exfat: {path:?} is a directory, not a file"
@@ -409,8 +505,6 @@ impl Exfat {
             remaining: entry.data_length,
             valid: entry.valid_data_length.min(entry.data_length),
             pos: 0,
-            cluster_idx: 0,
-            cluster_off: 0,
         })
     }
 
@@ -422,14 +516,11 @@ impl Exfat {
         for part in split_path(path) {
             let bytes = self.read_chain_bytes(dev, cluster, false, None)?;
             let entries = iter_file_sets(&bytes)?;
-            let next = entries
-                .into_iter()
-                .find(|e| self.name_matches(&e.name_utf16, part))
-                .ok_or_else(|| {
-                    crate::Error::InvalidArgument(format!(
-                        "exfat: no such entry {part:?} under {path:?}"
-                    ))
-                })?;
+            let next = self.find_named(entries, part).ok_or_else(|| {
+                crate::Error::InvalidArgument(format!(
+                    "exfat: no such entry {part:?} under {path:?}"
+                ))
+            })?;
             if !next.is_directory {
                 return Err(crate::Error::InvalidArgument(format!(
                     "exfat: {part:?} is not a directory"
@@ -454,14 +545,11 @@ impl Exfat {
         for part in prefix {
             let bytes = self.read_chain_bytes(dev, cluster, false, None)?;
             let entries = iter_file_sets(&bytes)?;
-            let next = entries
-                .into_iter()
-                .find(|e| self.name_matches(&e.name_utf16, part))
-                .ok_or_else(|| {
-                    crate::Error::InvalidArgument(format!(
-                        "exfat: no such entry {part:?} under {path:?}"
-                    ))
-                })?;
+            let next = self.find_named(entries, part).ok_or_else(|| {
+                crate::Error::InvalidArgument(format!(
+                    "exfat: no such entry {part:?} under {path:?}"
+                ))
+            })?;
             if !next.is_directory {
                 return Err(crate::Error::InvalidArgument(format!(
                     "exfat: {part:?} is not a directory"
@@ -471,21 +559,112 @@ impl Exfat {
         }
         let bytes = self.read_chain_bytes(dev, cluster, false, None)?;
         let entries = iter_file_sets(&bytes)?;
-        let found = entries
-            .into_iter()
-            .find(|e| self.name_matches(&e.name_utf16, last))
+        let found = self.find_named(entries, last).ok_or_else(|| {
+            crate::Error::InvalidArgument(format!("exfat: no such entry {last:?} under {path:?}"))
+        })?;
+        Ok((found, cluster))
+    }
+
+    /// The first of `sets` named `name`, case-insensitively. The query is
+    /// encoded once, not once per candidate.
+    fn find_named(&self, sets: Vec<FileEntrySet>, name: &str) -> Option<FileEntrySet> {
+        let q: Vec<u16> = name.encode_utf16().collect();
+        sets.into_iter()
+            .find(|e| self.upcase.eq_ignore_case(&e.name_utf16, &q))
+    }
+
+    /// The name index of the directory at `dir_cluster`, parsing it once
+    /// to build it on first use. Children staged in its pending batch are
+    /// folded in, after the on-disk ones (where serialization puts them).
+    fn dir_index_of(&mut self, dev: &mut dyn BlockDevice, dir_cluster: u32) -> Result<&DirIndex> {
+        if !self.dir_index.contains_key(&dir_cluster) {
+            let bytes = self.read_dir_bytes(dev, dir_cluster)?;
+            let mut ix = DirIndex::default();
+            for e in iter_file_sets(&bytes)? {
+                ix.insert(
+                    self.upcase.up_slice(&e.name_utf16),
+                    e.first_cluster,
+                    e.is_directory,
+                );
+            }
+            if let Some(staged) = self.dir_batch.peek(&dir_cluster) {
+                for e in staged {
+                    ix.insert(self.upcase.up_str(&e.name), e.first_cluster, e.is_dir);
+                }
+            }
+            self.dir_index.insert(dir_cluster, ix);
+        }
+        Ok(&self.dir_index[&dir_cluster])
+    }
+
+    /// Look `name` up in `dir_cluster` (on disk or staged) through its
+    /// name index: `(first cluster — directories only, is directory)`.
+    fn lookup_child(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        dir_cluster: u32,
+        name: &str,
+    ) -> Result<Option<(u32, bool)>> {
+        let key = self.upcase.up_str(name);
+        Ok(self
+            .dir_index_of(dev, dir_cluster)?
+            .names
+            .get(&key)
+            .copied())
+    }
+
+    /// Walk the directories `parts` down from the root through the name
+    /// indexes, recording each one's parent. Same matching and errors as
+    /// the on-disk walk it replaces.
+    pub(super) fn walk_dirs_indexed(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        parts: &[&str],
+        path: &str,
+    ) -> Result<u32> {
+        let mut cluster = self.boot.first_cluster_of_root_directory;
+        for part in parts {
+            let (first_cluster, is_dir) =
+                self.lookup_child(dev, cluster, part)?.ok_or_else(|| {
+                    crate::Error::InvalidArgument(format!(
+                        "exfat: no such entry {part:?} under {path:?}"
+                    ))
+                })?;
+            if !is_dir {
+                return Err(crate::Error::InvalidArgument(format!(
+                    "exfat: {part:?} is not a directory"
+                )));
+            }
+            self.note_parent(first_cluster, cluster);
+            cluster = first_cluster;
+        }
+        Ok(cluster)
+    }
+
+    /// [`resolve_entry`](Self::resolve_entry) with the directory part of
+    /// the walk served by the name indexes. The leaf is read from disk:
+    /// its size and first cluster can change under a write handle.
+    fn resolve_entry_indexed(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &str,
+    ) -> Result<(FileEntrySet, u32)> {
+        let parts = split_path(path);
+        let Some((last, prefix)) = parts.split_last() else {
+            return Err(crate::Error::InvalidArgument(
+                "exfat: cannot resolve root as a file entry".into(),
+            ));
+        };
+        let cluster = self.walk_dirs_indexed(dev, prefix, path)?;
+        let bytes = self.read_chain_bytes(dev, cluster, false, None)?;
+        let found = self
+            .find_named(iter_file_sets(&bytes)?, last)
             .ok_or_else(|| {
                 crate::Error::InvalidArgument(format!(
                     "exfat: no such entry {last:?} under {path:?}"
                 ))
             })?;
         Ok((found, cluster))
-    }
-
-    /// Case-insensitive name comparison via the volume's up-case table.
-    fn name_matches(&self, on_disk: &[u16], query: &str) -> bool {
-        let q: Vec<u16> = query.encode_utf16().collect();
-        self.upcase.eq_ignore_case(on_disk, &q)
     }
 
     /// Build the ordered list of clusters that hold a file's data.
@@ -600,15 +779,12 @@ impl Exfat {
             None => total,
         };
         let mut out = vec![0u8; out_len as usize];
+        // One read per physically contiguous run of the chain.
         let mut pos = 0usize;
-        for &c in &chain {
-            if pos >= out.len() {
-                break;
-            }
-            let take = (out.len() - pos).min(cb as usize);
-            let off = self.boot.cluster_byte_offset(c);
-            dev.read_at(off, &mut out[pos..pos + take])?;
-            pos += take;
+        for (off, n) in extents(&chain, cb, self.boot.cluster_heap_byte_offset(), 0, out_len) {
+            let n = n as usize;
+            dev.read_at(off, &mut out[pos..pos + n])?;
+            pos += n;
         }
         Ok(out)
     }
@@ -865,30 +1041,9 @@ impl Exfat {
             ));
         }
         let (last, prefix) = parts.split_last().unwrap();
-        let mut cluster = self.boot.first_cluster_of_root_directory;
-        for part in prefix {
-            let bytes = self.read_dir_bytes(dev, cluster)?;
-            // On-disk entry, or one still staged in this directory's batch
-            // (created this session, not yet serialized).
-            let (first_cluster, is_dir) = match iter_file_sets(&bytes)?
-                .into_iter()
-                .find(|e| self.name_matches(&e.name_utf16, part))
-            {
-                Some(e) => (e.first_cluster, e.is_directory),
-                None => self.pending_child(cluster, part).ok_or_else(|| {
-                    crate::Error::InvalidArgument(format!(
-                        "exfat: no such entry {part:?} under {path:?}"
-                    ))
-                })?,
-            };
-            if !is_dir {
-                return Err(crate::Error::InvalidArgument(format!(
-                    "exfat: {part:?} is not a directory"
-                )));
-            }
-            self.note_parent(first_cluster, cluster);
-            cluster = first_cluster;
-        }
+        // The index answers for on-disk entries and ones still staged in
+        // a directory's batch (created this session, not yet serialized).
+        let cluster = self.walk_dirs_indexed(dev, prefix, path)?;
         Ok((cluster, last))
     }
 
@@ -910,6 +1065,12 @@ impl Exfat {
         dir_cluster: u32,
         entry: PendingEntry,
     ) -> Result<()> {
+        if self.dir_index.contains_key(&dir_cluster) {
+            let key = self.upcase.up_str(&entry.name);
+            if let Some(ix) = self.dir_index.get_mut(&dir_cluster) {
+                ix.insert(key, entry.first_cluster, entry.is_dir);
+            }
+        }
         if let Some((victim, entries)) = self.dir_batch.stage(dir_cluster, entry) {
             self.serialize_one_dir(dev, victim, entries)?;
         }
@@ -1021,20 +1182,6 @@ impl Exfat {
         Ok(None)
     }
 
-    /// Resolve a child of `dir_cluster` by name from the pending batch
-    /// (staged but not yet written). Returns `(first_cluster, is_dir)`.
-    fn pending_child(&self, dir_cluster: u32, name: &str) -> Option<(u32, bool)> {
-        let want: Vec<u16> = name.encode_utf16().collect();
-        self.dir_batch.peek(&dir_cluster)?.iter().find_map(|e| {
-            let have: Vec<u16> = e.name.encode_utf16().collect();
-            if self.upcase.eq_ignore_case(&have, &want) {
-                Some((e.first_cluster, e.is_dir))
-            } else {
-                None
-            }
-        })
-    }
-
     /// Append a directory's whole pending batch to its cluster chain in
     /// one pass: read the chain once, place every staged entry set
     /// contiguously at the end-of-directory point (growing the chain as
@@ -1055,13 +1202,15 @@ impl Exfat {
         }
         let cb = self.boot.bytes_per_cluster() as usize;
         let mut chain = self.dir_chain(first_cluster)?;
-        // Read the whole directory into a flat buffer.
+        let heap = self.boot.cluster_heap_byte_offset();
+        // Read the whole directory into a flat buffer, one transfer per
+        // physically contiguous run.
         let mut buf = vec![0u8; chain.len() * cb];
-        for (i, &c) in chain.iter().enumerate() {
-            dev.read_at(
-                self.boot.cluster_byte_offset(c),
-                &mut buf[i * cb..(i + 1) * cb],
-            )?;
+        let mut at = 0usize;
+        for (off, n) in extents(&chain, cb as u64, heap, 0, buf.len() as u64) {
+            let n = n as usize;
+            dev.read_at(off, &mut buf[at..at + n])?;
+            at += n;
         }
         // Find the end-of-directory point: the first slot whose type byte
         // is 0x00 (never-used). Skip past in-use file sets so we don't
@@ -1103,14 +1252,17 @@ impl Exfat {
             }
         }
         buf[end_pos..end_pos + need].copy_from_slice(&combined);
-        // Write back only the clusters the new entries touched.
+        // Write back only the clusters the new entries touched, one
+        // transfer per physically contiguous run.
         let first_ci = end_pos / cb;
         let last_ci = (end_pos + need - 1) / cb;
-        for ci in first_ci..=last_ci {
-            dev.write_at(
-                self.boot.cluster_byte_offset(chain[ci]),
-                &buf[ci * cb..(ci + 1) * cb],
-            )?;
+        let lo = first_ci * cb;
+        let hi = (last_ci + 1) * cb;
+        let mut at = lo;
+        for (off, n) in extents(&chain, cb as u64, heap, lo as u64, (hi - lo) as u64) {
+            let n = n as usize;
+            dev.write_at(off, &buf[at..at + n])?;
+            at += n;
         }
         Ok(())
     }
@@ -1138,6 +1290,7 @@ impl Exfat {
         bytes: &[u8],
         name: &str,
     ) -> Result<Option<(u64, FileEntrySet, usize)>> {
+        let q: Vec<u16> = name.encode_utf16().collect();
         let mut i = 0;
         while i + ENTRY_SIZE <= bytes.len() {
             let slot: &[u8; ENTRY_SIZE] = (&bytes[i..i + ENTRY_SIZE]).try_into().unwrap();
@@ -1154,7 +1307,7 @@ impl Exfat {
                         break;
                     }
                     let set = dir::parse_file_set(&bytes[i..i + total])?;
-                    if self.name_matches(&set.name_utf16, name) {
+                    if self.upcase.eq_ignore_case(&set.name_utf16, &q) {
                         return Ok(Some((i as u64, set, total)));
                     }
                     i += total;
@@ -1222,19 +1375,24 @@ impl Exfat {
         total_len: u64,
     ) -> Result<()> {
         let cb = self.boot.bytes_per_cluster() as u64;
-        let mut scratch = vec![0u8; SCRATCH_BUF_BYTES];
-        let mut remaining = total_len;
-        let mut cluster_idx = 0usize;
-        let mut cluster_off: u64 = 0;
-        while remaining > 0 {
-            if cluster_idx >= chain.len() {
+        let heap = self.boot.cluster_heap_byte_offset();
+        let mut scratch = vec![0u8; (SCRATCH_BUF_BYTES as u64).min(total_len.max(1)) as usize];
+        let mut pos = 0u64;
+        while pos < total_len {
+            // As much as the scratch holds, within one physically
+            // contiguous run of the chain: one device write.
+            let Some((disk_off, want)) = first_extent(
+                chain,
+                cb,
+                heap,
+                pos,
+                (total_len - pos).min(scratch.len() as u64),
+            ) else {
                 return Err(crate::Error::InvalidImage(
                     "exfat: writer exhausted cluster chain".into(),
                 ));
-            }
-            let want = (remaining as usize)
-                .min(scratch.len())
-                .min((cb - cluster_off) as usize);
+            };
+            let want = want as usize;
             let mut got = 0;
             while got < want {
                 let n = reader
@@ -1247,20 +1405,16 @@ impl Exfat {
                 }
                 got += n;
             }
-            let disk_off = self.boot.cluster_byte_offset(chain[cluster_idx]) + cluster_off;
             dev.write_at(disk_off, &scratch[..got])?;
-            remaining -= got as u64;
-            cluster_off += got as u64;
-            if cluster_off == cb {
-                cluster_idx += 1;
-                cluster_off = 0;
-            }
+            pos += got as u64;
         }
         // Zero the tail of the last cluster (if we ended mid-cluster).
-        if !chain.is_empty() && cluster_off > 0 && cluster_off < cb {
-            let zeros = vec![0u8; (cb - cluster_off) as usize];
-            let disk_off = self.boot.cluster_byte_offset(chain[cluster_idx]) + cluster_off;
-            dev.write_at(disk_off, &zeros)?;
+        let tail = total_len % cb;
+        if total_len > 0
+            && tail > 0
+            && let Some((disk_off, _)) = first_extent(chain, cb, heap, total_len, cb - tail)
+        {
+            dev.zero_range(disk_off, cb - tail)?;
         }
         Ok(())
     }
@@ -1281,14 +1435,12 @@ impl Exfat {
     /// Error unless no entry named `name` (case-insensitively) exists
     /// under `dir_cluster`, on disk or staged in the pending batch.
     fn ensure_name_free(
-        &self,
+        &mut self,
         dev: &mut dyn BlockDevice,
         dir_cluster: u32,
         name: &str,
     ) -> Result<()> {
-        if self.pending_child(dir_cluster, name).is_some()
-            || self.find_entry_in_dir(dev, dir_cluster, name)?.is_some()
-        {
+        if self.lookup_child(dev, dir_cluster, name)?.is_some() {
             return Err(crate::Error::InvalidArgument(format!(
                 "exfat: {name:?} already exists"
             )));
@@ -1441,24 +1593,7 @@ impl Exfat {
         // entries; serialize all staged entries first so they are present.
         self.flush_dir_batches(dev)?;
         let (last, prefix) = parts.split_last().unwrap();
-        let mut parent_cluster = self.boot.first_cluster_of_root_directory;
-        for part in prefix {
-            let bytes = self.read_dir_bytes(dev, parent_cluster)?;
-            let next = iter_file_sets(&bytes)?
-                .into_iter()
-                .find(|e| self.name_matches(&e.name_utf16, part))
-                .ok_or_else(|| {
-                    crate::Error::InvalidArgument(format!(
-                        "exfat: no such entry {part:?} under {path:?}"
-                    ))
-                })?;
-            if !next.is_directory {
-                return Err(crate::Error::InvalidArgument(format!(
-                    "exfat: {part:?} is not a directory"
-                )));
-            }
-            parent_cluster = next.first_cluster;
-        }
+        let parent_cluster = self.walk_dirs_indexed(dev, prefix, path)?;
         let (pos, set, total) = self
             .find_entry_in_dir(dev, parent_cluster, last)?
             .ok_or_else(|| {
@@ -1494,6 +1629,12 @@ impl Exfat {
         // Clear the in-use bits on each slot of the entry set.
         let _ = self.dir_pos_to_disk_offset(parent_cluster, pos)?; // sanity
         self.clear_entry_set(dev, parent_cluster, pos, total)?;
+        // The parent lost a name, and a removed directory's cluster is
+        // free for reuse: neither index may answer for what is gone.
+        self.dir_index.remove(&parent_cluster);
+        if set.is_directory {
+            self.dir_index.remove(&set.first_cluster);
+        }
         // Free the data clusters (only if first_cluster > 0). A NoFatChain
         // entry owns `ceil(DataLength / cluster)` contiguous clusters and
         // its FAT entries are zero — walking the FAT would free only the
@@ -1542,24 +1683,7 @@ impl Exfat {
             ));
         }
         let (last, prefix) = parts.split_last().unwrap();
-        let mut parent_cluster = self.boot.first_cluster_of_root_directory;
-        for part in prefix {
-            let bytes = self.read_dir_bytes(dev, parent_cluster)?;
-            let next = iter_file_sets(&bytes)?
-                .into_iter()
-                .find(|e| self.name_matches(&e.name_utf16, part))
-                .ok_or_else(|| {
-                    crate::Error::InvalidArgument(format!(
-                        "exfat: no such entry {part:?} under {path:?}"
-                    ))
-                })?;
-            if !next.is_directory {
-                return Err(crate::Error::InvalidArgument(format!(
-                    "exfat: {part:?} is not a directory"
-                )));
-            }
-            parent_cluster = next.first_cluster;
-        }
+        let parent_cluster = self.walk_dirs_indexed(dev, prefix, path)?;
 
         // Take the full entry set (primary + secondaries) from the flat
         // directory buffer so we can recompute the SetChecksum after
@@ -1609,39 +1733,45 @@ impl Exfat {
         if self.fat_dirty {
             let fat_off = self.boot.fat_byte_offset();
             let fat_byte_len = self.boot.fat_byte_length() as usize;
-            let mut buf = vec![0u8; fat_byte_len];
-            let enc = self.fat.encode();
-            let n = enc.len().min(fat_byte_len);
-            buf[..n].copy_from_slice(&enc[..n]);
-            dev.write_at(fat_off, &buf)?;
             // If a backup FAT exists, mirror to it.
-            if self.boot.number_of_fats == 2 {
-                let backup_off = fat_off + fat_byte_len as u64;
-                if backup_off + fat_byte_len as u64
-                    <= self.boot.volume_length * self.boot.bytes_per_sector() as u64
-                {
-                    dev.write_at(backup_off, &buf)?;
+            let backup_off = fat_off + fat_byte_len as u64;
+            let backup = self.boot.number_of_fats == 2
+                && backup_off + fat_byte_len as u64
+                    <= self.boot.volume_length * self.boot.bytes_per_sector() as u64;
+            // Only the sectors whose entries changed since the table was
+            // last written — not the whole table, twice, per flush.
+            for (start, end) in self.fat.dirty_byte_ranges(fat_byte_len) {
+                let bytes = self.fat.encode_range(start, end);
+                dev.write_at(fat_off + start as u64, &bytes)?;
+                if backup {
+                    dev.write_at(backup_off + start as u64, &bytes)?;
                 }
             }
+            self.fat.mark_clean();
             self.fat_dirty = false;
         }
         if self.bitmap_dirty && self.bitmap_first_cluster >= 2 {
             // Walk the bitmap's cluster chain and write the bitmap bytes
-            // across them.
+            // across the clusters whose bits changed since the last write.
             let chain = self.dir_chain(self.bitmap_first_cluster)?;
             let cb = self.boot.bytes_per_cluster() as usize;
             let bm = &self.bitmap;
+            let known = self.bitmap_disk.len() == bm.len();
+            let mut chunk = vec![0u8; cb];
             let mut pos = 0usize;
             for cluster in chain {
                 if pos >= bm.len() {
                     break;
                 }
                 let take = (bm.len() - pos).min(cb);
-                let mut chunk = vec![0u8; cb];
-                chunk[..take].copy_from_slice(&bm[pos..pos + take]);
-                dev.write_at(self.boot.cluster_byte_offset(cluster), &chunk)?;
+                if !known || bm[pos..pos + take] != self.bitmap_disk[pos..pos + take] {
+                    chunk.fill(0);
+                    chunk[..take].copy_from_slice(&bm[pos..pos + take]);
+                    dev.write_at(self.boot.cluster_byte_offset(cluster), &chunk)?;
+                }
                 pos += take;
             }
+            self.bitmap_disk.clone_from(&self.bitmap);
             self.bitmap_dirty = false;
         }
         dev.sync()?;
@@ -1741,7 +1871,8 @@ impl crate::fs::Filesystem for Exfat {
             .ok_or_else(|| crate::Error::InvalidArgument("exfat: non-UTF-8 path".into()))?;
         // Materialize staged entries so the listing reflects them.
         self.flush_dir_batches(dev)?;
-        Exfat::list_path(self, dev, s)
+        let cluster = self.walk_dirs_indexed(dev, &split_path(s), s)?;
+        self.list_dir_cluster(dev, cluster)
     }
 
     fn read_file<'a>(
@@ -1753,7 +1884,8 @@ impl crate::fs::Filesystem for Exfat {
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("exfat: non-UTF-8 path".into()))?;
         self.flush_dir_batches(dev)?;
-        let r = self.open_file_reader(dev, s)?;
+        let (entry, _) = self.resolve_entry_indexed(dev, s)?;
+        let r = self.reader_for_entry(dev, s, entry)?;
         Ok(Box::new(r))
     }
 
@@ -1801,7 +1933,7 @@ impl crate::fs::Filesystem for Exfat {
         let p = path
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("exfat: non-UTF-8 path".into()))?;
-        let (set, _cluster) = self.resolve_entry(dev, p)?;
+        let (set, _cluster) = self.resolve_entry_indexed(dev, p)?;
         let kind = if set.is_directory {
             EntryKind::Dir
         } else {
@@ -2046,40 +2178,41 @@ pub struct ExfatFileReader<'a> {
     valid: u64,
     /// Current byte offset within the file.
     pos: u64,
-    cluster_idx: usize,
-    cluster_off: u64,
 }
 
 impl<'a> crate::io::Read for ExfatFileReader<'a> {
+    /// Fills as much of `buf` as one physically contiguous run of the
+    /// chain allows (a whole unfragmented file in one device read), up to
+    /// ValidDataLength; past it, zeros without touching the device.
     fn read(&mut self, buf: &mut [u8]) -> crate::io::Result<usize> {
-        if self.remaining == 0 || buf.is_empty() || self.cluster_idx >= self.chain.len() {
+        let want = (buf.len() as u64).min(self.remaining);
+        if want == 0 {
             return Ok(0);
         }
-        let avail_in_cluster = self.cluster_bytes - self.cluster_off;
-        let mut want = (buf.len() as u64).min(avail_in_cluster).min(self.remaining);
-        if self.pos < self.valid {
+        let n = if self.pos < self.valid {
             // Stop at ValidDataLength so the next call zero-fills from
             // there.
-            want = want.min(self.valid - self.pos);
-            let cluster = self.chain[self.cluster_idx];
-            let cluster_start =
-                self.cluster_heap_offset + (cluster as u64 - 2) * self.cluster_bytes;
-            let off = cluster_start + self.cluster_off;
+            let Some((off, n)) = first_extent(
+                &self.chain,
+                self.cluster_bytes,
+                self.cluster_heap_offset,
+                self.pos,
+                want.min(self.valid - self.pos),
+            ) else {
+                return Ok(0);
+            };
+            let n = n as usize;
             self.dev
-                .read_at(off, &mut buf[..want as usize])
+                .read_at(off, &mut buf[..n])
                 .map_err(crate::io::Error::other)?;
+            n
         } else {
             buf[..want as usize].fill(0);
-        }
-        let want = want as usize;
-        self.pos += want as u64;
-        self.cluster_off += want as u64;
-        self.remaining -= want as u64;
-        if self.cluster_off == self.cluster_bytes {
-            self.cluster_idx += 1;
-            self.cluster_off = 0;
-        }
-        Ok(want)
+            want as usize
+        };
+        self.pos += n as u64;
+        self.remaining -= n as u64;
+        Ok(n)
     }
 }
 
@@ -3781,5 +3914,334 @@ mod tests {
         let mut buf2 = [0u8; 32];
         h.read_exact(&mut buf2).unwrap();
         assert_eq!(&buf2[..], &data[17..49]);
+    }
+
+    // -- I/O-count regression tests ----------------------------------------
+
+    /// A [`MemoryBackend`] that counts positional transfers — calls and
+    /// bytes — so a test can bound the I/O an operation costs.
+    struct IoCounter {
+        inner: MemoryBackend,
+        reads: usize,
+        writes: usize,
+        write_bytes: u64,
+        zero_bytes: u64,
+    }
+
+    impl IoCounter {
+        fn new(inner: MemoryBackend) -> Self {
+            Self {
+                inner,
+                reads: 0,
+                writes: 0,
+                write_bytes: 0,
+                zero_bytes: 0,
+            }
+        }
+
+        fn reset(&mut self) {
+            self.reads = 0;
+            self.writes = 0;
+            self.write_bytes = 0;
+            self.zero_bytes = 0;
+        }
+    }
+
+    impl crate::io::Read for IoCounter {
+        fn read(&mut self, buf: &mut [u8]) -> crate::io::Result<usize> {
+            self.reads += 1;
+            self.inner.read(buf)
+        }
+    }
+
+    impl crate::io::Write for IoCounter {
+        fn write(&mut self, buf: &[u8]) -> crate::io::Result<usize> {
+            self.writes += 1;
+            self.write_bytes += buf.len() as u64;
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> crate::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl crate::io::Seek for IoCounter {
+        fn seek(&mut self, pos: crate::io::SeekFrom) -> crate::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    impl BlockDevice for IoCounter {
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+
+        fn total_size(&self) -> u64 {
+            self.inner.total_size()
+        }
+
+        fn sync(&mut self) -> Result<()> {
+            self.inner.sync()
+        }
+
+        fn zero_range(&mut self, offset: u64, len: u64) -> Result<()> {
+            self.zero_bytes += len;
+            self.inner.zero_range(offset, len)
+        }
+
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            self.reads += 1;
+            self.inner.read_at(offset, buf)
+        }
+
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
+            self.writes += 1;
+            self.write_bytes += buf.len() as u64;
+            self.inner.write_at(offset, buf)
+        }
+    }
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i * 13 + i / 4093) as u8).collect()
+    }
+
+    /// A file on contiguous clusters is streamed in scratch-sized writes
+    /// (not one per cluster) and read back in a single device read.
+    #[test]
+    fn contiguous_file_moves_in_few_transfers() {
+        use crate::io::Read;
+        let (mem, _) = fresh_volume("IO");
+        let mut dev = IoCounter::new(mem);
+        let mut fs = Exfat::open(&mut dev).unwrap();
+        let cb = fs.cluster_size() as usize;
+        assert_eq!(cb, 4096);
+        let data = pattern(100 * cb + 123);
+
+        dev.reset();
+        fs.create_file(&mut dev, "/big.bin", &mut &data[..], data.len() as u64, 0)
+            .unwrap();
+        // 64 KiB scratch chunks; the parent's entry is only staged. The
+        // tail of the last cluster is zeroed, not written.
+        assert_eq!(dev.writes, data.len().div_ceil(SCRATCH_BUF_BYTES), "writes");
+        assert_eq!(dev.zero_bytes, (cb - 123) as u64);
+        fs.flush(&mut dev).unwrap();
+
+        let mut fs = Exfat::open(&mut dev).unwrap();
+        dev.reset();
+        drop(fs.open_file_reader(&mut dev, "/big.bin").unwrap());
+        let open_reads = dev.reads;
+        dev.reset();
+        let mut got = vec![0u8; data.len()];
+        {
+            let mut r = fs.open_file_reader(&mut dev, "/big.bin").unwrap();
+            r.read_exact(&mut got).unwrap();
+        }
+        assert_eq!(got, data);
+        assert_eq!(dev.reads - open_reads, 1, "reader device reads");
+
+        // The rw handle reads and overwrites in one transfer each, too.
+        let fresh: Vec<u8> = data.iter().map(|b| b ^ 0xA5).collect();
+        drop(
+            fs.open_file_rw(
+                &mut dev,
+                crate::path::Path::new("/big.bin"),
+                OpenFlags::default(),
+                None,
+            )
+            .unwrap(),
+        );
+        dev.reset();
+        drop(
+            fs.open_file_rw(
+                &mut dev,
+                crate::path::Path::new("/big.bin"),
+                OpenFlags::default(),
+                None,
+            )
+            .unwrap(),
+        );
+        let (open_reads, open_writes) = (dev.reads, dev.writes);
+        dev.reset();
+        {
+            use crate::io::{Seek, SeekFrom, Write};
+            let mut h = fs
+                .open_file_rw(
+                    &mut dev,
+                    crate::path::Path::new("/big.bin"),
+                    OpenFlags::default(),
+                    None,
+                )
+                .unwrap();
+            h.write_all(&fresh).unwrap();
+            h.seek(SeekFrom::Start(0)).unwrap();
+            h.read_exact(&mut got).unwrap();
+        }
+        assert_eq!(got, fresh);
+        assert_eq!(dev.reads - open_reads, 1, "handle reads");
+        // One data write, plus the three slots of its entry set on drop.
+        assert_eq!(dev.writes - open_writes, 1 + 3, "handle writes");
+        assert_eq!(
+            read_file_contents_counted(&mut fs, &mut dev, "/big.bin"),
+            fresh
+        );
+    }
+
+    fn read_file_contents_counted(fs: &mut Exfat, dev: &mut IoCounter, path: &str) -> Vec<u8> {
+        use crate::io::Read;
+        let mut r = fs.open_file_reader(dev, path).unwrap();
+        let mut buf = Vec::new();
+        r.read_to_end(&mut buf).unwrap();
+        buf
+    }
+
+    /// A flush after a small change writes the FAT sectors and bitmap
+    /// clusters that changed, not the whole FAT and bitmap — and what is
+    /// on disk afterwards matches memory.
+    #[test]
+    fn flush_writes_only_what_changed() {
+        let (mem, _) = fresh_volume("FL");
+        let mut dev = IoCounter::new(mem);
+        let mut fs = Exfat::open(&mut dev).unwrap();
+        fs.create_file(&mut dev, "/a.txt", &mut &b"abc"[..], 3, 0)
+            .unwrap();
+        // Serialize the directory first, to measure the metadata alone.
+        fs.flush_dir_batches(&mut dev).unwrap();
+        dev.reset();
+        fs.flush(&mut dev).unwrap();
+        // One FAT sector (per FAT copy) and one bitmap cluster.
+        let budget = 2 * 512 + fs.cluster_size() as u64;
+        assert!(
+            dev.write_bytes <= budget,
+            "flush wrote {} bytes (budget {budget})",
+            dev.write_bytes
+        );
+        let fat_len = fs.boot.fat_byte_length() as usize;
+        let mut on_disk = vec![0u8; fat_len];
+        dev.read_at(fs.boot.fat_byte_offset(), &mut on_disk)
+            .unwrap();
+        let enc = fs.fat.encode();
+        let n = enc.len().min(fat_len);
+        assert_eq!(on_disk[..n], enc[..n], "FAT on disk != in memory");
+
+        // A clean flush writes nothing further.
+        dev.reset();
+        fs.flush(&mut dev).unwrap();
+        assert_eq!(dev.writes, 0);
+
+        let mut fs2 = Exfat::open(&mut dev).unwrap();
+        assert_eq!(fs2.bitmap, fs.bitmap, "bitmap on disk != in memory");
+        assert_eq!(
+            read_file_contents_counted(&mut fs2, &mut dev, "/a.txt"),
+            b"abc"
+        );
+        // Freed clusters reach the disk bitmap too.
+        fs2.remove(&mut dev, "/a.txt").unwrap();
+        fs2.flush(&mut dev).unwrap();
+        let fs3 = Exfat::open(&mut dev).unwrap();
+        assert_eq!(fs3.bitmap, fs2.bitmap);
+    }
+
+    /// Bulk creates in one directory read it (and its ancestors) once —
+    /// not once per file, plus a per-candidate name re-encode.
+    #[test]
+    fn bulk_create_reads_each_directory_once() {
+        let (mem, _) = fresh_volume("BULK");
+        let mut dev = IoCounter::new(mem);
+        let mut fs = Exfat::open(&mut dev).unwrap();
+        fs.create_dir(&mut dev, "/d", 0).unwrap();
+        fs.create_dir(&mut dev, "/d/e", 0).unwrap();
+        fs.flush(&mut dev).unwrap();
+
+        let mut fs = Exfat::open(&mut dev).unwrap();
+        dev.reset();
+        let n = 150;
+        for i in 0..n {
+            let p = format!("/d/e/A file with a long name {i}.txt");
+            fs.create_file(&mut dev, &p, &mut &b""[..], 0, 0).unwrap();
+        }
+        assert!(dev.reads <= 6, "{} device reads for {n} creates", dev.reads);
+        // Duplicates are still refused, case-insensitively, staged or not.
+        assert!(
+            fs.create_file(
+                &mut dev,
+                "/d/e/a FILE with a long name 7.TXT",
+                &mut &b""[..],
+                0,
+                0
+            )
+            .is_err()
+        );
+        fs.flush(&mut dev).unwrap();
+        assert!(
+            fs.create_file(
+                &mut dev,
+                "/D/E/a file with a long name 9.txt",
+                &mut &b""[..],
+                0,
+                0
+            )
+            .is_err()
+        );
+
+        let mut fs = Exfat::open(&mut dev).unwrap();
+        let listed = fs.list(&mut dev, crate::path::Path::new("/d/e")).unwrap();
+        assert_eq!(listed.len(), n);
+        // Trait reads walk the ancestors from the index: / and /d once.
+        dev.reset();
+        for i in 0..5 {
+            let p = format!("/d/e/A file with a long name {i}.txt");
+            let attrs = fs.getattr(&mut dev, crate::path::Path::new(&p)).unwrap();
+            assert_eq!(attrs.size, 0);
+        }
+        let e_reads = {
+            // How many reads one listing of /d/e costs.
+            let before = dev.reads;
+            fs.list(&mut dev, crate::path::Path::new("/d/e")).unwrap();
+            dev.reads - before
+        };
+        assert!(
+            dev.reads <= 2 + 6 * e_reads,
+            "{} reads ({e_reads} per /d/e scan)",
+            dev.reads
+        );
+        assert!(
+            fs.getattr(&mut dev, crate::path::Path::new("/d/nope/x"))
+                .is_err()
+        );
+        assert!(
+            fs.list(
+                &mut dev,
+                crate::path::Path::new("/d/e/A file with a long name 1.txt")
+            )
+            .is_err()
+        );
+    }
+
+    /// The name index follows removes: a removed directory's name (and
+    /// its recycled cluster) can be created again and resolved.
+    #[test]
+    fn dir_index_follows_removes() {
+        let (mut dev, mut fs) = fresh_volume("RM");
+        fs.create_dir(&mut dev, "/x", 0).unwrap();
+        fs.create_file(&mut dev, "/x/f", &mut &b"1"[..], 1, 0)
+            .unwrap();
+        fs.remove(&mut dev, "/x/f").unwrap();
+        fs.remove(&mut dev, "/x").unwrap();
+        assert!(
+            fs.create_file(&mut dev, "/x/f", &mut &b"2"[..], 1, 0)
+                .is_err()
+        );
+        fs.create_dir(&mut dev, "/y", 0).unwrap();
+        fs.create_dir(&mut dev, "/x", 0).unwrap();
+        fs.create_file(&mut dev, "/x/f", &mut &b"3"[..], 1, 0)
+            .unwrap();
+        fs.create_file(&mut dev, "/y/g", &mut &b"4"[..], 1, 0)
+            .unwrap();
+        fs.flush(&mut dev).unwrap();
+        let mut fs = Exfat::open(&mut dev).unwrap();
+        assert_eq!(read_file_contents(&mut fs, &mut dev, "/x/f"), b"3");
+        assert_eq!(read_file_contents(&mut fs, &mut dev, "/y/g"), b"4");
+        assert_eq!(fs.list_path(&mut dev, "/").unwrap().len(), 2);
     }
 }

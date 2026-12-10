@@ -38,6 +38,20 @@ pub use super::layout::{FatEntry, classify};
 #[derive(Debug, Clone)]
 pub struct Fat {
     entries: Vec<u32>,
+    /// One bit per [`DIRTY_GRANULE`]-byte block of the encoded table, set
+    /// when an entry in it changed since [`Fat::mark_clean`]. Lets a flush
+    /// rewrite only the sectors an operation touched.
+    dirty: Vec<u64>,
+    /// Every byte needs writing (a fresh table never written whole).
+    all_dirty: bool,
+}
+
+/// Granularity of [`Fat`]'s dirty tracking, in bytes of the encoded table.
+pub(crate) const DIRTY_GRANULE: usize = 512;
+
+/// Words of dirty bitmap covering `entries` 32-bit entries.
+fn dirty_words(entries: usize) -> usize {
+    (entries * 4).div_ceil(DIRTY_GRANULE).div_ceil(64)
 }
 
 impl Fat {
@@ -48,8 +62,12 @@ impl Fat {
             .0
             .iter()
             .map(|&c| u32::from_le_bytes(c))
-            .collect();
-        Self { entries }
+            .collect::<Vec<u32>>();
+        Self {
+            dirty: vec![0; dirty_words(entries.len())],
+            entries,
+            all_dirty: false,
+        }
     }
 
     /// Build a fresh FAT with `capacity` 32-bit entries. Entry 0 is set to
@@ -60,7 +78,66 @@ impl Fat {
         let mut entries = vec![FREE; capacity];
         entries[0] = 0xFFFF_FFF8;
         entries[1] = EOC;
-        Self { entries }
+        Self {
+            dirty: vec![0; dirty_words(capacity)],
+            entries,
+            all_dirty: true,
+        }
+    }
+
+    /// Record that the table on disk now matches this one.
+    pub(crate) fn mark_clean(&mut self) {
+        self.all_dirty = false;
+        self.dirty.fill(0);
+    }
+
+    /// The byte ranges of the encoded table, clipped to `limit` bytes,
+    /// that changed since [`Fat::mark_clean`]: sorted, coalesced
+    /// `[start, end)` pairs. All of `[0, limit)` for a fresh table.
+    pub(crate) fn dirty_byte_ranges(&self, limit: usize) -> Vec<(usize, usize)> {
+        if self.all_dirty {
+            return if limit > 0 {
+                vec![(0, limit)]
+            } else {
+                Vec::new()
+            };
+        }
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for (wi, &word) in self.dirty.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let start = (wi * 64 + bit) * DIRTY_GRANULE;
+                if start >= limit {
+                    return out;
+                }
+                let end = (start + DIRTY_GRANULE).min(limit);
+                match out.last_mut() {
+                    Some(last) if last.1 == start => last.1 = end,
+                    _ => out.push((start, end)),
+                }
+            }
+        }
+        out
+    }
+
+    /// Bytes `[start, end)` of the encoded table — what `encode()` holds
+    /// there, zero past its end — without encoding the rest.
+    pub(crate) fn encode_range(&self, start: usize, end: usize) -> Vec<u8> {
+        let start = start.min(end);
+        let mut out = vec![0u8; end - start];
+        let first = start / 4;
+        let last = end.div_ceil(4).min(self.entries.len());
+        for (i, e) in self.entries.iter().enumerate().take(last).skip(first) {
+            for (k, &b) in e.to_le_bytes().iter().enumerate() {
+                let at = i * 4 + k;
+                if at >= start && at < end {
+                    out[at - start] = b;
+                }
+            }
+        }
+        out
     }
 
     /// Serialise the FAT to a byte vector exactly `entries.len() * 4` bytes long.
@@ -79,8 +156,14 @@ impl Fat {
 
     /// Set the raw 32-bit value of `cluster`.
     pub fn set_raw(&mut self, cluster: u32, value: u32) {
-        if let Some(slot) = self.entries.get_mut(cluster as usize) {
+        if let Some(slot) = self.entries.get_mut(cluster as usize)
+            && *slot != value
+        {
             *slot = value;
+            let g = cluster as usize * 4 / DIRTY_GRANULE;
+            if let Some(word) = self.dirty.get_mut(g / 64) {
+                *word |= 1 << (g % 64);
+            }
         }
     }
 
