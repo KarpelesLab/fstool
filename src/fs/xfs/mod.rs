@@ -70,6 +70,58 @@ const MAX_DA_DEPTH: usize = 8;
 /// leaf / node directory.
 const DIR_READ_BATCH: usize = 64;
 
+/// Directory inodes kept by [`ReadCache`].
+const CACHED_DIR_INODES: usize = 256;
+
+/// `(directory, name) → inode` lookups kept by [`ReadCache`].
+const CACHED_DENTRIES: usize = 16 * 1024;
+
+/// Path-walk cache of a read-only [`Xfs`]: decoded directory inodes and
+/// resolved `(parent, name)` lookups, so `getattr` / `open` / `list` of
+/// many paths do not re-read the root and every directory on the way
+/// down (and re-search each directory's index) on every call.
+///
+/// Only consulted while `write_state` is `None`. Every mutation either
+/// installs the write state first (all `add_*` / `remove` / `set_attrs`
+/// / clone paths do) or clears the cache explicitly (`open_file_rw`'s
+/// log replay), and [`Xfs::resolve_path`] empties it whenever it sees a
+/// write state, so cached data can never outlive a write.
+#[derive(Default)]
+struct ReadCache {
+    dir_inodes: std::collections::HashMap<u64, (Vec<u8>, DinodeCore)>,
+    /// Insertion order of `dir_inodes` (FIFO eviction).
+    dir_order: std::collections::VecDeque<u64>,
+    dentries: std::collections::HashMap<(u64, String), u64>,
+}
+
+impl ReadCache {
+    fn clear(&mut self) {
+        self.dir_inodes.clear();
+        self.dir_order.clear();
+        self.dentries.clear();
+    }
+
+    fn insert_dir(&mut self, ino: u64, buf: &[u8], core: &DinodeCore) {
+        if self.dir_inodes.contains_key(&ino) {
+            return;
+        }
+        if self.dir_order.len() >= CACHED_DIR_INODES
+            && let Some(old) = self.dir_order.pop_front()
+        {
+            self.dir_inodes.remove(&old);
+        }
+        self.dir_order.push_back(ino);
+        self.dir_inodes.insert(ino, (buf.to_vec(), core.clone()));
+    }
+
+    fn insert_dentry(&mut self, dir: u64, name: &str, ino: u64) {
+        if self.dentries.len() >= CACHED_DENTRIES {
+            self.dentries.clear();
+        }
+        self.dentries.insert((dir, name.to_string()), ino);
+    }
+}
+
 /// First index in `0..n` for which `pred` is false, given `pred` is true
 /// on a prefix (`slice::partition_point` over an implicit sequence).
 fn partition_point_n(n: usize, pred: impl Fn(usize) -> bool) -> usize {
@@ -144,6 +196,8 @@ impl<'e> ExtentMap<'e> {
 pub struct Xfs {
     pub(crate) sb: Superblock,
     pub(crate) write_state: Option<WriteState>,
+    /// Read-only path-walk cache (see [`ReadCache`]).
+    read_cache: std::sync::Mutex<ReadCache>,
 }
 
 impl Xfs {
@@ -172,6 +226,7 @@ impl Xfs {
         Ok(Self {
             sb,
             write_state: None,
+            read_cache: std::sync::Mutex::default(),
         })
     }
 
@@ -285,8 +340,19 @@ impl Xfs {
         dev: &mut dyn BlockDevice,
         path: &str,
     ) -> Result<(u64, Vec<u8>, DinodeCore)> {
+        // The walk cache is only trusted while nothing can write.
+        let mut cache = self
+            .read_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cache = if self.write_state.is_some() {
+            cache.clear();
+            None
+        } else {
+            Some(&mut *cache)
+        };
         let mut cur_ino = self.sb.rootino;
-        let (buf, core) = self.read_inode(dev, cur_ino)?;
+        let (buf, core) = self.read_inode_cached(dev, cur_ino, cache.as_deref_mut())?;
         // The root inode must be a directory; otherwise the volume is broken.
         if !core.is_dir() {
             return Err(crate::Error::InvalidImage(
@@ -296,32 +362,88 @@ impl Xfs {
         let mut cur_buf = buf;
         let mut cur_core = core;
         for part in split_path(path) {
-            // Fast path: the directory's hash index. Anything it cannot
-            // prove (including its own errors on a damaged index) falls
-            // through to the full scan, which decides the answer.
-            if let Ok(Some(ino)) = self.lookup_dir_hashed(dev, &cur_buf, &cur_core, part) {
-                cur_ino = ino;
-                let (b, c) = self.read_inode(dev, cur_ino)?;
-                cur_buf = b;
-                cur_core = c;
-                continue;
-            }
-            let dir_entries = self.read_dir_entries(dev, &cur_buf, &cur_core)?;
-            // On-disk entry, or one still staged in the directory's batch
-            // (created this session but not yet serialized).
-            cur_ino = match dir_entries.iter().find(|e| e.name == part) {
-                Some(found) => found.inumber,
-                None => self.pending_child_ino(cur_ino, part).ok_or_else(|| {
-                    crate::Error::InvalidArgument(format!(
-                        "xfs: no such entry {part:?} under {path:?}"
-                    ))
-                })?,
+            let cached = cache
+                .as_deref()
+                .and_then(|c| c.dentries.get(&(cur_ino, part.to_string())).copied());
+            let next = match cached {
+                Some(ino) => ino,
+                None => {
+                    let ino = self.lookup_child(dev, cur_ino, &cur_buf, &cur_core, part, path)?;
+                    if let Some(c) = cache.as_deref_mut() {
+                        c.insert_dentry(cur_ino, part, ino);
+                    }
+                    ino
+                }
             };
-            let (b, c) = self.read_inode(dev, cur_ino)?;
+            cur_ino = next;
+            let (b, c) = self.read_inode_cached(dev, cur_ino, cache.as_deref_mut())?;
             cur_buf = b;
             cur_core = c;
         }
         Ok((cur_ino, cur_buf, cur_core))
+    }
+
+    /// Find `part` in directory `dir_ino` (decoded as `buf` / `core`).
+    fn lookup_child(
+        &self,
+        dev: &mut dyn BlockDevice,
+        dir_ino: u64,
+        buf: &[u8],
+        core: &DinodeCore,
+        part: &str,
+        path: &str,
+    ) -> Result<u64> {
+        // Fast path: the directory's hash index. Anything it cannot
+        // prove (including its own errors on a damaged index) falls
+        // through to the full scan, which decides the answer.
+        if let Ok(Some(ino)) = self.lookup_dir_hashed(dev, buf, core, part) {
+            return Ok(ino);
+        }
+        // A child created this session but not yet serialized: answer
+        // from the staged batch's name index instead of scanning the
+        // whole on-disk directory first. (Only a duplicate name — one
+        // on disk and one staged — could tell the two orders apart.)
+        if let Some(ino) = self.pending_child_ino(dir_ino, part) {
+            return Ok(ino);
+        }
+        let dir_entries = self.read_dir_entries(dev, buf, core)?;
+        dir_entries
+            .iter()
+            .find(|e| e.name == part)
+            .map(|found| found.inumber)
+            .ok_or_else(|| {
+                crate::Error::InvalidArgument(format!("xfs: no such entry {part:?} under {path:?}"))
+            })
+    }
+
+    /// [`Self::read_inode`] through the walk cache, when there is one:
+    /// directory inodes are served from / added to it.
+    fn read_inode_cached(
+        &self,
+        dev: &mut dyn BlockDevice,
+        ino: u64,
+        cache: Option<&mut ReadCache>,
+    ) -> Result<(Vec<u8>, DinodeCore)> {
+        let Some(cache) = cache else {
+            return self.read_inode(dev, ino);
+        };
+        if let Some((buf, core)) = cache.dir_inodes.get(&ino) {
+            return Ok((buf.clone(), core.clone()));
+        }
+        let (buf, core) = self.read_inode(dev, ino)?;
+        if core.is_dir() {
+            cache.insert_dir(ino, &buf, &core);
+        }
+        Ok((buf, core))
+    }
+
+    /// Drop everything the read-only walk cache holds. Called before a
+    /// write that happens without the write state (log replay).
+    pub(crate) fn clear_read_cache(&self) {
+        self.read_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// Layout descriptor for B-tree / FSB walking.

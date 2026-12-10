@@ -1031,3 +1031,87 @@ fn file_reader_extent_lookup_matches_linear_scan() {
         assert_eq!(dev.reads, 3, "sorted={extents_sorted}");
     }
 }
+
+/// A read-only volume caches directory inodes and resolved names: once
+/// warm, `getattr` of a deep path reads only the target inode instead of
+/// every inode (and directory index) on the way down. The first write
+/// through the same handle drops the cache, so changed metadata shows.
+#[test]
+fn read_only_walk_cache_skips_repeat_path_reads() {
+    use crate::fs::SetAttrs;
+    use std::path::Path;
+
+    let (mut dev, mut xfs) = fresh(64 * 1024 * 1024);
+    for d in ["/a", "/a/b", "/a/b/c", "/a/b/c/big"] {
+        xfs.add_dir_path(&mut dev, d, EntryMeta::default()).unwrap();
+    }
+    // A leaf-format directory so lookups below it go through the index.
+    for i in 0..300 {
+        let mut src = std::io::Cursor::new(vec![b'q'; 2]);
+        xfs.add_file_path(
+            &mut dev,
+            &format!("/a/b/c/big/file_{i:04}"),
+            EntryMeta::default(),
+            2,
+            &mut src,
+        )
+        .unwrap();
+    }
+    xfs.flush_writes(&mut dev).unwrap();
+
+    let mut dev = Counting::new(dev);
+    let mut ro = Xfs::open(&mut dev).unwrap();
+    let path = Path::new("/a/b/c/big/file_0123");
+    let cold = ro.getattr(&mut dev, path).unwrap();
+    dev.reset();
+    for _ in 0..10 {
+        let warm = ro.getattr(&mut dev, path).unwrap();
+        assert_eq!(warm.inode, cold.inode);
+        assert_eq!(warm.size, 2);
+    }
+    // Only the target inode per call (was: 5 directory inodes plus the
+    // big directory's index and data blocks).
+    assert_eq!(dev.reads, 10, "10 warm getattrs took {} reads", dev.reads);
+
+    // Siblings reuse the cached directories: inode + hashed lookup in
+    // `big` only.
+    for i in [0, 7, 299] {
+        dev.reset();
+        let p = format!("/a/b/c/big/file_{i:04}");
+        let attrs = ro.getattr(&mut dev, Path::new(&p)).unwrap();
+        assert_eq!(attrs.size, 2, "{p}");
+        assert!(dev.reads <= 4, "{p}: {} reads", dev.reads);
+        assert_eq!(
+            attrs.inode as u64,
+            ro.lookup_path_ino(&mut dev, &p).unwrap()
+        );
+    }
+    assert!(
+        ro.getattr(&mut dev, Path::new("/a/b/c/big/missing"))
+            .is_err()
+    );
+
+    // Writing through the same handle: the cached /a/b/c inode must not
+    // hide the new mode.
+    let before = ro.getattr(&mut dev, Path::new("/a/b/c")).unwrap();
+    ro.set_attrs(
+        &mut dev,
+        Path::new("/a/b/c"),
+        SetAttrs {
+            mode: Some(0o700),
+            ..SetAttrs::default()
+        },
+    )
+    .unwrap();
+    let after = ro.getattr(&mut dev, Path::new("/a/b/c")).unwrap();
+    assert_ne!(before.mode, 0o700);
+    assert_eq!(after.mode, 0o700);
+    // And a child created through it is found immediately.
+    let mut src = std::io::Cursor::new(b"new".to_vec());
+    ro.add_file_path(&mut dev, "/a/b/c/new", EntryMeta::default(), 3, &mut src)
+        .unwrap();
+    assert_eq!(
+        ro.getattr(&mut dev, Path::new("/a/b/c/new")).unwrap().size,
+        3
+    );
+}

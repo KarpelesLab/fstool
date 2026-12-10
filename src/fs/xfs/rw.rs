@@ -692,6 +692,8 @@ impl Xfs {
     ) -> Result<Box<dyn FileHandle + 'a>> {
         // Guard 1: ensure log is clean / replay if a Path-A transaction
         // is pending. Foreign log content is refused here.
+        // Log replay may rewrite inodes before the write state exists.
+        self.clear_read_cache();
         prepare_log_for_rw(self, dev)?;
         // Guard 2: ensure write_state is loaded.
         if self.write_state.is_none() {
