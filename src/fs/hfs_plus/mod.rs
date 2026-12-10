@@ -113,10 +113,30 @@ fn unix_to_hfs_time(unix: u32) -> u32 {
     }
 }
 
+/// Read-side node caches for the volume's three B-trees. Each is
+/// cleared whenever [`HfsPlus::flush`] rewrites the trees on disk.
+#[derive(Default)]
+struct TreeCaches {
+    catalog: btree::NodeCache,
+    overflow: btree::NodeCache,
+    attributes: btree::NodeCache,
+}
+
+impl TreeCaches {
+    fn clear(&mut self) {
+        self.catalog.clear();
+        self.overflow.clear();
+        self.attributes.clear();
+    }
+}
+
 /// An opened HFS+ volume.
 pub struct HfsPlus {
     volume_header: VolumeHeader,
     catalog: Catalog,
+    /// Node caches for catalog / extents-overflow / attributes lookups.
+    /// Behind a `RefCell` because the read API takes `&self`.
+    caches: std::cell::RefCell<TreeCaches>,
     /// Extents-overflow B-tree, opened lazily-but-once at mount time.
     /// Absent only if the volume header has no extents-overflow file,
     /// which is unusual but technically permitted.
@@ -193,6 +213,7 @@ impl HfsPlus {
         Ok(Self {
             volume_header: vh,
             catalog,
+            caches: Default::default(),
             overflow,
             attributes,
             private_dir_cnid: std::cell::Cell::new(None),
@@ -230,6 +251,7 @@ impl HfsPlus {
         Ok(Self {
             volume_header: vh_mut,
             catalog,
+            caches: Default::default(),
             overflow,
             attributes,
             private_dir_cnid: std::cell::Cell::new(None),
@@ -638,6 +660,9 @@ impl HfsPlus {
         let Some(w) = self.writer.as_mut() else {
             return Ok(());
         };
+        // The B-trees are about to be rewritten in place: cached nodes
+        // from the old trees must not outlive this call (even a failed one).
+        self.caches.get_mut().clear();
         writer::flush(w, &mut self.volume_header, dev)?;
         let hfsx = self.volume_header.is_hfsx();
         let cat_fork = ForkReader::from_inline(
@@ -925,6 +950,17 @@ impl HfsPlus {
         self.lookup_component(dev, cnid, last)
     }
 
+    /// Exact-key catalog lookup through the catalog node cache.
+    fn cat_lookup(
+        &self,
+        dev: &mut dyn BlockDevice,
+        key: &CatalogKey,
+    ) -> Result<Option<CatalogRecord>> {
+        let mut caches = self.caches.borrow_mut();
+        self.catalog
+            .lookup_cached(dev, key, Some(&mut caches.catalog))
+    }
+
     /// Look up the immediate child named `name` under directory `parent_id`.
     fn lookup_component(
         &self,
@@ -941,7 +977,7 @@ impl HfsPlus {
                 name: normalized,
                 encoded_len: 0,
             };
-            if let Some(rec) = self.catalog.lookup(dev, &key)? {
+            if let Some(rec) = self.cat_lookup(dev, &key)? {
                 return Ok(rec);
             }
         }
@@ -950,7 +986,7 @@ impl HfsPlus {
             name: UniStr::from_path_component(name),
             encoded_len: 0,
         };
-        self.catalog.lookup(dev, &key)?.ok_or_else(|| {
+        self.cat_lookup(dev, &key)?.ok_or_else(|| {
             crate::Error::InvalidArgument(format!(
                 "hfs+: no such entry {name:?} under CNID {parent_id}"
             ))
@@ -966,7 +1002,7 @@ impl HfsPlus {
             name: UniStr::default(),
             encoded_len: 0,
         };
-        let (parent_id, name) = match self.catalog.lookup(dev, &thread_key)? {
+        let (parent_id, name) = match self.cat_lookup(dev, &thread_key)? {
             Some(CatalogRecord::Thread(t)) => (t.parent_id, t.name),
             Some(_) => {
                 return Err(crate::Error::InvalidImage(format!(
@@ -984,7 +1020,7 @@ impl HfsPlus {
             name,
             encoded_len: 0,
         };
-        match self.catalog.lookup(dev, &child_key)? {
+        match self.cat_lookup(dev, &child_key)? {
             Some(CatalogRecord::File(f)) => Ok(f),
             Some(CatalogRecord::Folder(_)) => Err(crate::Error::InvalidArgument(format!(
                 "hfs+: CNID {cnid} names a folder, not a file"
@@ -1057,7 +1093,7 @@ impl HfsPlus {
             name: UniStr { code_units },
             encoded_len: 0,
         };
-        let cnid = match self.catalog.lookup(dev, &key)? {
+        let cnid = match self.cat_lookup(dev, &key)? {
             Some(CatalogRecord::Folder(f)) => Some(f.folder_id),
             _ => None,
         };
@@ -1100,7 +1136,13 @@ impl HfsPlus {
         let first_overflow_block = u32::try_from(fork.inline_blocks()).map_err(|_| {
             crate::Error::InvalidImage("hfs+: inline fork block count overflows u32".into())
         })?;
-        let extra = overflow.find_extents(dev, file_id, fork_type, first_overflow_block)?;
+        let extra = overflow.find_extents_cached(
+            dev,
+            file_id,
+            fork_type,
+            first_overflow_block,
+            Some(&mut self.caches.borrow_mut().overflow),
+        )?;
         ForkReader::from_inline_plus_overflow(fork, &extra, self.volume_header.block_size, what)
     }
 
@@ -1122,7 +1164,12 @@ impl HfsPlus {
             ))
         })?;
         let rec = attrs
-            .lookup(dev, file.file_id, "com.apple.decmpfs")?
+            .lookup_cached(
+                dev,
+                file.file_id,
+                "com.apple.decmpfs",
+                Some(&mut self.caches.borrow_mut().attributes),
+            )?
             .ok_or_else(|| {
                 crate::Error::InvalidImage(format!(
                     "hfs+: {path:?} has UF_COMPRESSED set but no com.apple.decmpfs \
@@ -1260,7 +1307,12 @@ impl HfsPlus {
             name: crate::fs::hfs_plus::catalog::UniStr::default(),
             encoded_len: 0,
         };
-        let mut node_idx = match self.catalog.leaf_for_key(dev, &start_key)? {
+        let first_leaf = self.catalog.leaf_for_key_cached(
+            dev,
+            &start_key,
+            Some(&mut self.caches.borrow_mut().catalog),
+        )?;
+        let mut node_idx = match first_leaf {
             Some(n) => n,
             None => return Ok(out),
         };
@@ -1279,7 +1331,13 @@ impl HfsPlus {
                     "hfs+: catalog leaf node {node_idx} >= total_nodes {total_nodes}"
                 )));
             }
-            let node = btree::read_node(dev, &self.catalog.fork, node_idx, node_size)?;
+            let node = btree::read_node_cached(
+                dev,
+                &self.catalog.fork,
+                node_idx,
+                node_size,
+                Some(&mut self.caches.borrow_mut().catalog),
+            )?;
             let desc = btree::NodeDescriptor::decode(&node)?;
             if desc.kind != btree::KIND_LEAF {
                 return Err(crate::Error::InvalidImage(format!(
@@ -2371,6 +2429,188 @@ mod tests {
             assert!(names.contains(&"f039.txt".to_string()));
         }
         assert_eq!(hfs.list_path(&mut dev, "/").unwrap().len(), 8);
+    }
+
+    /// Build an unjournaled volume with `dirs` directories of `files`
+    /// one-byte files each, flushed, so the catalog spans many leaves.
+    fn many_file_volume(dirs: usize, files: usize) -> MemoryBackend {
+        let mut dev = MemoryBackend::new(32 * 1024 * 1024);
+        let opts = writer::FormatOpts {
+            // Small nodes: more leaves (and index levels) per record.
+            node_size: 4096,
+            catalog_nodes: 64,
+            ..writer::FormatOpts::default()
+        };
+        let mut hfs = HfsPlus::format(&mut dev, &opts).unwrap();
+        for d in 0..dirs {
+            hfs.create_dir(&mut dev, &format!("/d{d}"), 0o755, 0, 0, 0)
+                .unwrap();
+            for i in 0..files {
+                hfs.create_file(
+                    &mut dev,
+                    &format!("/d{d}/f{i:03}.txt"),
+                    &mut std::io::Cursor::new(vec![b'a' + (i % 26) as u8]),
+                    1,
+                    0o644,
+                    0,
+                    0,
+                    0,
+                )
+                .unwrap();
+            }
+        }
+        hfs.flush(&mut dev).unwrap();
+        dev
+    }
+
+    /// Count the catalog's leaf nodes by walking the chain uncached.
+    fn catalog_leaf_nodes(hfs: &HfsPlus, dev: &mut dyn BlockDevice) -> usize {
+        let ns = u32::from(hfs.catalog.header.node_size);
+        let mut idx = hfs.catalog.header.first_leaf_node;
+        let mut n = 0;
+        while idx != 0 {
+            let node = btree::read_node(dev, &hfs.catalog.fork, idx, ns).unwrap();
+            idx = btree::NodeDescriptor::decode(&node).unwrap().f_link;
+            n += 1;
+        }
+        n
+    }
+
+    /// Path lookups descend root → index → leaf; with the catalog node
+    /// cache a repeated lookup of a recently used path costs no device
+    /// reads at all, and a cold lookup reads each index node only once.
+    #[test]
+    fn repeated_path_lookups_hit_the_node_cache() {
+        use btree::counting::CountingDev;
+        let mut dev = CountingDev::new(many_file_volume(8, 40));
+        let hfs = HfsPlus::open(&mut dev).unwrap();
+        assert!(
+            hfs.catalog.header.tree_depth >= 2,
+            "need a multi-level tree"
+        );
+        // Four paths: at most 1 + 4 distinct leaves, within the leaf ring.
+        let paths: Vec<String> = (0..4).map(|d| format!("/d{d}/f017.txt")).collect();
+
+        // Uncached baseline: every lookup reads root..leaf for each component.
+        dev.reset();
+        for p in &paths {
+            let parts = split_path(p);
+            let mut cnid = ROOT_FOLDER_ID;
+            for part in parts {
+                let key = CatalogKey {
+                    parent_id: cnid,
+                    name: unicode::component_to_unistr(part).unwrap(),
+                    encoded_len: 0,
+                };
+                match hfs.catalog.lookup(&mut dev, &key).unwrap().unwrap() {
+                    CatalogRecord::Folder(f) => cnid = f.folder_id,
+                    CatalogRecord::File(f) => assert_eq!(f.data_fork.logical_size, 1),
+                    CatalogRecord::Thread(_) => panic!("thread record"),
+                }
+            }
+        }
+        let uncached = dev.reads;
+
+        dev.reset();
+        for p in &paths {
+            assert_eq!(hfs.file_size(&mut dev, p).unwrap(), 1);
+        }
+        let cold = dev.reads;
+        assert!(
+            cold < uncached,
+            "cold cached pass ({cold} reads) should beat uncached ({uncached})"
+        );
+
+        dev.reset();
+        for p in &paths {
+            assert_eq!(hfs.file_size(&mut dev, p).unwrap(), 1);
+        }
+        assert_eq!(dev.reads, 0, "warm lookups should be served from the cache");
+
+        // Content still reads back correctly through the cached lookups.
+        let mut body = Vec::new();
+        hfs.open_file_reader(&mut dev, "/d3/f017.txt")
+            .unwrap()
+            .read_to_end(&mut body)
+            .unwrap();
+        assert_eq!(body, vec![b'a' + 17]);
+    }
+
+    /// The writable open walks every catalog leaf; consecutive leaves are
+    /// read in growing windows instead of one device read per node.
+    #[test]
+    fn open_reads_the_catalog_leaf_chain_in_windows() {
+        use btree::counting::CountingDev;
+        let mut dev = CountingDev::new(many_file_volume(16, 150));
+        let leaves = {
+            let hfs = HfsPlus::open(&mut dev).unwrap();
+            catalog_leaf_nodes(&hfs, &mut dev)
+        };
+        assert!(leaves >= 100, "want a big catalog, got {leaves} leaves");
+
+        dev.reset();
+        let hfs = HfsPlus::open(&mut dev).unwrap();
+        let reads = dev.reads;
+        assert!(
+            reads < 40,
+            "open issued {reads} reads for a {leaves}-leaf catalog"
+        );
+        // Every record made it into the writer's in-memory catalog: the
+        // listings (served from disk) and a write-path lookup agree.
+        for d in [0usize, 7, 15] {
+            assert_eq!(
+                hfs.list_path(&mut dev, &format!("/d{d}")).unwrap().len(),
+                150
+            );
+        }
+        let w = hfs.writer.as_ref().unwrap();
+        let d15 = w
+            .lookup(ROOT_FOLDER_ID, &UniStr::from_str_lossy("d15"))
+            .unwrap()
+            .1;
+        assert!(w.lookup(d15, &UniStr::from_str_lossy("f149.txt")).is_some());
+    }
+
+    /// Flushing rewrites the catalog with one device write per contiguous
+    /// run of nodes, not one per node; a one-block file is a single write.
+    #[test]
+    fn flush_coalesces_btree_writes_and_small_files_write_once() {
+        use btree::counting::CountingDev;
+        let mut dev = CountingDev::new(many_file_volume(16, 150));
+        let mut hfs = HfsPlus::open(&mut dev).unwrap();
+        let leaves = catalog_leaf_nodes(&hfs, &mut dev);
+        assert!(leaves >= 100, "want a big catalog, got {leaves} leaves");
+
+        dev.reset();
+        hfs.create_file(
+            &mut dev,
+            "/d3/new.txt",
+            &mut std::io::Cursor::new(b"hello".to_vec()),
+            5,
+            0o644,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(dev.writes, 1, "a 5-byte file should take one device write");
+
+        dev.reset();
+        hfs.flush(&mut dev).unwrap();
+        let writes = dev.writes;
+        assert!(
+            writes < 24,
+            "flush issued {writes} writes for a {leaves}-leaf catalog"
+        );
+
+        let hfs = HfsPlus::open(&mut dev).unwrap();
+        let mut body = Vec::new();
+        hfs.open_file_reader(&mut dev, "/d3/new.txt")
+            .unwrap()
+            .read_to_end(&mut body)
+            .unwrap();
+        assert_eq!(body, b"hello");
+        assert_eq!(hfs.list_path(&mut dev, "/d3").unwrap().len(), 151);
     }
 
     #[test]

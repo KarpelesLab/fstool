@@ -30,7 +30,7 @@ use crate::block::BlockDevice;
 
 use super::btree::{
     BTreeHeader, ForkReader, HEADER_REC_SIZE, KIND_INDEX, KIND_LEAF, NODE_DESCRIPTOR_SIZE,
-    NodeDescriptor, read_node, record_bytes, record_offsets,
+    NodeCache, NodeDescriptor, read_node_cached, record_bytes, record_offsets,
 };
 use super::volume_header::{ExtentDescriptor, FORK_EXTENT_COUNT};
 
@@ -152,6 +152,18 @@ impl ExtentsOverflow {
         fork_type: u8,
         first_start_block: u32,
     ) -> Result<Vec<ExtentDescriptor>> {
+        self.find_extents_cached(dev, file_id, fork_type, first_start_block, None)
+    }
+
+    /// [`Self::find_extents`], fetching nodes through `cache`.
+    pub(crate) fn find_extents_cached(
+        &self,
+        dev: &mut dyn BlockDevice,
+        file_id: u32,
+        fork_type: u8,
+        first_start_block: u32,
+        mut cache: Option<&mut NodeCache>,
+    ) -> Result<Vec<ExtentDescriptor>> {
         let mut out = Vec::new();
         if self.header.root_node == 0 {
             return Ok(out);
@@ -186,7 +198,8 @@ impl ExtentsOverflow {
                     self.header.total_nodes
                 )));
             }
-            let node = read_node(dev, &self.fork, node_idx, node_size)?;
+            let node =
+                read_node_cached(dev, &self.fork, node_idx, node_size, cache.as_deref_mut())?;
             let desc = NodeDescriptor::decode(&node)?;
             let offs = record_offsets(&node, desc.num_records)?;
             if desc.kind == KIND_LEAF {
@@ -250,7 +263,7 @@ impl ExtentsOverflow {
                     self.header.total_nodes
                 )));
             }
-            let node = read_node(dev, &self.fork, cur, node_size)?;
+            let node = read_node_cached(dev, &self.fork, cur, node_size, cache.as_deref_mut())?;
             let desc = NodeDescriptor::decode(&node)?;
             if desc.kind != KIND_LEAF {
                 return Err(crate::Error::InvalidImage(format!(

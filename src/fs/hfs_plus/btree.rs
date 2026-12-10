@@ -28,6 +28,9 @@
 //!
 //! All multi-byte integers are big-endian.
 
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
 use crate::Result;
 use crate::block::BlockDevice;
 
@@ -277,6 +280,173 @@ pub fn read_node(
     Ok(buf)
 }
 
+/// Fetch node `node_idx`, through `cache` when one is supplied.
+pub(crate) fn read_node_cached(
+    dev: &mut dyn BlockDevice,
+    fork: &ForkReader,
+    node_idx: u32,
+    node_size: u32,
+    cache: Option<&mut NodeCache>,
+) -> Result<Arc<[u8]>> {
+    match cache {
+        Some(c) => c.read(dev, fork, node_idx, node_size),
+        None => Ok(read_node(dev, fork, node_idx, node_size)?.into()),
+    }
+}
+
+/// Read-side cache of one B-tree's nodes.
+///
+/// Every point lookup descends root → index → leaf, so the same index
+/// nodes are fetched over and over (once per path component, per file
+/// opened). Index and header nodes are kept up to [`Self::INDEX_BUDGET`]
+/// bytes — they are a small fraction of any tree — and the last few
+/// leaves go in a short ring, which covers back-to-back lookups in one
+/// directory and a listing re-reading the leaf its descent just found.
+///
+/// The cache holds bytes, not decoded state: callers validate every node
+/// exactly as they do for a fresh read. It must be dropped (or
+/// [`Self::clear`]ed) whenever the tree is rewritten on disk.
+#[derive(Default)]
+pub(crate) struct NodeCache {
+    index: HashMap<u32, Arc<[u8]>>,
+    index_bytes: usize,
+    leaves: VecDeque<(u32, Arc<[u8]>)>,
+}
+
+impl NodeCache {
+    /// Upper bound on bytes held for index/header nodes.
+    pub(crate) const INDEX_BUDGET: usize = 4 << 20;
+    /// Number of recently used leaf nodes kept.
+    pub(crate) const LEAF_SLOTS: usize = 8;
+
+    /// Forget every cached node.
+    pub(crate) fn clear(&mut self) {
+        self.index.clear();
+        self.index_bytes = 0;
+        self.leaves.clear();
+    }
+
+    /// Return node `node_idx`, reading it from `fork` on a miss.
+    pub(crate) fn read(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        fork: &ForkReader,
+        node_idx: u32,
+        node_size: u32,
+    ) -> Result<Arc<[u8]>> {
+        if let Some(n) = self.index.get(&node_idx)
+            && n.len() == node_size as usize
+        {
+            return Ok(Arc::clone(n));
+        }
+        if let Some(pos) = self
+            .leaves
+            .iter()
+            .position(|(i, n)| *i == node_idx && n.len() == node_size as usize)
+        {
+            let hit = self.leaves.remove(pos).expect("position is in range");
+            let node = Arc::clone(&hit.1);
+            self.leaves.push_back(hit);
+            return Ok(node);
+        }
+        let node: Arc<[u8]> = read_node(dev, fork, node_idx, node_size)?.into();
+        let is_leaf = node.len() > 8 && node[8] as i8 == KIND_LEAF;
+        if is_leaf {
+            if self.leaves.len() >= Self::LEAF_SLOTS {
+                self.leaves.pop_front();
+            }
+            self.leaves.push_back((node_idx, Arc::clone(&node)));
+        } else if self.index_bytes + node.len() <= Self::INDEX_BUDGET {
+            self.index_bytes += node.len();
+            if let Some(old) = self.index.insert(node_idx, Arc::clone(&node)) {
+                self.index_bytes -= old.len();
+            }
+        }
+        Ok(node)
+    }
+}
+
+/// Sequential node reader for whole-tree leaf-chain walks.
+///
+/// A leaf chain written front to back (every tree this crate builds)
+/// occupies consecutive node numbers, so reading it one node per device
+/// call costs one I/O per node. This reader fetches a window of
+/// consecutive nodes per miss; the window starts at one node and doubles
+/// each time the walk runs straight off the end of the previous window,
+/// up to [`Self::MAX_WINDOW_BYTES`]. A chain that jumps around (a
+/// much-split tree) keeps the window at one node, so it never reads more
+/// than a node-at-a-time walk would.
+pub(crate) struct NodeReadahead {
+    node_size: u32,
+    /// Nodes the fork can serve: `total_nodes`, clamped to what the
+    /// fork's extents actually map, so a window never reads past them.
+    limit: u32,
+    start: u32,
+    count: u32,
+    window: u32,
+    buf: Vec<u8>,
+}
+
+impl NodeReadahead {
+    /// Largest single read issued.
+    pub(crate) const MAX_WINDOW_BYTES: usize = 1 << 20;
+
+    pub(crate) fn new(fork: &ForkReader, node_size: u32, total_nodes: u32) -> Self {
+        let mapped: u64 = fork
+            .extents
+            .iter()
+            .map(|e| u64::from(e.block_count) * u64::from(fork.block_size))
+            .sum();
+        let mapped_nodes = mapped / u64::from(node_size.max(1));
+        let limit = u64::from(total_nodes).min(mapped_nodes) as u32;
+        Self {
+            node_size,
+            limit,
+            start: 0,
+            count: 0,
+            window: 0,
+            buf: Vec::new(),
+        }
+    }
+
+    /// Borrow node `node_idx`, reading a new window on a miss.
+    pub(crate) fn node(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        fork: &ForkReader,
+        node_idx: u32,
+    ) -> Result<&[u8]> {
+        let ns = self.node_size as usize;
+        let hit = node_idx >= self.start && node_idx - self.start < self.count;
+        if !hit {
+            let max_nodes = (Self::MAX_WINDOW_BYTES / ns.max(1)).max(1) as u32;
+            let sequential = self.count > 0 && self.start.checked_add(self.count) == Some(node_idx);
+            self.window = if sequential {
+                self.window.saturating_mul(2).clamp(1, max_nodes)
+            } else {
+                1
+            };
+            // Never read past the mapped/declared node range; a node at or
+            // past it falls back to a single-node read, which fails the
+            // same way the node-at-a-time walk would.
+            let avail = self.limit.saturating_sub(node_idx).max(1);
+            let n = self.window.min(avail);
+            // Invalidate before reading so a failed read leaves no stale window.
+            self.count = 0;
+            self.buf.resize(n as usize * ns, 0);
+            fork.read(
+                dev,
+                u64::from(node_idx) * u64::from(self.node_size),
+                &mut self.buf,
+            )?;
+            self.start = node_idx;
+            self.count = n;
+        }
+        let off = (node_idx - self.start) as usize * ns;
+        Ok(&self.buf[off..off + ns])
+    }
+}
+
 /// Decode the `numRecords + 1` record offsets at the end of `node`.
 ///
 /// The table grows backwards from the end of the node: `offset[i]`
@@ -332,6 +502,94 @@ pub fn record_bytes<'a>(node: &'a [u8], offs: &[u16], i: usize) -> &'a [u8] {
     let start = offs[i] as usize;
     let end = offs[i + 1] as usize;
     &node[start..end]
+}
+
+/// Test-only block device that counts positional reads and writes, so
+/// I/O-reduction work can assert an upper bound on device calls.
+#[cfg(test)]
+pub(crate) mod counting {
+    use crate::Result;
+    use crate::block::{BlockDevice, MemoryBackend};
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    pub(crate) struct CountingDev {
+        pub inner: MemoryBackend,
+        pub reads: usize,
+        pub read_bytes: u64,
+        pub writes: usize,
+    }
+
+    impl CountingDev {
+        pub(crate) fn new(inner: MemoryBackend) -> Self {
+            Self {
+                inner,
+                reads: 0,
+                read_bytes: 0,
+                writes: 0,
+            }
+        }
+
+        pub(crate) fn reset(&mut self) {
+            self.reads = 0;
+            self.read_bytes = 0;
+            self.writes = 0;
+        }
+    }
+
+    impl Read for CountingDev {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            self.read_bytes += buf.len() as u64;
+            self.inner.read(buf)
+        }
+    }
+
+    impl Write for CountingDev {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl Seek for CountingDev {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    impl BlockDevice for CountingDev {
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+
+        fn total_size(&self) -> u64 {
+            self.inner.total_size()
+        }
+
+        fn zero_range(&mut self, offset: u64, len: u64) -> Result<()> {
+            self.writes += 1;
+            self.inner.zero_range(offset, len)
+        }
+
+        fn sync(&mut self) -> Result<()> {
+            self.inner.sync()
+        }
+
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            self.reads += 1;
+            self.read_bytes += buf.len() as u64;
+            self.inner.read_at(offset, buf)
+        }
+
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
+            self.writes += 1;
+            self.inner.write_at(offset, buf)
+        }
+    }
 }
 
 #[cfg(test)]

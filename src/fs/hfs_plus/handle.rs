@@ -632,6 +632,8 @@ pub(super) fn open_file_rw<'a>(
     // Drain any outstanding journal transactions so we open over a
     // clean volume. On an unjournaled image this is a no-op.
     super::journal::replay(dev, &fs.volume_header)?;
+    // A replay may have rewritten B-tree nodes in place.
+    fs.caches.get_mut().clear();
 
     // Resolve to an existing file, optionally creating it. We can't
     // borrow `fs` through the lookup machinery while we also need a

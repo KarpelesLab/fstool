@@ -41,7 +41,7 @@ use crate::block::BlockDevice;
 
 use super::btree::{
     BTreeHeader, ForkReader, HEADER_REC_SIZE, KIND_INDEX, KIND_LEAF, NODE_DESCRIPTOR_SIZE,
-    NodeDescriptor, read_node, record_bytes, record_offsets,
+    NodeCache, NodeDescriptor, read_node_cached, record_bytes, record_offsets,
 };
 use super::catalog::{UniStr, compare_unistr};
 use super::volume_header::ForkData;
@@ -317,6 +317,17 @@ impl Attributes {
         file_id: u32,
         name: &str,
     ) -> Result<Option<AttrRecord>> {
+        self.lookup_cached(dev, file_id, name, None)
+    }
+
+    /// [`Self::lookup`], fetching nodes through `cache`.
+    pub(crate) fn lookup_cached(
+        &self,
+        dev: &mut dyn BlockDevice,
+        file_id: u32,
+        name: &str,
+        mut cache: Option<&mut NodeCache>,
+    ) -> Result<Option<AttrRecord>> {
         let wanted = AttrKey {
             file_id,
             start_block: 0,
@@ -338,7 +349,8 @@ impl Attributes {
                     self.header.total_nodes
                 )));
             }
-            let node = read_node(dev, &self.fork, node_idx, node_size)?;
+            let node =
+                read_node_cached(dev, &self.fork, node_idx, node_size, cache.as_deref_mut())?;
             let desc = NodeDescriptor::decode(&node)?;
             let offs = record_offsets(&node, desc.num_records)?;
             if desc.kind == KIND_LEAF {

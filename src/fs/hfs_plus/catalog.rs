@@ -25,7 +25,7 @@ use crate::block::BlockDevice;
 
 use super::btree::{
     BTreeHeader, ForkReader, HEADER_REC_SIZE, KIND_INDEX, KIND_LEAF, NODE_DESCRIPTOR_SIZE,
-    NodeDescriptor, read_node, record_bytes, record_offsets,
+    NodeCache, NodeDescriptor, read_node_cached, record_bytes, record_offsets,
 };
 use super::volume_header::ForkData;
 
@@ -565,6 +565,16 @@ impl Catalog {
         dev: &mut dyn BlockDevice,
         wanted: &CatalogKey,
     ) -> Result<Option<u32>> {
+        self.leaf_for_key_cached(dev, wanted, None)
+    }
+
+    /// [`Self::leaf_for_key`], fetching nodes through `cache`.
+    pub(crate) fn leaf_for_key_cached(
+        &self,
+        dev: &mut dyn BlockDevice,
+        wanted: &CatalogKey,
+        mut cache: Option<&mut NodeCache>,
+    ) -> Result<Option<u32>> {
         let node_size = u32::from(self.header.node_size);
         let mut node_idx = self.header.root_node;
         if node_idx == 0 {
@@ -580,7 +590,8 @@ impl Catalog {
                     self.header.total_nodes
                 )));
             }
-            let node = read_node(dev, &self.fork, node_idx, node_size)?;
+            let node =
+                read_node_cached(dev, &self.fork, node_idx, node_size, cache.as_deref_mut())?;
             let desc = NodeDescriptor::decode(&node)?;
             if desc.kind == KIND_LEAF {
                 return Ok(Some(node_idx));
@@ -629,6 +640,16 @@ impl Catalog {
         dev: &mut dyn BlockDevice,
         wanted: &CatalogKey,
     ) -> Result<Option<CatalogRecord>> {
+        self.lookup_cached(dev, wanted, None)
+    }
+
+    /// [`Self::lookup`], fetching nodes through `cache`.
+    pub(crate) fn lookup_cached(
+        &self,
+        dev: &mut dyn BlockDevice,
+        wanted: &CatalogKey,
+        mut cache: Option<&mut NodeCache>,
+    ) -> Result<Option<CatalogRecord>> {
         let node_size = u32::from(self.header.node_size);
         let mut node_idx = self.header.root_node;
         if node_idx == 0 {
@@ -648,7 +669,8 @@ impl Catalog {
                     self.header.total_nodes
                 )));
             }
-            let node = read_node(dev, &self.fork, node_idx, node_size)?;
+            let node =
+                read_node_cached(dev, &self.fork, node_idx, node_size, cache.as_deref_mut())?;
             let desc = NodeDescriptor::decode(&node)?;
             let offs = record_offsets(&node, desc.num_records)?;
 

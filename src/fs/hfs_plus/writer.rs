@@ -37,7 +37,7 @@ use crate::block::BlockDevice;
 
 use super::btree::{
     BTreeHeader, ForkReader, HEADER_REC_SIZE, KIND_HEADER, KIND_INDEX, KIND_LEAF,
-    NODE_DESCRIPTOR_SIZE, NodeDescriptor, read_node, record_bytes, record_offsets,
+    NODE_DESCRIPTOR_SIZE, NodeDescriptor, NodeReadahead, record_bytes, record_offsets,
 };
 use super::catalog::{
     CatalogKey, REC_FILE, REC_FILE_THREAD, REC_FOLDER, REC_FOLDER_THREAD, ROOT_FOLDER_ID,
@@ -573,13 +573,9 @@ impl Writer {
         // so scanning the whole bitmap from bit 0 every call is O(n²) over
         // a large build. Extend from the cursor while free, up to `max`.
         if self.next_alloc < self.total_blocks && self.range_is_free(self.next_alloc, 1) {
-            let mut len = 1u32;
-            while len < max
-                && self.next_alloc + len < self.total_blocks
-                && self.range_is_free(self.next_alloc + len, 1)
-            {
-                len += 1;
-            }
+            let limit = u64::from(self.next_alloc) + u64::from(max);
+            let limit = limit.min(u64::from(self.total_blocks)) as u32;
+            let len = find_bit(&self.bitmap, self.next_alloc, limit, true) - self.next_alloc;
             let s = self.next_alloc;
             self.set_used(s, len);
             self.next_alloc = s + len;
@@ -591,31 +587,38 @@ impl Writer {
         }
         // Fallback: largest free run from the start of the bitmap (handles
         // the fragmented case where the cursor region is exhausted).
+        //
+        // Runs closed by a used bit compete on length (first longest wins);
+        // the first run reaching `max` is taken at once; a run still open
+        // at the end of the volume is only used when nothing else was
+        // found. Scans skip whole bytes at a time.
+        let total = self.total_blocks;
         let mut best: Option<(u32, u32)> = None;
         let mut run_start: u32 = 0;
         let mut run_len: u32 = 0;
-        for bit in 0..self.total_blocks {
-            let by = (bit / 8) as usize;
-            let mask = 1u8 << (7 - (bit & 7));
-            if self.bitmap[by] & mask == 0 {
-                if run_len == 0 {
-                    run_start = bit;
-                }
-                run_len += 1;
-                if run_len >= max {
-                    best = Some((run_start, max));
-                    break;
-                }
-            } else {
-                if run_len > 0 {
-                    let candidate = (run_start, run_len);
-                    match best {
-                        Some((_, blen)) if blen >= run_len => {}
-                        _ => best = Some(candidate),
-                    }
-                }
-                run_len = 0;
+        let mut bit = 0u32;
+        while bit < total {
+            let s = find_bit(&self.bitmap, bit, total, false);
+            if s >= total {
+                break;
             }
+            let limit = (u64::from(s) + u64::from(max)).min(u64::from(total)) as u32;
+            let e = find_bit(&self.bitmap, s, limit, true);
+            let len = e - s;
+            if len >= max {
+                best = Some((s, max));
+                break;
+            }
+            if e >= total {
+                // Open run at the end of the volume.
+                run_start = s;
+                run_len = len;
+                break;
+            }
+            if best.is_none_or(|(_, blen)| blen < len) {
+                best = Some((s, len));
+            }
+            bit = e;
         }
         if let Some((s, l)) = best {
             let take = l.min(max);
@@ -679,14 +682,26 @@ impl Writer {
     /// Free `n` blocks starting at `start`. Clears the corresponding
     /// bitmap bits and grows `free_blocks` accordingly.
     pub(crate) fn free(&mut self, start: u32, n: u32) {
-        for i in 0..n {
-            let bit = start + i;
+        let mut bit = u64::from(start);
+        let end = bit + u64::from(n);
+        while bit < end {
             let by = (bit / 8) as usize;
-            let mask = 1u8 << (7 - (bit & 7));
-            if by < self.bitmap.len() && self.bitmap[by] & mask != 0 {
-                self.bitmap[by] &= !mask;
+            let Some(byte) = self.bitmap.get_mut(by) else {
+                break;
+            };
+            if bit % 8 == 0 && end - bit >= 8 {
+                // Whole byte: clear it and credit every bit that was set.
+                self.free_blocks += byte.count_ones();
+                *byte = 0;
+                bit += 8;
+                continue;
+            }
+            let mask = 0x80u8 >> (bit & 7);
+            if *byte & mask != 0 {
+                *byte &= !mask;
                 self.free_blocks += 1;
             }
+            bit += 1;
         }
         // Allow the next bump alloc to consider freshly freed blocks
         // by rewinding when appropriate.
@@ -696,49 +711,74 @@ impl Writer {
     }
 
     fn range_is_free(&self, start: u32, n: u32) -> bool {
-        for i in 0..n {
-            let bit = start + i;
-            let by = (bit / 8) as usize;
-            let mask = 1u8 << (7 - (bit & 7));
-            if by >= self.bitmap.len() {
-                return false;
-            }
-            if self.bitmap[by] & mask != 0 {
-                return false;
-            }
-        }
-        true
+        let Some(end) = start.checked_add(n) else {
+            return false;
+        };
+        find_bit(&self.bitmap, start, end, true) == end
     }
 
     fn set_used(&mut self, start: u32, n: u32) {
-        for i in 0..n {
-            let bit = start + i;
+        let mut bit = u64::from(start);
+        let end = bit + u64::from(n);
+        while bit < end {
             let by = (bit / 8) as usize;
-            let mask = 1u8 << (7 - (bit & 7));
-            self.bitmap[by] |= mask;
+            if bit % 8 == 0 && end - bit >= 8 {
+                self.bitmap[by] = 0xFF;
+                bit += 8;
+                continue;
+            }
+            self.bitmap[by] |= 0x80u8 >> (bit & 7);
+            bit += 1;
         }
     }
 
+    /// Start of the first run of `n` free blocks, scanning from block 0.
     fn first_fit(&self, n: u32) -> Option<u32> {
-        let mut run: u32 = 0;
-        let mut run_start: u32 = 0;
-        for bit in 0..self.total_blocks {
-            let by = (bit / 8) as usize;
-            let mask = 1u8 << (7 - (bit & 7));
-            if self.bitmap[by] & mask == 0 {
-                if run == 0 {
-                    run_start = bit;
-                }
-                run += 1;
-                if run == n {
-                    return Some(run_start);
-                }
-            } else {
-                run = 0;
+        if n == 0 {
+            return None;
+        }
+        let total = self.total_blocks;
+        let mut bit = 0u32;
+        while bit < total {
+            let s = find_bit(&self.bitmap, bit, total, false);
+            if s >= total {
+                return None;
             }
+            let limit = (u64::from(s) + u64::from(n)).min(u64::from(total)) as u32;
+            let e = find_bit(&self.bitmap, s, limit, true);
+            if e - s >= n {
+                return Some(s);
+            }
+            bit = e;
         }
         None
     }
+}
+
+/// First block in `[from, end)` whose allocation bit equals `used`
+/// (`true` = allocated), or `end` if there is none. Bits past the end of
+/// `bitmap` read as allocated. The bitmap is MSB-first within each byte
+/// (TN1150); whole bytes that cannot match are skipped in one step.
+fn find_bit(bitmap: &[u8], from: u32, end: u32, used: bool) -> u32 {
+    let mut bit = u64::from(from);
+    let end64 = u64::from(end);
+    while bit < end64 {
+        let by = (bit / 8) as usize;
+        let Some(&byte) = bitmap.get(by) else {
+            // Past the bitmap: everything reads as allocated.
+            return if used { bit as u32 } else { end };
+        };
+        // Bits set in `m` are the ones that match what we look for.
+        let m = if used { byte } else { !byte };
+        let masked = m & (0xFFu8 >> (bit & 7));
+        if masked == 0 {
+            bit = (bit | 7) + 1;
+            continue;
+        }
+        let found = (bit & !7) + u64::from(masked.leading_zeros());
+        return found.min(end64) as u32;
+    }
+    end
 }
 
 // ----------------------------------------------------------------------
@@ -1785,8 +1825,8 @@ fn layout_special(
 
 /// Stream `len` bytes from `src` into newly-allocated allocation blocks
 /// on `dev`, returning the resulting `ForkData` for `file_id` to embed
-/// in a catalog file record. Uses a 64 KiB scratch buffer; never loads
-/// the file in memory.
+/// in a catalog file record. Streams through a scratch buffer of at most
+/// 1 MiB; never loads the file in memory.
 ///
 /// If the file fragments past the eight inline extents that fit in
 /// `HFSPlusForkData`, the writer queues the spill into
@@ -1808,65 +1848,12 @@ pub(crate) fn stream_data_to_blocks<R: Read + ?Sized>(
             extents: [ExtentDescriptor::default(); FORK_EXTENT_COUNT],
         });
     }
-    let bs = u64::from(writer.block_size);
-    let total_blocks_u64 = len.div_ceil(bs);
-    let total_blocks = u32::try_from(total_blocks_u64).map_err(|_| {
-        crate::Error::InvalidArgument("hfs+ writer: file size overflows u32 blocks".into())
-    })?;
-
-    // Collect the run list as we allocate, so we can record any spill
-    // beyond the 8 inline extents in the extents-overflow tree later.
-    let mut runs: Vec<ExtentDescriptor> = Vec::new();
-    let mut remaining = total_blocks;
-    while remaining > 0 {
-        let run = writer.allocate_largest_run(remaining)?;
-        remaining -= run.block_count;
-        runs.push(run);
-    }
-
-    // Now stream the source bytes into the runs in order.
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut written: u64 = 0;
-    for run in &runs {
-        let run_bytes = u64::from(run.block_count) * bs;
-        let mut run_off = u64::from(run.start_block) * bs;
-        let mut run_remaining = run_bytes;
-        while run_remaining > 0 && written < len {
-            let want = ((len - written).min(run_remaining)).min(buf.len() as u64) as usize;
-            let mut filled = 0;
-            while filled < want {
-                let n = src.read(&mut buf[filled..want]).map_err(crate::Error::Io)?;
-                if n == 0 {
-                    return Err(crate::Error::InvalidArgument(format!(
-                        "hfs+ writer: source ended early at {} of {len} bytes",
-                        written + filled as u64
-                    )));
-                }
-                filled += n;
-            }
-            dev.write_at(run_off, &buf[..filled])?;
-            run_off += filled as u64;
-            run_remaining -= filled as u64;
-            written += filled as u64;
-        }
-    }
-    // Zero-pad the slack space in the last allocated run (the device
-    // was zeroed at format time, but a block freed by `remove` and
-    // re-handed-out via first-fit may carry stale bytes).
-    if let Some(last) = runs.last() {
-        let last_bytes = u64::from(last.block_count) * bs;
-        let pre_last: u64 = runs
-            .iter()
-            .take(runs.len() - 1)
-            .map(|e| u64::from(e.block_count) * bs)
-            .sum();
-        let used_in_last = len - pre_last;
-        if used_in_last < last_bytes {
-            let zero = vec![0u8; (last_bytes - used_in_last) as usize];
-            let zero_off = u64::from(last.start_block) * bs + used_in_last;
-            dev.write_at(zero_off, &zero)?;
-        }
-    }
+    // Allocate the run list and stream the source into it. The slack
+    // after the last byte (a block freed by `remove` and handed out
+    // again may carry stale bytes) is zeroed inside the final chunk's
+    // write rather than by a separate one, so a small file costs a
+    // single device write.
+    let (runs, total_blocks) = stream_into_runs(writer, dev, src, len)?;
 
     // Pack the run list back into a ForkData (first 8) + extents-overflow
     // records (remainder, eight per record).
@@ -2761,6 +2748,9 @@ pub(crate) fn free_fork(writer: &mut Writer, fork: &ForkData, fork_type: u8, fil
     }
 }
 
+/// Largest single device write when streaming fork data.
+const STREAM_CHUNK: usize = 1 << 20;
+
 /// Allocate up to `len` bytes' worth of blocks as a run list and stream
 /// `src` into them, zero-padding the tail block. Returns the runs in
 /// order. Shared by data/resource forks and extent-based xattrs.
@@ -2796,7 +2786,11 @@ fn stream_into_runs<R: Read + ?Sized>(
         runs.push(run);
     }
     let result = (|| -> Result<()> {
-        let mut buf = vec![0u8; 64 * 1024];
+        // Sized to the allocation, so a tiny file doesn't pay for (and
+        // zero) a large scratch buffer, and a big one moves in
+        // `STREAM_CHUNK` writes.
+        let span = u64::from(total_blocks) * bs;
+        let mut buf = vec![0u8; span.min(STREAM_CHUNK as u64) as usize];
         let mut written: u64 = 0;
         for run in &runs {
             let run_end = u64::from(run.start_block + run.block_count) * bs;
@@ -3572,11 +3566,20 @@ fn encode_journal_info_block(buf_offset: u64, buf_size: u64) -> [u8; 512] {
     b
 }
 
+/// Largest single device write [`write_btree_to_fork`] assembles from
+/// consecutive nodes.
+const BTREE_WRITE_BATCH: usize = 1 << 20;
+
 /// Write a sequence of pre-encoded B-tree nodes into the fork's first
 /// extent through the supplied [`super::journal::FlushSink`]. On a
 /// `Direct` sink the writes hit `dev` immediately; on a `Buffered` sink
 /// they're collected for a single journal-committed transaction.
 /// Panics-equivalent (returns an error) if the nodes don't fit.
+///
+/// On a `Direct` sink, nodes that land back to back on disk are written
+/// in one call of up to [`BTREE_WRITE_BATCH`] bytes rather than one call
+/// per node. A `Buffered` (journaled) sink keeps one entry per node so
+/// every journal block stays node-sized and fits the ring.
 fn write_btree_to_fork(
     sink: &mut super::journal::FlushSink<'_>,
     nodes: &[Vec<u8>],
@@ -3587,8 +3590,11 @@ fn write_btree_to_fork(
     if nodes.is_empty() {
         return Ok(());
     }
+    let coalesce = matches!(sink, super::journal::FlushSink::Direct(_));
+    let mut batch: Vec<u8> = Vec::new();
+    let mut batch_off = 0u64;
     let mut node_idx = 0usize;
-    for ext in &fork.extents {
+    'extents: for ext in &fork.extents {
         if ext.block_count == 0 {
             continue;
         }
@@ -3597,12 +3603,32 @@ fn write_btree_to_fork(
         let mut off = u64::from(ext.start_block) * u64::from(block_size);
         for _ in 0..nodes_here {
             if node_idx >= nodes.len() {
-                return Ok(());
+                break 'extents;
             }
-            sink.write_at(off, &nodes[node_idx])?;
+            let node = &nodes[node_idx];
+            if coalesce && node.len() == node_size as usize {
+                let contiguous = batch_off + batch.len() as u64 == off;
+                if !batch.is_empty() && (!contiguous || batch.len() >= BTREE_WRITE_BATCH) {
+                    sink.write_at(batch_off, &batch)?;
+                    batch.clear();
+                }
+                if batch.is_empty() {
+                    batch_off = off;
+                }
+                batch.extend_from_slice(node);
+            } else {
+                if !batch.is_empty() {
+                    sink.write_at(batch_off, &batch)?;
+                    batch.clear();
+                }
+                sink.write_at(off, node)?;
+            }
             off += u64::from(node_size);
             node_idx += 1;
         }
+    }
+    if !batch.is_empty() {
+        sink.write_at(batch_off, &batch)?;
     }
     if node_idx < nodes.len() {
         return Err(crate::Error::Unsupported(format!(
@@ -3705,6 +3731,7 @@ pub fn open_writable(
     // out-of-range `f_link`, mirroring the read-side guard in
     // `HfsPlus::list_cnid` — a malicious `f_link` cycle would loop forever.
     let mut cat_steps_left = cat_total_nodes as usize;
+    let mut cat_ra = NodeReadahead::new(&cat_fork, node_size, cat_total_nodes);
     while node_idx != 0 {
         if cat_steps_left == 0 {
             return Err(crate::Error::InvalidImage(
@@ -3717,17 +3744,17 @@ pub fn open_writable(
                 "hfs+ open_writable: catalog leaf node {node_idx} >= total_nodes {cat_total_nodes}"
             )));
         }
-        let node = read_node(dev, &cat_fork, node_idx, node_size)?;
-        let desc = NodeDescriptor::decode(&node)?;
+        let node = cat_ra.node(dev, &cat_fork, node_idx)?;
+        let desc = NodeDescriptor::decode(node)?;
         if desc.kind != KIND_LEAF {
             return Err(crate::Error::InvalidImage(format!(
                 "hfs+ open_writable: catalog leaf chain node {node_idx} has kind {}",
                 desc.kind
             )));
         }
-        let offs = record_offsets(&node, desc.num_records)?;
+        let offs = record_offsets(node, desc.num_records)?;
         for i in 0..desc.num_records as usize {
-            let rec = record_bytes(&node, &offs, i);
+            let rec = record_bytes(node, &offs, i);
             let key = CatalogKey::decode(rec)?;
             if key.encoded_len > rec.len() {
                 return Err(crate::Error::InvalidImage(
@@ -3761,6 +3788,7 @@ pub fn open_writable(
         let mut idx = ext_header.first_leaf_node;
         // HFS-1: same leaf-chain cycle/range guard as the catalog walk.
         let mut ext_steps_left = ext_total_nodes as usize;
+        let mut ext_ra = NodeReadahead::new(&ext_fork, ext_node_size, ext_total_nodes);
         while idx != 0 {
             if ext_steps_left == 0 {
                 return Err(crate::Error::InvalidImage(
@@ -3773,17 +3801,17 @@ pub fn open_writable(
                     "hfs+ open_writable: extents leaf node {idx} >= total_nodes {ext_total_nodes}"
                 )));
             }
-            let node = read_node(dev, &ext_fork, idx, ext_node_size)?;
-            let desc = NodeDescriptor::decode(&node)?;
+            let node = ext_ra.node(dev, &ext_fork, idx)?;
+            let desc = NodeDescriptor::decode(node)?;
             if desc.kind != KIND_LEAF {
                 return Err(crate::Error::InvalidImage(format!(
                     "hfs+ open_writable: extents leaf chain node {idx} has kind {}",
                     desc.kind
                 )));
             }
-            let offs = record_offsets(&node, desc.num_records)?;
+            let offs = record_offsets(node, desc.num_records)?;
             for i in 0..desc.num_records as usize {
-                let rec = record_bytes(&node, &offs, i);
+                let rec = record_bytes(node, &offs, i);
                 let key = ExtentKey::decode(rec)?;
                 let body_start = key.encoded_len();
                 if body_start + EXTENT_RECORD_SIZE > rec.len() {
@@ -3831,6 +3859,7 @@ pub fn open_writable(
         let total = hdr.total_nodes;
         let mut idx = hdr.first_leaf_node;
         let mut steps_left = total as usize;
+        let mut attr_ra = NodeReadahead::new(&attr_fork, attr_node_size, total);
         while idx != 0 {
             if steps_left == 0 {
                 return Err(crate::Error::InvalidImage(
@@ -3843,17 +3872,17 @@ pub fn open_writable(
                     "hfs+ open_writable: attributes leaf node {idx} >= total_nodes {total}"
                 )));
             }
-            let node = read_node(dev, &attr_fork, idx, attr_node_size)?;
-            let desc = NodeDescriptor::decode(&node)?;
+            let node = attr_ra.node(dev, &attr_fork, idx)?;
+            let desc = NodeDescriptor::decode(node)?;
             if desc.kind != KIND_LEAF {
                 return Err(crate::Error::InvalidImage(format!(
                     "hfs+ open_writable: attributes leaf chain node {idx} has kind {}",
                     desc.kind
                 )));
             }
-            let offs = record_offsets(&node, desc.num_records)?;
+            let offs = record_offsets(node, desc.num_records)?;
             for i in 0..desc.num_records as usize {
-                let rec = record_bytes(&node, &offs, i);
+                let rec = record_bytes(node, &offs, i);
                 let key = super::attributes::AttrKey::decode(rec)?;
                 if key.encoded_len > rec.len() {
                     return Err(crate::Error::InvalidImage(
@@ -3950,16 +3979,16 @@ fn read_btree_header(dev: &mut dyn BlockDevice, fork: &ForkReader) -> Result<BTr
 /// they are conventionally marked used by `format()` so they never
 /// collide with the live allocator, and we preserve that on re-open.
 fn count_free_bits(bitmap: &[u8], total_blocks: u32) -> u32 {
-    let mut free = 0u32;
-    for b in 0..total_blocks {
-        let by = (b / 8) as usize;
-        if by >= bitmap.len() {
-            break;
-        }
-        let mask = 1u8 << (7 - (b & 7));
-        if bitmap[by] & mask == 0 {
-            free += 1;
-        }
+    let full = ((total_blocks / 8) as usize).min(bitmap.len());
+    let mut free: u32 = bitmap[..full].iter().map(|b| b.count_zeros()).sum();
+    let rem = total_blocks % 8;
+    if rem != 0
+        && let Some(&last) = bitmap.get(full)
+        && full == (total_blocks / 8) as usize
+    {
+        // Only the first `rem` (most significant) bits of the last byte count.
+        let valid = !0u8 << (8 - rem);
+        free += (!last & valid).count_ones();
     }
     free
 }
@@ -4651,5 +4680,221 @@ mod tests {
         // No blocks reserved for journal.
         assert_eq!(writer.journal_info_block, 0);
         assert_eq!(writer.journal_buffer_blocks, 0);
+    }
+}
+
+/// The allocator's byte-skipping bitmap scans must pick exactly the
+/// blocks the original bit-at-a-time scans picked: the on-disk layout of
+/// every image depends on it.
+#[cfg(test)]
+mod bitmap_scan_tests {
+    use super::*;
+    use crate::block::MemoryBackend;
+
+    fn used(bm: &[u8], bit: u32) -> bool {
+        bm[(bit / 8) as usize] & (0x80u8 >> (bit & 7)) != 0
+    }
+
+    fn ref_count_free(bm: &[u8], total: u32) -> u32 {
+        (0..total).filter(|&b| !used(bm, b)).count() as u32
+    }
+
+    fn ref_first_fit(bm: &[u8], total: u32, n: u32) -> Option<u32> {
+        let mut run = 0u32;
+        let mut run_start = 0u32;
+        for bit in 0..total {
+            if !used(bm, bit) {
+                if run == 0 {
+                    run_start = bit;
+                }
+                run += 1;
+                if run == n {
+                    return Some(run_start);
+                }
+            } else {
+                run = 0;
+            }
+        }
+        None
+    }
+
+    /// The pre-rewrite fallback of `allocate_largest_run`.
+    fn ref_largest_run(bm: &[u8], total: u32, max: u32) -> Option<(u32, u32)> {
+        let mut best: Option<(u32, u32)> = None;
+        let mut run_start = 0u32;
+        let mut run_len = 0u32;
+        for bit in 0..total {
+            if !used(bm, bit) {
+                if run_len == 0 {
+                    run_start = bit;
+                }
+                run_len += 1;
+                if run_len >= max {
+                    best = Some((run_start, max));
+                    break;
+                }
+            } else {
+                if run_len > 0 {
+                    match best {
+                        Some((_, blen)) if blen >= run_len => {}
+                        _ => best = Some((run_start, run_len)),
+                    }
+                }
+                run_len = 0;
+            }
+        }
+        if let Some((s, l)) = best {
+            return Some((s, l.min(max)));
+        }
+        if run_len > 0 {
+            return Some((run_start, run_len.min(max)));
+        }
+        None
+    }
+
+    /// The pre-rewrite bump-cursor fast path of `allocate_largest_run`.
+    fn ref_cursor_run(bm: &[u8], total: u32, cursor: u32, max: u32) -> u32 {
+        let mut len = 1u32;
+        while len < max && cursor + len < total && !used(bm, cursor + len) {
+            len += 1;
+        }
+        len
+    }
+
+    fn set_ref(bm: &mut [u8], start: u32, n: u32) {
+        for b in start..start + n {
+            bm[(b / 8) as usize] |= 0x80u8 >> (b & 7);
+        }
+    }
+
+    /// Deterministic alternating used/free runs of pseudo-random length.
+    fn random_bitmap(seed: &mut u64, len: usize, total: u32, round: u32) -> Vec<u8> {
+        let mut bm = vec![0u8; len];
+        let mut bit = 0u32;
+        let mut in_use = round.is_multiple_of(2);
+        let span = [3u64, 9, 40, 130][(round % 4) as usize];
+        while bit < total {
+            *seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let run = 1 + ((*seed >> 33) % span) as u32;
+            let run = run.min(total - bit);
+            if in_use {
+                set_ref(&mut bm, bit, run);
+            }
+            bit += run;
+            in_use = !in_use;
+        }
+        // Padding bits past the volume stay "used", as format() leaves them.
+        for b in total..(len as u32 * 8) {
+            bm[(b / 8) as usize] |= 0x80u8 >> (b & 7);
+        }
+        bm
+    }
+
+    #[test]
+    fn byte_skipping_scans_match_the_bitwise_reference() {
+        let mut dev = MemoryBackend::new(4 * 1024 * 1024);
+        // 512-byte blocks so the bitmap has a few thousand bits.
+        let opts = FormatOpts {
+            block_size: 512,
+            ..FormatOpts::default()
+        };
+        let (_vh, mut w) = format(&mut dev, &opts).unwrap();
+        let total = w.total_blocks;
+        let len = w.bitmap.len();
+        assert!(total > 2000, "want a sizeable bitmap, got {total} bits");
+        let mut seed = 0x5eed_u64;
+        for round in 0..48u32 {
+            let bm = random_bitmap(&mut seed, len, total, round);
+            let free = ref_count_free(&bm, total);
+            assert_eq!(count_free_bits(&bm, total), free, "round {round}");
+            assert_eq!(
+                count_free_bits(&bm, total - 3),
+                ref_count_free(&bm, total - 3),
+                "round {round} (ragged)"
+            );
+
+            w.bitmap = bm.clone();
+            w.free_blocks = free;
+            for n in [1u32, 2, 3, 7, 8, 9, 16, 33, 64, 100, 1000] {
+                assert_eq!(
+                    w.first_fit(n),
+                    ref_first_fit(&bm, total, n),
+                    "first_fit({n}) round {round}"
+                );
+            }
+            for start in [0u32, 1, 7, 8, 13, total / 3, total - 9] {
+                for n in [0u32, 1, 5, 8, 17, 64] {
+                    if start + n > total {
+                        continue;
+                    }
+                    let want = (start..start + n).all(|b| !used(&bm, b));
+                    assert_eq!(w.range_is_free(start, n), want, "range {start}+{n}");
+                }
+            }
+
+            if free == 0 {
+                continue;
+            }
+            for max in [1u32, 5, 8, 17, 64, 300, total] {
+                // Fallback scan (cursor parked at the end).
+                w.bitmap = bm.clone();
+                w.free_blocks = free;
+                w.next_alloc = total;
+                let got = w.allocate_largest_run(max).ok();
+                let want = ref_largest_run(&bm, total, max);
+                assert_eq!(
+                    got.map(|e| (e.start_block, e.block_count)),
+                    want,
+                    "largest_run({max}) round {round}"
+                );
+                if let Some((s, l)) = want {
+                    let mut expect = bm.clone();
+                    set_ref(&mut expect, s, l);
+                    assert_eq!(w.bitmap, expect, "bitmap after largest_run({max})");
+                    assert_eq!(w.free_blocks, free - l);
+                }
+
+                // Bump-cursor fast path from a free block.
+                let cursor = (0..total).find(|&b| !used(&bm, b) && b >= total / 2);
+                if let Some(cursor) = cursor {
+                    w.bitmap = bm.clone();
+                    w.free_blocks = free;
+                    w.next_alloc = cursor;
+                    let e = w.allocate_largest_run(max).unwrap();
+                    assert_eq!(e.start_block, cursor);
+                    assert_eq!(e.block_count, ref_cursor_run(&bm, total, cursor, max));
+                }
+            }
+
+            // free(): clears exactly the set bits in range and credits them.
+            for (start, n) in [(0u32, 64u32), (5, 3), (9, 40), (total - 20, 20)] {
+                w.bitmap = bm.clone();
+                w.free_blocks = free;
+                w.next_alloc = total;
+                w.free(start, n);
+                let mut expect = bm.clone();
+                let mut credited = 0;
+                for b in start..start + n {
+                    let m = 0x80u8 >> (b & 7);
+                    if expect[(b / 8) as usize] & m != 0 {
+                        expect[(b / 8) as usize] &= !m;
+                        credited += 1;
+                    }
+                }
+                assert_eq!(w.bitmap, expect, "free({start}, {n})");
+                assert_eq!(w.free_blocks, free + credited);
+            }
+
+            // set_used(): sets exactly the range.
+            for (start, n) in [(0u32, 64u32), (5, 3), (9, 40), (total - 20, 20)] {
+                w.bitmap = bm.clone();
+                w.set_used(start, n);
+                let mut expect = bm.clone();
+                set_ref(&mut expect, start, n);
+                assert_eq!(w.bitmap, expect, "set_used({start}, {n})");
+            }
+        }
     }
 }
