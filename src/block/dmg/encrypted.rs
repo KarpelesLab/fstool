@@ -780,6 +780,12 @@ pub struct EncryptedDmgBackend {
     virtual_size: u64,
     /// Implicit `Seek` cursor for the `Read` / `Seek` impls.
     cursor: u64,
+    /// The most recently decrypted chunk (index, plaintext), so a run of
+    /// small reads inside one chunk decrypts it once. Wiped on drop.
+    last_chunk: Option<(u64, Vec<u8>)>,
+    /// Chunks decrypted so far, for tests that bound it.
+    #[cfg(test)]
+    chunks_decrypted: usize,
 }
 
 #[cfg(feature = "dmg-encrypted")]
@@ -830,6 +836,9 @@ impl EncryptedDmgBackend {
             hmac_key,
             virtual_size,
             cursor: 0,
+            last_chunk: None,
+            #[cfg(test)]
+            chunks_decrypted: 0,
         })
     }
 
@@ -878,6 +887,10 @@ impl EncryptedDmgBackend {
         // the chunk's literal contents.
         aes_cbc_decrypt(&self.aes_key.0, &iv, &mut ciphertext)?;
         ciphertext.truncate(len);
+        #[cfg(test)]
+        {
+            self.chunks_decrypted += 1;
+        }
         Ok(ciphertext)
     }
 }
@@ -900,6 +913,9 @@ impl std::fmt::Debug for EncryptedDmgBackend {
 impl Drop for EncryptedDmgBackend {
     fn drop(&mut self) {
         wipe(&mut self.hmac_key);
+        if let Some((_, plain)) = &mut self.last_chunk {
+            wipe(plain);
+        }
     }
 }
 
@@ -1293,7 +1309,14 @@ impl BlockDevice for EncryptedDmgBackend {
         while filled < buf.len() {
             let chunk_index = cursor / bs;
             let chunk_base = chunk_index * bs;
-            let plain = self.decrypt_chunk(chunk_index)?;
+            if self.last_chunk.as_ref().map(|(i, _)| *i) != Some(chunk_index) {
+                let fresh = self.decrypt_chunk(chunk_index)?;
+                if let Some((_, old)) = &mut self.last_chunk {
+                    wipe(old);
+                }
+                self.last_chunk = Some((chunk_index, fresh));
+            }
+            let plain = &self.last_chunk.as_ref().expect("just filled").1;
             let local_start = (cursor - chunk_base) as usize;
             let available = plain.len() - local_start;
             let want = (buf.len() - filled).min(available);
@@ -1810,6 +1833,14 @@ mod tests {
         let mut mid = vec![0u8; 16];
         be.read_at(100, &mut mid).unwrap();
         assert_eq!(mid, &plain[100..116]);
+
+        // Small reads inside the one chunk reuse its plaintext.
+        assert_eq!(be.chunks_decrypted, 1);
+        for off in (0..4000).step_by(250) {
+            be.read_at(off, &mut mid).unwrap();
+            assert_eq!(mid, &plain[off as usize..off as usize + 16]);
+        }
+        assert_eq!(be.chunks_decrypted, 1);
     }
 
     /// Same with a 32-byte AES key (`key_bits = 256`), a 3DES keyblob
