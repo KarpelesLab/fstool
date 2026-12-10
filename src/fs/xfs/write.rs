@@ -256,7 +256,7 @@ struct AgState {
     /// allocations in the same AG. Reclaim order is "newest first" —
     /// a fresh allocation tries the most recently freed extent before
     /// bumping the pointer.
-    freed_extents: Vec<(u32, u32)>,
+    freed_extents: FreedExtents,
     /// AG-relative blocks reserved for the INOBT's leaf blocks when the
     /// tree needs two levels (block 6 becomes the root node). Held in
     /// the persistent state — and therefore excluded from the free-space
@@ -282,11 +282,104 @@ struct AgState {
     chunks_disjoint: bool,
 }
 
+/// An AG's list of explicitly freed extents, `(startblock, blockcount)`.
+///
+/// The allocator's choices are defined by positions in this list (the
+/// first exact-size match; the first of the longest), and the list is
+/// edited with `push` / `swap_remove`. Those choices are kept exactly,
+/// but answered through ordered `(blockcount, position)` indexes rather
+/// than a scan of the whole list, which made many removes followed by
+/// many adds quadratic.
+#[derive(Debug, Clone, Default)]
+struct FreedExtents {
+    list: Vec<(u32, u32)>,
+    /// `(blockcount, position)` of every entry.
+    by_len: std::collections::BTreeSet<(u32, usize)>,
+    /// `(blockcount, position)` of the entries whose start is a multiple
+    /// of [`INODE_CHUNK_ALIGN`] (where inode chunks may go).
+    by_len_aligned: std::collections::BTreeSet<(u32, usize)>,
+}
+
+impl FreedExtents {
+    fn from_vec(list: Vec<(u32, u32)>) -> Self {
+        let mut out = Self {
+            list: Vec::with_capacity(list.len()),
+            ..Self::default()
+        };
+        for e in list {
+            out.push(e);
+        }
+        out
+    }
+
+    fn as_slice(&self) -> &[(u32, u32)] {
+        &self.list
+    }
+
+    fn index(&mut self, pos: usize) {
+        let (s, c) = self.list[pos];
+        self.by_len.insert((c, pos));
+        if s.is_multiple_of(INODE_CHUNK_ALIGN) {
+            self.by_len_aligned.insert((c, pos));
+        }
+    }
+
+    fn unindex(&mut self, pos: usize) {
+        let (_, c) = self.list[pos];
+        self.by_len.remove(&(c, pos));
+        self.by_len_aligned.remove(&(c, pos));
+    }
+
+    fn push(&mut self, e: (u32, u32)) {
+        self.list.push(e);
+        self.index(self.list.len() - 1);
+    }
+
+    /// `Vec::swap_remove`, keeping the indexes in step.
+    fn swap_remove(&mut self, pos: usize) -> (u32, u32) {
+        let last = self.list.len() - 1;
+        self.unindex(pos);
+        if pos != last {
+            self.unindex(last);
+        }
+        let out = self.list.swap_remove(pos);
+        if pos != last {
+            self.index(pos);
+        }
+        out
+    }
+
+    /// Position of the first entry of exactly `n` blocks whose start is a
+    /// multiple of `align` — what
+    /// `list.iter().position(|(s, c)| *c == n && s % align == 0)` gives.
+    fn find_exact(&self, n: u32, align: u32) -> Option<usize> {
+        let set = match align {
+            1 => &self.by_len,
+            INODE_CHUNK_ALIGN => &self.by_len_aligned,
+            _ => {
+                return self
+                    .list
+                    .iter()
+                    .position(|(s, c)| *c == n && s.is_multiple_of(align));
+            }
+        };
+        set.range((n, 0)..=(n, usize::MAX)).next().map(|&(_, p)| p)
+    }
+
+    /// `(position, start, blockcount)` of the first longest entry — what
+    /// a scan keeping the first strictly-longer entry picks.
+    fn first_longest(&self) -> Option<(usize, u32, u32)> {
+        let &(len, _) = self.by_len.last()?;
+        let &(_, pos) = self.by_len.range((len, 0)..).next()?;
+        Some((pos, self.list[pos].0, len))
+    }
+}
+
 /// The AG's free space as BNO/CNT leaf records: every explicitly freed
 /// extent plus whatever the bump pointer has not handed out yet, sorted
 /// by start block and coalesced.
 fn coalesce_free_extents(st: &AgState, this_ag_blocks: u32) -> Vec<(u32, u32)> {
-    let mut extents: Vec<(u32, u32)> = st.freed_extents.clone();
+    let mut extents: Vec<(u32, u32)> = st.freed_extents.as_slice().to_vec();
     let tail = this_ag_blocks.saturating_sub(st.next_agblock);
     if tail > 0 {
         extents.push((st.next_agblock, tail));
@@ -310,7 +403,7 @@ impl AgState {
         let mut st = Self {
             next_agblock,
             chunks: Vec::with_capacity(chunks.len()),
-            freed_extents,
+            freed_extents: FreedExtents::from_vec(freed_extents),
             inobt_leaves: Vec::new(),
             first_free_chunk: 0,
             chunk_at: std::collections::BTreeMap::new(),
@@ -680,11 +773,7 @@ impl Xfs {
             let ag = (ws.next_block_ag + offset) % agcount;
             let ag_state = &mut ws.ags[ag as usize];
             // Prefer a freed extent of exact size that satisfies alignment.
-            if let Some(idx) = ag_state
-                .freed_extents
-                .iter()
-                .position(|(s, c)| *c == n && s % align == 0)
-            {
+            if let Some(idx) = ag_state.freed_extents.find_exact(n, align) {
                 let (start, _) = ag_state.freed_extents.swap_remove(idx);
                 ws.next_block_ag = (ag + 1) % agcount;
                 return Ok((ag, start));
@@ -763,10 +852,12 @@ impl Xfs {
         for offset in 0..agcount {
             let ag = (ws.next_block_ag + offset) % agcount;
             let st = &ws.ags[ag as usize];
-            for (i, (start, len)) in st.freed_extents.iter().enumerate() {
-                if best.is_none_or(|b| b.3 < *len) {
-                    best = Some((ag, Some(i), *start, *len));
-                }
+            // The first longest freed extent is what a scan keeping the
+            // first strictly-longer one would end on.
+            if let Some((i, start, len)) = st.freed_extents.first_longest()
+                && best.is_none_or(|b| b.3 < len)
+            {
+                best = Some((ag, Some(i), start, len));
             }
             let tail = ag_sizes[ag as usize].saturating_sub(st.next_agblock);
             if tail > 0 && best.is_none_or(|b| b.3 < tail) {
@@ -4179,6 +4270,134 @@ mod tests {
         let dup = AgState::new(0, vec![chunk(64), chunk(64)], Vec::new());
         assert!(!dup.chunks_disjoint);
         assert_eq!(dup.chunk_of(70), Some(0));
+    }
+
+    /// `FreedExtents` answers every allocator query exactly as the scans
+    /// of a plain list it replaced did, through a long random mix of
+    /// pushes, exact-size takes (any alignment) and longest-first takes.
+    #[test]
+    fn freed_extents_index_matches_list_scans() {
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let mut next = move |m: u32| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % u64::from(m)) as u32
+        };
+        let mut model: Vec<(u32, u32)> = Vec::new();
+        let mut fe = FreedExtents::default();
+        for _ in 0..20_000 {
+            match next(4) {
+                0 | 1 => {
+                    let e = (next(4096), next(12));
+                    model.push(e);
+                    fe.push(e);
+                }
+                2 => {
+                    let n = next(12);
+                    let align = [1, INODE_CHUNK_ALIGN, 2, 8][next(4) as usize];
+                    let want = model
+                        .iter()
+                        .position(|(s, c)| *c == n && s.is_multiple_of(align));
+                    assert_eq!(fe.find_exact(n, align), want, "n {n} align {align}");
+                    if let Some(i) = want {
+                        assert_eq!(fe.swap_remove(i), model.swap_remove(i));
+                    }
+                }
+                _ => {
+                    let mut best: Option<(usize, u32, u32)> = None;
+                    for (i, &(s, c)) in model.iter().enumerate() {
+                        if best.is_none_or(|b| b.2 < c) {
+                            best = Some((i, s, c));
+                        }
+                    }
+                    assert_eq!(fe.first_longest(), best);
+                    if let Some((i, _, _)) = best {
+                        assert_eq!(fe.swap_remove(i), model.swap_remove(i));
+                    }
+                }
+            }
+            assert_eq!(fe.as_slice(), &model[..]);
+        }
+        assert_eq!(fe.by_len.len(), model.len());
+        let aligned = model
+            .iter()
+            .filter(|(s, _)| s.is_multiple_of(INODE_CHUNK_ALIGN))
+            .count();
+        assert_eq!(fe.by_len_aligned.len(), aligned);
+    }
+
+    /// Many removes followed by many adds reuse the freed extents through
+    /// the index and leave a consistent image.
+    #[test]
+    fn remove_then_add_reuses_freed_extents() {
+        let mut dev = MemoryBackend::new(64 * 1024 * 1024);
+        let opts = super::super::FormatOpts::default();
+        let mut xfs = super::super::format(&mut dev, &opts).unwrap();
+        xfs.begin_writes([0u8; 16]);
+        let root = xfs.superblock().rootino;
+        let dirs: Vec<u64> = (0..6)
+            .map(|d| {
+                xfs.add_dir(&mut dev, root, &format!("d{d}"), EntryMeta::default())
+                    .unwrap()
+            })
+            .collect();
+        for (d, &dir) in dirs.iter().enumerate() {
+            for i in 0..40 {
+                let body = vec![d as u8; 4096 * (1 + i % 3)];
+                let mut src = std::io::Cursor::new(body.clone());
+                xfs.add_file(
+                    &mut dev,
+                    dir,
+                    &format!("f{i}"),
+                    EntryMeta::default(),
+                    body.len() as u64,
+                    &mut src,
+                )
+                .unwrap();
+            }
+        }
+        let bump = |xfs: &super::super::Xfs| xfs.write_state.as_ref().unwrap().ags[0].next_agblock;
+        for &dir in &dirs {
+            for i in 0..40 {
+                xfs.remove(&mut dev, dir, &format!("f{i}")).unwrap();
+            }
+        }
+        let freed = xfs.write_state.as_ref().unwrap().ags[0]
+            .freed_extents
+            .as_slice()
+            .len();
+        assert!(freed >= 6 * 40, "only {freed} freed extents");
+        let before = bump(&xfs);
+        for (d, &dir) in dirs.iter().enumerate() {
+            for i in 0..40 {
+                let body = vec![0x80 | d as u8; 4096 * (1 + i % 3)];
+                let mut src = std::io::Cursor::new(body.clone());
+                xfs.add_file(
+                    &mut dev,
+                    dir,
+                    &format!("n{i}"),
+                    EntryMeta::default(),
+                    body.len() as u64,
+                    &mut src,
+                )
+                .unwrap();
+            }
+        }
+        // Every new file fit an exact-size freed extent: nothing bumped.
+        assert_eq!(bump(&xfs), before);
+        xfs.flush_writes(&mut dev).unwrap();
+        let ro = super::super::Xfs::open(&mut dev).unwrap();
+        for (d, _) in dirs.iter().enumerate() {
+            for i in [0usize, 1, 2, 39] {
+                let mut out = Vec::new();
+                let mut r = ro
+                    .open_file_reader(&mut dev, &format!("/d{d}/n{i}"))
+                    .unwrap();
+                std::io::Read::read_to_end(&mut r, &mut out).unwrap();
+                assert_eq!(out, vec![0x80 | d as u8; 4096 * (1 + i % 3)]);
+            }
+        }
     }
 
     /// INOBT records of AG 0 as `(startino_ag, freecount, ir_free)`,
