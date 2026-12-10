@@ -7,6 +7,7 @@
 use crate::io::Read;
 use alloc::format;
 use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::block::BlockDevice;
 use crate::{Error, Result};
@@ -39,6 +40,70 @@ fn read_pointer(dev: &mut dyn BlockDevice, geom: &Geom, block: u32, slot: u32) -
     let mut b = [0u8; 4];
     dev.read_at(geom.offset(block) + 4 * slot as u64, &mut b)?;
     Ok(u32::from_le_bytes(b))
+}
+
+/// Read the first `count` (1 or 2) skip pointers of a block in one device
+/// read.
+fn read_pointers(
+    dev: &mut dyn BlockDevice,
+    geom: &Geom,
+    block: u32,
+    count: u32,
+) -> Result<[u32; 2]> {
+    if block >= geom.block_count {
+        return Err(Error::InvalidImage(format!(
+            "littlefs: file block {block} beyond block count {}",
+            geom.block_count
+        )));
+    }
+    let mut b = [0u8; 8];
+    let n = 4 * count.clamp(1, 2) as usize;
+    dev.read_at(geom.offset(block), &mut b[..n])?;
+    Ok([
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+    ])
+}
+
+/// Largest file, in blocks, [`block_map`] will index — 4 MiB of table.
+/// Bigger files fall back to walking the skip-list per block.
+pub const MAX_MAPPED_BLOCKS: u32 = 1 << 20;
+
+/// Every block of a file, in file order (`map[i]` is block index `i`).
+///
+/// The skip-list only points backwards, so reading a file front to back
+/// would otherwise cost an O(log n) walk from the head for every block.
+/// One traversal — about one small read per 1.5 blocks — indexes the whole
+/// file instead. Returns `None` when the file is empty or larger than
+/// [`MAX_MAPPED_BLOCKS`].
+pub fn block_map(
+    dev: &mut dyn BlockDevice,
+    geom: &Geom,
+    head: u32,
+    size: u32,
+) -> Result<Option<Vec<u32>>> {
+    if size == 0 {
+        return Ok(None);
+    }
+    let (last, _) = index_of(geom, size - 1);
+    if last >= MAX_MAPPED_BLOCKS {
+        return Ok(None);
+    }
+    let mut map = Vec::with_capacity(last as usize + 1);
+    traverse(dev, geom, head, size, &mut |b| map.push(b))?;
+    map.reverse();
+    if map.len() != last as usize + 1 {
+        return Err(Error::InvalidImage(
+            "littlefs: skip-list length disagrees with the file size".into(),
+        ));
+    }
+    if let Some(b) = map.iter().find(|&&b| b >= geom.block_count) {
+        return Err(Error::InvalidImage(format!(
+            "littlefs: file block {b} beyond block count {}",
+            geom.block_count
+        )));
+    }
+    Ok(Some(map))
 }
 
 /// Walk the skip-list to the block holding file offset `pos`, returning it
@@ -90,10 +155,7 @@ pub fn traverse(
         // An odd index has its predecessor as its only "new" pointer; an
         // even one lets us pick up two blocks per read.
         let count = 2 - (index & 1);
-        let mut heads = [0u32; 2];
-        for (i, h) in heads.iter_mut().enumerate().take(count as usize) {
-            *h = read_pointer(dev, geom, head, i as u32)?;
-        }
+        let heads = read_pointers(dev, geom, head, count)?;
         for h in heads.iter().take(count as usize - 1) {
             cb(*h);
         }
@@ -155,6 +217,13 @@ pub fn write_blocks(
     let bs = geom.block_size as usize;
     let mut remaining = len;
     let mut image = vec![0xffu8; bs];
+    let first = index;
+    // `level[j]` is the block of the most recent index divisible by `2^j`
+    // written by this call. Skip pointer `j` of block `i` targets index
+    // `i - 2^j`, which is exactly that block whenever it is not older than
+    // `first` — so a sequential write needs no pointer reads at all, and a
+    // rebuild only reads the ones reaching back before its first block.
+    let mut level = [0u32; 32];
 
     while remaining > 0 {
         let block = alloc.take()?;
@@ -168,11 +237,18 @@ pub fn write_blocks(
                 Error::InvalidArgument("littlefs: skip-list continuation without a head".into())
             })?;
             for j in 0..skips {
+                if j > 0 {
+                    let target = index - (1u32 << j);
+                    p = if target >= first {
+                        level[j as usize]
+                    } else {
+                        // `p` is block `index - 2^(j-1)`; its pointer `j-1`
+                        // lands on `index - 2^j`.
+                        read_pointer(dev, geom, p, j - 1)?
+                    };
+                }
                 let o = 4 * j as usize;
                 image[o..o + 4].copy_from_slice(&p.to_le_bytes());
-                if j + 1 < skips {
-                    p = read_pointer(dev, geom, p, j)?;
-                }
             }
         }
 
@@ -182,6 +258,14 @@ pub fn write_blocks(
         src.fill(dev, file_off, &mut image[start..start + n])?;
         dev.write_at(geom.offset(block), &image)?;
 
+        let divides = if index == 0 {
+            32
+        } else {
+            index.trailing_zeros() + 1
+        };
+        for l in level.iter_mut().take(divides as usize) {
+            *l = block;
+        }
         prev = Some(block);
         index += 1;
         file_off += n as u64;

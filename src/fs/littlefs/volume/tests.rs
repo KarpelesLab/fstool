@@ -653,6 +653,39 @@ fn the_allocation_cache_only_changes_how_much_is_read() {
     assert_eq!(vol.free_blocks().unwrap(), 64 - used);
 }
 
+#[test]
+fn skip_list_writes_and_rewrites_read_little_back() {
+    // 1 MiB of 4 KiB blocks, and a file of ~98 of them.
+    let mut vol: Vol = Volume::format(RamFlash::new(256, 4096)).expect("format");
+    let mut body: Vec<u8> = (0..400_000u32)
+        .map(|i| i.wrapping_mul(2_654_435_761).rotate_right(11) as u8)
+        .collect();
+    let blocks = body.len().div_ceil(4088) as u32;
+
+    // A sequential write takes every skip pointer from the blocks it has
+    // just written: nothing is read back per block.
+    let mut f = vol.create_file("/big").unwrap();
+    vol.driver_mut().counters();
+    f.write_all(&mut vol, &body).unwrap();
+    let reads = vol.driver().reads;
+    assert!(reads <= 40, "{reads} reads writing {blocks} blocks");
+
+    // Rewriting near the start copies every later block forward: one
+    // skip-list walk and one read per old block, not one per small chunk.
+    vol.driver_mut().counters();
+    f.seek(100);
+    f.write_all(&mut vol, b"PATCHED").unwrap();
+    body[100..107].copy_from_slice(b"PATCHED");
+    let reads = vol.driver().reads;
+    assert!(
+        reads <= blocks * 16,
+        "{reads} reads rewriting {blocks} blocks"
+    );
+
+    let mut vol = remount(vol);
+    assert!(read_all(&mut vol, "/big") == body, "contents differ");
+}
+
 // ---------------------------------------------------------------------
 // Cross-checks against the hosted half, which exists only with `alloc`.
 // ---------------------------------------------------------------------

@@ -1639,10 +1639,18 @@ impl<D: FlashDriver, const BLOCK: usize, const PROG: usize> Volume<D, BLOCK, PRO
             // An odd index has its predecessor as its only "new" pointer; an
             // even one lets us pick up two blocks per read.
             let count = 2 - (index & 1);
-            let mut heads = [0u32; 2];
-            for (i, h) in heads.iter_mut().enumerate().take(count as usize) {
-                *h = self.read_pointer(head, i as u32)?;
+            if head >= self.geom.block_count {
+                return Err(Error::Corrupt("file block beyond the end of the volume"));
             }
+            // Both pointers in one read when there are two.
+            let mut raw = [0u8; 8];
+            self.dev
+                .read(head, 0, &mut raw[..4 * count as usize])
+                .map_err(Error::Io)?;
+            let heads = [
+                u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            ];
             for h in heads.iter().take(count as usize - 1) {
                 mark(*h);
             }
@@ -1692,54 +1700,6 @@ impl<D: FlashDriver, const BLOCK: usize, const PROG: usize> Volume<D, BLOCK, PRO
         }
     }
 
-    /// Fill `out` with what the file looks like from offset `off` on.
-    fn fill_from(
-        &mut self,
-        fill: &Fill<'_>,
-        off: u32,
-        out: &mut [u8],
-    ) -> Result<(), Error<D::Error>> {
-        let new_end = fill.at + fill.new.len() as u32;
-        let old_size = fill.old.len();
-        let mut done = 0usize;
-        while done < out.len() {
-            let o = off + done as u32;
-            let want = out.len() - done;
-            if o >= fill.at && o < new_end {
-                // The caller's own bytes.
-                let s = (o - fill.at) as usize;
-                let n = want.min(fill.new.len() - s);
-                out[done..done + n].copy_from_slice(&fill.new[s..s + n]);
-                done += n;
-            } else if o < old_size && (o >= new_end || o < fill.at) {
-                // Old contents, bounded so the read never runs into the
-                // region the new bytes cover.
-                let limit = if o < fill.at {
-                    fill.at.min(old_size) - o
-                } else {
-                    old_size - o
-                };
-                let cap = want.min(limit as usize);
-                let n = self.read_contents(&fill.old, o, &mut out[done..done + cap])?;
-                if n == 0 {
-                    return Err(Error::Corrupt("short read while rewriting a file"));
-                }
-                done += n;
-            } else {
-                // A gap left by a write past the end of the file.
-                let limit = if o < fill.at {
-                    (fill.at - o) as usize
-                } else {
-                    want
-                };
-                let n = want.min(limit);
-                out[done..done + n].fill(0);
-                done += n;
-            }
-        }
-        Ok(())
-    }
-
     /// Write file data as CTZ blocks.
     ///
     /// Blocks are emitted starting at `index`, whose predecessor block is
@@ -1777,6 +1737,13 @@ impl<D: FlashDriver, const BLOCK: usize, const PROG: usize> Volume<D, BLOCK, PRO
     ) -> Result<Option<u32>, Error<D::Error>> {
         let bs = self.geom.block_size;
         let mut remaining = len;
+        let first = index;
+        // `level[j]` is the block of the most recent index divisible by
+        // `2^j` written by this call. Skip pointer `j` of block `i` targets
+        // index `i - 2^j`, which is exactly that block whenever it is not
+        // older than `first` — so a sequential write reads no pointers back,
+        // and a rebuild only reads those reaching before its first block.
+        let mut level = [0u32; 32];
         while remaining > 0 {
             // Allocated before the image is assembled: allocation may read
             // through the very buffer the image goes in.
@@ -1793,10 +1760,16 @@ impl<D: FlashDriver, const BLOCK: usize, const PROG: usize> Volume<D, BLOCK, PRO
             if skips > 0 {
                 let mut p = prev.ok_or(Error::Corrupt("skip-list continuation without a head"))?;
                 for j in 0..skips {
-                    pointers[j as usize] = p;
-                    if j + 1 < skips {
-                        p = self.read_pointer(p, j)?;
+                    if j > 0 {
+                        p = if index - (1u32 << j) >= first {
+                            level[j as usize]
+                        } else {
+                            // `p` is block `index - 2^(j-1)`; its pointer
+                            // `j-1` lands on `index - 2^j`.
+                            self.read_pointer(p, j - 1)?
+                        };
                     }
+                    pointers[j as usize] = p;
                 }
             }
 
@@ -1819,6 +1792,14 @@ impl<D: FlashDriver, const BLOCK: usize, const PROG: usize> Volume<D, BLOCK, PRO
                 .prog(block, 0, &self.buf[..end])
                 .map_err(Error::Io)?;
 
+            let divides = if index == 0 {
+                32
+            } else {
+                index.trailing_zeros() + 1
+            };
+            for l in level.iter_mut().take(divides as usize) {
+                *l = block;
+            }
             prev = Some(block);
             self.pending_ctz = Some((block, file_off + n));
             index += 1;
@@ -1828,8 +1809,14 @@ impl<D: FlashDriver, const BLOCK: usize, const PROG: usize> Volume<D, BLOCK, PRO
         Ok(prev)
     }
 
-    /// `fill_from` into the scratch buffer — split out so the borrow of the
-    /// buffer does not overlap the driver's.
+    /// Fill `len` bytes of the scratch buffer, from `at` on, with what the
+    /// file looks like from offset `off` on: the caller's new bytes where
+    /// they land, the old contents elsewhere, and zeroes for any gap a
+    /// write past the end left behind.
+    ///
+    /// Old contents are read straight into the buffer, one device read per
+    /// old block they span — so copying a block forward costs one
+    /// skip-list walk, not one per small chunk.
     fn fill_into_scratch(
         &mut self,
         fill: &Fill<'_>,
@@ -1837,18 +1824,75 @@ impl<D: FlashDriver, const BLOCK: usize, const PROG: usize> Volume<D, BLOCK, PRO
         at: u32,
         len: u32,
     ) -> Result<(), Error<D::Error>> {
+        let new_end = fill.at + fill.new.len() as u32;
+        let old_size = fill.old.len();
         let mut done = 0u32;
-        // Copied a chunk at a time: `fill_from` needs the driver, which is
-        // the same `&mut self` the buffer hangs off.
-        let mut tmp = [0u8; 128];
         while done < len {
-            let n = (len - done).min(tmp.len() as u32) as usize;
-            self.fill_from(fill, off + done, &mut tmp[..n])?;
+            let o = off + done;
+            let want = len - done;
             let dst = (at + done) as usize;
-            self.buf[dst..dst + n].copy_from_slice(&tmp[..n]);
-            done += n as u32;
+            if o >= fill.at && o < new_end {
+                // The caller's own bytes.
+                let s = (o - fill.at) as usize;
+                let n = (want as usize).min(fill.new.len() - s);
+                self.buf[dst..dst + n].copy_from_slice(&fill.new[s..s + n]);
+                done += n as u32;
+            } else if o < old_size && (o >= new_end || o < fill.at) {
+                // Old contents, bounded so the read never runs into the
+                // region the new bytes cover.
+                let limit = if o < fill.at {
+                    fill.at.min(old_size) - o
+                } else {
+                    old_size - o
+                };
+                let n = self.read_old_into_scratch(&fill.old, o, dst, want.min(limit))?;
+                if n == 0 {
+                    return Err(Error::Corrupt("short read while rewriting a file"));
+                }
+                done += n;
+            } else {
+                // A gap left by a write past the end of the file.
+                let limit = if o < fill.at { fill.at - o } else { want };
+                let n = want.min(limit);
+                self.buf[dst..dst + n as usize].fill(0);
+                done += n;
+            }
         }
         Ok(())
+    }
+
+    /// [`Self::read_contents`] into the scratch buffer at `dst`, for at most
+    /// `cap` bytes. Returns how many were read; never crosses a block.
+    fn read_old_into_scratch(
+        &mut self,
+        src: &Contents,
+        pos: u32,
+        dst: usize,
+        cap: u32,
+    ) -> Result<u32, Error<D::Error>> {
+        if pos >= src.len() || cap == 0 {
+            return Ok(0);
+        }
+        let (block, off, n) = match src {
+            Contents::Empty => return Ok(0),
+            Contents::Inline { block, off, len } => (*block, off + pos, cap.min(len - pos)),
+            Contents::Ctz { head, size } => {
+                let (block, off) = self.ctz_find(*head, *size, pos)?;
+                let n = cap.min(self.geom.block_size - off).min(size - pos);
+                if block >= self.geom.block_count {
+                    return Err(Error::Corrupt("file block beyond the end of the volume"));
+                }
+                (block, off, n)
+            }
+        };
+        let end = dst + n as usize;
+        if end > self.buf.len() {
+            return Err(Error::Corrupt("file data overruns the scratch buffer"));
+        }
+        self.dev
+            .read(block, off, &mut self.buf[dst..end])
+            .map_err(Error::Io)?;
+        Ok(n)
     }
 
     /// Give back the blocks of a file's skip-list from index `from` on.

@@ -45,35 +45,81 @@ impl Source {
     }
 }
 
-/// Read up to `buf.len()` bytes of `src` at file offset `pos`. Returns 0 at
-/// end of file; a short read means the next call continues from the next
-/// block.
-fn read_source(
-    dev: &mut dyn BlockDevice,
-    geom: &Geom,
-    src: &Source,
-    pos: u64,
-    buf: &mut [u8],
-) -> Result<usize> {
-    if pos >= src.len() || buf.is_empty() {
-        return Ok(0);
+/// A file's contents, plus a block index for CTZ files built once the
+/// caller shows it is streaming.
+#[derive(Debug, Clone)]
+pub(super) struct Located {
+    src: Source,
+    /// `map[i]` is block index `i` (see [`ctz::block_map`]).
+    map: Option<Vec<u32>>,
+    /// CTZ reads served so far. The first one walks the skip-list from the
+    /// head; the second builds the index, so a one-off random read of a
+    /// huge file never pays for traversing all of it.
+    reads: u32,
+}
+
+impl Located {
+    pub(super) fn new(src: Source) -> Self {
+        Self {
+            src,
+            map: None,
+            reads: 0,
+        }
     }
-    match src {
-        Source::Inline(d) => {
-            let start = pos as usize;
-            let n = buf.len().min(d.len() - start);
-            buf[..n].copy_from_slice(&d[start..start + n]);
-            Ok(n)
+
+    fn len(&self) -> u64 {
+        self.src.len()
+    }
+
+    /// Read up to `buf.len()` bytes at file offset `pos`. Returns 0 at end
+    /// of file. Without a block index a read stops at the end of the block
+    /// it started in; with one it fills `buf` across blocks.
+    fn read(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        geom: &Geom,
+        pos: u64,
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        if pos >= self.src.len() || buf.is_empty() {
+            return Ok(0);
         }
-        Source::Ctz { head, size } => {
-            let (block, off) = ctz::find(dev, geom, *head, *size, pos as u32)?;
-            // A read stops at the end of the block it started in — the next
-            // call resumes in the next one.
-            let in_block = (geom.block_size - off) as u64;
-            let n = (buf.len() as u64).min(in_block).min(*size as u64 - pos) as usize;
-            dev.read_at(geom.offset(block) + off as u64, &mut buf[..n])?;
-            Ok(n)
+        let (head, size) = match &self.src {
+            Source::Inline(d) => {
+                let start = pos as usize;
+                let n = buf.len().min(d.len() - start);
+                buf[..n].copy_from_slice(&d[start..start + n]);
+                return Ok(n);
+            }
+            Source::Ctz { head, size } => (*head, *size),
+        };
+        self.reads = self.reads.saturating_add(1);
+        if self.map.is_none() && self.reads == 2 {
+            self.map = ctz::block_map(dev, geom, head, size)?;
         }
+        let want = (buf.len() as u64).min(size as u64 - pos) as usize;
+        let mut done = 0usize;
+        while done < want {
+            let at = pos as u32 + done as u32;
+            let (block, off) = match &self.map {
+                Some(map) => {
+                    let (i, off) = ctz::index_of(geom, at);
+                    let block = *map.get(i as usize).ok_or_else(|| {
+                        Error::InvalidImage("littlefs: read past the end of the skip-list".into())
+                    })?;
+                    (block, off)
+                }
+                None => ctz::find(dev, geom, head, size, at)?,
+            };
+            let in_block = (geom.block_size - off) as usize;
+            let n = (want - done).min(in_block);
+            dev.read_at(geom.offset(block) + off as u64, &mut buf[done..done + n])?;
+            done += n;
+            if self.map.is_none() {
+                break;
+            }
+        }
+        Ok(done)
     }
 }
 
@@ -81,7 +127,7 @@ fn read_source(
 pub struct FileReader<'a> {
     dev: &'a mut dyn BlockDevice,
     geom: Geom,
-    src: Source,
+    src: Located,
     pos: u64,
 }
 
@@ -90,7 +136,7 @@ impl<'a> FileReader<'a> {
         Self {
             dev,
             geom,
-            src,
+            src: Located::new(src),
             pos: 0,
         }
     }
@@ -98,7 +144,9 @@ impl<'a> FileReader<'a> {
 
 impl Read for FileReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = read_source(self.dev, &self.geom, &self.src, self.pos, buf)
+        let n = self
+            .src
+            .read(self.dev, &self.geom, self.pos, buf)
             .map_err(io::Error::other)?;
         self.pos += n as u64;
         Ok(n)
@@ -157,17 +205,17 @@ pub struct FileWriter<'a> {
     pos: u64,
     dirty: Option<Dirty>,
     /// Committed contents, cached between reads and dropped on every write.
-    src: Option<Source>,
+    src: Option<Located>,
 }
 
 impl FileWriter<'_> {
     /// The file's committed contents, resolved on demand.
     fn source(&mut self) -> Result<Source> {
         if let Some(s) = &self.src {
-            return Ok(s.clone());
+            return Ok(s.src.clone());
         }
         let s = self.fs.file_source(self.dev, &self.path)?;
-        self.src = Some(s.clone());
+        self.src = Some(Located::new(s.clone()));
         Ok(s)
     }
 
@@ -242,7 +290,7 @@ impl FileWriter<'_> {
 
         let mut src = RebuildSource {
             geom,
-            old: old.clone(),
+            old: Located::new(old.clone()),
             old_size,
             dirty_start,
             dirty,
@@ -311,7 +359,7 @@ impl FileWriter<'_> {
 /// behind.
 struct RebuildSource<'d> {
     geom: Geom,
-    old: Source,
+    old: Located,
     old_size: u64,
     dirty_start: u64,
     dirty: &'d [u8],
@@ -338,7 +386,9 @@ impl ctz::ChunkSource for RebuildSource<'_> {
                     self.old_size - o
                 };
                 let cap = want.min(limit as usize);
-                let n = read_source(dev, &self.geom, &self.old, o, &mut buf[done..done + cap])?;
+                let n = self
+                    .old
+                    .read(dev, &self.geom, o, &mut buf[done..done + cap])?;
                 if n == 0 {
                     return Err(Error::InvalidImage(
                         "littlefs: short read while rewriting a file".into(),
@@ -364,9 +414,11 @@ impl ctz::ChunkSource for RebuildSource<'_> {
 impl Read for FileWriter<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.apply().map_err(io::Error::other)?;
-        let src = self.source().map_err(io::Error::other)?;
-        let n =
-            read_source(self.dev, &self.fs.geom, &src, self.pos, buf).map_err(io::Error::other)?;
+        self.source().map_err(io::Error::other)?;
+        let src = self.src.as_mut().expect("resolved just above");
+        let n = src
+            .read(self.dev, &self.fs.geom, self.pos, buf)
+            .map_err(io::Error::other)?;
         self.pos += n as u64;
         Ok(n)
     }
@@ -454,14 +506,10 @@ impl FileHandle for FileWriter<'_> {
                     // littlefs reverts a shrunken file to inline storage.
                     let mut v = vec![0u8; new_len as usize];
                     let mut done = 0usize;
+                    let mut reader = Located::new(old.clone());
                     while done < v.len() {
-                        let n = read_source(
-                            self.dev,
-                            &self.fs.geom,
-                            &old,
-                            done as u64,
-                            &mut v[done..],
-                        )?;
+                        let n =
+                            reader.read(self.dev, &self.fs.geom, done as u64, &mut v[done..])?;
                         if n == 0 {
                             break;
                         }

@@ -452,6 +452,17 @@ impl LittleFs {
         Ok(m)
     }
 
+    /// Fetch a metadata pair into the cache and borrow it from there.
+    fn fetch_ref(&mut self, dev: &mut dyn BlockDevice, pair: [u32; 2]) -> Result<&Mdir> {
+        if self.cache.get(pair).is_none() {
+            let m = mdir::fetch(dev, &self.geom, pair)?;
+            self.cache.put(m);
+        }
+        self.cache.get(pair).ok_or_else(|| {
+            Error::InvalidImage("littlefs: metadata pair vanished from the cache".into())
+        })
+    }
+
     /// Write `mdir` back as a fresh compaction, splitting it across further
     /// pairs first if its contents no longer fit one metadata block.
     fn commit(&mut self, dev: &mut dyn BlockDevice, mdir: &mut Mdir) -> Result<()> {
@@ -630,9 +641,21 @@ impl LittleFs {
         head: [u32; 2],
         name: &[u8],
     ) -> Result<Option<(Mdir, usize)>> {
-        for m in self.chain(dev, head)? {
+        // Walked through the cache by reference: only the pair holding the
+        // match is cloned, not every pair of the directory.
+        let mut pair = Some(head);
+        let mut hops = 0u32;
+        while let Some(p) = pair {
+            let m = self.fetch_ref(dev, p)?;
             if let Some(id) = m.find(name) {
-                return Ok(Some((m, id)));
+                return Ok(Some((m.clone(), id)));
+            }
+            pair = if m.hard { m.tail } else { None };
+            hops += 1;
+            if hops > self.geom.block_count {
+                return Err(Error::InvalidImage(
+                    "littlefs: cycle in a directory's metadata chain".into(),
+                ));
             }
         }
         Ok(None)

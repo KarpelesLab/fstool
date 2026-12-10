@@ -828,3 +828,160 @@ fn paths_built_with_the_platform_separator_resolve() {
     let joined = crate::path::PathBuf::from("/").join("usr").join("local");
     assert_eq!(fs.list(&mut dev, &joined).unwrap().len(), 1);
 }
+
+// ---- I/O cost bounds ------------------------------------------------------
+
+/// Deterministic test data that differs from block to block.
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u32).wrapping_mul(2_654_435_761).rotate_right(13) as u8)
+        .collect()
+}
+
+/// A 1 MiB volume of 512-byte blocks: small blocks make for long
+/// skip-lists, which is where per-block head walks hurt.
+fn small_blocks() -> (crate::block::test_util::Counting<MemoryBackend>, LittleFs) {
+    let mut dev = crate::block::test_util::Counting::new(MemoryBackend::new(1024 * 1024));
+    let opts = LittleFsFormatOpts {
+        block_size: 512,
+        prog_size: 64,
+        ..LittleFsFormatOpts::default()
+    };
+    let fs = LittleFs::format(&mut dev, &opts).unwrap();
+    (dev, fs)
+}
+
+#[test]
+fn sequential_read_indexes_the_skip_list_once() {
+    let (mut dev, mut fs) = small_blocks();
+    let data = pattern(300 * 1024);
+    write_file(&mut fs, &mut dev, "/big", &data);
+    // Every block carries at least 500 bytes of data.
+    let blocks = data.len().div_ceil(500);
+
+    // Small reads, the way a copy loop issues them.
+    dev.reset();
+    let mut r = fs.read_file(&mut dev, Path::new("/big")).unwrap();
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = r.read(&mut chunk).unwrap();
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    drop(r);
+    assert!(out == data, "contents differ");
+    // One traversal (under one read per block) plus one read per block of
+    // data and per call, plus a little for the first read. A walk from the
+    // head for every block costs several times this.
+    assert!(
+        dev.reads <= 2 * blocks + 48,
+        "{} reads for {blocks} blocks",
+        dev.reads
+    );
+}
+
+#[test]
+fn random_access_after_indexing_reads_the_right_bytes() {
+    let (mut dev, mut fs) = small_blocks();
+    let data = pattern(100 * 1024);
+    write_file(&mut fs, &mut dev, "/f", &data);
+    let mut h = fs.open_file_ro(&mut dev, Path::new("/f")).unwrap();
+    for &(at, len) in &[
+        (0u64, 10usize),
+        (99 * 1024, 1024),
+        (503, 3),
+        (1000, 5000),
+        (50_000, 1),
+        (data.len() as u64 - 7, 7),
+        (12_345, 20_000),
+    ] {
+        h.seek(SeekFrom::Start(at)).unwrap();
+        let mut buf = vec![0u8; len];
+        h.read_exact(&mut buf).unwrap();
+        assert!(
+            buf[..] == data[at as usize..at as usize + len],
+            "mismatch at {at}+{len}"
+        );
+    }
+}
+
+#[test]
+fn writing_a_file_reads_no_skip_pointers_back() {
+    let (mut dev, mut fs) = small_blocks();
+    // Warm up: builds the allocator and caches the root directory.
+    write_file(&mut fs, &mut dev, "/warm", &pattern(2048));
+    dev.reset();
+    let data = pattern(300 * 1024);
+    write_file(&mut fs, &mut dev, "/big", &data);
+    // Each block's skip pointers come from blocks this write just laid
+    // down, so none of them is read back from the device.
+    assert!(dev.reads <= 16, "{} reads while writing", dev.reads);
+    assert!(
+        read_file(&mut fs, &mut dev, "/big") == data,
+        "contents differ"
+    );
+}
+
+#[test]
+fn rewriting_the_middle_of_a_file_keeps_the_skip_list_valid() {
+    // Exercises the rebuild path, whose first block's pointers reach back
+    // into blocks the rewrite keeps.
+    let (mut dev, mut fs) = small_blocks();
+    let mut data = pattern(150 * 1024);
+    write_file(&mut fs, &mut dev, "/f", &data);
+    {
+        let mut h = fs
+            .open_file_rw(&mut dev, Path::new("/f"), OpenFlags::default(), None)
+            .unwrap();
+        for at in [70_001usize, 3, 140_000] {
+            let patch = vec![0x5a; 777];
+            h.seek(SeekFrom::Start(at as u64)).unwrap();
+            h.write_all(&patch).unwrap();
+            h.flush().unwrap();
+            data[at..at + patch.len()].copy_from_slice(&patch);
+            // Read back through the handle, past the patch.
+            let mut back = vec![0u8; 2000];
+            h.seek(SeekFrom::Start(at as u64 - 3)).unwrap();
+            h.read_exact(&mut back).unwrap();
+            assert!(back[..] == data[at - 3..at - 3 + 2000], "readback at {at}");
+        }
+        // Grow past the end too.
+        let tail = pattern(9000);
+        h.seek(SeekFrom::End(0)).unwrap();
+        h.write_all(&tail).unwrap();
+        data.extend_from_slice(&tail);
+    }
+    assert!(
+        read_file(&mut fs, &mut dev, "/f") == data,
+        "contents differ"
+    );
+    let mut again = LittleFs::open(&mut dev).unwrap();
+    assert!(read_file(&mut again, &mut dev, "/f") == data, "reopened");
+}
+
+#[test]
+fn lookups_in_a_large_directory_find_every_entry() {
+    // Lookups walk the cached directory by reference rather than cloning
+    // every pair of it; make sure they still find entries in every pair
+    // of a directory that has split many times.
+    let (mut dev, mut fs) = small_blocks();
+    fs.create_dir(&mut dev, Path::new("/d"), FileMeta::default())
+        .unwrap();
+    for i in 0..200 {
+        write_file(&mut fs, &mut dev, &format!("/d/f{i:04}"), b"x");
+    }
+    for i in 0..200 {
+        let a = fs
+            .getattr(&mut dev, Path::new(&format!("/d/f{i:04}")))
+            .unwrap();
+        assert_eq!(a.size, 1);
+    }
+    assert!(
+        fs.getattr(&mut dev, Path::new("/d/missing")).is_err(),
+        "absent name resolved"
+    );
+    assert_eq!(names(&mut fs, &mut dev, "/d").len(), 200);
+}

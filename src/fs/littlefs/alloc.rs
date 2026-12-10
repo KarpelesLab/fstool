@@ -53,6 +53,7 @@ impl Alloc {
     }
 
     /// Whether `block` is currently claimed.
+    #[cfg(test)]
     pub fn is_used(&self, block: u32) -> bool {
         block < self.count && self.bits[block as usize / 64] & (1u64 << (block % 64)) != 0
     }
@@ -68,17 +69,34 @@ impl Alloc {
 
     /// Claim the next free block.
     pub fn take(&mut self) -> Result<u32> {
-        for i in 0..self.count {
-            let b = (self.next + i) % self.count;
-            if !self.is_used(b) {
-                self.mark(b);
-                self.next = (b + 1) % self.count;
-                return Ok(b);
-            }
+        // First free block at or after the cursor, then wrap around to the
+        // start: a word at a time, so a run of full blocks costs one
+        // comparison per 64 of them.
+        let found = self
+            .first_free(self.next, self.count)
+            .or_else(|| self.first_free(0, self.next));
+        if let Some(b) = found {
+            self.mark(b);
+            self.next = (b + 1) % self.count;
+            return Ok(b);
         }
         Err(Error::InvalidArgument(
             "littlefs: no free blocks left on the volume".into(),
         ))
+    }
+
+    /// Lowest free block in `from..to`, if any.
+    fn first_free(&self, from: u32, to: u32) -> Option<u32> {
+        let mut b = from;
+        while b < to {
+            let word = self.bits[b as usize / 64] | ((1u64 << (b % 64)) - 1);
+            if word != u64::MAX {
+                let hit = (b & !63) + (!word).trailing_zeros();
+                return (hit < to).then_some(hit);
+            }
+            b = (b | 63) + 1;
+        }
+        None
     }
 
     /// Claim a metadata pair — two distinct blocks.
@@ -102,6 +120,37 @@ mod tests {
         a.free(p[0]);
         assert_eq!(a.used(), 1);
         assert!(!a.is_used(p[0]));
+    }
+
+    #[test]
+    fn take_scans_words_and_wraps_like_a_bit_scan() {
+        // Same answers as the plain rotating bit-by-bit scan it replaced,
+        // across word boundaries, a partial last word and wrap-around.
+        let mut a = Alloc::new(200);
+        let mut reference = [false; 200];
+        for b in (0..200).filter(|b| b % 7 != 3) {
+            a.mark(b);
+            reference[b as usize] = true;
+        }
+        a.next = 150;
+        let mut next = 150u32;
+        loop {
+            let want = (0..200)
+                .map(|i| (next + i) % 200)
+                .find(|&b| !reference[b as usize]);
+            match want {
+                Some(b) => {
+                    assert_eq!(a.take().unwrap(), b);
+                    reference[b as usize] = true;
+                    next = (b + 1) % 200;
+                }
+                None => {
+                    assert!(a.take().is_err());
+                    break;
+                }
+            }
+        }
+        assert_eq!(a.used(), 200);
     }
 
     #[test]
