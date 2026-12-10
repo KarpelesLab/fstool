@@ -70,7 +70,7 @@ impl XattrReader {
         Self::default()
     }
 
-    /// Like [`XattrReader::new`], but K/V metablocks are looked up in (and
+    /// A reader whose K/V metablocks are looked up in (and
     /// added to) the image-wide `cache`, so reading the xattrs of many
     /// inodes decompresses each K/V block once.
     pub fn with_cache(cache: Arc<MetaCache>) -> Self {
