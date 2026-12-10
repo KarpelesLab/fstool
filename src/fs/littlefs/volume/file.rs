@@ -19,13 +19,13 @@ use super::super::index;
 use super::super::tag;
 use super::dir::Resolved;
 use super::mdir::{self, Data, Struct, StructOut};
-use super::{Contents, Error, Fill, FlashDriver, Volume};
+use super::{Contents, CtzCursor, Error, Fill, FlashDriver, Volume};
 
 /// An open file.
 ///
 /// Every method takes the [`Volume`] the file came from; handing it a
 /// different one is a logic error the driver cannot detect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct File {
     /// The metadata pair holding the file's entry, live block first.
     pair: [u32; 2],
@@ -39,7 +39,24 @@ pub struct File {
     size: u32,
     /// The read/write cursor.
     pos: u32,
+    /// The skip-list blocks the last read walked through, so the next
+    /// one starts near its target rather than at the head. A cache only:
+    /// it takes no part in equality.
+    walk: CtzCursor,
 }
+
+impl PartialEq for File {
+    fn eq(&self, other: &Self) -> bool {
+        self.pair == other.pair
+            && self.id == other.id
+            && self.head == other.head
+            && self.inline == other.inline
+            && self.size == other.size
+            && self.pos == other.pos
+    }
+}
+
+impl Eq for File {}
 
 impl File {
     /// Size in bytes.
@@ -122,7 +139,7 @@ impl File {
         let src = self.contents(vol)?;
         let mut done = 0usize;
         while done < want {
-            let n = vol.read_contents(&src, self.pos, &mut buf[done..want])?;
+            let n = vol.read_contents(&src, self.pos, &mut buf[done..want], &mut self.walk)?;
             if n == 0 {
                 break;
             }
@@ -198,6 +215,7 @@ impl File {
         if new_len > vol.geom.file_max {
             return Err(Error::FileTooLarge);
         }
+        self.walk.clear();
         let src = self.contents(vol)?;
         match src {
             Contents::Ctz { head, size } if new_len > 0 => {
@@ -281,6 +299,9 @@ impl File {
         if new_size > vol.geom.file_max {
             return Err(Error::FileTooLarge);
         }
+        // The blocks are about to change, possibly keeping the same head
+        // and size: what the cursor knows no longer holds.
+        self.walk.clear();
         let src = self.contents(vol)?;
 
         // Small enough to stay (or become) part of the metadata block: the
@@ -413,6 +434,7 @@ impl<D: FlashDriver, const BLOCK: usize, const PROG: usize> Volume<D, BLOCK, PRO
             inline: true,
             size: 0,
             pos: 0,
+            walk: CtzCursor::new(),
         })
     }
 
@@ -447,6 +469,7 @@ impl<D: FlashDriver, const BLOCK: usize, const PROG: usize> Volume<D, BLOCK, PRO
             inline,
             size,
             pos: 0,
+            walk: CtzCursor::new(),
         })
     }
 }

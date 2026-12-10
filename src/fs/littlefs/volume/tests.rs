@@ -686,6 +686,67 @@ fn skip_list_writes_and_rewrites_read_little_back() {
     assert!(read_all(&mut vol, "/big") == body, "contents differ");
 }
 
+#[test]
+fn sequential_reads_walk_the_skip_list_once() {
+    // 1 MiB of 4 KiB blocks, and a file of ~196 of them. Walking from the
+    // head for every block costs ~1000 pointer reads on top of the ~196
+    // data reads; the handle's cursor brings that down to about one
+    // pointer read per block.
+    let mut vol: Vol = Volume::format(RamFlash::new(256, 4096)).expect("format");
+    let body: Vec<u8> = (0..800_000u32)
+        .map(|i| i.wrapping_mul(2_246_822_519).rotate_right(13) as u8)
+        .collect();
+    let blocks = body.len().div_ceil(4088) as u32;
+    write_file(&mut vol, "/big", &body);
+    let mut vol = remount(vol);
+
+    // The whole file in one call: one data read per block.
+    let mut f = vol.open_file("/big").unwrap();
+    let mut out = vec![0u8; body.len()];
+    vol.driver_mut().counters();
+    f.read_exact(&mut vol, &mut out).unwrap();
+    let reads = vol.driver().reads;
+    assert!(out == body, "contents differ");
+    assert!(
+        reads <= blocks * 5 / 2 + 16,
+        "{reads} reads for {blocks} blocks"
+    );
+
+    // Small chunks: one data read per chunk (two where a chunk straddles
+    // a block), pointer reads still about one per block.
+    let mut f = vol.open_file("/big").unwrap();
+    let mut out = Vec::with_capacity(body.len());
+    let mut chunk = [0u8; 1000];
+    vol.driver_mut().counters();
+    let mut calls = 0u32;
+    loop {
+        let n = f.read(&mut vol, &mut chunk).unwrap();
+        if n == 0 {
+            break;
+        }
+        calls += 1;
+        out.extend_from_slice(&chunk[..n]);
+    }
+    let reads = vol.driver().reads;
+    assert!(out == body, "contents differ");
+    assert!(
+        reads <= calls + 3 * blocks + 16,
+        "{reads} reads for {calls} calls over {blocks} blocks"
+    );
+
+    // Seeking backwards and reading again still lands on the right bytes.
+    f.seek(5000);
+    let mut back = [0u8; 9000];
+    f.read_exact(&mut vol, &mut back).unwrap();
+    assert!(back[..] == body[5000..14_000]);
+    f.seek(700_000);
+    f.read_exact(&mut vol, &mut back).unwrap();
+    assert!(back[..] == body[700_000..709_000]);
+    f.seek(10);
+    f.read_exact(&mut vol, &mut back).unwrap();
+    assert!(back[..] == body[10..9010]);
+}
+
 // ---------------------------------------------------------------------
 // Cross-checks against the hosted half, which exists only with `alloc`.
 // ---------------------------------------------------------------------

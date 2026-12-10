@@ -1579,6 +1579,57 @@ impl Contents {
     }
 }
 
+/// Blocks a skip-list walk recently passed through, so the next walk to a
+/// nearby block can start from the closest one at or after it instead of
+/// from the head.
+///
+/// Pointers only lead backwards, so a block can only be reached from a
+/// block at a higher index. A walk from block `n` down to `t` visits a
+/// descending chain of blocks; the cursor keeps the last few of them. Moving
+/// on to `t + 1` then starts from the chain's link just above `t`, which is
+/// usually one hop away — a sequential read costs about one pointer read
+/// per block rather than a walk from the head for each, without a heap.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CtzCursor {
+    /// The list the entries belong to; anything else resets the cursor.
+    head: u32,
+    size: u32,
+    /// How many entries of `path` are live.
+    len: u8,
+    /// `(block index, block)`, in strictly descending index order.
+    path: [(u32, u32); CURSOR_LEN],
+}
+
+/// Entries a [`CtzCursor`] keeps. Enough that sequential reads rarely fall
+/// back to the head; small enough to sit in every [`File`].
+const CURSOR_LEN: usize = 8;
+
+impl CtzCursor {
+    pub(super) const fn new() -> Self {
+        Self {
+            head: 0,
+            size: 0,
+            len: 0,
+            path: [(0, 0); CURSOR_LEN],
+        }
+    }
+
+    /// Forget everything: the list it described has changed.
+    pub(super) fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn push(&mut self, entry: (u32, u32)) {
+        if self.len as usize == CURSOR_LEN {
+            // Drop the highest (oldest) link.
+            self.path.copy_within(1.., 0);
+            self.len -= 1;
+        }
+        self.path[self.len as usize] = entry;
+        self.len += 1;
+    }
+}
+
 /// What the bytes of a file being written are made of: the caller's new
 /// bytes where they land, the old contents elsewhere, and zeroes for any
 /// gap a write past the end left behind.
@@ -1602,21 +1653,50 @@ impl<D: FlashDriver, const BLOCK: usize, const PROG: usize> Volume<D, BLOCK, PRO
     /// Walk the skip-list to the block holding file offset `pos`, returning
     /// it and the byte offset to read from inside it.
     fn ctz_find(&mut self, head: u32, size: u32, pos: u32) -> Result<(u32, u32), Error<D::Error>> {
+        self.ctz_find_with(head, size, pos, &mut CtzCursor::new())
+    }
+
+    /// [`Self::ctz_find`], starting from the closest block `cursor` knows
+    /// at or after the target, and leaving the blocks it passes in
+    /// `cursor` for the next call.
+    fn ctz_find_with(
+        &mut self,
+        head: u32,
+        size: u32,
+        pos: u32,
+        cursor: &mut CtzCursor,
+    ) -> Result<(u32, u32), Error<D::Error>> {
         if size == 0 {
             return Err(Error::InvalidOffset);
         }
         let bs = self.geom.block_size;
-        let (mut current, _) = index::index_of(bs, size - 1);
+        let (last, _) = index::index_of(bs, size - 1);
         let (target, off) = index::index_of(bs, pos);
-        let mut head = head;
+        if cursor.head != head || cursor.size != size {
+            *cursor = CtzCursor {
+                head,
+                size,
+                ..CtzCursor::new()
+            };
+        }
+        // Links below the target cannot lead to it.
+        while cursor.len > 0 && cursor.path[cursor.len as usize - 1].0 < target {
+            cursor.len -= 1;
+        }
+        let (mut current, mut block) = if cursor.len > 0 {
+            cursor.path[cursor.len as usize - 1]
+        } else {
+            (last, head)
+        };
         // `current` strictly decreases, so a corrupt pointer cannot spin
         // here.
         while current > target {
             let (slot, step) = index::hop(current, target);
-            head = self.read_pointer(head, slot)?;
+            block = self.read_pointer(block, slot)?;
             current -= step;
+            cursor.push((current, block));
         }
-        Ok((head, off))
+        Ok((block, off))
     }
 
     /// Call `mark` once for every block of a file, from the head backwards.
@@ -1670,6 +1750,7 @@ impl<D: FlashDriver, const BLOCK: usize, const PROG: usize> Volume<D, BLOCK, PRO
         src: &Contents,
         pos: u32,
         buf: &mut [u8],
+        cursor: &mut CtzCursor,
     ) -> Result<usize, Error<D::Error>> {
         if pos >= src.len() || buf.is_empty() {
             return Ok(0);
@@ -1684,7 +1765,7 @@ impl<D: FlashDriver, const BLOCK: usize, const PROG: usize> Volume<D, BLOCK, PRO
                 Ok(n)
             }
             Contents::Ctz { head, size } => {
-                let (block, off) = self.ctz_find(*head, *size, pos)?;
+                let (block, off) = self.ctz_find_with(*head, *size, pos, cursor)?;
                 // A read stops at the end of the block it started in — the
                 // next call resumes in the next one.
                 let in_block = (self.geom.block_size - off) as usize;
@@ -1744,6 +1825,8 @@ impl<D: FlashDriver, const BLOCK: usize, const PROG: usize> Volume<D, BLOCK, PRO
         // older than `first` — so a sequential write reads no pointers back,
         // and a rebuild only reads those reaching before its first block.
         let mut level = [0u32; 32];
+        // Old contents copied forward are read in ascending order.
+        let mut cursor = CtzCursor::new();
         while remaining > 0 {
             // Allocated before the image is assembled: allocation may read
             // through the very buffer the image goes in.
@@ -1781,7 +1864,7 @@ impl<D: FlashDriver, const BLOCK: usize, const PROG: usize> Volume<D, BLOCK, PRO
                     image[j * 4..j * 4 + 4].copy_from_slice(&p.to_le_bytes());
                 }
             }
-            self.fill_into_scratch(fill, file_off, start, n)?;
+            self.fill_into_scratch(fill, file_off, start, n, &mut cursor)?;
 
             self.dev.erase(block).map_err(Error::Io)?;
             // Only the bytes the block actually holds are programmed; the
@@ -1823,6 +1906,7 @@ impl<D: FlashDriver, const BLOCK: usize, const PROG: usize> Volume<D, BLOCK, PRO
         off: u32,
         at: u32,
         len: u32,
+        cursor: &mut CtzCursor,
     ) -> Result<(), Error<D::Error>> {
         let new_end = fill.at + fill.new.len() as u32;
         let old_size = fill.old.len();
@@ -1845,7 +1929,7 @@ impl<D: FlashDriver, const BLOCK: usize, const PROG: usize> Volume<D, BLOCK, PRO
                 } else {
                     old_size - o
                 };
-                let n = self.read_old_into_scratch(&fill.old, o, dst, want.min(limit))?;
+                let n = self.read_old_into_scratch(&fill.old, o, dst, want.min(limit), cursor)?;
                 if n == 0 {
                     return Err(Error::Corrupt("short read while rewriting a file"));
                 }
@@ -1869,6 +1953,7 @@ impl<D: FlashDriver, const BLOCK: usize, const PROG: usize> Volume<D, BLOCK, PRO
         pos: u32,
         dst: usize,
         cap: u32,
+        cursor: &mut CtzCursor,
     ) -> Result<u32, Error<D::Error>> {
         if pos >= src.len() || cap == 0 {
             return Ok(0);
@@ -1877,7 +1962,7 @@ impl<D: FlashDriver, const BLOCK: usize, const PROG: usize> Volume<D, BLOCK, PRO
             Contents::Empty => return Ok(0),
             Contents::Inline { block, off, len } => (*block, off + pos, cap.min(len - pos)),
             Contents::Ctz { head, size } => {
-                let (block, off) = self.ctz_find(*head, *size, pos)?;
+                let (block, off) = self.ctz_find_with(*head, *size, pos, cursor)?;
                 let n = cap.min(self.geom.block_size - off).min(size - pos);
                 if block >= self.geom.block_count {
                     return Err(Error::Corrupt("file block beyond the end of the volume"));
