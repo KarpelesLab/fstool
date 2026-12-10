@@ -644,9 +644,9 @@ impl crate::fs::Filesystem for ArchiveFs {
         src: FileSource,
         meta: FileMeta,
     ) -> Result<()> {
-        let s = self.path_str(path)?.to_string();
+        let s = self.path_str(path)?;
         match self.builder.as_mut() {
-            Some(b) => b.add_file(dev, &s, src, meta),
+            Some(b) => b.add_file(dev, s, src, meta),
             None => Err(self.write_refused("write")),
         }
     }
@@ -661,9 +661,9 @@ impl crate::fs::Filesystem for ArchiveFs {
         len: u64,
         meta: FileMeta,
     ) -> Result<()> {
-        let s = self.path_str(path)?.to_string();
+        let s = self.path_str(path)?;
         match self.builder.as_mut() {
-            Some(b) => b.add_file_streaming(dev, &s, body, len, meta),
+            Some(b) => b.add_file_streaming(dev, s, body, len, meta),
             None => Err(self.write_refused("write")),
         }
     }
@@ -676,9 +676,9 @@ impl crate::fs::Filesystem for ArchiveFs {
     }
 
     fn create_dir(&mut self, dev: &mut dyn BlockDevice, path: &Path, meta: FileMeta) -> Result<()> {
-        let s = self.path_str(path)?.to_string();
+        let s = self.path_str(path)?;
         match self.builder.as_mut() {
-            Some(b) => b.add_dir(dev, &s, meta),
+            Some(b) => b.add_dir(dev, s, meta),
             None => Err(self.write_refused("write")),
         }
     }
@@ -690,12 +690,12 @@ impl crate::fs::Filesystem for ArchiveFs {
         target: &Path,
         meta: FileMeta,
     ) -> Result<()> {
-        let s = self.path_str(path)?.to_string();
+        let s = self.path_str(path)?;
         let t = target.to_str().ok_or_else(|| {
             crate::Error::InvalidArgument(format!("{}: non-UTF-8 symlink target", self.index.kind))
         })?;
         match self.builder.as_mut() {
-            Some(b) => b.add_symlink(dev, &s, t, meta),
+            Some(b) => b.add_symlink(dev, s, t, meta),
             None => Err(self.write_refused("write")),
         }
     }
@@ -709,9 +709,9 @@ impl crate::fs::Filesystem for ArchiveFs {
         minor: u32,
         meta: FileMeta,
     ) -> Result<()> {
-        let s = self.path_str(path)?.to_string();
+        let s = self.path_str(path)?;
         match self.builder.as_mut() {
-            Some(b) => b.add_device(dev, &s, kind, major, minor, meta),
+            Some(b) => b.add_device(dev, s, kind, major, minor, meta),
             None => Err(self.write_refused("write")),
         }
     }
@@ -722,8 +722,8 @@ impl crate::fs::Filesystem for ArchiveFs {
 
     fn list(&mut self, dev: &mut dyn BlockDevice, path: &Path) -> Result<Vec<DirEntry>> {
         self.guard_scaffold("list")?;
-        let s = self.path_str(path)?.to_string();
-        self.with_index(dev, |idx| idx.list(&s))
+        let s = self.path_str(path)?;
+        self.with_index(dev, |idx| idx.list(s))
     }
 
     fn read_file<'a>(
@@ -733,11 +733,11 @@ impl crate::fs::Filesystem for ArchiveFs {
     ) -> Result<Box<dyn Read + 'a>> {
         self.guard_scaffold("read")?;
         let kind = self.index.kind;
-        let s = self.path_str(path)?.to_string();
+        let s = self.path_str(path)?;
         // Resolve the locator (forward-scanning first for sequential
         // formats), then let the `dev` borrow end so the returned reader
         // borrows only `dev`, not `self` (the tar trick).
-        let loc = self.with_index(dev, |idx| locate_body(idx, kind, &s))?;
+        let loc = self.with_index(dev, |idx| locate_body(idx, kind, s))?;
         reader::open_with_password(dev, loc, self.password.as_deref())
     }
 
@@ -748,8 +748,8 @@ impl crate::fs::Filesystem for ArchiveFs {
     ) -> Result<Box<dyn FileReadHandle + 'a>> {
         self.guard_scaffold("read")?;
         let kind = self.index.kind;
-        let s = self.path_str(path)?.to_string();
-        let loc = self.with_index(dev, |idx| locate_body(idx, kind, &s))?;
+        let s = self.path_str(path)?;
+        let loc = self.with_index(dev, |idx| locate_body(idx, kind, s))?;
         reader::open_ro(dev, loc)
     }
 
@@ -772,9 +772,9 @@ impl crate::fs::Filesystem for ArchiveFs {
     fn read_symlink(&mut self, dev: &mut dyn BlockDevice, path: &Path) -> Result<PathBuf> {
         self.guard_scaffold("read")?;
         let kind = self.index.kind;
-        let s = self.path_str(path)?.to_string();
+        let s = self.path_str(path)?;
         self.with_index(dev, |idx| {
-            let e = idx.lookup(&s).ok_or_else(|| {
+            let e = idx.lookup(s).ok_or_else(|| {
                 crate::Error::InvalidArgument(format!("{kind}: no entry at {s:?}"))
             })?;
             if !matches!(e.kind, EntryKind::Symlink) {
@@ -801,38 +801,24 @@ impl crate::fs::Filesystem for ArchiveFs {
         if path == Path::new("/") || path.as_os_str().is_empty() {
             return Ok(dir_attrs(1));
         }
-        let s = self.path_str(path)?.to_string();
+        let s = self.path_str(path)?;
         // Resolve against the index (forward-scanning first for
-        // sequential formats).
+        // sequential formats), reading the attributes straight off the
+        // indexed entry.
         let resolved = self.with_index(dev, |idx| {
-            Ok(match idx.by_path.get(&s).copied() {
-                Some(i) => Resolved::Entry(idx.entries[i].clone(), i as u32 + 1),
+            Ok(match idx.by_path.get(s).copied() {
+                Some(i) => Resolved::Entry(entry_attrs(&idx.entries[i], i as u32 + 1)),
                 // A synthesised intermediate dir (path component only).
-                None if idx.children.contains_key(&s) => Resolved::Dir,
+                None if idx.children.contains_key(s) => Resolved::Dir,
                 None => Resolved::Missing,
             })
         })?;
-        let (e, inode) = match resolved {
-            Resolved::Entry(e, inode) => (e, inode),
-            Resolved::Dir => return Ok(dir_attrs(0)),
+        match resolved {
+            Resolved::Entry(attrs) => Ok(attrs),
+            Resolved::Dir => Ok(dir_attrs(0)),
             // Fall back to the trait default (list the parent).
-            Resolved::Missing => return default_getattr(self, dev, path),
-        };
-        let size = e.logical_size();
-        Ok(FileAttrs {
-            kind: e.kind.to_fs(),
-            mode: e.mode,
-            uid: e.uid,
-            gid: e.gid,
-            size,
-            blocks: size.div_ceil(512),
-            nlink: 1,
-            atime: if e.atime != 0 { e.atime } else { e.mtime } as u32,
-            mtime: e.mtime as u32,
-            ctime: if e.ctime != 0 { e.ctime } else { e.mtime } as u32,
-            rdev: 0,
-            inode,
-        })
+            Resolved::Missing => default_getattr(self, dev, path),
+        }
     }
 
     fn access_mode(&self) -> crate::fs::AccessMode {
@@ -857,8 +843,8 @@ impl crate::fs::Filesystem for ArchiveFs {
 
 /// Outcome of resolving a path against an [`ArchiveIndex`] in `getattr`.
 enum Resolved {
-    /// A stored entry plus its synthetic inode.
-    Entry(ArchiveEntry, u32),
+    /// A stored entry's attributes.
+    Entry(FileAttrs),
     /// A directory present only as a path component of a deeper entry.
     Dir,
     /// Not found — `getattr` falls back to the trait default.
@@ -881,6 +867,25 @@ fn locate_body(idx: &ArchiveIndex, kind: &'static str, path: &str) -> Result<Dat
 }
 
 /// A directory [`FileAttrs`] with the given inode.
+/// Attributes of an indexed entry with synthetic inode `inode`.
+fn entry_attrs(e: &ArchiveEntry, inode: u32) -> FileAttrs {
+    let size = e.logical_size();
+    FileAttrs {
+        kind: e.kind.to_fs(),
+        mode: e.mode,
+        uid: e.uid,
+        gid: e.gid,
+        size,
+        blocks: size.div_ceil(512),
+        nlink: 1,
+        atime: if e.atime != 0 { e.atime } else { e.mtime } as u32,
+        mtime: e.mtime as u32,
+        ctime: if e.ctime != 0 { e.ctime } else { e.mtime } as u32,
+        rdev: 0,
+        inode,
+    }
+}
+
 fn dir_attrs(inode: u32) -> FileAttrs {
     FileAttrs {
         kind: crate::fs::EntryKind::Dir,
@@ -1098,5 +1103,30 @@ mod tests {
         assert_eq!(root.len(), 1);
         assert_eq!(root[0].kind, crate::fs::EntryKind::Dir);
         assert_eq!(idx.list("/d").unwrap()[0].name, "f");
+    }
+
+    /// `getattr` reads an indexed entry's attributes in place, reports a
+    /// synthesised directory, and refuses a missing path.
+    #[test]
+    fn getattr_resolves_entries_and_synthesised_dirs() {
+        use crate::fs::Filesystem;
+        let mut idx = ArchiveIndex::new("test");
+        let mut e = ArchiveEntry::regular("a/b/c.txt", loc(1000));
+        e.mode = 0o640;
+        e.uid = 7;
+        e.mtime = 1234;
+        idx.push(e);
+        idx.push(ArchiveEntry::dir("d"));
+        let mut fs = ArchiveFs::from_index(idx);
+        let mut dev = crate::block::MemoryBackend::new(512);
+        let f = fs.getattr(&mut dev, Path::new("/a/b/c.txt")).unwrap();
+        assert_eq!(f.kind, crate::fs::EntryKind::Regular);
+        assert_eq!((f.size, f.blocks, f.mode, f.uid), (1000, 2, 0o640, 7));
+        assert_eq!((f.mtime, f.atime, f.ctime, f.inode), (1234, 1234, 1234, 1));
+        let d = fs.getattr(&mut dev, Path::new("/d")).unwrap();
+        assert_eq!((d.kind, d.inode), (crate::fs::EntryKind::Dir, 2));
+        let ab = fs.getattr(&mut dev, Path::new("/a/b")).unwrap();
+        assert_eq!((ab.kind, ab.inode), (crate::fs::EntryKind::Dir, 0));
+        assert!(fs.getattr(&mut dev, Path::new("/nope")).is_err());
     }
 }
