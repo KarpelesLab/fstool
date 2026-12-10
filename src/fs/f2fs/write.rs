@@ -72,6 +72,47 @@ const PUMP_BUF: usize = 64 * 1024;
 /// device call while streaming a file in.
 const WRITE_RUN: usize = 256 * 1024;
 
+/// Gathers 4 KiB blocks pushed in ascending address order and writes
+/// each physically contiguous run (up to [`WRITE_RUN`] bytes) with one
+/// device call.
+struct RunWriter {
+    start: u64,
+    buf: Vec<u8>,
+}
+
+impl RunWriter {
+    fn new() -> Self {
+        Self {
+            start: 0,
+            buf: Vec::with_capacity(WRITE_RUN),
+        }
+    }
+
+    /// Queue `data` (one or more whole blocks) for block address `blk`.
+    fn push(&mut self, dev: &mut dyn BlockDevice, blk: u64, data: &[u8]) -> Result<()> {
+        let queued = (self.buf.len() / F2FS_BLKSIZE) as u64;
+        if !self.buf.is_empty()
+            && (self.buf.len() + data.len() > WRITE_RUN || blk != self.start + queued)
+        {
+            self.finish(dev)?;
+        }
+        if self.buf.is_empty() {
+            self.start = blk;
+        }
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
+    /// Write out whatever is queued.
+    fn finish(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
+        if !self.buf.is_empty() {
+            dev.write_at(self.start * F2FS_BLKSIZE as u64, &self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+}
+
 /// Inline-data byte budget. The inode literal area runs `0xD0..F2FS_BLK_CSUM_OFFSET`
 /// = 3884 bytes; we reserve the trailing 8 bytes for the node-footer
 /// nid/ino and leave a 6-byte head guard.
@@ -1232,6 +1273,9 @@ impl Writer {
         // blocks are routed through `place_data_block`, which transparently
         // handles direct-in-inode / direct-node / indirect-node / triple
         // indirect placement — exactly like a regular file.
+        // Dentry blocks come off the data allocator in sequence, so they
+        // go out a contiguous run at a time.
+        let mut runs = RunWriter::new();
         for &dir_nid in self.spilled_dirs.clone().keys() {
             let parent_nid = *parent_of.get(&dir_nid).unwrap_or(&dir_nid);
             let kids = self.children.get(&dir_nid).cloned().unwrap_or_default();
@@ -1327,7 +1371,7 @@ impl Writer {
                     p
                 };
                 let blk = encode_block_dentry(blk_entries);
-                dev.write_at(phys as u64 * bs, &blk)?;
+                runs.push(dev, phys as u64, &blk)?;
             }
 
             // i_size spans every logical block (holes included); i_blocks is
@@ -1338,19 +1382,8 @@ impl Writer {
             }
             dir_depths.insert(dir_nid, current_depth);
         }
+        runs.finish(dev)?;
 
-        // 2) Write every direct-node block.
-        for d in self.direct_nodes.values() {
-            let ino = d.owner;
-            let blk = encode_direct_node_with_crc(&d.addrs, d.nid, ino);
-            dev.write_at(d.on_disk_block as u64 * bs, &blk)?;
-        }
-        // 3) Write every indirect-node block.
-        for ind in self.indirect_nodes.values() {
-            let ino = ind.owner;
-            let blk = encode_indirect_node_with_crc(&ind.nids, ind.nid, ino);
-            dev.write_at(ind.on_disk_block as u64 * bs, &blk)?;
-        }
         // `parent_of` was built at the top of flush.
 
         // Recompute every inode's `i_blocks`. fsck.f2fs counts:
@@ -1385,19 +1418,60 @@ impl Writer {
             *blocks_for.entry(owner).or_insert(1) += 1;
         }
 
-        // 4) Write every inode block.
-        for ino in self.inodes.values() {
-            let kids = if ino.inline_flags & F2FS_INLINE_DENTRY != 0 {
-                self.children.get(&ino.nid).cloned()
-            } else {
-                None
-            };
-            let parent_nid = *parent_of.get(&ino.nid).unwrap_or(&ino.nid);
-            let blocks_count = *blocks_for.get(&ino.nid).unwrap_or(&1);
-            let depth = dir_depths.get(&ino.nid).copied().unwrap_or(0);
-            let blk = encode_inode_block(ino, kids.as_deref(), parent_nid, blocks_count, depth);
-            dev.write_at(ino.on_disk_block as u64 * bs, &blk)?;
+        // 2) Write every node block: direct nodes, indirect nodes and
+        //    inodes. They share the node log, so sort them by address
+        //    (stable, so a shared address would keep the old last-wins
+        //    order) and write each contiguous run with one call.
+        enum NodeRef {
+            Direct(u32),
+            Indirect(u32),
+            Inode(u32),
         }
+        let mut order: Vec<(u32, NodeRef)> = Vec::with_capacity(
+            self.direct_nodes.len() + self.indirect_nodes.len() + self.inodes.len(),
+        );
+        order.extend(
+            self.direct_nodes
+                .iter()
+                .map(|(&k, d)| (d.on_disk_block, NodeRef::Direct(k))),
+        );
+        order.extend(
+            self.indirect_nodes
+                .iter()
+                .map(|(&k, ind)| (ind.on_disk_block, NodeRef::Indirect(k))),
+        );
+        order.extend(
+            self.inodes
+                .iter()
+                .map(|(&k, ino)| (ino.on_disk_block, NodeRef::Inode(k))),
+        );
+        order.sort_by_key(|&(blk, _)| blk);
+        for (blk_addr, node) in &order {
+            let blk = match *node {
+                NodeRef::Direct(k) => {
+                    let d = &self.direct_nodes[&k];
+                    encode_direct_node_with_crc(&d.addrs, d.nid, d.owner)
+                }
+                NodeRef::Indirect(k) => {
+                    let ind = &self.indirect_nodes[&k];
+                    encode_indirect_node_with_crc(&ind.nids, ind.nid, ind.owner)
+                }
+                NodeRef::Inode(k) => {
+                    let ino = &self.inodes[&k];
+                    let kids = if ino.inline_flags & F2FS_INLINE_DENTRY != 0 {
+                        self.children.get(&ino.nid).map(Vec::as_slice)
+                    } else {
+                        None
+                    };
+                    let parent_nid = *parent_of.get(&ino.nid).unwrap_or(&ino.nid);
+                    let blocks_count = *blocks_for.get(&ino.nid).unwrap_or(&1);
+                    let depth = dir_depths.get(&ino.nid).copied().unwrap_or(0);
+                    encode_inode_block(ino, kids, parent_nid, blocks_count, depth)
+                }
+            };
+            runs.push(dev, u64::from(*blk_addr), &blk)?;
+        }
+        runs.finish(dev)?;
 
         // 5) NAT — write both copies of every page (a fresh image leaves
         //    the NAT version bitmap all-zero, so the reader always takes
@@ -1447,13 +1521,21 @@ impl Writer {
         // r` with its shadow a segment later — not at `pidx` and
         // `pidx + nat_pages_per_pack`, which only coincide while the NAT
         // is exactly two segments.
+        // Each segment's worth of pages is encoded once and written as two
+        // contiguous runs: the copy, then its shadow a segment later.
         let bps = self.geom.blocks_per_seg;
-        for (pidx, slots) in pages.iter().enumerate() {
-            let page = super::format::encode_nat_page(slots);
-            let (q, r) = (pidx as u32 / bps, pidx as u32 % bps);
-            let first = self.geom.nat_blkaddr + 2 * q * bps + r;
-            for phys in [first, first + bps] {
-                dev.write_at(phys as u64 * bs, &page)?;
+        let mut seg_buf: Vec<u8> = Vec::new();
+        for (q, seg_pages) in pages.chunks(bps as usize).enumerate() {
+            seg_buf.clear();
+            for slots in seg_pages {
+                seg_buf.extend_from_slice(&super::format::encode_nat_page(slots));
+            }
+            let first = u64::from(self.geom.nat_blkaddr) + 2 * q as u64 * u64::from(bps);
+            for phys in [first, first + u64::from(bps)] {
+                for (i, chunk) in seg_buf.chunks(WRITE_RUN).enumerate() {
+                    let off = (i * WRITE_RUN / F2FS_BLKSIZE) as u64;
+                    dev.write_at((phys + off) * bs, chunk)?;
+                }
             }
         }
 
@@ -1525,18 +1607,29 @@ impl Writer {
         }
         // Write both halves of the SIT (shadow paging — content is
         // identical on a fresh image with an empty SIT version bitmap).
+        // Each half is contiguous, so it goes out a run at a time.
         for half in 0..2u32 {
             for (pidx, page) in sit_pages.iter().enumerate() {
                 let phys = self.geom.sit_blkaddr + half * (sit_pages_per_half as u32) + pidx as u32;
-                dev.write_at(phys as u64 * bs, page)?;
+                runs.push(dev, u64::from(phys), page)?;
             }
         }
+        runs.finish(dev)?;
 
         // 7) SSA — blank, with CRC footers.
         let ssa_blocks = self.geom.segment_count_ssa * self.geom.blocks_per_seg;
         let ssa_blk = super::format::encode_ssa_page();
-        for i in 0..ssa_blocks {
-            dev.write_at((self.geom.ssa_blkaddr + i) as u64 * bs, &ssa_blk)?;
+        if ssa_blk.iter().all(|&b| b == 0) {
+            // Blank pages: one zeroing call over the whole area.
+            dev.zero_range(
+                u64::from(self.geom.ssa_blkaddr) * bs,
+                u64::from(ssa_blocks) * bs,
+            )?;
+        } else {
+            for i in 0..ssa_blocks {
+                runs.push(dev, u64::from(self.geom.ssa_blkaddr + i), &ssa_blk)?;
+            }
+            runs.finish(dev)?;
         }
 
         // 8) Checkpoint pack: write a fresh CP0 as an 8-block pack —
@@ -1693,25 +1786,24 @@ impl Writer {
         };
         let cp_bytes = super::checkpoint::encode_cp_head_writer(&cp);
         let total = cp.cp_pack_total_block_count as u64;
-        // Head at block cp_blkaddr+0.
-        dev.write_at(self.geom.cp_blkaddr as u64 * bs, &cp_bytes)?;
-        // Summary blocks 1 .. total-2: all zeros (the journal slots in
-        // the hot_data summary at +1 thus have n_nats=0 / n_sits=0,
-        // so fsck's NAT/SIT journal walks produce no entries).
-        let zero = vec![0u8; F2FS_BLKSIZE];
-        for off in 1..(total - 1) {
-            dev.write_at((self.geom.cp_blkaddr as u64 + off) * bs, &zero)?;
-        }
-        // Footer at block cp_blkaddr + total - 1 (must duplicate head).
-        dev.write_at((self.geom.cp_blkaddr as u64 + total - 1) * bs, &cp_bytes)?;
+        // The whole pack goes out in one call, after everything it
+        // describes: head at cp_blkaddr+0; summary blocks 1 .. total-2
+        // all zeros (the journal slots in the hot_data summary at +1
+        // thus have n_nats=0 / n_sits=0, so fsck's NAT/SIT journal walks
+        // produce no entries); footer at cp_blkaddr + total - 1 (must
+        // duplicate head). A torn pack fails the head/footer match.
+        let mut pack = vec![0u8; total as usize * F2FS_BLKSIZE];
+        pack[..cp_bytes.len()].copy_from_slice(&cp_bytes);
+        let footer = (total as usize - 1) * F2FS_BLKSIZE;
+        pack[footer..footer + cp_bytes.len()].copy_from_slice(&cp_bytes);
+        dev.write_at(self.geom.cp_blkaddr as u64 * bs, &pack)?;
         // Mark CP1 invalid by zeroing every block it would occupy.
         // Zero magic and zero checksum_offset both fail
         // validate_checkpoint, so any of the 8 blocks landing on
         // cp_page_1 / cp_page_2 will reject CP1.
         let cp1_base = (self.geom.cp_blkaddr + self.geom.blocks_per_seg) as u64;
-        for off in 0..total {
-            dev.write_at((cp1_base + off) * bs, &zero)?;
-        }
+        pack.fill(0);
+        dev.write_at(cp1_base * bs, &pack)?;
         dev.sync()?;
         Ok(())
     }

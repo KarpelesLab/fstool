@@ -2156,6 +2156,56 @@ mod tests {
         assert!(out == payload, "contents differ");
     }
 
+    /// `flush` writes node, NAT, SIT, SSA and checkpoint blocks a
+    /// contiguous run at a time rather than one device call per block.
+    #[test]
+    fn flush_coalesces_metadata_writes() {
+        use crate::block::test_util::Counting;
+        use std::io::Read;
+
+        let mut dev = Counting::new(MemoryBackend::new(32 * 1024 * 1024));
+        let opts = super::FormatOpts {
+            log_blocks_per_seg: 6,
+            ..super::FormatOpts::default()
+        };
+        let mut fs = F2fs::format(&mut dev, &opts).unwrap();
+        let n = 300usize;
+        for i in 0..n {
+            fs.create_file(
+                &mut dev,
+                std::path::Path::new(&format!("/f{i:04}")),
+                crate::fs::FileSource::Reader {
+                    reader: Box::new(std::io::Cursor::new(format!("body {i}").into_bytes())),
+                    len: format!("body {i}").len() as u64,
+                },
+                crate::fs::FileMeta::default(),
+            )
+            .unwrap();
+        }
+        dev.reset();
+        fs.flush(&mut dev).unwrap();
+        // 301 inode blocks alone were 301 calls before; NAT, SIT, SSA and
+        // the two checkpoint packs added more than a hundred on top.
+        assert!(
+            dev.writes <= 48,
+            "{} writes ({} bytes) to flush {n} inodes",
+            dev.writes,
+            dev.written_bytes
+        );
+        assert!(dev.written_bytes >= ((n + 1) * F2FS_BLKSIZE) as u64);
+
+        let mut fs2 = F2fs::open(&mut dev).unwrap();
+        assert_eq!(fs2.list_path(&mut dev, "/").unwrap().len(), n);
+        for i in [0, 1, n / 2, n - 1] {
+            let mut out = Vec::new();
+            fs2.open_file_reader(&mut dev, &format!("/f{i:04}"))
+                .unwrap()
+                .read_to_end(&mut out)
+                .unwrap();
+            assert_eq!(out, format!("body {i}").into_bytes());
+        }
+    }
+
     /// Path lookups read only the hash buckets a name can live in, not the
     /// whole directory.
     #[test]
