@@ -1331,6 +1331,20 @@ impl Ext {
         self.inode_idx.get(&ino).copied()
     }
 
+    /// The staged copy of inode `ino`, if any, found through
+    /// [`inode_idx`](Self::inode_idx). `push_inode` never stages an inode
+    /// twice, so this is exactly what a front-to-back scan of `inodes`
+    /// used to return — without the O(staged inodes) walk per call that
+    /// made every read / patch during a large build quadratic.
+    pub(crate) fn staged_inode(&self, ino: u32) -> Option<&Inode> {
+        self.inode_pos(ino).map(|p| &self.inodes[p].1)
+    }
+
+    /// Mutable counterpart of [`Self::staged_inode`].
+    pub(crate) fn staged_inode_mut(&mut self, ino: u32) -> Option<&mut Inode> {
+        self.inode_pos(ino).map(|p| &mut self.inodes[p].1)
+    }
+
     /// Stage a data block, replacing any image already staged for that
     /// block number, and keep `data_block_idx` in sync. All
     /// `data_blocks` growth must go through here.
@@ -1454,12 +1468,7 @@ impl Ext {
         let new_blk = self.alloc_data_block()?;
 
         // Compute the next logical block index from the current inode size.
-        let inode_copy = self
-            .inodes
-            .iter()
-            .find(|(i, _)| *i == dir_inode)
-            .map(|(_, i)| *i)
-            .unwrap();
+        let inode_copy = *self.staged_inode(dir_inode).unwrap();
         let new_logical = inode_copy.size.div_ceil(bs);
 
         // Wire the new block into the inode's block-pointer storage.
@@ -1512,10 +1521,8 @@ impl Ext {
         new_phys: u32,
     ) -> Result<u32> {
         let uses_extents = self
-            .inodes
-            .iter()
-            .find(|(i, _)| *i == inode_no)
-            .map(|(_, i)| i.flags & constants::EXT4_EXTENTS_FL != 0)
+            .staged_inode(inode_no)
+            .map(|x| x.flags & constants::EXT4_EXTENTS_FL != 0)
             .unwrap();
         if uses_extents {
             self.append_extent_inline(dev, inode_no, new_logical, new_phys)
@@ -1557,12 +1564,7 @@ impl Ext {
         new_logical: u32,
         new_phys: u32,
     ) -> Result<u32> {
-        let inode_copy = self
-            .inodes
-            .iter()
-            .find(|(i, _)| *i == inode_no)
-            .map(|(_, i)| *i)
-            .unwrap();
+        let inode_copy = *self.staged_inode(inode_no).unwrap();
         let iblock = extent::iblock_to_bytes(&inode_copy.block);
         let header = extent::decode_header(&iblock[..12])?;
         match header.depth {
@@ -1667,12 +1669,7 @@ impl Ext {
         let csum_tail = self.has_metadata_csum();
         let per_leaf = extent::entries_per_leaf_block_capped(bs, csum_tail);
 
-        let inode_copy = self
-            .inodes
-            .iter()
-            .find(|(i, _)| *i == inode_no)
-            .map(|(_, i)| *i)
-            .unwrap();
+        let inode_copy = *self.staged_inode(inode_no).unwrap();
         let iblock = extent::iblock_to_bytes(&inode_copy.block);
         let (_, mut indices) = extent::decode_idx_iblock(&iblock)?;
         if indices.is_empty() {
@@ -2008,12 +2005,7 @@ impl Ext {
             )));
         }
         // Locate (or allocate) the single-indirect block.
-        let inode_copy = self
-            .inodes
-            .iter()
-            .find(|(i, _)| *i == inode_no)
-            .map(|(_, i)| *i)
-            .unwrap();
+        let inode_copy = *self.staged_inode(inode_no).unwrap();
         let (ind_blk, meta_added) = match inode_copy.block[constants::IDX_INDIRECT] {
             0 => {
                 let blk = self.alloc_data_block()?;
@@ -2050,13 +2042,11 @@ impl Ext {
         f: F,
     ) -> Result<()> {
         self.ensure_inode_staged(dev, ino)?;
-        for (i_no, i) in self.inodes.iter_mut() {
-            if *i_no == ino {
-                f(i);
-                return Ok(());
-            }
-        }
-        unreachable!("ensure_inode_staged guarantees the inode is present")
+        let i = self
+            .staged_inode_mut(ino)
+            .expect("ensure_inode_staged guarantees the inode is present");
+        f(i);
+        Ok(())
     }
 
     /// Ensure inode `ino` is in the staged write set, fetching from disk if
@@ -2323,28 +2313,48 @@ impl Ext {
             return;
         }
         let seed = self.csum_seed();
+        // Index every tag list by block number once. Looking each staged
+        // block up with a linear `find` over the tag lists (and then over
+        // `inodes` for the owner's generation) made this flush step
+        // O(staged blocks x tagged blocks): quadratic on a large build.
+        // `or_insert` keeps the first tag per block, which is what the
+        // old `find` returned.
+        use std::collections::HashMap;
+        let mut dx_roots: HashMap<u32, (u32, u16)> = HashMap::new();
+        for &(b, ino, count) in &self.dx_root_blocks {
+            dx_roots.entry(b).or_insert((ino, count));
+        }
+        let mut dx_nodes: HashMap<u32, (u32, u16)> = HashMap::new();
+        for &(b, ino, count) in &self.dx_node_blocks {
+            dx_nodes.entry(b).or_insert((ino, count));
+        }
+        let mut dirs: HashMap<u32, u32> = HashMap::with_capacity(self.dir_blocks.len());
+        for &(b, ino) in &self.dir_blocks {
+            dirs.entry(b).or_insert(ino);
+        }
+        let mut leaves: HashMap<u32, u32> = HashMap::with_capacity(self.extent_leaf_blocks.len());
+        for &(b, ino) in &self.extent_leaf_blocks {
+            leaves.entry(b).or_insert(ino);
+        }
+        let inodes = &self.inodes;
+        let inode_idx = &self.inode_idx;
+        let generation_of = |ino: u32| -> u32 {
+            inode_idx
+                .get(&ino)
+                .map(|&p| inodes[p].1.generation)
+                .unwrap_or(0)
+        };
         for (blk, bytes) in &mut self.data_blocks {
             // dx_root: distinct csum layout (dt_tail at the very end,
             // covers only `count_offset + count * 8` bytes from the
             // start). Check this BEFORE the generic dir_blocks lookup
             // because dx_root blocks aren't tagged in dir_blocks.
-            if let Some((_, owner_ino, count)) = self
-                .dx_root_blocks
-                .iter()
-                .find(|(b, _, _)| b == blk)
-                .copied()
-            {
-                let generation = self
-                    .inodes
-                    .iter()
-                    .find(|(i, _)| *i == owner_ino)
-                    .map(|(_, i)| i.generation)
-                    .unwrap_or(0);
+            if let Some(&(owner_ino, count)) = dx_roots.get(blk) {
                 let c = htree::compute_dx_csum(
                     csum::raw_update,
                     seed,
                     owner_ino,
-                    generation,
+                    generation_of(owner_ino),
                     bytes,
                     htree::DX_ROOT_HEADER_LEN,
                     count as usize,
@@ -2354,23 +2364,12 @@ impl Ext {
             }
             // dx_node: same csum scheme but smaller header (12 bytes
             // for the fake dirent vs 32 for dx_root's `.`/`..`/info).
-            if let Some((_, owner_ino, count)) = self
-                .dx_node_blocks
-                .iter()
-                .find(|(b, _, _)| b == blk)
-                .copied()
-            {
-                let generation = self
-                    .inodes
-                    .iter()
-                    .find(|(i, _)| *i == owner_ino)
-                    .map(|(_, i)| i.generation)
-                    .unwrap_or(0);
+            if let Some(&(owner_ino, count)) = dx_nodes.get(blk) {
                 let c = htree::compute_dx_csum(
                     csum::raw_update,
                     seed,
                     owner_ino,
-                    generation,
+                    generation_of(owner_ino),
                     bytes,
                     htree::DX_NODE_HEADER_LEN,
                     count as usize,
@@ -2378,27 +2377,16 @@ impl Ext {
                 htree::stamp_dx_csum(bytes, c);
                 continue;
             }
-            if let Some((_, dir_ino)) = self.dir_blocks.iter().find(|(b, _)| b == blk) {
-                let generation = self
-                    .inodes
-                    .iter()
-                    .find(|(i, _)| i == dir_ino)
-                    .map(|(_, i)| i.generation)
-                    .unwrap_or(0);
+            if let Some(&dir_ino) = dirs.get(blk) {
                 let n = bytes.len();
-                let c = csum::dir_block(seed, *dir_ino, generation, &bytes[..n - 12]);
+                let c = csum::dir_block(seed, dir_ino, generation_of(dir_ino), &bytes[..n - 12]);
                 bytes[n - 4..].copy_from_slice(&c.to_le_bytes());
                 continue;
             }
-            if let Some((_, owner_ino)) = self.extent_leaf_blocks.iter().find(|(b, _)| b == blk) {
-                let generation = self
-                    .inodes
-                    .iter()
-                    .find(|(i, _)| i == owner_ino)
-                    .map(|(_, i)| i.generation)
-                    .unwrap_or(0);
+            if let Some(&owner_ino) = leaves.get(blk) {
                 let n = bytes.len();
-                let c = csum::extent_tail(seed, *owner_ino, generation, &bytes[..n - 4]);
+                let c =
+                    csum::extent_tail(seed, owner_ino, generation_of(owner_ino), &bytes[..n - 4]);
                 bytes[n - 4..].copy_from_slice(&c.to_le_bytes());
             }
         }
@@ -3222,12 +3210,7 @@ impl Ext {
         dir_inode: u32,
         name: &[u8],
     ) -> Result<u32> {
-        let inode_copy = self
-            .inodes
-            .iter()
-            .find(|(i, _)| *i == dir_inode)
-            .map(|(_, i)| *i)
-            .unwrap();
+        let inode_copy = *self.staged_inode(dir_inode).unwrap();
         // Read dx_root from logical block 0.
         let dx_root_blk = self.file_block(dev, &inode_copy, 0)?;
         self.ensure_block_staged(dev, dx_root_blk)?;
@@ -3380,12 +3363,7 @@ impl Ext {
         target_ino: u32,
     ) -> Result<()> {
         self.ensure_inode_staged(dev, target_ino)?;
-        let target = self
-            .inodes
-            .iter()
-            .find(|(i, _)| *i == target_ino)
-            .map(|(_, i)| *i)
-            .unwrap();
+        let target = *self.staged_inode(target_ino).unwrap();
         let mode_type = target.mode & constants::S_IFMT;
         if mode_type == 0 {
             return Err(crate::Error::InvalidArgument(format!(
@@ -3550,12 +3528,7 @@ impl Ext {
             self.sb.feature_ro_compat |= constants::feature::RO_COMPAT_LARGE_FILE;
         }
         self.ensure_inode_staged(dev, ino)?;
-        let inode = self
-            .inodes
-            .iter()
-            .find(|(i, _)| *i == ino)
-            .map(|(_, i)| *i)
-            .unwrap();
+        let inode = *self.staged_inode(ino).unwrap();
         let mode_type = inode.mode & constants::S_IFMT;
         if mode_type != constants::S_IFREG {
             return Err(crate::Error::InvalidArgument(format!(
@@ -3616,12 +3589,7 @@ impl Ext {
                 i.block = [0u32; constants::N_BLOCKS];
                 i.flags &= !constants::EXT4_EXTENTS_FL;
             })?;
-            let mut staged = self
-                .inodes
-                .iter()
-                .find(|(i, _)| *i == ino)
-                .map(|(_, i)| *i)
-                .unwrap();
+            let mut staged = *self.staged_inode(ino).unwrap();
             let allocated_meta = if matches!(self.kind, FsKind::Ext4) {
                 self.fill_block_pointers_extent(ino, &mut staged, &surviving)?
             } else {
@@ -3737,12 +3705,7 @@ impl Ext {
         new_parent: u32,
     ) -> Result<()> {
         self.ensure_inode_staged(dev, dir_ino)?;
-        let inode_copy = self
-            .inodes
-            .iter()
-            .find(|(i, _)| *i == dir_ino)
-            .map(|(_, i)| *i)
-            .unwrap();
+        let inode_copy = *self.staged_inode(dir_ino).unwrap();
         let blk = self.file_block(dev, &inode_copy, 0)?;
         if blk == 0 {
             return Err(crate::Error::InvalidImage(format!(
@@ -4061,12 +4024,7 @@ impl Ext {
         name: &[u8],
     ) -> Result<()> {
         self.ensure_inode_staged(dev, dir_inode)?;
-        let inode_copy = self
-            .inodes
-            .iter()
-            .find(|(i, _)| *i == dir_inode)
-            .map(|(_, i)| *i)
-            .unwrap();
+        let inode_copy = *self.staged_inode(dir_inode).unwrap();
         let bs = self.layout.block_size;
         let with_filetype = self.has_filetype();
         let usable = dir::usable_dir_len(bs, self.has_metadata_csum());
@@ -4414,10 +4372,8 @@ impl Ext {
                 "ext: inode {ino} out of range"
             )));
         }
-        for (i, staged) in &self.inodes {
-            if *i == ino {
-                return Ok(*staged);
-            }
+        if let Some(staged) = self.staged_inode(ino) {
+            return Ok(*staged);
         }
         let (group, idx) = self.inode_location(ino);
         if group as usize >= self.layout.groups.len() {
@@ -4891,17 +4847,13 @@ impl Ext {
         }
         dev.write_at(block_num as u64 * bs as u64, &block)?;
 
-        let entry = self
-            .inodes
-            .iter_mut()
-            .find(|(i, _)| *i == ino)
-            .ok_or_else(|| {
-                crate::Error::Unsupported(format!(
-                    "ext: set_xattrs on disk-resident inode {ino} not yet supported"
-                ))
-            })?;
-        entry.1.file_acl = block_num;
-        entry.1.blocks_512 += bs / 512;
+        let entry = self.staged_inode_mut(ino).ok_or_else(|| {
+            crate::Error::Unsupported(format!(
+                "ext: set_xattrs on disk-resident inode {ino} not yet supported"
+            ))
+        })?;
+        entry.file_acl = block_num;
+        entry.blocks_512 += bs / 512;
         self.sb.feature_compat |= constants::feature::COMPAT_EXT_ATTR;
         Ok(())
     }

@@ -696,19 +696,13 @@ impl<'a> Ext2FileHandle<'a> {
 
     fn staged_inode(&self) -> &super::Inode {
         self.ext
-            .inodes
-            .iter()
-            .find(|(i, _)| *i == self.ino)
-            .map(|(_, i)| i)
+            .staged_inode(self.ino)
             .expect("inode is staged at handle construction")
     }
 
     fn staged_inode_mut(&mut self) -> &mut super::Inode {
         self.ext
-            .inodes
-            .iter_mut()
-            .find(|(i, _)| *i == self.ino)
-            .map(|(_, i)| i)
+            .staged_inode_mut(self.ino)
             .expect("inode is staged at handle construction")
     }
 
