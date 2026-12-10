@@ -580,6 +580,39 @@ mod tests {
     }
 
     #[test]
+    fn each_member_is_one_padded_write() {
+        use crate::block::test_util::Counting;
+        let mut dev = Counting::new(MemoryBackend::new(256 * 1024));
+        let mut grf = Grf::format(&mut dev, &FormatOpts::default()).unwrap();
+        let mut bodies = Vec::new();
+        for i in 0..20u32 {
+            // Odd lengths, so most compressed bodies need padding.
+            let body: Vec<u8> = (0..(i * 37 + 1)).map(|j| (j * i) as u8).collect();
+            dev.reset();
+            grf.create_file(
+                &mut dev,
+                std::path::Path::new(&format!("/d/f{i}")),
+                FileSource::Reader {
+                    reader: Box::new(std::io::Cursor::new(body.clone())),
+                    len: body.len() as u64,
+                },
+                FileMeta::default(),
+            )
+            .unwrap();
+            assert_eq!(dev.writes, 1, "member {i}");
+            assert_eq!(dev.written_bytes % 4, 0, "member {i} not padded");
+            bodies.push(body);
+        }
+        grf.flush(&mut dev).unwrap();
+        let reopen = Grf::open(&mut dev).unwrap();
+        for (i, body) in bodies.iter().enumerate() {
+            let e = reopen.entries.get(&format!("d/f{i}")).cloned().unwrap();
+            assert_eq!(e.len_aligned % 4, 0);
+            assert_eq!(&reopen.read_entry(&mut dev, &e).unwrap(), body);
+        }
+    }
+
+    #[test]
     fn open_file_ro_refuses_compressed_member() {
         // GRF members are whole-file zlib streams: honestly forward-only,
         // so `open_file_ro` must refuse rather than fake Seek by buffering

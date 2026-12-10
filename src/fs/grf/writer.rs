@@ -64,7 +64,7 @@ pub(super) fn add_file_bytes(
         grf.wasted_space = grf.wasted_space.saturating_add(u64::from(old.len_aligned));
     }
 
-    let compressed = crate::compression::compress(crate::compression::Algo::Zlib, &plain)?;
+    let mut compressed = crate::compression::compress(crate::compression::Algo::Zlib, &plain)?;
     // Incompressible input grows a little under zlib, so the compressed
     // length (and its aligned size) must be range-checked separately from
     // the plain length — a silent `as u32` here would corrupt the table.
@@ -88,11 +88,9 @@ pub(super) fn add_file_bytes(
     // Write the compressed bytes (followed by alignment padding) at
     // `data_end`. We zero-pad to len_aligned so any stale tail from
     // a previous lifetime of this archive doesn't leak through.
+    // One write: the padding rides along with the body.
+    compressed.resize(len_aligned as usize, 0);
     dev.write_at(grf.data_end, &compressed)?;
-    if len_aligned > len {
-        let pad = vec![0u8; (len_aligned - len) as usize];
-        dev.write_at(grf.data_end + len as u64, &pad)?;
-    }
     grf.data_end += u64::from(len_aligned);
 
     grf.entries.insert(
