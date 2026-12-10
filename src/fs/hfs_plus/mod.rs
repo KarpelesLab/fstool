@@ -799,13 +799,7 @@ impl HfsPlus {
         // `com.apple.decmpfs` extended attribute (with optional
         // overflow into the resource fork).
         if file.bsd.owner_flags & decmpfs::UF_COMPRESSED != 0 {
-            // TODO(streaming): decmpfs should decode per-block lazily like
-            // squashfs (the resource-fork variant already carries a block
-            // table). For now the whole file is inflated into RAM here for
-            // the forward read; the seekable `open_file_ro` refuses instead
-            // of faking Seek over this buffer.
-            let bytes = self.read_decmpfs_file(dev, &file, path)?;
-            return Ok(HfsPlusFileReader::buffered(bytes));
+            return self.open_decmpfs_reader(dev, &file, path);
         }
         let fork = self.open_data_fork(dev, &file)?;
         Ok(HfsPlusFileReader::streaming(
@@ -1174,16 +1168,19 @@ impl HfsPlus {
     }
 
     /// HFSCompression read path: look up `com.apple.decmpfs` for
-    /// `file.file_id`, decode the header, and return the file's
-    /// fully-decompressed bytes. For codecs that store the payload in
-    /// the resource fork (type 4 / 8 / 12) we read the resource fork
-    /// in one shot and hand it to the codec.
-    fn read_decmpfs_file(
+    /// `file.file_id`, decode the header, and return a reader over the
+    /// file's decompressed bytes. For codecs that store the payload in
+    /// the resource fork (type 4 / 8 / 12) only the block table is read
+    /// here; the reader then decodes one 64 KiB block at a time, straight
+    /// into the caller's buffer when a read covers a whole block, so the
+    /// file is never held in memory and seeks cost one block. The small
+    /// inline payloads (types 1 / 3) are inflated up front.
+    fn open_decmpfs_reader<'a>(
         &self,
-        dev: &mut dyn BlockDevice,
+        dev: &'a mut dyn BlockDevice,
         file: &CatalogFile,
         path: &str,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<HfsPlusFileReader<'a>> {
         let attrs = self.attributes.as_ref().ok_or_else(|| {
             crate::Error::InvalidImage(format!(
                 "hfs+: {path:?} has UF_COMPRESSED set but volume has no \
@@ -1247,25 +1244,28 @@ impl HfsPlus {
                 extents::FORK_RESOURCE,
                 "resource",
             )?;
+            // The block table lives inside the fork: bounding the fork by
+            // the device bounds what parsing it may allocate.
             let rf_len = cap_alloc(
                 dev,
                 file.resource_fork.logical_size,
                 "decmpfs resource fork",
             )?;
-            let mut rf_bytes = vec![0u8; rf_len];
-            rf_reader.read(dev, 0, &mut rf_bytes)?;
-            decmpfs::decompress_resource_fork(
+            let table = decmpfs::BlockTable::parse(
                 header.compression_type,
-                &rf_bytes,
+                rf_len as u64,
                 header.uncompressed_size,
-            )
+                &mut |off: u64, buf: &mut [u8]| rf_reader.read(&mut *dev, off, buf),
+            )?;
+            Ok(HfsPlusFileReader::decmpfs_blocks(dev, rf_reader, table))
         } else {
             // Inline payload follows the 16-byte header in the xattr.
-            decmpfs::decompress_inline(
+            let bytes = decmpfs::decompress_inline(
                 header.compression_type,
                 &xattr_bytes[decmpfs::DecmpfsHeader::SIZE..],
                 header.uncompressed_size,
-            )
+            )?;
+            Ok(HfsPlusFileReader::buffered(bytes))
         }
     }
 
@@ -1446,15 +1446,12 @@ impl HfsPlus {
 /// * **Streaming** — the common case. Holds the data-fork extent
 ///   list in a [`ForkReader`] and walks it on demand from the
 ///   borrowed [`BlockDevice`].
-/// * **Buffered** — used when the on-disk file carries
-///   `UF_COMPRESSED` and its logical content has to be
-///   reconstructed from the `com.apple.decmpfs` extended attribute
-///   (and optionally the resource fork) up front. Once we've
-///   inflated the payload we hold it in RAM and serve reads from a
-///   cursor — a single decmpfs file decompresses to at most a few
-///   MiB per leaf record and the resource-fork path is bounded by
-///   64 KiB blocks, so this is fine for the workloads we care
-///   about.
+/// * **Decmpfs blocks** — an HFS-compressed (`UF_COMPRESSED`) file
+///   whose payload lives in the resource fork: 64 KiB blocks are
+///   decoded on demand through the block table.
+/// * **Buffered** — an HFS-compressed file whose (small) payload is
+///   inline in the `com.apple.decmpfs` attribute, inflated up front
+///   and served from RAM.
 ///
 /// The variant lives in a private inner enum so the public type
 /// remains a fieldless struct — matching the surface this type
@@ -1475,6 +1472,22 @@ enum HfsPlusFileReaderInner<'a> {
         remaining: u64,
         /// Current fork-relative byte position.
         position: u64,
+    },
+    /// HFS-compressed file with its payload in the resource fork,
+    /// decoded one 64 KiB block at a time.
+    DecmpfsBlocks {
+        dev: &'a mut dyn BlockDevice,
+        /// The resource fork holding the block table and blocks.
+        fork: ForkReader,
+        table: decmpfs::BlockTable,
+        /// Current position in the decompressed file.
+        position: u64,
+        /// Decoded copy of block `cached`, kept for reads that start or
+        /// end inside a block.
+        block: Vec<u8>,
+        cached: Option<usize>,
+        /// Compressed bytes of the block being decoded (reused).
+        scratch: Vec<u8>,
     },
     /// Decompressed (or otherwise materialised) payload held in RAM.
     /// Carries the file lifetime so the public type signature is
@@ -1500,6 +1513,25 @@ impl<'a> HfsPlusFileReader<'a> {
                 fork,
                 remaining: logical_size,
                 position: 0,
+            },
+        }
+    }
+
+    /// Build a block-at-a-time reader over a resource-fork decmpfs payload.
+    fn decmpfs_blocks(
+        dev: &'a mut dyn BlockDevice,
+        fork: ForkReader,
+        table: decmpfs::BlockTable,
+    ) -> Self {
+        Self {
+            inner: HfsPlusFileReaderInner::DecmpfsBlocks {
+                dev,
+                fork,
+                table,
+                position: 0,
+                block: Vec::new(),
+                cached: None,
+                scratch: Vec::new(),
             },
         }
     }
@@ -1536,6 +1568,45 @@ impl<'a> Read for HfsPlusFileReader<'a> {
                 *position += want as u64;
                 *remaining -= want as u64;
                 Ok(want)
+            }
+            HfsPlusFileReaderInner::DecmpfsBlocks {
+                dev,
+                fork,
+                table,
+                position,
+                block,
+                cached,
+                scratch,
+            } => {
+                let size = table.size();
+                let bs = decmpfs::HFSCOMPRESS_BLOCK_SIZE as u64;
+                let mut done = 0usize;
+                while done < buf.len() && *position < size {
+                    let i = (*position / bs) as usize;
+                    let len = table.block_len(i);
+                    let off = (*position % bs) as usize;
+                    let want = (buf.len() - done).min(len - off);
+                    let mut read = |o: u64, b: &mut [u8]| fork.read(&mut **dev, o, b);
+                    if off == 0 && want == len && *cached != Some(i) {
+                        // The whole block fits: decode it in place.
+                        table
+                            .decode_block(i, &mut read, scratch, &mut buf[done..done + len])
+                            .map_err(std::io::Error::other)?;
+                    } else {
+                        if *cached != Some(i) {
+                            *cached = None;
+                            block.resize(len, 0);
+                            table
+                                .decode_block(i, &mut read, scratch, &mut block[..len])
+                                .map_err(std::io::Error::other)?;
+                            *cached = Some(i);
+                        }
+                        buf[done..done + want].copy_from_slice(&block[off..off + want]);
+                    }
+                    done += want;
+                    *position += want as u64;
+                }
+                Ok(done)
             }
             HfsPlusFileReaderInner::Buffered {
                 bytes, position, ..
@@ -1580,6 +1651,24 @@ impl<'a> std::io::Seek for HfsPlusFileReader<'a> {
                 *remaining = fork.logical_size.saturating_sub(*position);
                 Ok(*position)
             }
+            HfsPlusFileReaderInner::DecmpfsBlocks {
+                table, position, ..
+            } => {
+                let total = table.size() as i128;
+                let new = match pos {
+                    std::io::SeekFrom::Start(n) => n as i128,
+                    std::io::SeekFrom::Current(d) => *position as i128 + d as i128,
+                    std::io::SeekFrom::End(d) => total + d as i128,
+                };
+                if new < 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "hfs+: seek to negative offset",
+                    ));
+                }
+                *position = new as u64;
+                Ok(*position)
+            }
             HfsPlusFileReaderInner::Buffered {
                 bytes, position, ..
             } => {
@@ -1606,6 +1695,7 @@ impl<'a> crate::fs::FileReadHandle for HfsPlusFileReader<'a> {
     fn len(&self) -> u64 {
         match &self.inner {
             HfsPlusFileReaderInner::Streaming { fork, .. } => fork.logical_size,
+            HfsPlusFileReaderInner::DecmpfsBlocks { table, .. } => table.size(),
             HfsPlusFileReaderInner::Buffered { bytes, .. } => bytes.len() as u64,
         }
     }
@@ -2053,14 +2143,12 @@ impl crate::fs::Filesystem for HfsPlus {
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("hfs+: non-UTF-8 path".into()))?;
         // An ordinary data fork is genuinely seekable (the streaming
-        // reader walks extents on demand). A decmpfs (UF_COMPRESSED) file
-        // is whole-member compressed and forward-only today — refuse
-        // rather than fake Seek by inflating the whole body into RAM.
+        // reader walks extents on demand), and so is a decmpfs
+        // (UF_COMPRESSED) file: its resource-fork payload is decoded one
+        // 64 KiB block at a time, and an inline payload is small.
         let file = self.resolve_regular_file(dev, s)?;
         if file.bsd.owner_flags & decmpfs::UF_COMPRESSED != 0 {
-            return Err(crate::Error::Unsupported(format!(
-                "hfs+: {s:?} is HFS-compressed (decmpfs); only forward reads are supported"
-            )));
+            return Ok(Box::new(self.open_decmpfs_reader(dev, &file, s)?));
         }
         let fork = self.open_data_fork(dev, &file)?;
         Ok(Box::new(HfsPlusFileReader::streaming(
@@ -4010,9 +4098,13 @@ mod tests {
         assert_eq!(got, plain, "decompressed bytes match original");
     }
 
+    /// Build a volume holding `/big.bin`, an HFS-compressed type-4 file
+    /// whose resource fork carries `blocks` (each `(plain, raw)`: `raw`
+    /// stores the block verbatim behind a 0xFF marker, otherwise it is
+    /// zlib-compressed). Returns the device, the file's logical content
+    /// and the resource-fork length.
     #[cfg(feature = "gzip")]
-    #[test]
-    fn read_decmpfs_type4_resource_fork_zlib() {
+    fn decmpfs_type4_volume(blocks: &[(Vec<u8>, bool)]) -> (MemoryBackend, Vec<u8>, usize) {
         let mut dev = crate::block::MemoryBackend::new(16 * 1024 * 1024);
         let opts = writer::FormatOpts::default();
         let mut hfs = HfsPlus::format(&mut dev, &opts).unwrap();
@@ -4022,36 +4114,35 @@ mod tests {
             .create_file(&mut dev, "/big.bin", &mut empty, 0, 0o644, 0, 0, 0)
             .unwrap();
 
-        // Build two blocks: first 64 KiB, then a tail.
-        let mut plain = Vec::new();
-        plain.extend(std::iter::repeat_n(0xABu8, decmpfs::HFSCOMPRESS_BLOCK_SIZE));
-        plain.extend_from_slice(b"hfscompression type-4 tail data");
-        let block1 = &plain[..decmpfs::HFSCOMPRESS_BLOCK_SIZE];
-        let block2 = &plain[decmpfs::HFSCOMPRESS_BLOCK_SIZE..];
-
-        let compress = |data: &[u8]| -> Vec<u8> {
-            crate::compression::compress(crate::compression::Algo::Zlib, data).unwrap()
-        };
-        let c1 = compress(block1);
-        let c2 = compress(block2);
+        let plain: Vec<u8> = blocks.iter().flat_map(|(b, _)| b.clone()).collect();
+        let encoded: Vec<Vec<u8>> = blocks
+            .iter()
+            .map(|(b, raw)| {
+                if *raw {
+                    [&[0xFFu8][..], b].concat()
+                } else {
+                    crate::compression::compress(crate::compression::Algo::Zlib, b).unwrap()
+                }
+            })
+            .collect();
 
         // Assemble resource-fork bytes (data area at offset 256, table
         // base at data_offset + 4).
-        let block_count: u32 = 2;
+        let block_count = blocks.len() as u32;
         let table_size = 4 + 8 * block_count as usize;
-        let blk1_off = table_size as u32;
-        let blk2_off = blk1_off + c1.len() as u32;
-
         let mut rdata = Vec::new();
-        let inner_size: u32 = (table_size + c1.len() + c2.len()) as u32;
+        let inner_size: u32 = (table_size + encoded.iter().map(Vec::len).sum::<usize>()) as u32;
         rdata.extend_from_slice(&inner_size.to_be_bytes());
         rdata.extend_from_slice(&block_count.to_le_bytes());
-        rdata.extend_from_slice(&blk1_off.to_le_bytes());
-        rdata.extend_from_slice(&(c1.len() as u32).to_le_bytes());
-        rdata.extend_from_slice(&blk2_off.to_le_bytes());
-        rdata.extend_from_slice(&(c2.len() as u32).to_le_bytes());
-        rdata.extend_from_slice(&c1);
-        rdata.extend_from_slice(&c2);
+        let mut off = table_size as u32;
+        for c in &encoded {
+            rdata.extend_from_slice(&off.to_le_bytes());
+            rdata.extend_from_slice(&(c.len() as u32).to_le_bytes());
+            off += c.len() as u32;
+        }
+        for c in &encoded {
+            rdata.extend_from_slice(c);
+        }
 
         let data_offset: u32 = 256;
         let data_length: u32 = rdata.len() as u32;
@@ -4117,13 +4208,134 @@ mod tests {
         dev.write_at(attr_off, &attr_tree).unwrap();
         let rf_off = u64::from(rf_start) * u64::from(block_size);
         dev.write_at(rf_off, &rf).unwrap();
+        (dev, plain, rf.len())
+    }
 
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn read_decmpfs_type4_resource_fork_zlib() {
+        // Two blocks: first 64 KiB, then a tail.
+        let (mut dev, plain, _) = decmpfs_type4_volume(&[
+            (vec![0xABu8; decmpfs::HFSCOMPRESS_BLOCK_SIZE], false),
+            (b"hfscompression type-4 tail data".to_vec(), false),
+        ]);
         let hfs = HfsPlus::open(&mut dev).unwrap();
         let mut r = hfs.open_file_reader(&mut dev, "/big.bin").unwrap();
         let mut got = Vec::new();
         std::io::Read::read_to_end(&mut r, &mut got).unwrap();
         assert_eq!(got.len(), plain.len());
         assert_eq!(got, plain);
+    }
+
+    /// A resource-fork decmpfs file is decoded one 64 KiB block at a
+    /// time: opening it reads the block table, not the fork; a seek
+    /// plus a short read decodes only the block it lands in; and reads
+    /// of any size (whole blocks straight into the caller's buffer,
+    /// partial ones through the block cache) return the right bytes.
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn decmpfs_resource_fork_streams_block_by_block() {
+        use crate::fs::Filesystem;
+        use btree::counting::CountingDev;
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let bs = decmpfs::HFSCOMPRESS_BLOCK_SIZE;
+        // Incompressible block (stored raw), patterned zlib blocks, tail.
+        let mut x = 0x2545_F491u32;
+        let noise: Vec<u8> = (0..bs)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        let pattern =
+            |seed: u8| -> Vec<u8> { (0..bs).map(|i| seed.wrapping_add((i / 7) as u8)).collect() };
+        let (mem, plain, rf_len) = decmpfs_type4_volume(&[
+            (pattern(1), false),
+            (noise, true),
+            (pattern(9), false),
+            (pattern(42)[..1000].to_vec(), false),
+        ]);
+        assert_eq!(plain.len(), 3 * bs + 1000);
+        let mut dev = CountingDev::new(mem);
+        let mut hfs = HfsPlus::open_lazy(&mut dev).unwrap();
+
+        // Whole-file read with a large buffer: every block is decoded in
+        // place; with small reads they go through the block cache.
+        for chunk in [plain.len() + 10, 1000, 65_537] {
+            let mut r = hfs.open_file_reader(&mut dev, "/big.bin").unwrap();
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; chunk];
+            loop {
+                let n = r.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            assert!(got == plain, "read in {chunk}-byte chunks differs");
+        }
+
+        // Opening reads the header and block table, not the fork.
+        dev.reset();
+        let mut f =
+            Filesystem::open_file_ro(&mut hfs, &mut dev, std::path::Path::new("/big.bin")).unwrap();
+        assert_eq!(f.len(), plain.len() as u64);
+        f.seek(SeekFrom::Start(2 * bs as u64 + 100)).unwrap();
+        let mut got = [0u8; 50];
+        f.read_exact(&mut got).unwrap();
+        assert_eq!(got[..], plain[2 * bs + 100..2 * bs + 150]);
+        f.seek(SeekFrom::End(-10)).unwrap();
+        let mut tail = Vec::new();
+        f.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail[..], plain[plain.len() - 10..]);
+        drop(f);
+        // The raw 64 KiB block dominates the fork; skipping it, the
+        // open + two seeks read well under half the fork.
+        let bytes = dev.read_bytes;
+        assert!(
+            bytes < rf_len as u64 / 2,
+            "seek + short reads read {bytes} bytes of a {rf_len}-byte resource fork"
+        );
+    }
+
+    /// The whole-fork decoder rejects blocks that decode to the wrong
+    /// size, and still accepts (empty) blocks past the end of the data.
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn decmpfs_block_table_checks_block_sizes() {
+        // One 10-byte zlib block, plus a trailing empty raw block.
+        let c =
+            crate::compression::compress(crate::compression::Algo::Zlib, b"0123456789").unwrap();
+        let mut rdata = vec![0u8; 4];
+        rdata.extend_from_slice(&2u32.to_le_bytes());
+        let first = 4 + 16u32;
+        rdata.extend_from_slice(&first.to_le_bytes());
+        rdata.extend_from_slice(&(c.len() as u32).to_le_bytes());
+        rdata.extend_from_slice(&(first + c.len() as u32).to_le_bytes());
+        rdata.extend_from_slice(&1u32.to_le_bytes());
+        rdata.extend_from_slice(&c);
+        rdata.push(0xFF);
+        let mut rf = Vec::new();
+        rf.extend_from_slice(&16u32.to_be_bytes());
+        rf.extend_from_slice(&0u32.to_be_bytes());
+        rf.extend_from_slice(&(rdata.len() as u32).to_be_bytes());
+        rf.extend_from_slice(&0u32.to_be_bytes());
+        rf.extend_from_slice(&rdata);
+        let ty = decmpfs::CompressionType::ZlibResource;
+        assert_eq!(
+            decmpfs::decompress_resource_fork(ty, &rf, 10).unwrap(),
+            b"0123456789"
+        );
+        // Header claiming 9 or 11 bytes: the block decodes to the wrong size.
+        assert!(decmpfs::decompress_resource_fork(ty, &rf, 9).is_err());
+        assert!(decmpfs::decompress_resource_fork(ty, &rf, 11).is_err());
+        // A truncated zlib stream is an error, not short data.
+        let mut cut = rf.clone();
+        // Block 0's table entry length sits at fork offset 28..32.
+        cut[28..32].copy_from_slice(&(c.len() as u32 - 1).to_le_bytes());
+        assert!(decmpfs::decompress_resource_fork(ty, &cut, 10).is_err());
     }
 
     #[test]

@@ -217,136 +217,227 @@ pub fn decompress_resource_fork(
 }
 
 /// Walk the resource-fork header + block table and inflate each
-/// per-block zlib stream into a single contiguous buffer of
-/// `expected_len` bytes.
+/// per-block zlib stream straight into its slot of a single contiguous
+/// buffer of `expected_len` bytes.
 fn decompress_resource_zlib(rf: &[u8], expected_len: u64) -> Result<Vec<u8>> {
-    if rf.len() < 16 {
-        return Err(crate::Error::InvalidImage(
-            "hfs+: decmpfs resource fork shorter than 16-byte header".into(),
-        ));
-    }
-    let data_offset = u32::from_be_bytes(rf[0..4].try_into().unwrap()) as usize;
-    let data_length = u32::from_be_bytes(rf[8..12].try_into().unwrap()) as usize;
-    if data_offset.saturating_add(data_length) > rf.len() {
-        return Err(crate::Error::InvalidImage(format!(
-            "hfs+: decmpfs resource data {data_offset}..+{data_length} exceeds fork ({} bytes)",
-            rf.len()
-        )));
-    }
-    if data_length < 4 {
-        return Err(crate::Error::InvalidImage(
-            "hfs+: decmpfs resource data too short for blockCount header".into(),
-        ));
-    }
-    // The block table is *inside* the resource data area, immediately
-    // after the 4-byte data-length prefix that wraps a single resource
-    // record. The decmpfs convention is: data_offset points at a u32
-    // BE wrapper, but the block table actually starts 4 bytes in —
-    // i.e. data_offset + 4. Block offsets are themselves relative to
-    // that same starting point (data_offset + 4).
-    //
-    // Concretely the layout at `rf[data_offset..]` is:
-    //   data_offset+0  4 bytes  unknown-or-record-length (BE)
-    //   data_offset+4  4 bytes  blockCount               (LE)
-    //   data_offset+8  8*N      blockTable               (N × (u32 LE off, u32 LE len))
-    //   ...           ...       block streams
-    // Block offsets are added to `data_offset + 4` to reach the start
-    // of each zlib block within `rf`.
-    let table_base = data_offset
-        .checked_add(4)
-        .ok_or_else(|| crate::Error::InvalidImage("hfs+: decmpfs data_offset overflow".into()))?;
-    if table_base + 4 > rf.len() {
-        return Err(crate::Error::InvalidImage(
-            "hfs+: decmpfs resource block-count past end of fork".into(),
-        ));
-    }
-    let block_count =
-        u32::from_le_bytes(rf[table_base..table_base + 4].try_into().unwrap()) as usize;
-    if block_count == 0 {
-        // No blocks — file must be empty per the header.
-        if expected_len != 0 {
-            return Err(crate::Error::InvalidImage(format!(
-                "hfs+: decmpfs resource has 0 blocks but header says {expected_len} bytes"
-            )));
-        }
-        return Ok(Vec::new());
-    }
-    let table_off = table_base + 4;
-    let table_end = table_off
-        .checked_add(block_count.checked_mul(8).ok_or_else(|| {
-            crate::Error::InvalidImage("hfs+: decmpfs block count overflow".into())
-        })?)
-        .ok_or_else(|| {
-            crate::Error::InvalidImage("hfs+: decmpfs block table end overflow".into())
-        })?;
-    if table_end > rf.len() {
-        return Err(crate::Error::InvalidImage(format!(
-            "hfs+: decmpfs block table extends past resource fork (need {table_end}, have {})",
-            rf.len()
-        )));
-    }
-    // Inflate each block.
+    let mut read = |off: u64, buf: &mut [u8]| -> Result<()> {
+        // `BlockTable` bounds-checks every range against `rf.len()`.
+        let off = off as usize;
+        buf.copy_from_slice(&rf[off..off + buf.len()]);
+        Ok(())
+    };
+    let table = BlockTable::parse(
+        CompressionType::ZlibResource,
+        rf.len() as u64,
+        expected_len,
+        &mut read,
+    )?;
     let expected = usize::try_from(expected_len).map_err(|_| {
         crate::Error::InvalidImage(format!(
             "hfs+: decmpfs uncompressed size {expected_len} exceeds usize"
         ))
     })?;
-    // Cap the pre-reservation against what the block table can plausibly
-    // produce: each block inflates to at most HFSCOMPRESS_BLOCK_SIZE bytes,
-    // so a header claiming more is malformed. This prevents a 16-byte
-    // header from forcing a multi-gigabyte allocation.
-    let max_plausible = block_count.saturating_mul(HFSCOMPRESS_BLOCK_SIZE);
-    if expected > max_plausible {
-        return Err(crate::Error::InvalidImage(format!(
-            "hfs+: decmpfs uncompressed size {expected} exceeds {block_count} blocks \
-             × {HFSCOMPRESS_BLOCK_SIZE} bytes ({max_plausible})"
-        )));
+    let mut out = vec![0u8; expected];
+    let mut scratch = Vec::new();
+    for (i, dst) in out.chunks_mut(HFSCOMPRESS_BLOCK_SIZE).enumerate() {
+        table.decode_block(i, &mut read, &mut scratch, dst)?;
     }
-    let mut out = Vec::with_capacity(expected);
-    for i in 0..block_count {
-        let entry_off = table_off + 8 * i;
-        let blk_off = u32::from_le_bytes(rf[entry_off..entry_off + 4].try_into().unwrap()) as usize;
-        let blk_len =
-            u32::from_le_bytes(rf[entry_off + 4..entry_off + 8].try_into().unwrap()) as usize;
-        let blk_start = table_base.checked_add(blk_off).ok_or_else(|| {
-            crate::Error::InvalidImage("hfs+: decmpfs block offset overflow".into())
-        })?;
-        let blk_end = blk_start.checked_add(blk_len).ok_or_else(|| {
-            crate::Error::InvalidImage("hfs+: decmpfs block length overflow".into())
-        })?;
-        if blk_end > rf.len() {
+    Ok(out)
+}
+
+/// The block table of a resource-fork decmpfs payload (types 4 / 8 /
+/// 12), validated against the fork, so blocks can be decoded one at a
+/// time on demand instead of inflating the whole file up front.
+///
+/// Block `i` holds uncompressed bytes `i × 64 KiB ..` up to the file
+/// size; [`Self::block_len`] gives its exact decoded length.
+pub(crate) struct BlockTable {
+    /// Fork offset the block offsets are relative to.
+    table_base: u64,
+    /// `(offset, length)` of each block that carries file data, as
+    /// stored on disk (offsets relative to `table_base`), already
+    /// checked to lie inside the fork.
+    blocks: Vec<(u32, u32)>,
+    /// Uncompressed file size (the decmpfs header's).
+    size: u64,
+}
+
+impl BlockTable {
+    /// Read and validate the resource-fork header and block table of a
+    /// `fork_len`-byte resource fork through `read(fork_offset, buf)`.
+    /// Applies every check the whole-fork decoder always made: header
+    /// and table inside the fork, every block inside the fork, the size
+    /// plausible for the block count. Blocks past the end of the data
+    /// (which must decode to nothing) are decoded here, once.
+    pub(crate) fn parse(
+        compression_type: CompressionType,
+        fork_len: u64,
+        expected_len: u64,
+        read: &mut dyn FnMut(u64, &mut [u8]) -> Result<()>,
+    ) -> Result<Self> {
+        match compression_type {
+            CompressionType::ZlibResource => {}
+            CompressionType::LzvnResource | CompressionType::LzfseResource => {
+                return Err(crate::Error::Unsupported(format!(
+                    "hfs+: decmpfs compression type {compression_type:?} not yet implemented"
+                )));
+            }
+            other => {
+                return Err(crate::Error::InvalidImage(format!(
+                    "hfs+: decmpfs type {other:?} should not point at the resource fork"
+                )));
+            }
+        }
+        if fork_len < 16 {
+            return Err(crate::Error::InvalidImage(
+                "hfs+: decmpfs resource fork shorter than 16-byte header".into(),
+            ));
+        }
+        let mut hdr = [0u8; 16];
+        read(0, &mut hdr)?;
+        let data_offset = u64::from(u32::from_be_bytes(hdr[0..4].try_into().unwrap()));
+        let data_length = u64::from(u32::from_be_bytes(hdr[8..12].try_into().unwrap()));
+        if data_offset + data_length > fork_len {
             return Err(crate::Error::InvalidImage(format!(
-                "hfs+: decmpfs block {i} ({blk_off}..+{blk_len}) extends past resource fork"
+                "hfs+: decmpfs resource data {data_offset}..+{data_length} exceeds fork ({fork_len} bytes)"
             )));
         }
-        let remaining = expected.saturating_sub(out.len());
-        let block_target = remaining.min(HFSCOMPRESS_BLOCK_SIZE);
-        let chunk = &rf[blk_start..blk_end];
+        if data_length < 4 {
+            return Err(crate::Error::InvalidImage(
+                "hfs+: decmpfs resource data too short for blockCount header".into(),
+            ));
+        }
+        // The layout at `data_offset` is:
+        //   data_offset+0  4 bytes  unknown-or-record-length (BE)
+        //   data_offset+4  4 bytes  blockCount               (LE)
+        //   data_offset+8  8*N      blockTable               (N × (u32 LE off, u32 LE len))
+        //   ...           ...       block streams
+        // Block offsets are added to `data_offset + 4` to reach the start
+        // of each zlib block within the fork.
+        let table_base = data_offset + 4;
+        if table_base + 4 > fork_len {
+            return Err(crate::Error::InvalidImage(
+                "hfs+: decmpfs resource block-count past end of fork".into(),
+            ));
+        }
+        let mut cnt = [0u8; 4];
+        read(table_base, &mut cnt)?;
+        let block_count = u32::from_le_bytes(cnt) as usize;
+        if block_count == 0 {
+            // No blocks — file must be empty per the header.
+            if expected_len != 0 {
+                return Err(crate::Error::InvalidImage(format!(
+                    "hfs+: decmpfs resource has 0 blocks but header says {expected_len} bytes"
+                )));
+            }
+            return Ok(Self {
+                table_base,
+                blocks: Vec::new(),
+                size: 0,
+            });
+        }
+        let table_off = table_base + 4;
+        // At most 2^32 × 8 bytes: no overflow in u64.
+        let table_end = table_off + block_count as u64 * 8;
+        if table_end > fork_len {
+            return Err(crate::Error::InvalidImage(format!(
+                "hfs+: decmpfs block table extends past resource fork (need {table_end}, have {fork_len})"
+            )));
+        }
+        // Each block inflates to at most HFSCOMPRESS_BLOCK_SIZE bytes, so
+        // a header claiming more is malformed (and would otherwise force
+        // a huge allocation from a 16-byte header).
+        let max_plausible = block_count as u64 * HFSCOMPRESS_BLOCK_SIZE as u64;
+        if expected_len > max_plausible {
+            return Err(crate::Error::InvalidImage(format!(
+                "hfs+: decmpfs uncompressed size {expected_len} exceeds {block_count} blocks \
+                 × {HFSCOMPRESS_BLOCK_SIZE} bytes ({max_plausible})"
+            )));
+        }
+        // The table itself lies inside the fork, which the caller bounded
+        // by the device size: reading it whole is bounded too.
+        let mut raw = vec![0u8; block_count * 8];
+        read(table_off, &mut raw)?;
+        let mut blocks = Vec::with_capacity(block_count);
+        for (i, e) in raw.as_chunks::<8>().0.iter().enumerate() {
+            let blk_off = u32::from_le_bytes(e[0..4].try_into().unwrap());
+            let blk_len = u32::from_le_bytes(e[4..8].try_into().unwrap());
+            if table_base + u64::from(blk_off) + u64::from(blk_len) > fork_len {
+                return Err(crate::Error::InvalidImage(format!(
+                    "hfs+: decmpfs block {i} ({blk_off}..+{blk_len}) extends past resource fork"
+                )));
+            }
+            blocks.push((blk_off, blk_len));
+        }
+        let table = Self {
+            table_base,
+            blocks,
+            size: expected_len,
+        };
+        // Blocks beyond the file's data must decode to nothing; check
+        // them now so a streaming reader that never reaches them is as
+        // strict as the whole-file decode.
+        let mut scratch = Vec::new();
+        for i in table.data_blocks()..block_count {
+            table.decode_block(i, read, &mut scratch, &mut [])?;
+        }
+        Ok(table)
+    }
+
+    /// Uncompressed file size.
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Number of blocks that carry file data: `ceil(size / 64 KiB)`.
+    fn data_blocks(&self) -> usize {
+        self.size.div_ceil(HFSCOMPRESS_BLOCK_SIZE as u64) as usize
+    }
+
+    /// Decoded length of block `i`.
+    pub(crate) fn block_len(&self, i: usize) -> usize {
+        let start = i as u64 * HFSCOMPRESS_BLOCK_SIZE as u64;
+        self.size
+            .saturating_sub(start)
+            .min(HFSCOMPRESS_BLOCK_SIZE as u64) as usize
+    }
+
+    /// Decode block `i` into `out`, which must be exactly
+    /// [`Self::block_len`]`(i)` bytes. The compressed bytes are read
+    /// through `read` into `scratch` (reused between calls); the output
+    /// is written straight into `out`, never through a temporary buffer.
+    pub(crate) fn decode_block(
+        &self,
+        i: usize,
+        read: &mut dyn FnMut(u64, &mut [u8]) -> Result<()>,
+        scratch: &mut Vec<u8>,
+        out: &mut [u8],
+    ) -> Result<()> {
+        let &(blk_off, blk_len) = self.blocks.get(i).ok_or_else(|| {
+            crate::Error::InvalidImage(format!("hfs+: decmpfs block {i} past the block table"))
+        })?;
+        debug_assert_eq!(out.len(), self.block_len(i));
+        scratch.clear();
+        scratch.resize(blk_len as usize, 0);
+        read(self.table_base + u64::from(blk_off), scratch)?;
+        let chunk = &scratch[..];
         // Apple's decmpfs marks a block as "stored verbatim" when its
         // first byte is 0xFF — the rest of the block is the raw
         // uncompressed payload, no zlib wrapper. This shows up on
         // incompressible data and is required for byte-exact reads.
-        if !chunk.is_empty() && chunk[0] == 0xFF {
-            let payload = &chunk[1..];
-            if payload.len() != block_target {
+        if let [0xFF, payload @ ..] = chunk {
+            if payload.len() != out.len() {
                 return Err(crate::Error::InvalidImage(format!(
-                    "hfs+: decmpfs raw block {i} is {} bytes but expected {block_target}",
-                    payload.len()
+                    "hfs+: decmpfs raw block {i} is {} bytes but expected {}",
+                    payload.len(),
+                    out.len()
                 )));
             }
-            out.extend_from_slice(payload);
-            continue;
+            out.copy_from_slice(payload);
+            return Ok(());
         }
-        let decoded = decompress_zlib_block(chunk, block_target)?;
-        out.extend_from_slice(&decoded);
+        inflate_zlib_into(chunk, out)
     }
-    if out.len() as u64 != expected_len {
-        return Err(crate::Error::InvalidImage(format!(
-            "hfs+: decmpfs decoded {} bytes but header says {expected_len}",
-            out.len()
-        )));
-    }
-    Ok(out)
 }
 
 /// Inflate a zlib (RFC 1950) stream that should produce exactly
@@ -367,6 +458,86 @@ fn decompress_zlib_block(src: &[u8], target_len: usize) -> Result<Vec<u8>> {
 
 #[cfg(not(feature = "gzip"))]
 fn decompress_zlib_block(_src: &[u8], _target_len: usize) -> Result<Vec<u8>> {
+    Err(crate::Error::Unsupported(
+        "hfs+: decmpfs zlib decompression requires the `gzip` Cargo feature".into(),
+    ))
+}
+
+/// Inflate the zlib stream `src` directly into `out`, which it must fill
+/// exactly: a stream that decodes to fewer or more bytes, or is
+/// truncated or corrupt, is an error (as with [`decompress_zlib_block`]).
+#[cfg(feature = "gzip")]
+fn inflate_zlib_into(src: &[u8], out: &mut [u8]) -> Result<()> {
+    use compcol::{Algorithm, Decoder, Status};
+    let target = out.len();
+    let fail = |e: compcol::Error| {
+        crate::Error::InvalidImage(format!("hfs+: decmpfs zlib block decode failed: {e}"))
+    };
+    let too_long = || {
+        crate::Error::InvalidImage(format!(
+            "hfs+: decmpfs zlib block inflated to more than {target} bytes"
+        ))
+    };
+    let mut dec = compcol::zlib::Zlib::decoder();
+    // Output past `target` lands here, only to detect the overrun. The
+    // decoder may also refuse a tail of `out` too short for its next
+    // atomic step; the spare then takes that step and is copied back.
+    let mut spare = [0u8; 512];
+    let (mut consumed, mut written) = (0usize, 0usize);
+    let mut finishing = false;
+    loop {
+        let room = target - written;
+        let direct = room >= spare.len();
+        let dst: &mut [u8] = if direct {
+            &mut out[written..]
+        } else {
+            &mut spare[..]
+        };
+        let (p, status) = if finishing {
+            dec.finish(dst)
+        } else {
+            dec.decode(&src[consumed..], dst)
+        }
+        .map_err(fail)?;
+        if !direct {
+            if p.written > room {
+                return Err(too_long());
+            }
+            out[written..written + p.written].copy_from_slice(&spare[..p.written]);
+        }
+        written += p.written;
+        consumed += p.consumed;
+        match status {
+            Status::StreamEnd => break,
+            // Mirrors `compression::decompress`: a finish call that ends
+            // short of the stream end without output is a truncation.
+            _ if finishing => {
+                if p.written == 0 {
+                    return Err(crate::Error::InvalidImage(
+                        "hfs+: decmpfs zlib block is truncated".into(),
+                    ));
+                }
+            }
+            Status::OutputFull => {
+                if p.written == 0 && p.consumed == 0 {
+                    return Err(crate::Error::InvalidImage(
+                        "hfs+: decmpfs zlib block decoder made no progress".into(),
+                    ));
+                }
+            }
+            Status::InputEmpty => finishing = true,
+        }
+    }
+    if written != target {
+        return Err(crate::Error::InvalidImage(format!(
+            "hfs+: decmpfs zlib block inflated to {written} bytes but expected {target}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "gzip"))]
+fn inflate_zlib_into(_src: &[u8], _out: &mut [u8]) -> Result<()> {
     Err(crate::Error::Unsupported(
         "hfs+: decmpfs zlib decompression requires the `gzip` Cargo feature".into(),
     ))
