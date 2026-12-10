@@ -2671,3 +2671,256 @@ fn lookups_search_the_index_btree() {
     assert!(ro.getattr(&mut dev, Path::new("/$MFT")).is_err());
     assert_eq!(ro.lookup_path(&mut dev, "/big").unwrap(), big);
 }
+
+/// Create `path` holding `body`; a non-zero `mtime` also makes it
+/// read-only (mode 0o444) so `getattr` has a DOS attribute to report.
+fn put_file(ntfs: &mut Ntfs, dev: &mut dyn BlockDevice, path: &str, body: &[u8], mtime: u32) {
+    let mode = if mtime != 0 { 0o444 } else { 0o644 };
+    ntfs.create_file(
+        dev,
+        path,
+        FileSource::Reader {
+            reader: Box::new(std::io::Cursor::new(body.to_vec())),
+            len: body.len() as u64,
+        },
+        FileMeta {
+            mtime,
+            atime: mtime,
+            ctime: mtime,
+            mode,
+            ..FileMeta::default()
+        },
+    )
+    .unwrap();
+}
+
+/// A read-only handle caches directory MFT records: once warm, a deep
+/// lookup only touches the INDX blocks it searches, not the record of
+/// every directory on the path. The first write turns the cache off, so
+/// a child created through the same handle is found immediately.
+#[test]
+fn mft_record_cache_serves_directory_records() {
+    let (mut dev, mut ntfs) = fresh_volume(16 * 1024 * 1024);
+    for d in ["/d1", "/d1/d2", "/d1/d2/d3"] {
+        ntfs.create_dir(&mut dev, d, FileMeta::default()).unwrap();
+    }
+    put_file(
+        &mut ntfs,
+        &mut dev,
+        "/d1/d2/d3/leaf.txt",
+        b"leaf",
+        1_000_000,
+    );
+    ntfs.flush(&mut dev).unwrap();
+
+    let mut dev = Counting::new(dev);
+    let mut ro = Ntfs::open(&mut dev).unwrap();
+    let leaf = ro.lookup_path(&mut dev, "/d1/d2/d3/leaf.txt").unwrap();
+    dev.reset();
+    for _ in 0..5 {
+        assert_eq!(
+            ro.lookup_path(&mut dev, "/d1/d2/d3/leaf.txt").unwrap(),
+            leaf
+        );
+    }
+    // Per lookup: at most the root's INDX block(s); the four directory
+    // records come from the cache (they used to cost 4 reads each time).
+    assert!(
+        dev.reads <= 5 * 2,
+        "5 warm lookups took {} reads",
+        dev.reads
+    );
+
+    // Listing a cached directory is still correct.
+    let names: Vec<String> = ro
+        .list_path(&mut dev, "/d1/d2/d3")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, vec!["leaf.txt".to_string()]);
+
+    // Mutate through the same handle: d3's (cached) record changes.
+    put_file(&mut ro, &mut dev, "/d1/d2/d3/new.txt", b"new!", 1_000_000);
+    let mut names: Vec<String> = ro
+        .list_path(&mut dev, "/d1/d2/d3")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["leaf.txt".to_string(), "new.txt".to_string()]);
+    assert!(ro.lookup_path(&mut dev, "/d1/d2/d3/new.txt").is_ok());
+    ro.flush(&mut dev).unwrap();
+    let mut again = Ntfs::open(&mut dev).unwrap();
+    assert_eq!(again.list_path(&mut dev, "/d1/d2/d3").unwrap().len(), 2);
+}
+
+/// `getattr` resolves the path once and reads only the file's own record
+/// for `$STANDARD_INFORMATION` (no `$Secure` / ADS work), and reports the
+/// same mode and times as the xattr view it used to go through.
+#[test]
+fn getattr_resolves_once_and_matches_xattrs() {
+    use crate::fs::Filesystem;
+    use std::path::Path;
+
+    let (mut dev, mut ntfs) = fresh_volume(16 * 1024 * 1024);
+    for d in ["/a", "/a/b"] {
+        ntfs.create_dir(&mut dev, d, FileMeta::default()).unwrap();
+    }
+    put_file(
+        &mut ntfs,
+        &mut dev,
+        "/a/b/ro.txt",
+        b"read only",
+        1_600_000_000,
+    );
+    ntfs.flush(&mut dev).unwrap();
+
+    let mut dev = Counting::new(dev);
+    let mut ro = Ntfs::open(&mut dev).unwrap();
+    // Warm $UpCase and the directory records.
+    ro.getattr(&mut dev, Path::new("/a/b/ro.txt")).unwrap();
+    dev.reset();
+    let attrs = ro.getattr(&mut dev, Path::new("/a/b/ro.txt")).unwrap();
+    // Root INDX block + the file record (was: two full path walks plus
+    // the $SI/$Secure work of `read_xattrs`).
+    assert!(dev.reads <= 3, "warm getattr took {} reads", dev.reads);
+
+    let xa = ro.read_xattrs(&mut dev, "/a/b/ro.txt").unwrap();
+    let dos = u32::from_le_bytes(xa[xattr_keys::DOS_ATTRS][0..4].try_into().unwrap());
+    assert_eq!(attrs.mode, if dos & 1 != 0 { 0o444 } else { 0o644 });
+    assert_eq!(attrs.mode, 0o444);
+    let times = &xa[xattr_keys::TIMES_RAW];
+    let unix = |off: usize| {
+        (u64::from_le_bytes(times[off..off + 8].try_into().unwrap()) / 10_000_000)
+            .saturating_sub(11_644_473_600) as u32
+    };
+    assert_eq!(attrs.mtime, unix(8));
+    assert_eq!(attrs.ctime, unix(16));
+    assert_eq!(attrs.atime, unix(24));
+    assert_eq!(attrs.mtime, 1_600_000_000);
+    assert_eq!(attrs.size, 9);
+    assert_eq!(
+        attrs.inode as u64,
+        ro.lookup_path(&mut dev, "/a/b/ro.txt").unwrap()
+    );
+    let dir = ro.getattr(&mut dev, Path::new("/a/b")).unwrap();
+    assert_eq!(dir.kind, crate::fs::EntryKind::Dir);
+    assert!(ro.getattr(&mut dev, Path::new("/a/b/missing")).is_err());
+}
+
+/// `open_file_rw` reads and writes a contiguous run with one device call
+/// instead of one per cluster.
+#[test]
+fn rw_handle_coalesces_contiguous_io() {
+    use crate::fs::{Filesystem, OpenFlags};
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+    use std::path::Path;
+
+    let len = 300 * 1024usize;
+    let (mut dev, mut ntfs) = fresh_volume(16 * 1024 * 1024);
+    put_file(&mut ntfs, &mut dev, "/big.bin", &vec![0x11; len], 0);
+    ntfs.flush(&mut dev).unwrap();
+    let mut dev = Counting::new(dev);
+    let fresh: Vec<u8> = (0..len).map(|i| (i % 253) as u8).collect();
+
+    // Open, write, re-read and close (sync) the file, counting device I/O.
+    let mut io = |dev: &mut Counting<MemoryBackend>, write: &[u8]| {
+        dev.reset();
+        let mut got = vec![0u8; write.len()];
+        {
+            let mut h = Filesystem::open_file_rw(
+                &mut ntfs,
+                dev,
+                Path::new("/big.bin"),
+                OpenFlags::default(),
+                None,
+            )
+            .unwrap();
+            h.write_all(write).unwrap();
+            h.seek(SeekFrom::Start(0)).unwrap();
+            h.read_exact(&mut got).unwrap();
+        }
+        (dev.reads, dev.writes, got)
+    };
+    // Baseline: the same open / journal / sync cost around one byte.
+    let (r_base, w_base, _) = io(&mut dev, &fresh[..1]);
+    let (r_big, w_big, got) = io(&mut dev, &fresh);
+    assert_eq!(got, fresh);
+    // 300 KiB = 75 clusters: per-cluster I/O would add ~74 of each.
+    assert!(w_big <= w_base + 3, "writes {w_big} vs baseline {w_base}");
+    assert!(r_big <= r_base + 3, "reads {r_big} vs baseline {r_base}");
+
+    // And the data is really on disk.
+    let mut ro = Ntfs::open(&mut dev).unwrap();
+    let mut back = Vec::new();
+    ro.open_file_reader(&mut dev, "/big.bin")
+        .unwrap()
+        .read_to_end(&mut back)
+        .unwrap();
+    assert_eq!(back, fresh);
+}
+
+/// The byte-skipping cluster allocator picks exactly what the bit-by-bit
+/// first-fit scan did.
+#[test]
+fn bitmap_alloc_matches_bitwise_first_fit() {
+    use super::format::BitmapAlloc;
+
+    fn reference(b: &mut BitmapAlloc, count: u64) -> Option<u64> {
+        for start in [b.next_hint, 0] {
+            let mut run_start = None;
+            let mut run_len = 0;
+            for c in start..b.total {
+                if !b.is_set(c) {
+                    let s = *run_start.get_or_insert(c);
+                    run_len += 1;
+                    if run_len >= count {
+                        for x in s..s + count {
+                            b.set(x);
+                        }
+                        b.next_hint = s + count;
+                        return Some(s);
+                    }
+                } else {
+                    run_start = None;
+                    run_len = 0;
+                }
+            }
+        }
+        None
+    }
+
+    let mut seed = 0x1234_5678_u64;
+    let mut rnd = move || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        seed >> 33
+    };
+    for round in 0..200 {
+        let total = 1 + rnd() % 700;
+        let mut a = BitmapAlloc::new(total);
+        // Random used ranges (some whole bytes, some partial).
+        for _ in 0..rnd() % 12 {
+            let s = rnd() % total;
+            let l = rnd() % 40;
+            a.set_range(s, l);
+        }
+        if round % 3 == 0 {
+            let s = rnd() % total;
+            a.clear_range(s, rnd() % 64);
+        }
+        a.next_hint = rnd() % (total + 1);
+        let mut b = a.clone();
+        for _ in 0..8 {
+            let count = 1 + rnd() % 50;
+            let got = a.allocate(count).ok();
+            let want = reference(&mut b, count);
+            assert_eq!(got, want, "round {round} count {count}");
+            assert_eq!(a.bytes, b.bytes, "round {round}");
+            assert_eq!(a.next_hint, b.next_hint, "round {round}");
+        }
+    }
+}

@@ -101,6 +101,49 @@ const MAX_SECURITY_DESCRIPTOR_BYTES: u64 = 64 * 1024;
 /// huge backing devices (e.g. a 4 GiB `real_size` on a 1 TiB image).
 const MAX_UNTRUSTED_ALLOC: u64 = 256 * 1024 * 1024;
 
+/// Directory MFT records kept by [`Ntfs`]'s record cache (the root is
+/// never evicted). Bounded so a walk over a huge tree stays O(1) memory.
+const MFT_CACHE_RECORDS: usize = 64;
+
+/// Bounded cache of fixed-up directory MFT records, so path lookups do
+/// not re-read the root (and every other directory on the path) from the
+/// device each time. Only used while the volume is read-only
+/// (`writer: None`): every write path first installs the writer, and
+/// [`Ntfs::read_mft_record`] drops the cache as soon as it sees one, so
+/// a cached record can never shadow a rewritten one.
+#[derive(Default)]
+struct MftRecordCache {
+    records: HashMap<u64, Vec<u8>>,
+    /// Insertion order of the evictable (non-root) records.
+    order: std::collections::VecDeque<u64>,
+}
+
+impl MftRecordCache {
+    fn get(&self, rec: u64) -> Option<&[u8]> {
+        self.records.get(&rec).map(Vec::as_slice)
+    }
+
+    fn insert(&mut self, rec: u64, bytes: &[u8]) {
+        if self.records.contains_key(&rec) {
+            return;
+        }
+        if rec != MFT_RECORD_ROOT {
+            if self.order.len() >= MFT_CACHE_RECORDS
+                && let Some(old) = self.order.pop_front()
+            {
+                self.records.remove(&old);
+            }
+            self.order.push_back(rec);
+        }
+        self.records.insert(rec, bytes.to_vec());
+    }
+
+    fn clear(&mut self) {
+        self.records.clear();
+        self.order.clear();
+    }
+}
+
 /// Validate that an allocation size derived from an untrusted on-disk field
 /// is plausible before we hand it to `Vec::with_capacity` / `vec![0; n]`.
 /// `want` is rejected if it exceeds either the device size or an absolute
@@ -199,6 +242,8 @@ pub struct Ntfs {
     /// id has no `$SII` row). Populated on demand; a directory listing
     /// otherwise re-reads `$SDS` once per file.
     sd_cache: HashMap<u32, Option<Vec<u8>>>,
+    /// Recently read directory records (read-only mode only).
+    mft_cache: MftRecordCache,
     /// Writer state — populated only after `Ntfs::format` (or
     /// `Ntfs::open_for_write`). Read-only opens leave this `None`.
     writer: Option<writer::WriterState>,
@@ -244,6 +289,7 @@ impl Ntfs {
             upcase: None,
             sii_cache: None,
             sd_cache: HashMap::new(),
+            mft_cache: MftRecordCache::default(),
             writer: None,
         })
     }
@@ -295,6 +341,16 @@ impl Ntfs {
             ));
         }
         let out = &mut out[..rec_size];
+
+        // Directory records are cached while the volume is read-only. A
+        // writer may rewrite any record behind our back, so its presence
+        // turns the cache off (and empties it on the first such call).
+        if self.writer.is_some() {
+            self.mft_cache.clear();
+        } else if let Some(cached) = self.mft_cache.get(rec) {
+            out.copy_from_slice(cached);
+            return Ok(());
+        }
 
         // A live writer may have grown $MFT (`WriterState::extend_mft`)
         // since the run list was cached from record 0; its extents are
@@ -350,6 +406,13 @@ impl Ntfs {
             })?;
         dev.read_at(phys, out)?;
         mft::apply_fixup(out, mft::NTFS_BLOCK_SIZE)?;
+        if self.writer.is_none()
+            && let Ok(hdr) = mft::RecordHeader::parse(out)
+            && hdr.is_in_use()
+            && hdr.is_directory()
+        {
+            self.mft_cache.insert(rec, out);
+        }
         Ok(())
     }
 
@@ -546,9 +609,10 @@ impl Ntfs {
 
         let mut out = Vec::new();
         let mut visited_blocks = std::collections::HashSet::<u64>::new();
-        let root_children = index::walk_index_node(&root_value, entries_start, entries_len, |e| {
-            out.push(e.clone());
-        })?;
+        let root_children =
+            index::walk_index_node_owned(&root_value, entries_start, entries_len, |e| {
+                out.push(e);
+            })?;
 
         if let Some(runs) = alloc_runs {
             let block_size = root_hdr.index_block_size as usize;
@@ -686,9 +750,10 @@ impl Ntfs {
             let blk_hdr = index::IndexBlockHeader::parse(&block_buf)?;
             let entries_start = blk_hdr.entries_start();
             let entries_len = blk_hdr.entries_byte_len();
-            let children = index::walk_index_node(&block_buf, entries_start, entries_len, |e| {
-                out.push(e.clone());
-            })?;
+            let children =
+                index::walk_index_node_owned(&block_buf, entries_start, entries_len, |e| {
+                    out.push(e);
+                })?;
             stack.extend(children);
         }
         Ok(())
@@ -820,28 +885,41 @@ impl Ntfs {
 
     /// Resolve `path`'s parent directory and the index entry naming it,
     /// exactly as `list_path(parent)` would report it (exact-case name,
-    /// system files hidden at the root). Backs `getattr`, which used to
-    /// list the whole parent directory per call.
+    /// system files hidden at the root), plus the entry's full MFT record
+    /// number. Backs `getattr`, which used to list the whole parent
+    /// directory per call.
     fn lookup_entry(
         &mut self,
         dev: &mut dyn BlockDevice,
         path: &str,
-    ) -> Result<crate::fs::DirEntry> {
+    ) -> Result<(crate::fs::DirEntry, u64)> {
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
         let parent = if parent.is_empty() { "/" } else { parent };
         let not_found = || crate::Error::InvalidArgument(format!("ntfs: no entry at {path:?}"));
         let parent_rec = self.lookup_path(dev, parent)?;
+        let hidden = parent_rec == MFT_RECORD_ROOT && name.starts_with('$');
         if let Some(entry) = self.search_directory_exact(dev, parent_rec, name)? {
-            if parent_rec == MFT_RECORD_ROOT && name.starts_with('$') {
+            if hidden {
                 return Err(not_found());
             }
+            let rec = entry.file_ref & 0x0000_FFFF_FFFF_FFFF;
             if let Some(de) = Self::to_dir_entry(entry) {
-                return Ok(de);
+                return Ok((de, rec));
             }
         }
-        self.list_path(dev, parent)?
+        // Full scan — what `list_path(parent)` would return, without
+        // resolving `parent` a second time.
+        if hidden {
+            return Err(not_found());
+        }
+        self.read_directory(dev, parent_rec)?
             .into_iter()
-            .find(|e| e.name == name)
+            .find_map(|entry| {
+                let rec = entry.file_ref & 0x0000_FFFF_FFFF_FFFF;
+                Self::to_dir_entry(entry)
+                    .filter(|de| de.name == name)
+                    .map(|de| (de, rec))
+            })
             .ok_or_else(not_found)
     }
 
@@ -934,7 +1012,19 @@ impl Ntfs {
                 "ntfs: record {rec_no} is not in use"
             )));
         }
+        self.stream_reader(dev, rec_no, &records, stream_name)
+    }
 
+    /// Build the reader for stream `stream_name` of the already-loaded
+    /// record set `records` (base record `rec_no` first). Shared by
+    /// [`Self::open_stream_by_record`] and [`Self::open_file_seekable`].
+    fn stream_reader<'a>(
+        &self,
+        dev: &'a mut dyn BlockDevice,
+        rec_no: u64,
+        records: &[(u64, Vec<u8>)],
+        stream_name: &str,
+    ) -> Result<NtfsSeekableReader<'a>> {
         // Gather every $DATA segment matching the requested name across
         // all records in the set. For non-resident attributes we'll merge
         // their run lists; for resident ones we expect exactly one match.
@@ -944,7 +1034,7 @@ impl Ntfs {
         let mut segments: Vec<Segment> = Vec::new();
         let mut is_encrypted = false;
         let mut is_compressed = false;
-        for (_rec, rec_buf) in &records {
+        for (_rec, rec_buf) in records {
             let h = mft::RecordHeader::parse(rec_buf)?;
             for attr_res in AttributeIter::new(rec_buf, h.first_attribute_offset as usize) {
                 let attr = attr_res?;
@@ -1072,106 +1162,7 @@ impl Ntfs {
                 "ntfs: {path:?} is a directory"
             )));
         }
-
-        let stream_name = "";
-        let mut resident_bytes: Option<Vec<u8>> = None;
-        type Segment = (u64, u64, u64, u64, u64, u8, Vec<Extent>);
-        let mut segments: Vec<Segment> = Vec::new();
-        let mut is_encrypted = false;
-        let mut is_compressed = false;
-        for (_rec, rec_buf) in &records {
-            let h = mft::RecordHeader::parse(rec_buf)?;
-            for attr_res in AttributeIter::new(rec_buf, h.first_attribute_offset as usize) {
-                let attr = attr_res?;
-                if attr.type_code != TYPE_DATA {
-                    continue;
-                }
-                if attr.name != stream_name {
-                    continue;
-                }
-                if attr.flags & ATTR_FLAG_ENCRYPTED != 0 {
-                    is_encrypted = true;
-                }
-                if attr.flags & ATTR_FLAG_COMPRESSED != 0 {
-                    is_compressed = true;
-                }
-                match attr.kind {
-                    AttributeKind::Resident { value, .. } => {
-                        resident_bytes = Some(value.to_vec());
-                    }
-                    AttributeKind::NonResident {
-                        starting_vcn,
-                        last_vcn,
-                        allocated_size,
-                        real_size,
-                        initialized_size,
-                        compression_unit,
-                        runs,
-                    } => {
-                        segments.push((
-                            starting_vcn,
-                            last_vcn,
-                            allocated_size,
-                            real_size,
-                            initialized_size,
-                            compression_unit,
-                            runs,
-                        ));
-                    }
-                }
-            }
-        }
-        if is_encrypted {
-            return Err(crate::Error::Unsupported(
-                "ntfs: encrypted $DATA (EFS) is not supported".into(),
-            ));
-        }
-        if let Some(bytes) = resident_bytes {
-            return Ok(NtfsSeekableReader::Resident(ResidentReader {
-                bytes,
-                pos: 0,
-            }));
-        }
-        if segments.is_empty() {
-            return Err(crate::Error::InvalidImage(format!(
-                "ntfs: stream {stream_name:?} not found on record {rec_no}"
-            )));
-        }
-        segments.sort_by_key(|s| s.0);
-        let real_size = segments[0].3;
-        let initialized_size = segments[0].4;
-        let compression_unit = segments[0].5;
-        let mut runs: Vec<Extent> = Vec::new();
-        for seg in &segments {
-            runs.extend(seg.6.iter().copied());
-        }
-        let cluster_size = self.boot.cluster_size() as u64;
-        if is_compressed && compression_unit > 0 {
-            let cu_clusters = validate_compression_unit(compression_unit)?;
-            let cu_size = cluster_size.checked_mul(cu_clusters).ok_or_else(|| {
-                crate::Error::InvalidImage("ntfs: compression-unit size overflow".into())
-            })?;
-            checked_alloc_len(cu_size, dev.total_size(), "compression unit")?;
-            return Ok(NtfsSeekableReader::Compressed(CompressedReader::new(
-                dev,
-                cluster_size,
-                cu_clusters,
-                RunMap::new(runs)?,
-                real_size,
-                initialized_size,
-            )));
-        }
-        Ok(NtfsSeekableReader::NonResident(NonResidentReader {
-            dev,
-            cluster_size,
-            runs: RunMap::new(runs)?,
-            real_size,
-            initialized_size,
-            pos: 0,
-            cluster_buf: vec![0u8; cluster_size as usize],
-            cached_vcn: u64::MAX,
-            cached_cluster_filled: false,
-        }))
+        self.stream_reader(dev, rec_no, &records, "")
     }
 
     /// Collect cross-FS xattr metadata for `path` using the
@@ -1294,6 +1285,32 @@ impl Ntfs {
         }
 
         Ok(out)
+    }
+
+    /// `(file_attributes, TIMES_RAW)` from record `rec_no`'s resident
+    /// `$STANDARD_INFORMATION` — the two values `getattr` takes from
+    /// [`Self::read_xattrs`], with the same "last one wins" rule across an
+    /// `$ATTRIBUTE_LIST` record set. Missing `$SI` yields `(0, None)`.
+    fn read_standard_information(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        rec_no: u64,
+    ) -> Result<(u32, Option<[u8; 32]>)> {
+        let records = self.load_record_set(dev, rec_no)?;
+        let mut found = (0, None);
+        for (_rec, rec_buf) in &records {
+            let h = mft::RecordHeader::parse(rec_buf)?;
+            for attr_res in AttributeIter::new(rec_buf, h.first_attribute_offset as usize) {
+                let attr = attr_res?;
+                if attr.type_code == TYPE_STANDARD_INFORMATION
+                    && let AttributeKind::Resident { value, .. } = attr.kind
+                {
+                    let si = StandardInformation::parse(value)?;
+                    found = (si.file_attributes, Some(si.times_raw()));
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// Lazily load `$UpCase` (record 10) into the `Ntfs::upcase` cache.
@@ -2180,15 +2197,14 @@ impl crate::fs::Filesystem for Ntfs {
         }
         // kind / size / inode from the parent's index — the same source
         // the trait default uses, and the only authoritative file size.
-        let de = self.lookup_entry(dev, norm)?;
+        let (de, rec_no) = self.lookup_entry(dev, norm)?;
 
-        // mode + times from $STANDARD_INFORMATION (surfaced as xattrs).
-        let xa = self.read_xattrs(dev, s).unwrap_or_default();
-        let dos = xa
-            .get(xattr_keys::DOS_ATTRS)
-            .filter(|v| v.len() >= 4)
-            .map(|v| u32::from_le_bytes(v[0..4].try_into().unwrap()))
-            .unwrap_or(0);
+        // mode + times from $STANDARD_INFORMATION, read straight off the
+        // record found above (no second path walk, and none of the ADS /
+        // security-descriptor work `read_xattrs` does).
+        let (dos, times) = self
+            .read_standard_information(dev, rec_no)
+            .unwrap_or_default();
         let read_only = dos & 0x1 != 0; // FILE_ATTRIBUTE_READONLY
         let mode = match de.kind {
             crate::fs::EntryKind::Dir => 0o755,
@@ -2198,7 +2214,7 @@ impl crate::fs::Filesystem for Ntfs {
         // TIMES_RAW = [creation, modified, mft_changed, accessed] FILETIMEs.
         let filetime_to_unix = |ft: u64| (ft / 10_000_000).saturating_sub(11_644_473_600) as u32;
         let pick = |off: usize| -> u32 {
-            xa.get(xattr_keys::TIMES_RAW)
+            times
                 .filter(|v| v.len() >= off + 8)
                 .map(|v| filetime_to_unix(u64::from_le_bytes(v[off..off + 8].try_into().unwrap())))
                 .unwrap_or(0)

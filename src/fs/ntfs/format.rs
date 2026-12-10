@@ -198,8 +198,34 @@ impl BitmapAlloc {
 
     /// Mark a contiguous range allocated.
     pub fn set_range(&mut self, start: u64, length: u64) {
-        for c in start..start.saturating_add(length).min(self.total) {
-            self.set(c);
+        self.fill_range(start, length, true);
+    }
+
+    /// Mark a contiguous range free. Clamped to the volume, so a hostile
+    /// run length costs nothing past `total`.
+    pub fn clear_range(&mut self, start: u64, length: u64) {
+        self.fill_range(start, length, false);
+    }
+
+    /// Set (`set`) or clear every bit of `[start, start + length)`,
+    /// clamped to `total`, whole bytes at a time where possible.
+    fn fill_range(&mut self, start: u64, length: u64, set: bool) {
+        let end = start.saturating_add(length).min(self.total);
+        let mut c = start;
+        while c < end {
+            if c.is_multiple_of(8) && end - c >= 8 {
+                let whole = (end - c) / 8;
+                let i = (c / 8) as usize;
+                self.bytes[i..i + whole as usize].fill(if set { 0xFF } else { 0 });
+                c += whole * 8;
+                continue;
+            }
+            if set {
+                self.set(c);
+            } else {
+                self.clear(c);
+            }
+            c += 1;
         }
     }
 
@@ -214,7 +240,31 @@ impl BitmapAlloc {
         for &start in &starts {
             let mut run_start: Option<u64> = None;
             let mut run_len = 0u64;
-            for c in start..self.total {
+            let mut c = start;
+            while c < self.total {
+                // Whole-byte fast paths: a full byte skips 8 used
+                // clusters, an empty one extends the free run by 8. The
+                // answer (first fit from `start`) is unchanged.
+                if c.is_multiple_of(8) && self.total - c >= 8 {
+                    let byte = self.bytes[(c / 8) as usize];
+                    if byte == 0xFF {
+                        run_start = None;
+                        run_len = 0;
+                        c += 8;
+                        continue;
+                    }
+                    if byte == 0 {
+                        let s = *run_start.get_or_insert(c);
+                        run_len += 8;
+                        if run_len >= count {
+                            self.set_range(s, count);
+                            self.next_hint = s + count;
+                            return Ok(s);
+                        }
+                        c += 8;
+                        continue;
+                    }
+                }
                 if !self.is_set(c) {
                     if run_start.is_none() {
                         run_start = Some(c);
@@ -231,6 +281,7 @@ impl BitmapAlloc {
                     run_start = None;
                     run_len = 0;
                 }
+                c += 1;
             }
         }
         Err(crate::Error::InvalidImage(

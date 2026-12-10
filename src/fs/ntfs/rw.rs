@@ -84,16 +84,33 @@ pub struct NtfsFileHandle<'a> {
 }
 
 impl<'a> NtfsFileHandle<'a> {
-    /// Resolve VCN `vcn` to its physical byte offset, or `None` if the
-    /// VCN falls in a sparse / unallocated region. (We never produce
-    /// sparse runs ourselves, so this is conservative.)
-    fn vcn_to_disk(&self, vcn: u64) -> Option<u64> {
+    /// Physical byte offset of byte `pos` of the stream plus how many
+    /// bytes from there stay physically contiguous (to the end of the run
+    /// holding it, with directly adjacent runs merged). `None` for a
+    /// sparse / unmapped position (we never produce sparse runs
+    /// ourselves, so that is conservative).
+    fn contiguous_at(&self, pos: u64) -> Option<(u64, u64)> {
         let cs = self.cluster_size;
+        let vcn = pos / cs;
         let mut walked: u64 = 0;
-        for ext in &self.runs {
+        let mut iter = self.runs.iter();
+        for ext in iter.by_ref() {
             if vcn < walked + ext.length {
+                let lcn = ext.lcn?;
                 let local = vcn - walked;
-                return ext.lcn.map(|lcn| (lcn + local) * cs);
+                let mut next_lcn = lcn + ext.length;
+                let mut clusters = ext.length - local;
+                for more in iter {
+                    match more.lcn {
+                        Some(l) if l == next_lcn => {
+                            next_lcn += more.length;
+                            clusters += more.length;
+                        }
+                        _ => break,
+                    }
+                }
+                let off = pos % cs;
+                return Some(((lcn + local) * cs + off, clusters * cs - off));
             }
             walked += ext.length;
         }
@@ -124,26 +141,23 @@ impl<'a> NtfsFileHandle<'a> {
             return Ok(want);
         }
 
-        let cs = self.cluster_size;
-        let vcn = self.pos / cs;
-        let off_in_cluster = (self.pos % cs) as usize;
-        let in_cluster = (cs as usize - off_in_cluster).min(want);
-        let disk = match self.vcn_to_disk(vcn) {
-            Some(p) => p,
-            None => {
-                // Conservative: treat as zero. (Should not happen for our
-                // writer.)
-                out[..in_cluster].fill(0);
-                self.pos += in_cluster as u64;
-                return Ok(in_cluster);
-            }
+        // One device read for as much of the request as is physically
+        // contiguous.
+        let Some((phys, span)) = self.contiguous_at(self.pos) else {
+            // Conservative: treat the rest of this cluster as zero.
+            // (Should not happen for our writer.)
+            let cs = self.cluster_size;
+            let in_cluster = ((cs - self.pos % cs) as usize).min(want);
+            out[..in_cluster].fill(0);
+            self.pos += in_cluster as u64;
+            return Ok(in_cluster);
         };
-        let phys = disk + off_in_cluster as u64;
+        let n = want.min(usize::try_from(span).unwrap_or(usize::MAX));
         self.dev
-            .read_at(phys, &mut out[..in_cluster])
+            .read_at(phys, &mut out[..n])
             .map_err(std::io::Error::other)?;
-        self.pos += in_cluster as u64;
-        Ok(in_cluster)
+        self.pos += n as u64;
+        Ok(n)
     }
 
     /// Allocate `extra_clusters` and append them to `self.runs`. Tries
@@ -162,8 +176,10 @@ impl<'a> NtfsFileHandle<'a> {
         let start = w.alloc_clusters(extra_clusters)?;
         // Zero the newly-allocated region on disk so reading past
         // initialized_size sees clean data.
-        let zero = vec![0u8; (extra_clusters * self.cluster_size) as usize];
-        self.dev.write_at(start * self.cluster_size, &zero)?;
+        self.dev.zero_range(
+            start * self.cluster_size,
+            extra_clusters * self.cluster_size,
+        )?;
 
         // Try to merge with the last existing run.
         if let Some(last) = self.runs.last_mut()
@@ -202,11 +218,9 @@ impl<'a> NtfsFileHandle<'a> {
             if let Some(lcn) = last.lcn {
                 // Clear bits [lcn + (last.length - take) ..  lcn + last.length).
                 let free_start = lcn + (last.length - take);
-                for c in free_start..lcn + last.length {
-                    w.layout.bitmap.clear(c);
-                    if w.layout.bitmap.next_hint > c {
-                        w.layout.bitmap.next_hint = c;
-                    }
+                w.layout.bitmap.clear_range(free_start, take);
+                if take > 0 && w.layout.bitmap.next_hint > free_start {
+                    w.layout.bitmap.next_hint = free_start;
                 }
             }
             last.length -= take;
@@ -318,19 +332,19 @@ impl<'a> NtfsFileHandle<'a> {
             }
             bytes[s..e].copy_from_slice(buf);
         } else {
-            let cs = self.cluster_size;
+            // One device write per physically contiguous span.
             let mut written = 0usize;
             while written < buf.len() {
                 let p = self.pos + written as u64;
-                let vcn = p / cs;
-                let off = (p % cs) as usize;
-                let in_cluster = ((cs as usize) - off).min(buf.len() - written);
-                let disk = self.vcn_to_disk(vcn).ok_or_else(|| {
-                    crate::Error::InvalidImage(format!("ntfs: write past run list at VCN {vcn}"))
+                let (disk, span) = self.contiguous_at(p).ok_or_else(|| {
+                    crate::Error::InvalidImage(format!(
+                        "ntfs: write past run list at VCN {}",
+                        p / self.cluster_size
+                    ))
                 })?;
-                self.dev
-                    .write_at(disk + off as u64, &buf[written..written + in_cluster])?;
-                written += in_cluster;
+                let n = (buf.len() - written).min(usize::try_from(span).unwrap_or(usize::MAX));
+                self.dev.write_at(disk, &buf[written..written + n])?;
+                written += n;
             }
         }
 
@@ -359,18 +373,17 @@ impl<'a> NtfsFileHandle<'a> {
             }
             return Ok(());
         }
-        let cs = self.cluster_size;
         let mut p = from;
-        let zero = vec![0u8; cs as usize];
         while p < to {
-            let vcn = p / cs;
-            let off = (p % cs) as usize;
-            let in_cluster = ((cs - off as u64).min(to - p)) as usize;
-            let disk = self.vcn_to_disk(vcn).ok_or_else(|| {
-                crate::Error::InvalidImage(format!("ntfs: zero_range past run list at VCN {vcn}"))
+            let (disk, span) = self.contiguous_at(p).ok_or_else(|| {
+                crate::Error::InvalidImage(format!(
+                    "ntfs: zero_range past run list at VCN {}",
+                    p / self.cluster_size
+                ))
             })?;
-            self.dev.write_at(disk + off as u64, &zero[..in_cluster])?;
-            p += in_cluster as u64;
+            let n = span.min(to - p);
+            self.dev.zero_range(disk, n)?;
+            p += n;
         }
         Ok(())
     }

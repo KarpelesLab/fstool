@@ -129,6 +129,17 @@ pub fn walk_index_node(
     bytes_in_use: usize,
     mut visit: impl FnMut(&IndexEntry),
 ) -> Result<Vec<u64>> {
+    walk_index_node_owned(buf, entries_start, bytes_in_use, |e| visit(&e))
+}
+
+/// [`walk_index_node`], handing each real entry to `visit` by value so a
+/// caller collecting them (directory listing) need not clone it.
+pub(crate) fn walk_index_node_owned(
+    buf: &[u8],
+    entries_start: usize,
+    bytes_in_use: usize,
+    mut visit: impl FnMut(IndexEntry),
+) -> Result<Vec<u64>> {
     let end = entries_start
         .checked_add(bytes_in_use)
         .ok_or_else(|| crate::Error::InvalidImage("ntfs: index walk overflow".into()))?;
@@ -192,11 +203,11 @@ pub fn walk_index_node(
         // entry. We collect children in entry order; the caller does the
         // recursion. The IS_LAST entry has no key but may still have a
         // child pointer (the rightmost subtree).
-        if !is_last {
-            visit(&entry);
-        }
         if let Some(vcn) = entry.child_vcn {
             children.push(vcn);
+        }
+        if !is_last {
+            visit(entry);
         }
 
         cursor += entry_len;

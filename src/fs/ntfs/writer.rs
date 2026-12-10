@@ -846,9 +846,7 @@ impl super::Ntfs {
         let writer = self.writer.as_mut().expect("writer present");
         for (_tc, _name, runs) in for_each_non_resident_attr(rec_bytes) {
             for (lcn, length) in runs {
-                for c in lcn..lcn.saturating_add(length) {
-                    writer.layout.bitmap.clear(c);
-                }
+                writer.layout.bitmap.clear_range(lcn, length);
             }
         }
         writer.dirty = true;
@@ -1783,10 +1781,14 @@ fn read_runs_prefix(
         if out.len() >= want_bytes {
             break;
         }
-        let span = (clusters * cluster_size) as usize;
-        let mut buf = vec![0u8; span];
-        dev.read_at(lcn * cluster_size, &mut buf)?;
-        out.extend_from_slice(&buf);
+        // Read only what is still wanted: the trailing slack of the last
+        // run is dropped anyway, and a hostile run length must not size
+        // the buffer.
+        let span = clusters.saturating_mul(cluster_size);
+        let take = (want_bytes - out.len()).min(usize::try_from(span).unwrap_or(usize::MAX));
+        let at = out.len();
+        out.resize(at + take, 0);
+        dev.read_at(lcn.saturating_mul(cluster_size), &mut out[at..])?;
     }
     out.resize(want_bytes, 0);
     Ok(out)
