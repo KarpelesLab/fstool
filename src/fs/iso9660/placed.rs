@@ -617,27 +617,34 @@ impl PlacedIso {
             check_extent("boot image", b.load_rba, u64::from(b.sector_count) * 512)?;
         }
 
+        // Every region below is contiguous (the descriptor set, each
+        // hierarchy's path tables, directories and continuation areas),
+        // so the writes go through a stager that merges them into large
+        // device writes instead of one per sector or directory.
+        let mut out = WriteStager::new(dev);
+
         // Descriptor set.
         let mut lba = VD_START_LBA;
         let primary = &layout.hier[0];
         let pvd = self.encode_vd(primary, volume_sectors, false);
-        dev.write_at(u64::from(lba) * SECTOR, &pvd)?;
+        out.put(lba, &pvd)?;
         lba += 1;
         if let Some(cat) = layout.boot_catalog_lba {
-            dev.write_at(u64::from(lba) * SECTOR, &encode_boot_record(cat))?;
+            out.put(lba, &encode_boot_record(cat))?;
             lba += 1;
-            dev.write_at(u64::from(cat) * SECTOR, &self.encode_boot_catalog()?)?;
         }
         if self.joliet.is_some() {
             let svd = self.encode_vd(&layout.hier[1], volume_sectors, true);
-            dev.write_at(u64::from(lba) * SECTOR, &svd)?;
+            out.put(lba, &svd)?;
             lba += 1;
         }
-        let mut vdst = vec![0u8; SECTOR as usize];
+        let vdst = out.slot(lba, SECTOR as usize)?;
         vdst[0] = 0xFF;
         vdst[1..6].copy_from_slice(b"CD001");
         vdst[6] = 1;
-        dev.write_at(u64::from(lba) * SECTOR, &vdst)?;
+        if let Some(cat) = layout.boot_catalog_lba {
+            out.put(cat, &self.encode_boot_catalog()?)?;
+        }
 
         for (i, plan) in layout.hier.iter().enumerate() {
             let h = if i == 0 {
@@ -645,9 +652,9 @@ impl PlacedIso {
             } else {
                 self.joliet.as_ref().expect("planned from it")
             };
-            plan.write(dev, h)?;
+            plan.write(&mut out, h)?;
         }
-        Ok(())
+        out.flush()
     }
 
     fn encode_vd(&self, plan: &HierPlan, volume_sectors: u32, joliet: bool) -> Vec<u8> {
@@ -1136,7 +1143,7 @@ impl HierPlan {
         Ok((sua, Some((ce_at, first))))
     }
 
-    fn write(&self, dev: &mut dyn BlockDevice, h: &Hierarchy) -> Result<()> {
+    fn write(&self, out: &mut WriteStager<'_>, h: &Hierarchy) -> Result<()> {
         let joliet = h.encoding == Encoding::Joliet;
         // Path tables.
         let mut l = Vec::with_capacity(self.path_table_bytes as usize);
@@ -1164,45 +1171,47 @@ impl HierPlan {
                 }
             }
         }
-        write_padded(dev, self.l_table_lba, &l)?;
-        write_padded(dev, self.m_table_lba, &m)?;
+        put_padded(out, self.l_table_lba, &l)?;
+        put_padded(out, self.m_table_lba, &m)?;
         let _ = joliet;
 
-        // Directories.
+        // Directories (laid out back to back).
         for d in &self.dirs {
-            let mut buf = vec![0u8; d.sectors as usize * SECTOR as usize];
+            let buf = out.slot(d.lba, d.sectors as usize * SECTOR as usize)?;
             for r in &d.records {
                 let (lba, len) = match r.target {
                     Target::Dir(i) => (self.dirs[i].lba, self.dirs[i].sectors * SECTOR as u32),
                     Target::Data { lba, len } => (lba, len),
                     Target::None => (0, 0),
                 };
-                let mut sua = r.sua.clone();
+                let rec = encode_record(lba, len, r.flags, r.mtime, &r.identifier, &r.sua);
+                let dst = &mut buf[r.offset..r.offset + rec.len()];
+                dst.copy_from_slice(&rec);
                 if let Some((at, area)) = r.ce {
-                    sua[at..at + CE_LEN].copy_from_slice(&self.ce_entry(area));
+                    // The System Use field follows the identifier and its
+                    // pad byte (see `encode_record`).
+                    let len_fi = r.identifier.len();
+                    let sua_at = 33 + len_fi + usize::from(len_fi.is_multiple_of(2)) + at;
+                    dst[sua_at..sua_at + CE_LEN].copy_from_slice(&self.ce_entry(area));
                 }
-                let rec = encode_record(lba, len, r.flags, r.mtime, &r.identifier, &sua);
-                buf[r.offset..r.offset + rec.len()].copy_from_slice(&rec);
             }
-            dev.write_at(u64::from(d.lba) * SECTOR, &buf)?;
         }
 
-        // Continuation areas, a sector at a time.
+        // Continuation areas, a sector each (laid out back to back).
         let mut i = 0;
         while i < self.areas.len() {
             let lba = self.areas[i].lba;
-            let mut sector = vec![0u8; SECTOR as usize];
+            let sector = out.slot(lba, SECTOR as usize)?;
             while i < self.areas.len() && self.areas[i].lba == lba {
                 let a = &self.areas[i];
-                let mut data = a.data.clone();
-                if let Some((at, next)) = a.ce {
-                    data[at..at + CE_LEN].copy_from_slice(&self.ce_entry(next));
-                }
                 let off = a.offset as usize;
-                sector[off..off + data.len()].copy_from_slice(&data);
+                let dst = &mut sector[off..off + a.data.len()];
+                dst.copy_from_slice(&a.data);
+                if let Some((at, next)) = a.ce {
+                    dst[at..at + CE_LEN].copy_from_slice(&self.ce_entry(next));
+                }
                 i += 1;
             }
-            dev.write_at(u64::from(lba) * SECTOR, &sector)?;
         }
         Ok(())
     }
@@ -1220,11 +1229,66 @@ impl HierPlan {
     }
 }
 
-fn write_padded(dev: &mut dyn BlockDevice, lba: u32, data: &[u8]) -> Result<()> {
-    let mut buf = data.to_vec();
-    let padded = buf.len().div_ceil(SECTOR as usize).max(1) * SECTOR as usize;
-    buf.resize(padded, 0);
-    dev.write_at(u64::from(lba) * SECTOR, &buf)
+/// Stage `data` at `lba`, zero-padded to whole sectors (at least one).
+fn put_padded(out: &mut WriteStager<'_>, lba: u32, data: &[u8]) -> Result<()> {
+    let padded = data.len().div_ceil(SECTOR as usize).max(1) * SECTOR as usize;
+    out.slot(lba, padded)?[..data.len()].copy_from_slice(data);
+    Ok(())
+}
+
+/// Largest write a [`WriteStager`] builds before flushing.
+const STAGE_MAX: usize = 1024 * 1024;
+
+/// Merges writes to consecutive sectors into large device writes: a
+/// staged run is flushed when the next write doesn't continue it or it
+/// reaches [`STAGE_MAX`]. Writes land in the order they were staged, so
+/// the bytes on disk are what direct writes would leave. Call
+/// [`Self::flush`] at the end.
+struct WriteStager<'a> {
+    dev: &'a mut dyn BlockDevice,
+    /// Byte offset of `buf[0]`.
+    start: u64,
+    buf: Vec<u8>,
+}
+
+impl<'a> WriteStager<'a> {
+    fn new(dev: &'a mut dyn BlockDevice) -> Self {
+        Self {
+            dev,
+            start: 0,
+            buf: Vec::new(),
+        }
+    }
+
+    /// A zeroed `len`-byte slice that will be written at sector `lba`.
+    fn slot(&mut self, lba: u32, len: usize) -> Result<&mut [u8]> {
+        let off = u64::from(lba) * SECTOR;
+        if !self.buf.is_empty()
+            && (off != self.start + self.buf.len() as u64 || self.buf.len() + len > STAGE_MAX)
+        {
+            self.flush()?;
+        }
+        if self.buf.is_empty() {
+            self.start = off;
+        }
+        let at = self.buf.len();
+        self.buf.resize(at + len, 0);
+        Ok(&mut self.buf[at..])
+    }
+
+    /// Stage `data` at sector `lba`.
+    fn put(&mut self, lba: u32, data: &[u8]) -> Result<()> {
+        self.slot(lba, data.len())?.copy_from_slice(data);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if !self.buf.is_empty() {
+            self.dev.write_at(self.start, &self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
 }
 
 fn record_len(r: &Record) -> usize {
@@ -1584,6 +1648,61 @@ mod tests {
             .read_to_string(&mut s)
             .unwrap();
         assert_eq!(s, "hello placed world\n");
+    }
+
+    /// The metadata goes out as a few large writes (descriptor set and
+    /// path tables, then each hierarchy's directories and continuation
+    /// areas as runs) rather than one per directory and per sector, and
+    /// reads back.
+    #[test]
+    fn metadata_is_written_in_large_runs() {
+        use crate::block::test_util::Counting;
+        let mut p = Hierarchy::new(Encoding::Primary, 0, rr("", 0o040755));
+        let mut j = Hierarchy::new(Encoding::Joliet, 0, None);
+        let n = 300;
+        for i in 0..n {
+            // Long Rock Ridge names spill into continuation areas.
+            let name = format!("{i:03}-{}", "d".repeat(240));
+            p.add(
+                0,
+                format!("D{i:03}").into_bytes(),
+                NodeKind::Dir,
+                0,
+                rr(&name, 0o040755),
+            )
+            .unwrap();
+            j.add(0, ucs2(&format!("dir{i:03}")), NodeKind::Dir, 0, None)
+                .unwrap();
+        }
+        let mut iso = PlacedIso::new(VolumeInfo::default(), p);
+        iso.joliet = Some(j);
+        let layout = iso.layout(16 + iso.descriptor_sectors()).unwrap();
+        let sectors = layout.end_lba() + 8;
+        let mut dev = Counting::new(MemoryBackend::new(u64::from(sectors) * SECTOR));
+        iso.write(&mut dev, &layout, sectors).unwrap();
+        // Descriptors + primary path tables, primary directories, primary
+        // continuation areas, Joliet path tables, Joliet directories.
+        assert!(dev.writes <= 6, "metadata took {} writes", dev.writes);
+
+        let mut dev = dev.inner;
+        let mut fs = Iso9660::open(&mut dev).unwrap();
+        fs.set_read_view(ReadView::RockRidge).unwrap();
+        let names: Vec<String> = fs
+            .list(&mut dev, Path::new("/"))
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names.len(), n);
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(*name, format!("{i:03}-{}", "d".repeat(240)));
+        }
+        let deep = format!("/{}", names[123]);
+        assert!(fs.list(&mut dev, Path::new(&deep)).unwrap().is_empty());
+        fs.set_read_view(ReadView::Joliet).unwrap();
+        let jn = fs.list(&mut dev, Path::new("/")).unwrap();
+        assert_eq!(jn.len(), n);
+        assert_eq!(jn[200].name, "dir200");
     }
 
     #[test]
