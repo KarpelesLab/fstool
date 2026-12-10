@@ -459,7 +459,9 @@ pub enum AnyFs {
     /// exFAT — read-only.
     #[cfg(feature = "exfat")]
     Exfat(Box<Exfat>),
-    /// HFS+ — read-only.
+    /// HFS+. Opened by [`AnyFs::open`] with [`HfsPlus::open_lazy`]: call
+    /// [`HfsPlus::load_writer_state`] before its device-less accessors
+    /// ([`HfsPlus::entry_info`], [`HfsPlus::finder_info`], …).
     #[cfg(feature = "hfs-plus")]
     HfsPlus(Box<HfsPlus>),
     #[cfg(feature = "hfs")]
@@ -569,7 +571,12 @@ impl AnyFs {
             #[cfg(feature = "exfat")]
             FsKind::Exfat => Ok(Self::Exfat(Box::new(Exfat::open(dev)?))),
             #[cfg(feature = "hfs-plus")]
-            FsKind::HfsPlus => Ok(Self::HfsPlus(Box::new(HfsPlus::open(dev)?))),
+            // Lazily: listing, reading and getattr walk only the B-tree
+            // nodes they need instead of loading the whole catalog. Every
+            // `Filesystem` method loads the writer state when it needs it;
+            // HfsPlus's device-less accessors (entry_info, finder_info, …)
+            // need `HfsPlus::load_writer_state` first.
+            FsKind::HfsPlus => Ok(Self::HfsPlus(Box::new(HfsPlus::open_lazy(dev)?))),
             #[cfg(feature = "hfs")]
             FsKind::Hfs => Ok(Self::Hfs(Box::new(Hfs::open(dev)?))),
             #[cfg(feature = "affs")]
@@ -1907,6 +1914,83 @@ mod tests {
         };
         crate::fs::fat::Fat32::format(&mut dev, &opts).unwrap();
         assert_eq!(detect_fs(&mut dev).unwrap(), FsKind::Fat32);
+    }
+
+    /// `AnyFs::open` opens HFS+ lazily: listing, reading a file, its
+    /// resource fork and its xattrs touch only the B-tree nodes they need
+    /// (well under half of what loading the whole catalog reads), and the
+    /// device-less accessors work once `load_writer_state` has run.
+    #[cfg(feature = "hfs-plus")]
+    #[test]
+    fn anyfs_opens_hfs_plus_lazily() {
+        use crate::block::test_util::Counting;
+        use crate::fs::hfs_plus::FormatOpts as HfsOpts;
+        let mut mem = MemoryBackend::new(32 * 1024 * 1024);
+        let rsrc: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+        {
+            let opts = HfsOpts {
+                node_size: 4096,
+                catalog_nodes: 64,
+                ..HfsOpts::default()
+            };
+            let mut hfs = HfsPlus::format(&mut mem, &opts).unwrap();
+            for d in 0..12 {
+                hfs.create_dir(&mut mem, &format!("/d{d}"), 0o755, 0, 0, 0)
+                    .unwrap();
+                for i in 0..150 {
+                    let body = [b'a' + (i % 26) as u8];
+                    hfs.create_file(
+                        &mut mem,
+                        &format!("/d{d}/f{i:03}"),
+                        &mut &body[..],
+                        1,
+                        0o644,
+                        0,
+                        0,
+                        0,
+                    )
+                    .unwrap();
+                }
+            }
+            hfs.set_xattr(&mut mem, "/d3/f007", "user.k", b"v").unwrap();
+            hfs.write_resource_fork(&mut mem, "/d5/f001", &mut &rsrc[..], 3000)
+                .unwrap();
+            hfs.flush(&mut mem).unwrap();
+        }
+        let mut dev = Counting::new(mem);
+        let _eager = HfsPlus::open(&mut dev).unwrap();
+        let eager_bytes = dev.read_bytes;
+        dev.reset();
+
+        let mut fs = AnyFs::open(&mut dev).unwrap();
+        assert_eq!(fs.kind(), FsKind::HfsPlus);
+        assert_eq!(fs.list(&mut dev, "/d3").unwrap().len(), 150);
+        let mut out = Vec::new();
+        fs.copy_file_to(&mut dev, "/d7/f100", &mut out).unwrap();
+        assert_eq!(out, [b'a' + (100 % 26) as u8]);
+        assert_eq!(fs.read_resource_fork(&mut dev, "/d5/f001").unwrap(), rsrc);
+        let xattrs = fs
+            .as_filesystem_dyn(|f| f.list_xattrs(&mut dev, std::path::Path::new("/d3/f007")))
+            .unwrap();
+        assert_eq!(xattrs.len(), 1);
+        assert_eq!(xattrs[0].value, b"v");
+        let bytes = dev.read_bytes;
+        assert!(
+            bytes * 2 < eager_bytes && bytes <= 64 * 4096,
+            "AnyFs on HFS+: {bytes} bytes read (eager open alone: {eager_bytes})"
+        );
+
+        // (The only variant in an hfs-plus-only build.)
+        #[allow(irrefutable_let_patterns)]
+        let AnyFs::HfsPlus(hfs) = &mut fs else {
+            panic!("expected HFS+");
+        };
+        assert!(hfs.entry_info("/d3").is_err());
+        hfs.load_writer_state(&mut dev).unwrap();
+        assert_eq!(
+            hfs.entry_info("/d3/f007").unwrap().kind,
+            crate::fs::EntryKind::Regular
+        );
     }
 
     #[test]

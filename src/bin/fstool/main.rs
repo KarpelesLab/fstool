@@ -1494,8 +1494,10 @@ fn mount_cmd(image: Option<&str>, mountpoint: Option<&std::path::Path>) -> fstoo
             (Box::new(fstool::fs::xfs::Xfs::open(dev.as_mut())?), "xfs")
         }
         #[cfg(feature = "hfs-plus")]
+        // Lazily: every `Filesystem` method loads the writer state when
+        // it has to, so a mount that only reads never loads the catalog.
         fstool::inspect::FsKind::HfsPlus => (
-            Box::new(fstool::fs::hfs_plus::HfsPlus::open(dev.as_mut())?),
+            Box::new(fstool::fs::hfs_plus::HfsPlus::open_lazy(dev.as_mut())?),
             "hfs+",
         ),
         #[cfg(feature = "apfs")]
