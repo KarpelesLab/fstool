@@ -68,6 +68,9 @@ use super::superblock::Superblock;
 /// Pump buffer used to stream `FileSource` content from host into 4 KiB
 /// data blocks. 64 KiB is the cap promised in the module docs.
 const PUMP_BUF: usize = 64 * 1024;
+/// Largest run of physically contiguous data blocks written with one
+/// device call while streaming a file in.
+const WRITE_RUN: usize = 256 * 1024;
 
 /// Inline-data byte budget. The inode literal area runs `0xD0..F2FS_BLK_CSUM_OFFSET`
 /// = 3884 bytes; we reserve the trailing 8 bytes for the node-footer
@@ -407,6 +410,10 @@ impl Writer {
         let mut logical_idx: u64 = 0;
         let mut written: u64 = 0;
         let mut blocks_alloc: u64 = 0;
+        // Blocks land in the run buffer while their addresses stay
+        // contiguous, and go to the device a run at a time.
+        let mut run: Vec<u8> = Vec::with_capacity(WRITE_RUN);
+        let mut run_start: u32 = 0;
 
         while written < total {
             // Refill pump.
@@ -445,13 +452,27 @@ impl Writer {
                 pump_pos += take;
                 filled += take;
             }
-            // Allocate + write the data block.
+            // Allocate the data block; write it with its contiguous
+            // predecessors.
             let phys = self.alloc_data_block()?;
-            dev.write_at(phys as u64 * bs, &block_buf)?;
+            let run_blocks = (run.len() / F2FS_BLKSIZE) as u32;
+            if !run.is_empty()
+                && (run.len() >= WRITE_RUN || phys != run_start.wrapping_add(run_blocks))
+            {
+                dev.write_at(run_start as u64 * bs, &run)?;
+                run.clear();
+            }
+            if run.is_empty() {
+                run_start = phys;
+            }
+            run.extend_from_slice(&block_buf);
             self.place_data_block(nid, logical_idx, phys)?;
             logical_idx += 1;
             written += filled as u64;
             blocks_alloc += 1;
+        }
+        if !run.is_empty() {
+            dev.write_at(run_start as u64 * bs, &run)?;
         }
         Ok((total, blocks_alloc))
     }

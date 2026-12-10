@@ -67,6 +67,10 @@ use constants::{F2FS_BLKSIZE, S_IFDIR, S_IFMT, S_IFREG};
 use dir::{RawDentry, decode_dentry_block, decode_inline_dentries};
 use inode::{F2fsInode, decode_inode_block};
 
+/// Offset of `i_dir_level` in an inode block: 92 bytes of fixed fields,
+/// then the 255-byte `i_name`.
+const I_DIR_LEVEL_OFFSET: usize = 92 + 255;
+
 /// Probe for either F2FS superblock copy.
 pub fn probe(dev: &mut dyn BlockDevice) -> Result<bool> {
     if dev.total_size() < SB_OFFSET_BACKUP + 4 {
@@ -279,13 +283,13 @@ impl F2fs {
                     "f2fs: '{path}': '{comp}' parent is not a directory"
                 )));
             }
-            let entries = self.list_inode(dev, &inode, &inode_block)?;
-            let Some(found) = entries.iter().find(|e| e.name == comp.as_bytes()) else {
+            let Some(found) = self.lookup_in_dir(dev, &inode, &inode_block, comp.as_bytes())?
+            else {
                 return Err(crate::Error::InvalidArgument(format!(
                     "f2fs: '{path}': '{comp}' not found"
                 )));
             };
-            ino = found.ino;
+            ino = found;
         }
         Ok(ino)
     }
@@ -299,6 +303,64 @@ impl F2fs {
         dev.read_at(addr.block as u64 * self.sb.block_size() as u64, &mut buf)?;
         let inode = decode_inode_block(&buf)?;
         Ok((buf, inode))
+    }
+
+    /// Find `name` in a directory and return its inode number.
+    ///
+    /// Block dentries are looked up the way the kernel's `f2fs_find_entry`
+    /// does: only the hash bucket the name falls in, level by level up to
+    /// `i_current_depth` — a couple of blocks per level instead of the
+    /// whole directory. A name the buckets don't hold (a casefolded or
+    /// encrypted directory, or an image laid out by a tool that ignores
+    /// the hash) falls back to a full scan, so results never differ from
+    /// [`Self::list_inode`].
+    fn lookup_in_dir(
+        &self,
+        dev: &mut dyn BlockDevice,
+        inode: &F2fsInode,
+        inode_block: &[u8],
+        name: &[u8],
+    ) -> Result<Option<u32>> {
+        let find = |entries: Vec<RawDentry>| entries.into_iter().find(|e| e.name == name);
+        if inode.is_inline_dentry() {
+            return Ok(find(decode_inline_dentries(inode, inode_block)?).map(|e| e.ino));
+        }
+        const CASEFOLD_FL: u32 = 0x4000_0000;
+        let total_blocks = inode.size.div_ceil(F2FS_BLKSIZE as u64);
+        let depth = inode_block
+            .get(0x48..0x4C)
+            .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+        let dir_level = inode_block.get(I_DIR_LEVEL_OFFSET).copied().unwrap_or(0);
+        let hashed = depth > 0
+            && depth <= dir::MAX_DIR_HASH_DEPTH
+            && inode.flags & CASEFOLD_FL == 0
+            && total_blocks <= self.sb.block_count
+            && name != b"."
+            && name != b"..";
+        if hashed {
+            let hash = dir::f2fs_dentry_hash(name);
+            let mut nodes = file::NodeCache::default();
+            let mut buf = vec![0u8; F2FS_BLKSIZE];
+            for level in 0..depth {
+                let nbucket = dir::dir_buckets(level, dir_level);
+                let first = dir::dir_block_index(level, dir_level, hash % nbucket);
+                if first >= total_blocks {
+                    break;
+                }
+                let end = (first + dir::bucket_blocks(level) as u64).min(total_blocks);
+                for i in first..end {
+                    let phys = file::map_block(dev, &self.sb, &self.cp, inode, i, &mut nodes)?;
+                    if phys == 0 || phys == constants::NEW_ADDR {
+                        continue;
+                    }
+                    dev.read_at(phys as u64 * self.sb.block_size() as u64, &mut buf)?;
+                    if let Some(e) = find(decode_dentry_block(&buf)?) {
+                        return Ok(Some(e.ino));
+                    }
+                }
+            }
+        }
+        Ok(find(self.list_inode(dev, inode, inode_block)?).map(|e| e.ino))
     }
 
     /// List the entries of a directory inode (handles inline + block).
@@ -325,8 +387,9 @@ impl F2fs {
         }
         let mut out = Vec::new();
         let mut buf = vec![0u8; F2FS_BLKSIZE];
+        let mut nodes = file::NodeCache::default();
         for i in 0..total_blocks {
-            let phys = file::logical_to_physical(dev, &self.sb, &self.cp, inode, i)?;
+            let phys = file::map_block(dev, &self.sb, &self.cp, inode, i, &mut nodes)?;
             if phys == 0 || phys == constants::NEW_ADDR {
                 continue;
             }
@@ -1986,5 +2049,174 @@ mod tests {
         let mut buf2 = [0u8; 32];
         h.read_exact(&mut buf2).unwrap();
         assert_eq!(&buf2[..], &data[11..43]);
+    }
+
+    /// Streaming a file past the in-inode pointers costs one read per
+    /// data block (the direct node is decoded once per 1018 blocks, not
+    /// re-read with its NAT page for every block), and a large read buffer
+    /// turns physically contiguous blocks into single reads.
+    #[test]
+    fn streaming_reads_cache_node_blocks_and_coalesce_runs() {
+        use super::constants::ADDRS_PER_INODE;
+        use crate::block::test_util::Counting;
+        use std::io::Read;
+
+        let mut dev = Counting::new(MemoryBackend::new(16 * 1024 * 1024));
+        let opts = super::FormatOpts {
+            log_blocks_per_seg: 2,
+            ..super::FormatOpts::default()
+        };
+        let mut fs = F2fs::format(&mut dev, &opts).unwrap();
+        let n_blocks = ADDRS_PER_INODE + 1100;
+        let payload: Vec<u8> = (0..(n_blocks * F2FS_BLKSIZE - 100))
+            .map(|i| (i as u32).wrapping_mul(2_654_435_761).rotate_right(7) as u8)
+            .collect();
+        fs.create_file(
+            &mut dev,
+            std::path::Path::new("/huge.bin"),
+            crate::fs::FileSource::Reader {
+                reader: Box::new(std::io::Cursor::new(payload.clone())),
+                len: payload.len() as u64,
+            },
+            crate::fs::FileMeta::default(),
+        )
+        .unwrap();
+        fs.flush(&mut dev).unwrap();
+
+        let mut fs2 = F2fs::open(&mut dev).unwrap();
+        for (chunk, bound) in [
+            // Block at a time: one read per block plus a handful.
+            (F2FS_BLKSIZE, n_blocks + 32),
+            // 1 MiB at a time: runs are at least a segment (4 blocks) long.
+            (1024 * 1024, n_blocks / 3),
+        ] {
+            dev.reset();
+            let mut r = fs2.open_file_reader(&mut dev, "/huge.bin").unwrap();
+            let mut out = Vec::with_capacity(payload.len());
+            let mut buf = vec![0u8; chunk];
+            loop {
+                let n = r.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            drop(r);
+            assert!(out == payload, "contents differ reading {chunk} at a time");
+            assert!(
+                dev.reads <= bound,
+                "{} reads for {n_blocks} blocks, {chunk} at a time",
+                dev.reads
+            );
+        }
+    }
+
+    /// Streaming a file in writes physically contiguous data blocks a run
+    /// at a time rather than one device call per 4 KiB block.
+    #[test]
+    fn streaming_writes_coalesce_contiguous_blocks() {
+        use crate::block::test_util::Counting;
+        use std::io::Read;
+
+        let mut dev = Counting::new(MemoryBackend::new(8 * 1024 * 1024));
+        let opts = super::FormatOpts {
+            log_blocks_per_seg: 2,
+            ..super::FormatOpts::default()
+        };
+        let mut fs = F2fs::format(&mut dev, &opts).unwrap();
+        let n_blocks = 600usize;
+        let payload: Vec<u8> = (0..(n_blocks * F2FS_BLKSIZE - 5))
+            .map(|i| (i as u32).wrapping_mul(2_246_822_519).rotate_right(9) as u8)
+            .collect();
+        dev.reset();
+        fs.create_file(
+            &mut dev,
+            std::path::Path::new("/f.bin"),
+            crate::fs::FileSource::Reader {
+                reader: Box::new(std::io::Cursor::new(payload.clone())),
+                len: payload.len() as u64,
+            },
+            crate::fs::FileMeta::default(),
+        )
+        .unwrap();
+        assert!(
+            dev.writes <= 40,
+            "{} writes for {n_blocks} blocks",
+            dev.writes
+        );
+        assert!(dev.written_bytes >= (n_blocks * F2FS_BLKSIZE) as u64);
+        fs.flush(&mut dev).unwrap();
+
+        let mut fs2 = F2fs::open(&mut dev).unwrap();
+        let mut out = Vec::new();
+        fs2.open_file_reader(&mut dev, "/f.bin")
+            .unwrap()
+            .read_to_end(&mut out)
+            .unwrap();
+        assert!(out == payload, "contents differ");
+    }
+
+    /// Path lookups read only the hash buckets a name can live in, not the
+    /// whole directory.
+    #[test]
+    fn lookups_read_only_the_hash_bucket() {
+        use crate::block::test_util::Counting;
+
+        let mut dev = Counting::new(MemoryBackend::new(16 * 1024 * 1024));
+        let opts = super::FormatOpts {
+            log_blocks_per_seg: 2,
+            ..super::FormatOpts::default()
+        };
+        let mut fs = F2fs::format(&mut dev, &opts).unwrap();
+        fs.create_dir(
+            &mut dev,
+            std::path::Path::new("/d"),
+            crate::fs::FileMeta::default(),
+        )
+        .unwrap();
+        let n = 1200usize;
+        for i in 0..n {
+            fs.create_file(
+                &mut dev,
+                std::path::Path::new(&format!("/d/entry_{i:05}")),
+                crate::fs::FileSource::Reader {
+                    reader: Box::new(std::io::Cursor::new(vec![b'.'; 1])),
+                    len: 1,
+                },
+                crate::fs::FileMeta::default(),
+            )
+            .unwrap();
+        }
+        fs.flush(&mut dev).unwrap();
+
+        let mut fs2 = F2fs::open(&mut dev).unwrap();
+        let dir = fs2.resolve_path(&mut dev, "/d").unwrap();
+        let (raw, inode) = fs2.read_inode(&mut dev, dir).unwrap();
+        let depth = u32::from_le_bytes(raw[0x48..0x4C].try_into().unwrap()) as usize;
+        let dir_blocks = inode.size as usize / F2FS_BLKSIZE;
+        assert!(
+            depth >= 2,
+            "expected a multi-level directory, depth {depth}"
+        );
+
+        let mut found = std::collections::HashSet::new();
+        dev.reset();
+        for i in 0..n {
+            found.insert(
+                fs2.resolve_path(&mut dev, &format!("/d/entry_{i:05}"))
+                    .unwrap(),
+            );
+        }
+        assert_eq!(found.len(), n, "every name resolves to its own inode");
+        // Per lookup: the root and `/d` inodes (NAT page + inode block
+        // each, at most), then at most two blocks per hash level.
+        let per_lookup = 2 * 2 + 1 + 2 * depth;
+        assert!(
+            dev.reads <= n * per_lookup,
+            "{} reads for {n} lookups (depth {depth}, {dir_blocks} blocks)",
+            dev.reads
+        );
+        assert!(fs2.resolve_path(&mut dev, "/d/absent").is_err());
+        assert_eq!(fs2.list_path(&mut dev, "/d").unwrap().len(), n);
     }
 }

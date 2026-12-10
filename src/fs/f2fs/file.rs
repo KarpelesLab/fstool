@@ -33,6 +33,49 @@ pub fn logical_to_physical(
     inode: &F2fsInode,
     idx: u64,
 ) -> Result<u32> {
+    map_block(dev, sb, cp, inode, idx, &mut NodeCache::default())
+}
+
+/// The node blocks a mapping last went through, decoded, so that mapping
+/// neighbouring logical blocks costs no further NAT or node reads: one
+/// direct node covers 1018 consecutive blocks.
+#[derive(Debug, Default)]
+pub(crate) struct NodeCache {
+    /// Last direct node: `(nid, data-block pointers)`.
+    direct: Option<(u32, Vec<u32>)>,
+    /// Last indirect node one level above a direct node: `(nid, nids)`.
+    indirect: Option<(u32, Vec<u32>)>,
+    /// Last top-level node of the triple-indirect tree: `(nid, nids)`.
+    top: Option<(u32, Vec<u32>)>,
+}
+
+/// The decoded contents of node `nid`, through `slot`.
+fn cached_node<'c>(
+    dev: &mut dyn BlockDevice,
+    sb: &Superblock,
+    cp: &Checkpoint,
+    nid: u32,
+    slot: &'c mut Option<(u32, Vec<u32>)>,
+    decode: fn(&[u8]) -> Result<Vec<u32>>,
+) -> Result<&'c [u32]> {
+    if slot.as_ref().is_none_or(|(n, _)| *n != nid) {
+        let blk = lookup_node(dev, sb, cp, nid)?.block;
+        let mut buf = vec![0u8; F2FS_BLKSIZE];
+        dev.read_at(blk as u64 * sb.block_size() as u64, &mut buf)?;
+        *slot = Some((nid, decode(&buf)?));
+    }
+    Ok(&slot.as_ref().expect("filled above").1)
+}
+
+/// [`logical_to_physical`] through a [`NodeCache`].
+pub(crate) fn map_block(
+    dev: &mut dyn BlockDevice,
+    sb: &Superblock,
+    cp: &Checkpoint,
+    inode: &F2fsInode,
+    idx: u64,
+    cache: &mut NodeCache,
+) -> Result<u32> {
     // Region 1: direct in-inode pointers.
     if idx < ADDRS_PER_INODE as u64 {
         return Ok(inode.i_addr[idx as usize]);
@@ -43,7 +86,7 @@ pub fn logical_to_physical(
     for nid_idx in [NID_DIRECT_1, NID_DIRECT_2] {
         let span = ADDRS_PER_BLOCK as u64;
         if rel < span {
-            return resolve_via_direct_node(dev, sb, cp, inode.i_nid[nid_idx], rel as usize);
+            return via_direct(dev, sb, cp, inode.i_nid[nid_idx], rel as usize, cache);
         }
         rel -= span;
     }
@@ -54,7 +97,7 @@ pub fn logical_to_physical(
         if rel < span {
             let outer = (rel / ADDRS_PER_BLOCK as u64) as usize;
             let inner = (rel % ADDRS_PER_BLOCK as u64) as usize;
-            return resolve_via_indirect_node(dev, sb, cp, inode.i_nid[nid_idx], outer, inner);
+            return via_indirect(dev, sb, cp, inode.i_nid[nid_idx], outer, inner, cache);
         }
         rel -= span;
     }
@@ -70,15 +113,12 @@ pub fn logical_to_physical(
         if top_nid == 0 {
             return Ok(NULL_ADDR);
         }
-        let top_blk = lookup_node(dev, sb, cp, top_nid)?.block;
-        let mut blk = vec![0u8; F2FS_BLKSIZE];
-        dev.read_at(top_blk as u64 * sb.block_size() as u64, &mut blk)?;
-        let nids = decode_indirect_node(&blk)?;
+        let nids = cached_node(dev, sb, cp, top_nid, &mut cache.top, decode_indirect_node)?;
         let mid_nid = nids[outer];
         if mid_nid == 0 {
             return Ok(NULL_ADDR);
         }
-        return resolve_via_indirect_node(dev, sb, cp, mid_nid, mid, inner);
+        return via_indirect(dev, sb, cp, mid_nid, mid, inner, cache);
     }
 
     Err(crate::Error::InvalidImage(format!(
@@ -86,39 +126,36 @@ pub fn logical_to_physical(
     )))
 }
 
-fn resolve_via_direct_node(
+fn via_direct(
     dev: &mut dyn BlockDevice,
     sb: &Superblock,
     cp: &Checkpoint,
     nid: u32,
     inner: usize,
+    cache: &mut NodeCache,
 ) -> Result<u32> {
     if nid == 0 {
         return Ok(NULL_ADDR);
     }
-    let blk = lookup_node(dev, sb, cp, nid)?.block;
-    let mut buf = vec![0u8; F2FS_BLKSIZE];
-    dev.read_at(blk as u64 * sb.block_size() as u64, &mut buf)?;
-    let ptrs = decode_direct_node(&buf)?;
+    let ptrs = cached_node(dev, sb, cp, nid, &mut cache.direct, decode_direct_node)?;
     Ok(ptrs[inner])
 }
 
-fn resolve_via_indirect_node(
+fn via_indirect(
     dev: &mut dyn BlockDevice,
     sb: &Superblock,
     cp: &Checkpoint,
     nid: u32,
     outer: usize,
     inner: usize,
+    cache: &mut NodeCache,
 ) -> Result<u32> {
     if nid == 0 {
         return Ok(NULL_ADDR);
     }
-    let blk = lookup_node(dev, sb, cp, nid)?.block;
-    let mut buf = vec![0u8; F2FS_BLKSIZE];
-    dev.read_at(blk as u64 * sb.block_size() as u64, &mut buf)?;
-    let nids = decode_indirect_node(&buf)?;
-    resolve_via_direct_node(dev, sb, cp, nids[outer], inner)
+    let nids = cached_node(dev, sb, cp, nid, &mut cache.indirect, decode_indirect_node)?;
+    let direct = nids[outer];
+    via_direct(dev, sb, cp, direct, inner, cache)
 }
 
 /// Streaming `Read`er over a regular file's body. Pulls one 4 KiB block
@@ -132,6 +169,8 @@ pub struct FileReader<'a> {
     pub(crate) pos: u64,
     pub(crate) block_buf: Vec<u8>,
     pub(crate) cached_block: u64,
+    /// Node blocks the last mapping went through.
+    pub(crate) nodes: NodeCache,
 }
 
 impl<'a> FileReader<'a> {
@@ -151,6 +190,7 @@ impl<'a> FileReader<'a> {
             pos: 0,
             block_buf: vec![0u8; F2FS_BLKSIZE],
             cached_block: u64::MAX,
+            nodes: NodeCache::default(),
         })
     }
 
@@ -169,8 +209,7 @@ impl<'a> FileReader<'a> {
             self.cached_block = idx;
             return Ok(());
         }
-        let phys = logical_to_physical(self.dev, &self.sb, &self.cp, &self.inode, idx)
-            .map_err(std::io::Error::other)?;
+        let phys = self.map(idx)?;
         if phys == NULL_ADDR || phys == NEW_ADDR {
             self.block_buf.fill(0);
         } else {
@@ -184,6 +223,54 @@ impl<'a> FileReader<'a> {
         self.cached_block = idx;
         Ok(())
     }
+
+    /// Physical block of logical block `idx`.
+    fn map(&mut self, idx: u64) -> std::io::Result<u32> {
+        map_block(
+            self.dev,
+            &self.sb,
+            &self.cp,
+            &self.inode,
+            idx,
+            &mut self.nodes,
+        )
+        .map_err(std::io::Error::other)
+    }
+
+    /// Serve a block-aligned read of whole blocks straight into `out`,
+    /// one device read per physically contiguous run. Returns 0 when the
+    /// read doesn't qualify (inline data, a hole, a partial last block),
+    /// leaving it to the block-at-a-time path.
+    fn read_run(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let bs = F2FS_BLKSIZE as u64;
+        if self.inode.is_inline_data() || !self.pos.is_multiple_of(bs) {
+            return Ok(0);
+        }
+        let whole = (self.inode.size - self.pos) / bs;
+        let want = (out.len() as u64 / bs).min(whole);
+        if want < 2 {
+            return Ok(0);
+        }
+        let idx = self.pos / bs;
+        let first = self.map(idx)?;
+        if first == NULL_ADDR || first == NEW_ADDR {
+            return Ok(0);
+        }
+        let mut run = 1u64;
+        while run < want {
+            let next = self.map(idx + run)?;
+            if next != first.wrapping_add(run as u32) || next == NULL_ADDR || next == NEW_ADDR {
+                break;
+            }
+            run += 1;
+        }
+        let n = (run * bs) as usize;
+        self.dev
+            .read_at(first as u64 * self.sb.block_size() as u64, &mut out[..n])
+            .map_err(std::io::Error::other)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
 }
 
 impl<'a> Read for FileReader<'a> {
@@ -191,6 +278,10 @@ impl<'a> Read for FileReader<'a> {
         let total = self.inode.size;
         if self.pos >= total || out.is_empty() {
             return Ok(0);
+        }
+        let n = self.read_run(out)?;
+        if n > 0 {
+            return Ok(n);
         }
         let bs = F2FS_BLKSIZE as u64;
         let idx = self.pos / bs;
