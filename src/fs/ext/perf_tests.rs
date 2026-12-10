@@ -694,3 +694,36 @@ fn flush_writes_only_changed_inodes() {
         assert_eq!(inode.file_size(), 1);
     }
 }
+
+/// The allocator starts past groups it has already exhausted, yet still
+/// hands back a block freed in an earlier group first, as the scan from
+/// group 0 did.
+#[test]
+fn allocator_skips_exhausted_groups_but_reuses_freed_blocks() {
+    let (mut ext, _dev) = format(FsKind::Ext2, 1024, 65536, 2048);
+    let g1_start = ext.layout.groups[1].start_block;
+    let g2_start = ext.layout.groups[2].start_block;
+    let mut last = 0u32;
+    let mut in_g0 = Vec::new();
+    // Fill group 0 and 1 and step into group 2.
+    loop {
+        let b = ext.alloc_data_block().unwrap();
+        assert!(b > last, "allocation went backwards: {b} after {last}");
+        last = b;
+        if b < g1_start {
+            in_g0.push(b);
+        }
+        if b >= g2_start {
+            break;
+        }
+    }
+    assert!(ext.alloc_group_hint >= 2, "hint {}", ext.alloc_group_hint);
+    // Free two blocks in group 0: they come back lowest first, then the
+    // allocator resumes in group 2.
+    let (a, b) = (in_g0[10], in_g0[3]);
+    ext.free_block(a);
+    ext.free_block(b);
+    assert_eq!(ext.alloc_data_block().unwrap(), b);
+    assert_eq!(ext.alloc_data_block().unwrap(), a);
+    assert_eq!(ext.alloc_data_block().unwrap(), last + 1);
+}

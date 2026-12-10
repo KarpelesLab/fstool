@@ -430,6 +430,11 @@ pub struct Ext {
     /// group is treated as dirty, since even clean descriptors would now
     /// encode differently.
     gdt_ctx: Option<GdtCtx>,
+    /// Every group below this index has no free block at or past its
+    /// allocation cursor, so [`Self::alloc_data_block`] starts here
+    /// instead of re-checking each exhausted group on every call (O(groups)
+    /// per block on a large image). Lowered by [`Self::free_block`].
+    alloc_group_hint: usize,
     /// Set of block numbers present in `dir_blocks`, for O(1) membership
     /// checks. Cleared with `dir_blocks` at each flush.
     dir_block_set: std::collections::HashSet<u32>,
@@ -644,6 +649,7 @@ impl Ext {
             data_block_idx: std::collections::HashMap::new(),
             dir_fill_hints: std::collections::HashMap::new(),
             gdt_ctx: None,
+            alloc_group_hint: 0,
             dir_block_set: std::collections::HashSet::new(),
             // During format the journal SB is staged in `data_blocks`
             // and the file system as a whole is being assembled fresh;
@@ -2245,7 +2251,8 @@ impl Ext {
     /// (good for extent coalescing) and spill into later groups when a group
     /// fills up.
     pub(crate) fn alloc_data_block(&mut self) -> Result<u32> {
-        for gi in 0..self.layout.groups.len() {
+        let first = self.alloc_group_hint.min(self.layout.groups.len());
+        for gi in first..self.layout.groups.len() {
             let layout_g = self.layout.groups[gi];
             let start_rel = layout_g.data_start - layout_g.start_block;
             let group_blocks = layout_g.end_block - layout_g.start_block + 1;
@@ -2254,21 +2261,33 @@ impl Ext {
             // linear scan was O(allocated) per call and dominated the
             // 100 k-file repack profile (~35 % of total Ir).
             let cursor = self.groups[gi].next_free_block_bit.max(start_rel);
-            if cursor >= group_blocks {
-                continue;
-            }
-            let bitmap = &mut self.groups[gi].block_bitmap;
-            for bit in cursor..group_blocks {
-                if !test_bit(bitmap, bit) {
-                    set_bit(bitmap, bit);
-                    self.groups[gi].next_free_block_bit = bit + 1;
-                    self.groups[gi].dirty = true;
-                    return Ok(layout_g.start_block + bit);
+            if cursor < group_blocks {
+                let bitmap = &mut self.groups[gi].block_bitmap;
+                let mut bit = cursor;
+                while bit < group_blocks {
+                    // Step over a fully-allocated byte at once.
+                    if bit.is_multiple_of(8)
+                        && bit + 8 <= group_blocks
+                        && bitmap[(bit / 8) as usize] == 0xFF
+                    {
+                        bit += 8;
+                        continue;
+                    }
+                    if !test_bit(bitmap, bit) {
+                        set_bit(bitmap, bit);
+                        self.groups[gi].next_free_block_bit = bit + 1;
+                        self.groups[gi].dirty = true;
+                        return Ok(layout_g.start_block + bit);
+                    }
+                    bit += 1;
                 }
+                // No free bit at-or-past the cursor — mark the group
+                // exhausted so the next call skips straight past it.
+                self.groups[gi].next_free_block_bit = group_blocks;
             }
-            // No free bit at-or-past the cursor — mark the group exhausted
-            // so the next call skips straight to the next group.
-            self.groups[gi].next_free_block_bit = group_blocks;
+            if gi == self.alloc_group_hint {
+                self.alloc_group_hint = gi + 1;
+            }
         }
         Err(crate::Error::Unsupported(
             "ext: filesystem has no free data blocks".into(),
@@ -4193,6 +4212,7 @@ impl Ext {
                 if bit < self.groups[gi].next_free_block_bit {
                     self.groups[gi].next_free_block_bit = bit;
                 }
+                self.alloc_group_hint = self.alloc_group_hint.min(gi);
                 return;
             }
         }
@@ -4537,6 +4557,7 @@ impl Ext {
             data_block_idx: std::collections::HashMap::new(),
             dir_fill_hints: std::collections::HashMap::new(),
             gdt_ctx: None,
+            alloc_group_hint: 0,
             dir_block_set: std::collections::HashSet::new(),
             // Opened (vs. just-formatted) images go through the journal
             // path on flush. `open()` itself runs JBD2 replay before
@@ -4566,6 +4587,7 @@ impl Ext {
         // Same path as `open`, so `*_UNINIT` groups are synthesised (and
         // never trusted verbatim) after a replay too.
         self.groups = load_group_states(dev, &mut self.layout, &self.sb, &gdt)?;
+        self.alloc_group_hint = 0;
         Ok(())
     }
 
