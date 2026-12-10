@@ -692,3 +692,45 @@ fn reads_through_a_sparing_table() {
     );
     assert_eq!(read_all(&mut fs, &mut dev, "/file.txt"), b"through the map");
 }
+
+/// Lookups reuse decoded File Entries: once `list` has read a directory
+/// and its children's entries, stat-ing every child (through four levels
+/// of ancestors) reads nothing more, and listings index names.
+#[test]
+fn getattr_after_list_reads_nothing() {
+    use crate::block::test_util::Counting;
+    let mut dev = MemoryBackend::new(16 << 20);
+    let mut fs = Udf::format(&mut dev, &FormatOpts::default()).unwrap();
+    let n = 200;
+    for i in 0..n {
+        let data = format!("file {i}\n");
+        add(
+            &mut fs,
+            &mut dev,
+            &format!("/a/b/c/many/f-{i:03}"),
+            data.as_bytes(),
+            0o644,
+        );
+    }
+    fs.flush(&mut dev).unwrap();
+
+    let mut dev = Counting::new(dev);
+    let mut fs = Udf::open(&mut dev).unwrap();
+    let list = fs.list(&mut dev, Path::new("/a/b/c/many")).unwrap();
+    assert_eq!(list.len(), n);
+    dev.reset();
+    for i in 0..n {
+        let a = fs
+            .getattr(&mut dev, Path::new(&format!("/a/b/c/many/f-{i:03}")))
+            .unwrap();
+        assert_eq!(a.kind, EntryKind::Regular);
+        assert_eq!(a.size, format!("file {i}\n").len() as u64);
+        assert_eq!(a.mode & 0o777, 0o644);
+    }
+    assert_eq!(dev.reads, 0, "getattr re-read the device");
+    assert_eq!(
+        read_all(&mut fs, &mut dev, "/a/b/c/many/f-042"),
+        b"file 42\n"
+    );
+    assert!(fs.getattr(&mut dev, Path::new("/a/b/c/many/nope")).is_err());
+}

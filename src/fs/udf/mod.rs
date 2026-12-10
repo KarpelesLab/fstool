@@ -71,6 +71,9 @@ use write::UdfWriter;
 
 /// Directory entries kept in the listing cache before it is cleared.
 const CACHE_ENTRIES: usize = 1 << 20;
+/// Approximate bytes of decoded File Entries kept before that cache is
+/// cleared.
+const INODE_CACHE_BYTES: usize = 32 << 20;
 /// Path components resolved for one lookup.
 const MAX_PATH_DEPTH: usize = 4096;
 
@@ -79,8 +82,22 @@ const MAX_PATH_DEPTH: usize = 4096;
 pub struct Udf {
     vol: Option<Volume>,
     writer: Option<Box<UdfWriter>>,
-    cache: HashMap<LbAddr, std::sync::Arc<Vec<Fid>>>,
+    cache: HashMap<LbAddr, std::sync::Arc<Listing>>,
     cached: usize,
+    /// Decoded File Entries, so a lookup doesn't re-read (and re-walk the
+    /// allocation-descriptor chain of) every ancestor directory's ICB on
+    /// each call, and a `getattr` after `list` reuses the entry `list`
+    /// already decoded.
+    inodes: HashMap<LbAddr, Inode>,
+    /// Approximate bytes held by `inodes`.
+    inode_bytes: usize,
+}
+
+/// A directory's File Identifiers plus a name index (first entry of a
+/// name wins, as a linear scan would).
+struct Listing {
+    fids: Vec<Fid>,
+    by_name: HashMap<String, usize>,
 }
 
 impl std::fmt::Debug for Udf {
@@ -124,6 +141,8 @@ impl Udf {
             writer: None,
             cache: HashMap::new(),
             cached: 0,
+            inodes: HashMap::new(),
+            inode_bytes: 0,
         })
     }
 
@@ -136,6 +155,8 @@ impl Udf {
             writer: Some(Box::new(UdfWriter::new(dev, opts.clone())?)),
             cache: HashMap::new(),
             cached: 0,
+            inodes: HashMap::new(),
+            inode_bytes: 0,
         })
     }
 
@@ -182,25 +203,52 @@ impl Udf {
         &mut self,
         dev: &mut dyn BlockDevice,
         ino: &Inode,
-    ) -> Result<std::sync::Arc<Vec<Fid>>> {
+    ) -> Result<std::sync::Arc<Listing>> {
         if let Some(l) = self.cache.get(&ino.loc) {
             return Ok(l.clone());
         }
         let vol = self.vol()?;
-        let list = std::sync::Arc::new(vol.read_dir(dev, ino)?);
-        if self.cached + list.len() > CACHE_ENTRIES {
+        let fids = vol.read_dir(dev, ino)?;
+        let mut by_name = HashMap::with_capacity(fids.len());
+        for (i, f) in fids.iter().enumerate() {
+            by_name.entry(f.name.clone()).or_insert(i);
+        }
+        let list = std::sync::Arc::new(Listing { fids, by_name });
+        if self.cached + list.fids.len() > CACHE_ENTRIES {
             self.cache.clear();
             self.cached = 0;
         }
-        self.cached += list.len();
+        self.cached += list.fids.len();
         self.cache.insert(ino.loc, list.clone());
         Ok(list)
+    }
+
+    /// The File Entry at `loc`, decoded once and then served from the
+    /// inode cache.
+    fn inode(&mut self, dev: &mut dyn BlockDevice, loc: LbAddr) -> Result<Inode> {
+        if let Some(ino) = self.inodes.get(&loc) {
+            return Ok(ino.clone());
+        }
+        let ino = self.vol()?.read_inode(dev, loc)?;
+        let bytes = 128
+            + ino.ea.len()
+            + match &ino.data {
+                InodeData::Inline(d) => d.len(),
+                InodeData::Extents(e) => e.len() * std::mem::size_of::<read::Extent>(),
+            };
+        if self.inode_bytes + bytes > INODE_CACHE_BYTES {
+            self.inodes.clear();
+            self.inode_bytes = 0;
+        }
+        self.inode_bytes += bytes;
+        self.inodes.insert(loc, ino.clone());
+        Ok(ino)
     }
 
     /// Resolve `path` to its File Entry.
     fn resolve(&mut self, dev: &mut dyn BlockDevice, path: &str) -> Result<Inode> {
         let root = self.vol()?.root;
-        let mut cur = self.vol()?.read_inode(dev, root.loc)?;
+        let mut cur = self.inode(dev, root.loc)?;
         for (depth, comp) in path.split('/').filter(|c| !c.is_empty()).enumerate() {
             if depth >= MAX_PATH_DEPTH {
                 return Err(crate::Error::InvalidArgument("udf: path too deep".into()));
@@ -211,12 +259,9 @@ impl Udf {
                 )));
             }
             let list = self.dir_listing(dev, &cur)?;
-            let fid = list
-                .iter()
-                .find(|f| f.name == comp)
-                .ok_or_else(|| not_found(path))?;
-            let loc = fid.icb.loc;
-            cur = self.vol()?.read_inode(dev, loc)?;
+            let &i = list.by_name.get(comp).ok_or_else(|| not_found(path))?;
+            let loc = list.fids[i].icb.loc;
+            cur = self.inode(dev, loc)?;
         }
         Ok(cur)
     }
@@ -565,10 +610,10 @@ impl crate::fs::Filesystem for Udf {
             )));
         }
         let list = self.dir_listing(dev, &dir)?;
-        let vol = self.vol()?;
-        let mut out = Vec::with_capacity(list.len());
-        for f in list.iter() {
-            let ino = vol.read_inode(dev, f.icb.loc)?;
+        let mut out = Vec::with_capacity(list.fids.len());
+        for f in list.fids.iter() {
+            let ino = self.inode(dev, f.icb.loc)?;
+            let vol = self.vol()?;
             let mut kind = kind_of(ino.file_type);
             if f.characteristics & FID_DIR != 0 {
                 kind = EntryKind::Dir;
