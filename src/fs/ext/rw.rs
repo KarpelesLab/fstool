@@ -81,7 +81,15 @@ pub struct Ext2FileHandle<'a> {
     /// Set when `extent_cache.runs` has been changed but not yet packed
     /// back into `i_block` / the on-disk tree.
     extent_dirty: bool,
+    /// Set by [`Self::write_at_pos`] while allocating a data block it is
+    /// about to overwrite whole: zero-filling it first would only be
+    /// overwritten. Tree (indirect / index) blocks are zeroed regardless.
+    skip_data_zero: bool,
 }
+
+/// Most blocks [`Ext2FileHandle::write_at_pos`] /
+/// [`Ext2FileHandle::read_at_pos`] move in one device call.
+const MAX_IO_RUN_BLOCKS: u64 = 256;
 
 impl<'a> Ext2FileHandle<'a> {
     /// Construct from an existing regular-file inode. Caller is
@@ -104,6 +112,7 @@ impl<'a> Ext2FileHandle<'a> {
             len,
             extent_cache: None,
             extent_dirty: false,
+            skip_data_zero: false,
         })
     }
 
@@ -415,13 +424,6 @@ impl<'a> Ext2FileHandle<'a> {
         Ok(())
     }
 
-    /// Read the current set of leaf extents (flat list across all leaves).
-    /// Equivalent to [`Self::extent_state`] but discards the leaf-block
-    /// tracking — used by read-only paths.
-    fn read_extent_runs(&mut self) -> Result<Vec<ExtentRun>> {
-        Ok(self.extent_state()?.runs.clone())
-    }
-
     /// Stamp a new extent run list onto the staged inode, re-packing the
     /// tree into whatever depth the run count requires:
     ///   - ≤ 4 runs → depth-0 inline (no on-disk tree blocks).
@@ -504,19 +506,23 @@ impl<'a> Ext2FileHandle<'a> {
     /// preallocated blocks read back as zeroes rather than as whatever
     /// the disk still holds there.
     /// Reads the leaf block on demand when the tree is depth-1.
+    ///
+    /// The cached run list is sorted by `logical`, so this is a binary
+    /// search, the same lookup [`Self::get_or_alloc_block_extent`] uses.
+    /// It used to clone the whole run list and scan it for every block
+    /// read.
     fn read_logical_block_extent(&mut self, n: u32) -> Result<u32> {
-        let runs = self.read_extent_runs()?;
-        for r in &runs {
-            let len = r.actual_len();
-            if n >= r.logical && n < r.logical + len as u32 {
-                if r.is_unwritten() {
-                    return Ok(0);
-                }
-                let phys = r.physical + (n - r.logical) as u64;
-                return Ok(phys as u32);
-            }
+        self.extent_state()?;
+        let runs = self.runs();
+        let Some(i) = runs.partition_point(|r| r.logical <= n).checked_sub(1) else {
+            return Ok(0);
+        };
+        let r = runs[i];
+        if (n as u64) < r.logical as u64 + r.actual_len() as u64 && !r.is_unwritten() {
+            Ok((r.physical + (n - r.logical) as u64) as u32)
+        } else {
+            Ok(0)
         }
-        Ok(0)
     }
 
     /// Resolve logical block `n` against the extent tree, allocating a
@@ -558,7 +564,7 @@ impl<'a> Ext2FileHandle<'a> {
                 let len = r.actual_len() as u32;
                 let off = n - r.logical;
                 let phys = r.physical + off as u64;
-                self.zero_block_on_disk(phys as u32)?;
+                self.zero_new_data_block(phys as u32)?;
                 let mut repl: Vec<ExtentRun> = Vec::with_capacity(3);
                 if off > 0 {
                     repl.push(ExtentRun {
@@ -587,7 +593,7 @@ impl<'a> Ext2FileHandle<'a> {
 
         // Need a fresh physical block.
         let new_phys = self.ext.alloc_data_block()? as u64;
-        self.zero_block_on_disk(new_phys as u32)?;
+        self.zero_new_data_block(new_phys as u32)?;
 
         // `at` is the run immediately before `n`; `at + 1` (or 0) the
         // one immediately after. Only those two can possibly absorb the
@@ -745,7 +751,7 @@ impl<'a> Ext2FileHandle<'a> {
             let mut blk = self.staged_inode().block[n as usize];
             if blk == 0 {
                 blk = self.ext.alloc_data_block()?;
-                self.zero_block_on_disk(blk)?;
+                self.zero_new_data_block(blk)?;
                 self.staged_inode_mut().block[n as usize] = blk;
             }
             return Ok(blk);
@@ -766,7 +772,7 @@ impl<'a> Ext2FileHandle<'a> {
             let mut blk = read_u32_le(&buf, slot);
             if blk == 0 {
                 blk = self.ext.alloc_data_block()?;
-                self.zero_block_on_disk(blk)?;
+                self.zero_new_data_block(blk)?;
                 write_u32_le(&mut buf, slot, blk);
                 self.write_indirect_block(ind, &buf)?;
             }
@@ -796,7 +802,7 @@ impl<'a> Ext2FileHandle<'a> {
             let mut blk = read_u32_le(&inner, inner_slot);
             if blk == 0 {
                 blk = self.ext.alloc_data_block()?;
-                self.zero_block_on_disk(blk)?;
+                self.zero_new_data_block(blk)?;
                 write_u32_le(&mut inner, inner_slot, blk);
                 self.write_indirect_block(sub, &inner)?;
             }
@@ -838,7 +844,7 @@ impl<'a> Ext2FileHandle<'a> {
             let mut blk = read_u32_le(&inner, inner_slot);
             if blk == 0 {
                 blk = self.ext.alloc_data_block()?;
-                self.zero_block_on_disk(blk)?;
+                self.zero_new_data_block(blk)?;
                 write_u32_le(&mut inner, inner_slot, blk);
                 self.write_indirect_block(sub, &inner)?;
             }
@@ -1110,6 +1116,25 @@ impl<'a> Ext2FileHandle<'a> {
         Ok(())
     }
 
+    /// [`Self::zero_block_on_disk`] for a newly allocated *data* block,
+    /// skipped while [`Self::skip_data_zero`] says the caller is about to
+    /// overwrite the whole block anyway.
+    fn zero_new_data_block(&mut self, blk: u32) -> Result<()> {
+        if self.skip_data_zero {
+            return Ok(());
+        }
+        self.zero_block_on_disk(blk)
+    }
+
+    /// Write a pending run of whole blocks gathered by
+    /// [`Self::write_at_pos`]: `(device offset, data offset, length)`.
+    fn write_pending(&mut self, data: &[u8], run: &mut Option<(u64, usize, usize)>) -> Result<()> {
+        if let Some((abs, from, len)) = run.take() {
+            self.dev.write_at(abs, &data[from..from + len])?;
+        }
+        Ok(())
+    }
+
     /// Write `data` at byte offset `pos` of the file. Performs RMW on
     /// blocks where the write doesn't cover the whole block; whole-block
     /// writes go straight to the device. Allocates missing blocks via
@@ -1121,30 +1146,58 @@ impl<'a> Ext2FileHandle<'a> {
         let bs = self.ext.layout.block_size as u64;
         let mut written = 0u64;
         let mut cur_pos = pos;
+        // Whole blocks landing on consecutive physical blocks are merged
+        // into one device write; `pending` is that run.
+        let mut pending: Option<(u64, usize, usize)> = None;
+        let mut rmw: Vec<u8> = Vec::new();
         while written < data.len() as u64 {
             let n = (cur_pos / bs) as u32;
             let off_in_block = (cur_pos % bs) as usize;
             let space = bs as usize - off_in_block;
             let to_write = (data.len() - written as usize).min(space);
+            let from = written as usize;
+            let whole = off_in_block == 0 && to_write == bs as usize;
 
-            let blk = self.get_or_alloc_block(n)?;
+            // A block about to be overwritten whole needn't be zeroed
+            // first. On failure, land what is already gathered before
+            // reporting the error, as the block-at-a-time loop did.
+            self.skip_data_zero = whole;
+            let alloc = self.get_or_alloc_block(n);
+            self.skip_data_zero = false;
+            let blk = match alloc {
+                Ok(b) => b,
+                Err(e) => {
+                    self.write_pending(data, &mut pending)?;
+                    return Err(e);
+                }
+            };
             let abs = blk as u64 * bs;
 
-            if off_in_block == 0 && to_write == bs as usize {
-                // Whole-block write.
-                self.dev
-                    .write_at(abs, &data[written as usize..written as usize + to_write])?;
+            if whole {
+                match pending {
+                    Some((start, _, len))
+                        if start + len as u64 == abs && (len as u64) < MAX_IO_RUN_BLOCKS * bs =>
+                    {
+                        pending = pending.map(|(a, f, l)| (a, f, l + to_write));
+                    }
+                    _ => {
+                        self.write_pending(data, &mut pending)?;
+                        pending = Some((abs, from, to_write));
+                    }
+                }
             } else {
+                self.write_pending(data, &mut pending)?;
                 // RMW.
-                let mut buf = vec![0u8; bs as usize];
-                self.dev.read_at(abs, &mut buf)?;
-                buf[off_in_block..off_in_block + to_write]
-                    .copy_from_slice(&data[written as usize..written as usize + to_write]);
-                self.dev.write_at(abs, &buf)?;
+                rmw.resize(bs as usize, 0);
+                self.dev.read_at(abs, &mut rmw)?;
+                rmw[off_in_block..off_in_block + to_write]
+                    .copy_from_slice(&data[from..from + to_write]);
+                self.dev.write_at(abs, &rmw)?;
             }
             written += to_write as u64;
             cur_pos += to_write as u64;
         }
+        self.write_pending(data, &mut pending)?;
         // Update inode size if we extended past the previous EOF.
         if cur_pos > self.len {
             self.set_inode_size(cur_pos)?;
@@ -1166,17 +1219,34 @@ impl<'a> Ext2FileHandle<'a> {
             let n = (cur_pos / bs) as u32;
             let off_in_block = (cur_pos % bs) as usize;
             let space = bs as usize - off_in_block;
-            let to_read = (max - read).min(space);
+            let mut to_read = (max - read).min(space);
 
+            // Extend over following blocks that are physically
+            // consecutive (or, for a hole, also holes) and read the lot
+            // straight into `out` — no bounce buffer, one device call.
             let blk = self.read_logical_block(n)?;
+            let mut blocks = 1u64;
+            while read + to_read < max && blocks < MAX_IO_RUN_BLOCKS {
+                let next = self.read_logical_block(n + blocks as u32)?;
+                let continues = if blk == 0 {
+                    next == 0
+                } else {
+                    blk.checked_add(blocks as u32) == Some(next)
+                };
+                if !continues {
+                    break;
+                }
+                to_read += (max - read - to_read).min(bs as usize);
+                blocks += 1;
+            }
             if blk == 0 {
                 // Hole → zeros.
                 out[read..read + to_read].fill(0);
             } else {
-                let mut buf = vec![0u8; bs as usize];
-                self.dev.read_at(blk as u64 * bs, &mut buf)?;
-                out[read..read + to_read]
-                    .copy_from_slice(&buf[off_in_block..off_in_block + to_read]);
+                self.dev.read_at(
+                    blk as u64 * bs + off_in_block as u64,
+                    &mut out[read..read + to_read],
+                )?;
             }
             read += to_read;
             cur_pos += to_read as u64;

@@ -16,6 +16,10 @@ pub(super) struct CountingDev {
     pub write_bytes: u64,
     /// `(offset, len)` of every positional read since the last reset.
     pub read_log: Vec<(u64, usize)>,
+    /// Running totals of positional reads / writes that a test can watch
+    /// while a file handle holds the device borrowed. Never reset.
+    pub live_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub live_writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl CountingDev {
@@ -27,6 +31,8 @@ impl CountingDev {
             writes: 0,
             write_bytes: 0,
             read_log: Vec::new(),
+            live_reads: Default::default(),
+            live_writes: Default::default(),
         }
     }
 
@@ -82,12 +88,16 @@ impl BlockDevice for CountingDev {
         self.reads += 1;
         self.read_bytes += buf.len() as u64;
         self.read_log.push((offset, buf.len()));
+        self.live_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.read_at(offset, buf)
     }
 
     fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
         self.writes += 1;
         self.write_bytes += buf.len() as u64;
+        self.live_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.write_at(offset, buf)
     }
 }
@@ -509,4 +519,58 @@ fn streaming_file_data_is_written_in_chunks() {
     ext.flush(&mut dev).unwrap();
     let re = Ext::open(&mut dev).unwrap();
     assert_eq!(read_whole(&re, &mut dev, ino, body.len()), body);
+}
+
+/// Writing through an `open_file_rw` handle zero-filled every freshly
+/// allocated block and then wrote it again, one device call each, and
+/// read back through a per-block bounce buffer after cloning the whole
+/// extent list. Whole-block writes now skip the zero-fill and merge
+/// consecutive blocks; reads go straight into the caller's buffer.
+#[test]
+fn rw_handle_bulk_write_and_read() {
+    use crate::fs::{Filesystem as _, OpenFlags};
+    use std::io::Write as _;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let (mut ext, mut dev) = format(FsKind::Ext4, 4096, 4096, 256);
+    let body = pattern(128 * 4096, 11);
+    let writes = dev.live_writes.clone();
+    let reads = dev.live_reads.clone();
+    {
+        let mut h = ext
+            .open_file_rw(
+                &mut dev,
+                std::path::Path::new("/w.bin"),
+                OpenFlags {
+                    create: true,
+                    ..OpenFlags::default()
+                },
+                Some(FileMeta::with_mode(0o644)),
+            )
+            .unwrap();
+        let w0 = writes.load(Relaxed);
+        h.write_all(&body).unwrap();
+        let w = writes.load(Relaxed) - w0;
+        // 128 freshly allocated, consecutive blocks; was 256 calls.
+        assert!(w <= 4, "{w} device writes for 128 blocks");
+
+        h.seek(SeekFrom::Start(0)).unwrap();
+        let r0 = reads.load(Relaxed);
+        let mut got = vec![0u8; body.len()];
+        h.read_exact(&mut got).unwrap();
+        let r = reads.load(Relaxed) - r0;
+        assert_eq!(got, body);
+        assert!(r <= 4, "{r} device reads for 128 blocks");
+
+        // Unaligned overwrite in the middle still lands exactly.
+        h.seek(SeekFrom::Start(4096 * 10 + 100)).unwrap();
+        h.write_all(&[0xAB; 9000]).unwrap();
+        h.sync().unwrap();
+    }
+    ext.flush(&mut dev).unwrap();
+    let mut expect = body.clone();
+    expect[4096 * 10 + 100..4096 * 10 + 100 + 9000].fill(0xAB);
+    let re = Ext::open(&mut dev).unwrap();
+    let ino = re.path_to_inode(&mut dev, "/w.bin").unwrap();
+    assert_eq!(read_whole(&re, &mut dev, ino, expect.len()), expect);
 }
