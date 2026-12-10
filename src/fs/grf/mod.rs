@@ -232,10 +232,71 @@ impl Grf {
         Ok(plain)
     }
 
+    /// Forward reader over an unencrypted member: inflates its zlib
+    /// stream on demand, reading the compressed body off `dev` in
+    /// bounded chunks. Output is capped at `entry.size`, as in
+    /// [`Self::read_entry`].
+    fn stream_entry<'a>(
+        dev: &'a mut dyn BlockDevice,
+        entry: &Entry,
+    ) -> Result<impl Read + use<'a>> {
+        use compcol::Algorithm;
+        let abs = HEADER_SIZE as u64 + entry.pos as u64;
+        // Same validation as `read_entry`: the body must lie within the
+        // device and the compressed length within the aligned slot.
+        let dev_size = dev.total_size();
+        let end = abs.saturating_add(u64::from(entry.len_aligned));
+        if end > dev_size {
+            return Err(crate::Error::InvalidImage(format!(
+                "grf: entry body (pos {} len_aligned {}) past end of device size {}",
+                entry.pos, entry.len_aligned, dev_size
+            )));
+        }
+        if entry.len > entry.len_aligned {
+            return Err(crate::Error::InvalidImage(format!(
+                "grf: entry compressed len {} exceeds aligned buffer {}",
+                entry.len, entry.len_aligned
+            )));
+        }
+        let body = DevRange {
+            dev,
+            pos: abs,
+            remaining: u64::from(entry.len),
+        };
+        let dec = compcol::limit::LimitedDecoder::new(
+            compcol::zlib::Zlib::decoder(),
+            u64::from(entry.size),
+        );
+        Ok(compcol::io::DecoderReader::new(body, dec))
+    }
+
     /// Total wasted bytes inside the data area. A nonzero value
     /// means a repack would shrink the archive.
     pub fn wasted_space(&self) -> u64 {
         self.wasted_space
+    }
+}
+
+/// `Read` over a byte range of a block device, used to feed a member's
+/// compressed body to the streaming decoder.
+struct DevRange<'a> {
+    dev: &'a mut dyn BlockDevice,
+    pos: u64,
+    remaining: u64,
+}
+
+impl Read for DevRange<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = (buf.len() as u64).min(self.remaining) as usize;
+        if n == 0 {
+            return Ok(0);
+        }
+        self.dev
+            .read_at(self.pos, &mut buf[..n])
+            .map_err(std::io::Error::other)?;
+        self.pos += n as u64;
+        self.remaining -= n as u64;
+        Ok(n)
     }
 }
 
@@ -486,9 +547,14 @@ impl crate::fs::Filesystem for Grf {
             self.entries.get(&key).cloned().ok_or_else(|| {
                 crate::Error::InvalidArgument(format!("grf: no entry at {key:?}"))
             })?;
-        // TODO(streaming): grf member is whole-file zlib+DES; forward decode
-        // is inherently from-start, so `read_entry` materialises the whole
-        // body here. Acceptable for the forward path (no fake Seek offered).
+        // A plain (unencrypted) member is one zlib stream: inflate it as
+        // the caller reads, pulling compressed bytes off the device a chunk
+        // at a time, so reading the head of a large member costs only the
+        // head. Encrypted members are deciphered as a whole, so they still
+        // go through `read_entry`.
+        if entry.crypto_cycle().is_none() {
+            return Ok(Box::new(Self::stream_entry(dev, &entry)?));
+        }
         let bytes = self.read_entry(dev, &entry)?;
         Ok(Box::new(std::io::Cursor::new(bytes)))
     }
@@ -610,6 +676,61 @@ mod tests {
             assert_eq!(e.len_aligned % 4, 0);
             assert_eq!(&reopen.read_entry(&mut dev, &e).unwrap(), body);
         }
+    }
+
+    #[test]
+    fn read_file_streams_plain_member() {
+        use crate::block::test_util::Counting;
+        use std::io::Read;
+        // 4 MiB of xorshift noise: zlib can't shrink it, so the stored
+        // member is ~4 MiB of compressed bytes.
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let body: Vec<u8> = (0..4 * 1024 * 1024)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        let mut dev = Counting::new(MemoryBackend::new(10 * 1024 * 1024));
+        let mut grf = Grf::format(&mut dev, &FormatOpts::default()).unwrap();
+        grf.create_file(
+            &mut dev,
+            std::path::Path::new("/big.bin"),
+            FileSource::Reader {
+                reader: Box::new(std::io::Cursor::new(body.clone())),
+                len: body.len() as u64,
+            },
+            FileMeta::default(),
+        )
+        .unwrap();
+        grf.flush(&mut dev).unwrap();
+        let mut grf = Grf::open(&mut dev).unwrap();
+        assert!(grf.entries["big.bin"].len > 4 * 1024 * 1024);
+
+        // The first 4 KiB costs one input chunk, not the whole member.
+        dev.reset();
+        {
+            let mut r = grf
+                .read_file(&mut dev, std::path::Path::new("/big.bin"))
+                .unwrap();
+            let mut head = [0u8; 4096];
+            r.read_exact(&mut head).unwrap();
+            assert_eq!(&head[..], &body[..4096]);
+        }
+        assert!(dev.read_bytes <= 128 * 1024, "read {}", dev.read_bytes);
+
+        // A full read still returns the exact body, reading each
+        // compressed byte once.
+        dev.reset();
+        let mut got = Vec::new();
+        grf.read_file(&mut dev, std::path::Path::new("/big.bin"))
+            .unwrap()
+            .read_to_end(&mut got)
+            .unwrap();
+        assert_eq!(got, body);
+        assert_eq!(dev.read_bytes, u64::from(grf.entries["big.bin"].len));
     }
 
     #[test]
