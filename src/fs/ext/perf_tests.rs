@@ -14,6 +14,8 @@ pub(super) struct CountingDev {
     pub read_bytes: u64,
     pub writes: usize,
     pub write_bytes: u64,
+    /// `(offset, len)` of every positional read since the last reset.
+    pub read_log: Vec<(u64, usize)>,
 }
 
 impl CountingDev {
@@ -24,6 +26,7 @@ impl CountingDev {
             read_bytes: 0,
             writes: 0,
             write_bytes: 0,
+            read_log: Vec::new(),
         }
     }
 
@@ -32,6 +35,7 @@ impl CountingDev {
         self.read_bytes = 0;
         self.writes = 0;
         self.write_bytes = 0;
+        self.read_log.clear();
     }
 }
 
@@ -77,6 +81,7 @@ impl BlockDevice for CountingDev {
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
         self.reads += 1;
         self.read_bytes += buf.len() as u64;
+        self.read_log.push((offset, buf.len()));
         self.inner.read_at(offset, buf)
     }
 
@@ -382,4 +387,50 @@ fn linear_lookup_finds_names_in_every_block() {
             .unwrap(),
         None
     );
+}
+
+/// Growing a directory used to re-try every earlier block first, and
+/// after a flush (which unstages them) re-read each one from the device:
+/// O(blocks) reads per new block. Blocks known full are now skipped, so
+/// only the current tail block is ever read back.
+#[test]
+fn growing_a_directory_does_not_rescan_full_blocks() {
+    let (mut ext, mut dev) = format(FsKind::Ext2, 1024, 16384, 4096);
+    let mut next = 0u32;
+    let mut add_batch = |ext: &mut Ext, dev: &mut CountingDev, count: u32| {
+        for _ in 0..count {
+            add_file(ext, dev, &format!("f{next:05}"), b"d");
+            next += 1;
+            if next.is_multiple_of(25) {
+                ext.flush(dev).unwrap();
+            }
+        }
+    };
+    // ~64 entries per 1 KiB block: about 24 blocks.
+    add_batch(&mut ext, &mut dev, 1500);
+    dev.reset();
+    // Eight more blocks' worth, with 20 flushes in between.
+    add_batch(&mut ext, &mut dev, 500);
+    ext.flush(&mut dev).unwrap();
+
+    let root = ext.read_inode(&mut dev, constants::INO_ROOT_DIR).unwrap();
+    let n_blocks = root.file_size().div_ceil(1024) as u32;
+    assert!(n_blocks >= 30, "root has {n_blocks} blocks");
+    let dir_blocks: std::collections::HashSet<u64> = (0..n_blocks)
+        .map(|n| ext.file_block(&mut dev, &root, n).unwrap() as u64)
+        .collect();
+    let dir_reads = dev
+        .read_log
+        .iter()
+        .filter(|(off, _)| dir_blocks.contains(&(off / 1024)))
+        .count();
+    // One tail re-stage per flush plus one per new block; re-trying
+    // every full block would be > 8 * 24.
+    assert!(dir_reads <= 60, "{dir_reads} directory-block reads");
+
+    let listed = ext.list_inode(&mut dev, constants::INO_ROOT_DIR).unwrap();
+    for i in 0..2000u32 {
+        let name = format!("f{i:05}");
+        assert!(listed.iter().any(|e| e.name == name), "{name} missing");
+    }
 }

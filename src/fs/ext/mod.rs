@@ -401,6 +401,13 @@ pub struct Ext {
     /// `block number -> index in `data_blocks``, same rationale. Cleared
     /// with `data_blocks` at each flush.
     data_block_idx: std::collections::HashMap<u32, usize>,
+    /// Per-directory record of blocks already found full, see
+    /// [`DirFillHint`]. Lets [`Self::add_entry_to_dir_block_for`] skip
+    /// re-walking every earlier block each time a directory grows (which
+    /// made building a large directory O(blocks²)). Dropped for a
+    /// directory by every path that frees space in, rewrites, or releases
+    /// its existing blocks; see [`Self::forget_dir_fill`].
+    dir_fill_hints: std::collections::HashMap<u32, DirFillHint>,
     /// Set of block numbers present in `dir_blocks`, for O(1) membership
     /// checks. Cleared with `dir_blocks` at each flush.
     dir_block_set: std::collections::HashSet<u32>,
@@ -410,6 +417,18 @@ pub struct Ext {
     /// with — the journal is fresh and clean). Subsequent flushes on an
     /// image with a journal go through the JBD2 commit/checkpoint path.
     bootstrap: bool,
+}
+
+/// What [`Ext::add_entry_to_dir_block_for`] learnt the last time every
+/// block of a directory was full: logical blocks `0..blocks` each had at
+/// most `max_space` bytes of room for a new record (the free tail after
+/// their last entry). A record longer than that cannot go into any of
+/// them, as long as none has gained space since — appends only shrink
+/// the room, and everything else that touches the blocks drops the hint.
+#[derive(Debug, Clone, Copy)]
+struct DirFillHint {
+    blocks: u32,
+    max_space: usize,
 }
 
 /// Outcome of appending one extent into a subtree (see
@@ -595,6 +614,7 @@ impl Ext {
             inode_idx: std::collections::HashMap::new(),
             inode_tails: std::collections::HashMap::new(),
             data_block_idx: std::collections::HashMap::new(),
+            dir_fill_hints: std::collections::HashMap::new(),
             dir_block_set: std::collections::HashSet::new(),
             // During format the journal SB is staged in `data_blocks`
             // and the file system as a whole is being assembled fresh;
@@ -1386,6 +1406,14 @@ impl Ext {
         self.data_block_idx.get(&blk).copied()
     }
 
+    /// Forget the [`DirFillHint`] of directory `dir_ino`: called before
+    /// anything frees room in, rewrites or releases its existing blocks.
+    fn forget_dir_fill(&mut self, dir_ino: u32) {
+        if !self.dir_fill_hints.is_empty() {
+            self.dir_fill_hints.remove(&dir_ino);
+        }
+    }
+
     /// Tag `blk` as a directory data block owned by `ino` (idempotent),
     /// keeping `dir_block_set` in sync for O(1) membership checks.
     fn track_dir_block(&mut self, blk: u32, ino: u32) {
@@ -1427,12 +1455,22 @@ impl Ext {
         }
 
         let n_blocks = inode_copy.size.div_ceil(bs);
+        let needed = dir::min_rec_len(name.len());
+
+        // Blocks below `skip_below` are known (see `DirFillHint`) to have
+        // less room than `needed`: trying them would fail, so they are
+        // not walked again. The placement is exactly what trying every
+        // block would choose.
+        let (skip_below, mut max_space) = match self.dir_fill_hints.get(&dir_inode) {
+            Some(h) if h.blocks <= n_blocks && needed > h.max_space => (h.blocks, h.max_space),
+            _ => (0, 0),
+        };
 
         // Try existing blocks last-to-first: the tail block is the only
         // candidate with room under a build-only workload; falling back
         // to earlier blocks covers the cold path where deletions opened
         // slack.
-        for logical in (0..n_blocks).rev() {
+        for logical in (skip_below..n_blocks).rev() {
             let blk = self.file_block(dev, &inode_copy, logical)?;
             if blk == 0 {
                 // Sparse gap inside a directory — skip.
@@ -1445,7 +1483,16 @@ impl Ext {
             if try_append_dir_entry(block, name, child_ino, file_type, with_filetype, usable)? {
                 return Ok(());
             }
+            // Unchanged by the failed attempt; record how much room it has.
+            max_space = max_space.max(dir_block_append_space(block, with_filetype, usable)?);
         }
+        self.dir_fill_hints.insert(
+            dir_inode,
+            DirFillHint {
+                blocks: n_blocks,
+                max_space,
+            },
+        );
 
         // Every existing block is full (or there are none): grow the dir
         // by one block and write the entry into it.
@@ -3519,6 +3566,7 @@ impl Ext {
     /// Only operates on regular files; returns `InvalidArgument` for
     /// dirs, symlinks, devices.
     pub fn truncate(&mut self, dev: &mut dyn BlockDevice, ino: u32, new_size: u64) -> Result<()> {
+        self.forget_dir_fill(ino);
         let bs = self.layout.block_size;
         let new_blocks_u64 = new_size.div_ceil(bs as u64);
         if new_blocks_u64 > u32::MAX as u64 {
@@ -3717,9 +3765,9 @@ impl Ext {
             )));
         }
         self.ensure_block_staged(dev, blk)?;
-        if !self.dir_blocks.iter().any(|(b, _)| *b == blk) {
-            self.track_dir_block(blk, dir_ino);
-        }
+        // Idempotent (backed by `dir_block_set`).
+        self.track_dir_block(blk, dir_ino);
+        self.forget_dir_fill(dir_ino);
         let pos = self
             .data_block_pos(blk)
             .expect("ensure_block_staged staged it");
@@ -4012,6 +4060,8 @@ impl Ext {
     /// Clear the inode-bitmap bit for an inode number and rewind the
     /// allocation cursor so the slot is reused by the next `alloc_inode`.
     fn free_inode(&mut self, ino: u32) {
+        // The number may come back as a different directory.
+        self.forget_dir_fill(ino);
         let (g, idx) = self.inode_location(ino);
         group::clear_bit(&mut self.groups[g as usize].inode_bitmap, idx);
         if ino < self.next_inode {
@@ -4027,6 +4077,8 @@ impl Ext {
         dir_inode: u32,
         name: &[u8],
     ) -> Result<()> {
+        // Removing an entry frees room in one of the directory's blocks.
+        self.forget_dir_fill(dir_inode);
         self.ensure_inode_staged(dev, dir_inode)?;
         let inode_copy = *self.staged_inode(dir_inode).unwrap();
         let bs = self.layout.block_size;
@@ -4340,6 +4392,7 @@ impl Ext {
             inode_idx: std::collections::HashMap::new(),
             inode_tails: std::collections::HashMap::new(),
             data_block_idx: std::collections::HashMap::new(),
+            dir_fill_hints: std::collections::HashMap::new(),
             dir_block_set: std::collections::HashSet::new(),
             // Opened (vs. just-formatted) images go through the journal
             // path on flush. `open()` itself runs JBD2 replay before
@@ -4360,6 +4413,8 @@ impl Ext {
     /// after applying a transaction so subsequent staged metadata
     /// writes don't shadow the just-replayed values.
     pub(crate) fn reload_groups_from_disk(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
+        // A replay may have rewritten directory blocks.
+        self.dir_fill_hints.clear();
         let gdt = read_gdt(dev, &self.layout)?;
         // Same path as `open`, so `*_UNINIT` groups are synthesised (and
         // never trusted verbatim) after a replay too.
@@ -5726,24 +5781,8 @@ fn try_append_dir_entry(
         return Ok(true);
     }
 
-    let mut off = 0usize;
-    let last_off: usize;
-    loop {
-        let entry = dir::decode_entry(&block[off..], with_filetype).ok_or_else(|| {
-            crate::Error::InvalidImage("corrupt dir entry while appending".into())
-        })?;
-        let next = off + entry.rec_len;
-        if next >= usable {
-            last_off = off;
-            break;
-        }
-        off = next;
-    }
-    let last_entry = dir::decode_entry(&block[last_off..], with_filetype).expect("decode last");
-    let last_min = dir::min_rec_len(last_entry.name.len());
-    let last_real_end = last_off + last_entry.rec_len;
+    let (last_off, last_min, new_entry_space) = dir_block_tail(block, with_filetype, usable)?;
     let new_entry_off = last_off + last_min;
-    let new_entry_space = last_real_end - new_entry_off;
     if new_entry_space < needed {
         return Ok(false);
     }
@@ -5762,6 +5801,51 @@ fn try_append_dir_entry(
     debug_assert_eq!(tail.len(), new_entry_space);
     block[new_entry_off..new_entry_off + new_entry_space].copy_from_slice(&tail);
     Ok(true)
+}
+
+/// The last entry of a directory block's dirent chain and the room after
+/// it: `(offset, min_rec_len of its name, bytes free past that minimum)`.
+/// The free bytes are what [`try_append_dir_entry`] can hand a new entry
+/// outside its empty-block fast path.
+fn dir_block_tail(
+    block: &[u8],
+    with_filetype: bool,
+    usable: usize,
+) -> Result<(usize, usize, usize)> {
+    let mut off = 0usize;
+    let last_off: usize;
+    loop {
+        let entry = dir::decode_entry(&block[off..], with_filetype).ok_or_else(|| {
+            crate::Error::InvalidImage("corrupt dir entry while appending".into())
+        })?;
+        let next = off + entry.rec_len;
+        if next >= usable {
+            last_off = off;
+            break;
+        }
+        off = next;
+    }
+    let last_entry = dir::decode_entry(&block[last_off..], with_filetype).expect("decode last");
+    let last_min = dir::min_rec_len(last_entry.name.len());
+    let last_real_end = last_off + last_entry.rec_len;
+    let new_entry_off = last_off + last_min;
+    Ok((last_off, last_min, last_real_end - new_entry_off))
+}
+
+/// The longest record [`try_append_dir_entry`] would accept into `block`
+/// as it stands: it succeeds exactly when `min_rec_len(name) <=` this.
+/// Mirrors both of its paths — a block holding only the empty
+/// placeholder takes anything up to `usable`; otherwise the room after
+/// the last entry.
+fn dir_block_append_space(block: &[u8], with_filetype: bool, usable: usize) -> Result<usize> {
+    let tail_room = dir_block_tail(block, with_filetype, usable)?.2;
+    let placeholder_only = dir::decode_entry(block, with_filetype)
+        .is_some_and(|e| e.inode == 0 && e.name.is_empty() && e.rec_len >= usable);
+    Ok(if placeholder_only {
+        tail_room.max(usable)
+    } else {
+        tail_room
+    })
 }
 
 fn popcount_bits(bm: &[u8], start: u32, end: u32) -> u32 {
