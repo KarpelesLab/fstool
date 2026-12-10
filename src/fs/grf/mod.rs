@@ -195,6 +195,24 @@ impl Grf {
     /// Read the body of `entry` into a freshly-allocated buffer.
     /// Handles per-file MIXCRYPT/DES decryption and zlib inflation.
     pub fn read_entry(&self, dev: &mut dyn BlockDevice, entry: &Entry) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.read_entry_into(dev, entry, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`Self::read_entry`] into a caller-kept buffer: `out` is replaced
+    /// by the entry's body, keeping its allocation, so extracting many
+    /// entries through one `Vec` stops allocating for the output once it
+    /// has grown to the largest. The body inflates straight into `out`,
+    /// capped at the entry's recorded size (a larger stream is an error).
+    /// On error `out` is left empty.
+    pub fn read_entry_into(
+        &self,
+        dev: &mut dyn BlockDevice,
+        entry: &Entry,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        out.clear();
         let abs = HEADER_SIZE as u64 + entry.pos as u64;
         // `len_aligned` is an attacker-controlled u32 (up to ~4 GiB).
         // Allocating it without bounding against the device is an OOM
@@ -224,12 +242,7 @@ impl Grf {
                 entry.len, entry.len_aligned
             ))
         })?;
-        let plain = crate::compression::decompress(
-            crate::compression::Algo::Zlib,
-            comp_slice,
-            entry.size as usize,
-        )?;
-        Ok(plain)
+        inflate_into(comp_slice, entry.size as usize, out)
     }
 
     /// Forward reader over an unencrypted member: inflates its zlib
@@ -376,7 +389,37 @@ fn read_compressed_table(
     // (libgrf calls it `brokenpos` and treats it as opaque).
     let _ = legacy_framing;
 
-    crate::compression::decompress(crate::compression::Algo::Zlib, &comp, uncomp_size)
+    let mut out = Vec::new();
+    inflate_into(&comp, uncomp_size, &mut out)?;
+    Ok(out)
+}
+
+/// Most bytes a zlib stream of `comp_len` bytes can inflate to. Deflate's
+/// densest encoding is a 258-byte match in two bits (1032:1); the slack
+/// covers the stored-block and header framing of tiny streams.
+fn zlib_max_output(comp_len: usize) -> usize {
+    comp_len.saturating_mul(1032).saturating_add(1024)
+}
+
+/// Inflate the zlib stream `comp` straight into `out` (cleared first,
+/// allocation kept), refusing more than `size` bytes — the size the
+/// table records. The buffer is sized once, to `size` or the most `comp`
+/// could possibly inflate to if that is less, so a hostile `size` paired
+/// with a tiny stream cannot drive a large allocation. On error `out` is
+/// left empty.
+fn inflate_into(comp: &[u8], size: usize, out: &mut Vec<u8>) -> Result<()> {
+    out.clear();
+    out.resize(size.min(zlib_max_output(comp.len())), 0);
+    match crate::compression::decompress_into(crate::compression::Algo::Zlib, comp, out) {
+        Ok(n) => {
+            out.truncate(n);
+            Ok(())
+        }
+        Err(e) => {
+            out.clear();
+            Err(e)
+        }
+    }
 }
 
 /// Strip a leading `/` from a path string so it lines up with the
@@ -676,6 +719,54 @@ mod tests {
             assert_eq!(e.len_aligned % 4, 0);
             assert_eq!(&reopen.read_entry(&mut dev, &e).unwrap(), body);
         }
+    }
+
+    /// `read_entry_into` extracts every member through one buffer: it
+    /// reads back each body, and once the buffer has grown to the largest
+    /// member it is never reallocated. An entry whose recorded size is
+    /// smaller than its stream inflates to is refused, leaving the buffer
+    /// empty.
+    #[test]
+    fn read_entry_into_reuses_the_buffer_and_caps_the_size() {
+        let mut dev = MemoryBackend::new(512 * 1024);
+        let mut grf = Grf::format(&mut dev, &FormatOpts::default()).unwrap();
+        let bodies: Vec<Vec<u8>> = [9000u32, 100, 4096, 1, 8999]
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| (0..n).map(|j| (j % (11 + i as u32)) as u8).collect())
+            .collect();
+        for (i, body) in bodies.iter().enumerate() {
+            grf.create_file(
+                &mut dev,
+                std::path::Path::new(&format!("/d/f{i}")),
+                FileSource::Reader {
+                    reader: Box::new(std::io::Cursor::new(body.clone())),
+                    len: body.len() as u64,
+                },
+                FileMeta::default(),
+            )
+            .unwrap();
+        }
+        grf.flush(&mut dev).unwrap();
+        let reopen = Grf::open(&mut dev).unwrap();
+
+        let mut out = Vec::new();
+        let mut ptr = None;
+        for (i, body) in bodies.iter().enumerate() {
+            let e = reopen.entries.get(&format!("d/f{i}")).cloned().unwrap();
+            reopen.read_entry_into(&mut dev, &e, &mut out).unwrap();
+            assert!(out == *body, "member {i}");
+            match ptr {
+                None => ptr = Some(out.as_ptr()),
+                Some(p) => assert_eq!(out.as_ptr(), p, "member {i} reallocated"),
+            }
+        }
+
+        let mut e = reopen.entries.get("d/f0").cloned().unwrap();
+        e.size -= 1;
+        assert!(reopen.read_entry_into(&mut dev, &e, &mut out).is_err());
+        assert!(out.is_empty());
+        assert!(reopen.read_entry(&mut dev, &e).is_err());
     }
 
     #[test]
