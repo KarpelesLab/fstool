@@ -560,7 +560,7 @@ impl MemImage {
         let mut dst = MemoryBackend::new(dst_size);
         let mut ext = Ext::format_with(&mut dst, &opts)?;
         {
-            let mut sink = FsSink::new(&mut ext, &mut dst).lossy();
+            let mut sink = FsSink::new_ext(&mut ext, &mut dst).lossy();
             walk_anyfs(&mut self.fs, &mut self.dev, &mut sink)?;
         }
         ext.flush(&mut dst)?;

@@ -819,6 +819,19 @@ impl<'a> FsSink<'a> {
         Self::with_dst(SinkDst::Ext(dst), dev)
     }
 
+    /// A sink into whatever `dst` holds: [`Self::new_ext`] when it is an
+    /// ext filesystem, [`Self::new`] otherwise.
+    // Only the fallback arm exists without `ext`; only the ext arm can
+    // match when it is the one backend compiled in.
+    #[allow(clippy::match_single_binding, unreachable_patterns)]
+    pub fn for_any(dst: &'a mut crate::inspect::AnyFs, dev: &'a mut dyn BlockDevice) -> Self {
+        match dst {
+            #[cfg(feature = "ext")]
+            crate::inspect::AnyFs::Ext(ext) => Self::new_ext(ext, dev),
+            other => Self::new(other.as_filesystem_mut(), dev),
+        }
+    }
+
     fn with_dst(dst: SinkDst<'a>, dev: &'a mut dyn BlockDevice) -> Self {
         Self {
             dst,
@@ -2196,7 +2209,8 @@ pub fn populate_fs_from_source_dyn(
 
 /// [`populate_fs_from_source_dyn`] with every entry rebased under `base`
 /// (an absolute path inside the destination, no trailing slash, already
-/// created by the caller). Backs `add_dir_tree`'s "drop the tree here".
+/// created by the caller): `add_dir_tree`'s "drop the tree here" for a
+/// destination held as a trait object.
 pub fn populate_fs_from_source_dyn_at(
     dst_dev: &mut dyn crate::block::BlockDevice,
     dst: &mut dyn crate::fs::Filesystem,
@@ -2207,6 +2221,28 @@ pub fn populate_fs_from_source_dyn_at(
     let mut sink = RebasedSink {
         inner: &mut fs_sink,
         base: base.trim_end_matches('/').to_string(),
+    };
+    walk_source_into_sink(source, &mut sink)
+}
+
+/// Populate the filesystem `dst` holds from `source`, rebased under
+/// `at_path` (see [`populate_fs_from_source_dyn_at`]; `/` or empty for the
+/// root). Lossy like [`populate_fs_from_source_dyn`]; an ext destination
+/// gets [`FsSink::for_any`]'s remembered-inode hard links.
+pub(crate) fn populate_anyfs_from_source_at(
+    dst_dev: &mut dyn crate::block::BlockDevice,
+    dst: &mut crate::inspect::AnyFs,
+    at_path: &str,
+    source: &Source,
+) -> Result<()> {
+    let base = at_path.trim_end_matches('/');
+    let mut fs_sink = FsSink::for_any(dst, dst_dev).lossy();
+    if base.is_empty() {
+        return walk_source_into_sink(source, &mut fs_sink);
+    }
+    let mut sink = RebasedSink {
+        inner: &mut fs_sink,
+        base: base.to_string(),
     };
     walk_source_into_sink(source, &mut sink)
 }
@@ -3510,6 +3546,180 @@ mod ext_walk_tests {
         assert_eq!(target, Path::new("../existing-00001"));
         let d = re.path_to_inode(&mut dev, "/d").unwrap();
         assert_eq!(re.list_inode(&mut dev, d).unwrap().len(), 2000 + 301 + 2);
+    }
+
+    /// Repacking an image full of hard links into an ext destination held
+    /// as an [`AnyFs`] goes through [`super::FsSink::for_any`], which picks
+    /// the ext sink: every link lands on its target's inode (same inode,
+    /// right link count after reopen), and links to entries the sink made
+    /// skip the target's directory scan.
+    #[test]
+    fn anyfs_ext_repack_keeps_hard_links() {
+        use super::{FsSink, RepackMeta, RepackSink};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let opts = FormatOpts {
+            block_size: 1024,
+            blocks_count: 16384,
+            inodes_count: 8192,
+            ..FormatOpts::default()
+        };
+        let size = opts.blocks_count as u64 * opts.block_size as u64;
+        let meta = RepackMeta {
+            mode: 0o644,
+            uid: 1,
+            gid: 2,
+            mtime: 1_700_000_000,
+            atime: 1_700_000_000,
+            ctime: 1_700_000_000,
+        };
+        let n = 1500usize;
+
+        // Source: `/w` holds n small files, each with one hard link.
+        let mut src_dev = MemoryBackend::new(size);
+        {
+            let mut src = Ext::format_with(&mut src_dev, &opts).unwrap();
+            let mut sink = FsSink::new_ext(&mut src, &mut src_dev);
+            sink.put_dir(
+                "/w",
+                RepackMeta {
+                    mode: 0o755,
+                    ..meta
+                },
+                &[],
+            )
+            .unwrap();
+            for i in 0..n {
+                let body = format!("body {i}");
+                sink.put_file(
+                    &format!("/w/f{i:05}"),
+                    &mut body.as_bytes(),
+                    body.len() as u64,
+                    meta,
+                    &[],
+                )
+                .unwrap();
+                assert!(
+                    sink.put_hardlink(&format!("/w/h{i:05}"), &format!("/w/f{i:05}"), meta, &[])
+                        .unwrap()
+                );
+            }
+            sink.finish().unwrap();
+        }
+        let mut src_fs = AnyFs::open(&mut src_dev).unwrap();
+
+        // Destination: a fresh ext opened as an `AnyFs`.
+        let counter = Arc::new(AtomicU64::new(0));
+        let mut dev = SharedReads {
+            inner: MemoryBackend::new(size),
+            read_bytes: counter.clone(),
+        };
+        Ext::format_with(&mut dev, &opts)
+            .unwrap()
+            .flush(&mut dev)
+            .unwrap();
+        let mut dst_fs = AnyFs::open(&mut dev).unwrap();
+        assert!(matches!(dst_fs, AnyFs::Ext(_)));
+        let extra_bytes;
+        {
+            let mut sink = FsSink::for_any(&mut dst_fs, &mut dev).lossy();
+            walk_anyfs(&mut src_fs, &mut src_dev, &mut sink).unwrap();
+            // With `/w` landed on the device, one more link per file
+            // through the same sink reads no directory: `for_any` chose
+            // the remembered-inode ext path.
+            sink.finish().unwrap();
+            let before = counter.load(Ordering::Relaxed);
+            for i in 0..n {
+                assert!(
+                    sink.put_hardlink(&format!("/w/x{i:05}"), &format!("/w/f{i:05}"), meta, &[])
+                        .unwrap()
+                );
+            }
+            extra_bytes = counter.load(Ordering::Relaxed) - before;
+            sink.finish().unwrap();
+        }
+        // A scan of `/w` (~70 blocks by the end) per link would read
+        // tens of MiB; allow three cold 1 KiB blocks per link.
+        assert!(
+            extra_bytes <= 3 * 1024 * n as u64,
+            "{extra_bytes} bytes read making {n} hard links"
+        );
+        drop(dst_fs);
+
+        let mut dev = dev.inner;
+        let mut re = Ext::open(&mut dev).unwrap();
+        let w = re.path_to_inode(&mut dev, "/w").unwrap();
+        assert_eq!(re.list_inode(&mut dev, w).unwrap().len(), 3 * n + 2);
+        let mut inodes = std::collections::HashSet::new();
+        for i in 0..n {
+            let f = re
+                .getattr(&mut dev, Path::new(&format!("/w/f{i:05}")))
+                .unwrap();
+            let h = re
+                .getattr(&mut dev, Path::new(&format!("/w/h{i:05}")))
+                .unwrap();
+            let x = re
+                .getattr(&mut dev, Path::new(&format!("/w/x{i:05}")))
+                .unwrap();
+            assert_eq!((f.inode, f.inode), (h.inode, x.inode), "links of f{i:05}");
+            assert_eq!((f.nlink, h.nlink, x.nlink), (3, 3, 3));
+            assert!(inodes.insert(f.inode), "f{i:05} shares an inode");
+        }
+        for i in [0, n / 2, n - 1] {
+            let mut body = Vec::new();
+            std::io::Read::read_to_end(
+                &mut re
+                    .read_file(&mut dev, Path::new(&format!("/w/h{i:05}")))
+                    .unwrap(),
+                &mut body,
+            )
+            .unwrap();
+            assert_eq!(body, format!("body {i}").as_bytes());
+        }
+    }
+
+    /// `AnyFs::add_dir_tree` into an ext image keeps host hard links as
+    /// hard links (it populates through [`super::FsSink::for_any`]).
+    #[cfg(unix)]
+    #[test]
+    fn anyfs_ext_add_dir_tree_keeps_hard_links() {
+        let host = tempfile::tempdir().unwrap();
+        let n = 200usize;
+        for i in 0..n {
+            let f = host.path().join(format!("f{i:04}"));
+            std::fs::write(&f, format!("data {i}")).unwrap();
+            std::fs::hard_link(&f, host.path().join(format!("h{i:04}"))).unwrap();
+        }
+        let opts = FormatOpts {
+            block_size: 1024,
+            blocks_count: 8192,
+            inodes_count: 1024,
+            ..FormatOpts::default()
+        };
+        let mut dev = MemoryBackend::new(opts.blocks_count as u64 * opts.block_size as u64);
+        Ext::format_with(&mut dev, &opts)
+            .unwrap()
+            .flush(&mut dev)
+            .unwrap();
+        {
+            let mut fs = AnyFs::open(&mut dev).unwrap();
+            fs.add_dir_tree(&mut dev, "/t", host.path()).unwrap();
+            fs.flush(&mut dev).unwrap();
+        }
+        let mut re = Ext::open(&mut dev).unwrap();
+        let t = re.path_to_inode(&mut dev, "/t").unwrap();
+        assert_eq!(re.list_inode(&mut dev, t).unwrap().len(), 2 * n + 2);
+        for i in 0..n {
+            let f = re
+                .getattr(&mut dev, Path::new(&format!("/t/f{i:04}")))
+                .unwrap();
+            let h = re
+                .getattr(&mut dev, Path::new(&format!("/t/h{i:04}")))
+                .unwrap();
+            assert_eq!(f.inode, h.inode, "f{i:04}");
+            assert_eq!((f.nlink, h.nlink), (2, 2));
+        }
     }
 
     /// A sink that never reads bodies (sizing / analysis) makes the walk

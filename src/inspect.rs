@@ -1392,45 +1392,50 @@ impl AnyFs {
         &mut self,
         f: impl FnOnce(&mut dyn crate::fs::Filesystem) -> Result<R>,
     ) -> Result<R> {
+        f(self.as_filesystem_mut())
+    }
+
+    /// The inner filesystem as a [`crate::fs::Filesystem`] trait object.
+    pub(crate) fn as_filesystem_mut(&mut self) -> &mut dyn crate::fs::Filesystem {
         match self {
             #[cfg(feature = "ext")]
-            Self::Ext(ext) => f(ext.as_mut()),
+            Self::Ext(ext) => ext.as_mut(),
             #[cfg(feature = "fat")]
-            Self::Fat32(fat) => f(fat.as_mut()),
+            Self::Fat32(fat) => fat.as_mut(),
             #[cfg(feature = "hfs-plus")]
-            Self::HfsPlus(h) => f(h.as_mut()),
+            Self::HfsPlus(h) => h.as_mut(),
             #[cfg(feature = "hfs")]
-            Self::Hfs(h) => f(h.as_mut()),
+            Self::Hfs(h) => h.as_mut(),
             #[cfg(feature = "affs")]
-            Self::Affs(a) => f(a.as_mut()),
+            Self::Affs(a) => a.as_mut(),
             #[cfg(feature = "littlefs")]
-            Self::LittleFs(l) => f(l.as_mut()),
+            Self::LittleFs(l) => l.as_mut(),
             #[cfg(feature = "ntfs")]
-            Self::Ntfs(n) => f(n.as_mut()),
+            Self::Ntfs(n) => n.as_mut(),
             #[cfg(feature = "f2fs")]
-            Self::F2fs(fs2) => f(fs2.as_mut()),
+            Self::F2fs(fs2) => fs2.as_mut(),
             #[cfg(feature = "cramfs")]
-            Self::Cramfs(cr) => f(cr.as_mut()),
+            Self::Cramfs(cr) => cr.as_mut(),
             #[cfg(feature = "squashfs")]
-            Self::Squashfs(sq) => f(sq.as_mut()),
+            Self::Squashfs(sq) => sq.as_mut(),
             #[cfg(feature = "xfs")]
-            Self::Xfs(x) => f(x.as_mut()),
+            Self::Xfs(x) => x.as_mut(),
             #[cfg(feature = "tar")]
-            Self::Tar(t) => f(t.as_mut()),
+            Self::Tar(t) => t.as_mut(),
             #[cfg(feature = "apfs")]
-            Self::Apfs(a) => f(a.as_mut()),
+            Self::Apfs(a) => a.as_mut(),
             #[cfg(feature = "exfat")]
-            Self::Exfat(e) => f(e.as_mut()),
+            Self::Exfat(e) => e.as_mut(),
             #[cfg(feature = "iso9660")]
-            Self::Iso9660(iso) => f(iso.as_mut()),
+            Self::Iso9660(iso) => iso.as_mut(),
             #[cfg(feature = "udf")]
-            Self::Udf(g) => f(g.as_mut()),
+            Self::Udf(g) => g.as_mut(),
             #[cfg(feature = "grf")]
-            Self::Grf(g) => f(g.as_mut()),
+            Self::Grf(g) => g.as_mut(),
             #[cfg(feature = "archive")]
-            Self::Archive(fs, _, _) => f(fs.as_mut()),
+            Self::Archive(fs, _, _) => fs.as_mut(),
             #[cfg(feature = "ramfs")]
-            Self::Ramfs(r) => f(r.as_mut()),
+            Self::Ramfs(r) => r.as_mut(),
         }
     }
 
@@ -1443,14 +1448,9 @@ impl AnyFs {
         at_path: &str,
         src: &crate::repack::Source,
     ) -> Result<()> {
-        let base = at_path.trim_end_matches('/').to_string();
-        if base.is_empty() {
-            return self
-                .as_filesystem_dyn(|fs| crate::repack::populate_fs_from_source_dyn(dev, fs, src));
-        }
-        self.as_filesystem_dyn(|fs| {
-            crate::repack::populate_fs_from_source_dyn_at(dev, fs, &base, src)
-        })
+        // `FsSink::for_any` links hard links into an ext destination by
+        // remembered inode instead of re-resolving each target's path.
+        crate::repack::populate_anyfs_from_source_at(dev, self, at_path, src)
     }
 
     /// Persist any in-memory metadata changes to the device.

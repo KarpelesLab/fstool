@@ -2250,7 +2250,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
                 }
                 let mut dst_ext = fstool::fs::ext::Ext::format_with(dst_dev.as_mut(), &opts)?;
                 {
-                    let mut sink = fstool::repack::FsSink::new(&mut dst_ext, dst_dev.as_mut());
+                    let mut sink = fstool::repack::FsSink::new_ext(&mut dst_ext, dst_dev.as_mut());
                     fstool::repack::walk_anyfs(src_fs, src_dev, &mut sink)?;
                 }
                 dst_ext.flush(dst_dev.as_mut())?;
@@ -2678,7 +2678,7 @@ fn repack_layered_to_dst(
             }
             let mut dst = Ext::format_with(dst_dev.as_mut(), &opts)?;
             {
-                let mut sink = FsSink::new(&mut dst, dst_dev.as_mut());
+                let mut sink = FsSink::new_ext(&mut dst, dst_dev.as_mut());
                 model.walk_into_sink(&layers, &mut sink)?;
             }
             dst.flush(dst_dev.as_mut())?;
@@ -2987,7 +2987,7 @@ fn repack_tar_stream_to_fs(
             let opts = ext_opts.expect("ext opts computed above");
             let mut dst_ext = Ext::format_with(dst_dev.as_mut(), &opts)?;
             {
-                let mut sink = fstool::repack::FsSink::new(&mut dst_ext, dst_dev.as_mut());
+                let mut sink = fstool::repack::FsSink::new_ext(&mut dst_ext, dst_dev.as_mut());
                 let reader = fstool::repack::open_tar_stream(tar_path, codec)?;
                 let mut stream = fstool::fs::tar::stream::TarArchiveStream::new(reader);
                 fstool::repack::walk_stream(&mut stream, &mut sink)?;
