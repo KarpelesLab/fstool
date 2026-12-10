@@ -91,11 +91,36 @@ pub const XFS_DIR2_DATA_MAGIC: u32 = 0x5844_3244; // "XD2D"
 pub const XFS_DIR3_BLOCK_MAGIC: u32 = 0x5844_4233; // "XDB3"
 pub const XFS_DIR3_DATA_MAGIC: u32 = 0x5844_4433; // "XDD3"
 
-// Note: leaf/node/free-index block magics (XD2F/XD2L/XDLF/XDD2/etc.) are
-// recognised implicitly by checking that a block's magic does NOT match
-// either of the data magics above. We do not parse those blocks here —
-// the data-block scan in `Xfs::read_extent_dir_entries` is sufficient to
-// enumerate every entry without going through the hashed leaf index.
+// Note: leaf/node/free-index block magics are recognised implicitly by
+// checking that a block's magic does NOT match either of the data magics
+// above when enumerating a directory: the data-block scan is sufficient
+// to list every entry. Name lookups go through the hashed leaf index
+// instead (`Xfs::lookup_dir_hashed`), keyed on the 16-bit da-block magics
+// below (stored at offset 8 of `xfs_da_blkinfo` / `xfs_da3_blkinfo`).
+
+/// v4 single-leaf (`leaf` format) hash index block.
+pub const XFS_DIR2_LEAF1_MAGIC: u16 = 0xd2f1;
+/// v4 leaf block under a da-node (`node` format).
+pub const XFS_DIR2_LEAFN_MAGIC: u16 = 0xd2ff;
+/// v4 da-btree interior node.
+pub const XFS_DA_NODE_MAGIC: u16 = 0xfebe;
+/// v5 counterparts of the three magics above.
+pub const XFS_DIR3_LEAF1_MAGIC: u16 = 0x3df1;
+pub const XFS_DIR3_LEAFN_MAGIC: u16 = 0x3dff;
+pub const XFS_DA3_NODE_MAGIC: u16 = 0x3ebe;
+
+/// If the data-block record at byte `off` of `block` is a live entry named
+/// `name`, return its inode number. Bounds-checked; anything else (a free
+/// region, a different name, an out-of-range offset) is `None`.
+pub fn data_entry_named(block: &[u8], off: usize, name: &[u8]) -> Option<u64> {
+    let hdr = block.get(off..off.checked_add(9)?)?;
+    if u16::from_be_bytes([hdr[0], hdr[1]]) == XFS_DIR2_DATA_FREE_TAG {
+        return None;
+    }
+    let namelen = hdr[8] as usize;
+    let got = block.get(off + 9..off + 9 + namelen)?;
+    (got == name).then(|| u64::from_be_bytes(hdr[0..8].try_into().unwrap()))
+}
 
 /// Freetag stored at the start of a `data_unused` region.
 pub const XFS_DIR2_DATA_FREE_TAG: u16 = 0xFFFF;

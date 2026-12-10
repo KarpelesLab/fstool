@@ -890,3 +890,144 @@ fn nrext64_inode_survives_a_writeback() {
     want[0..4].copy_from_slice(b"ABCD");
     assert_eq!(out, want);
 }
+
+// ---------------------------------------------------------------------
+// Performance regressions: hashed directory lookups, batched directory
+// listing, indexed extent lookup in the file reader. Each asserts an I/O
+// bound and that the answers match the full scan.
+// ---------------------------------------------------------------------
+
+use crate::block::test_util::Counting;
+
+/// Name lookups in leaf- and node-format directories go through the hash
+/// index (a few block reads), listings read the contiguous data blocks in
+/// one batch, and both agree entry for entry.
+#[test]
+fn big_directory_lookups_use_the_hash_index() {
+    let (mut dev, mut xfs) = fresh(64 * 1024 * 1024);
+    // 300 entries → leaf format; 1500 → node format (4 KiB dir blocks).
+    let dirs = [("leafdir", 300usize), ("nodedir", 1500usize)];
+    for (dir, n) in dirs {
+        xfs.add_dir_path(&mut dev, &format!("/{dir}"), EntryMeta::default())
+            .unwrap();
+        for i in 0..n {
+            let body = vec![b'x'; i % 5 + 1];
+            let mut src = std::io::Cursor::new(body.clone());
+            xfs.add_file_path(
+                &mut dev,
+                &format!("/{dir}/entry_with_a_longer_name_{i:05}"),
+                EntryMeta::default(),
+                body.len() as u64,
+                &mut src,
+            )
+            .unwrap();
+        }
+    }
+    xfs.flush_writes(&mut dev).unwrap();
+
+    let mut dev = Counting::new(dev);
+    let mut ro = Xfs::open(&mut dev).unwrap();
+    for (dir, n) in dirs {
+        dev.reset();
+        let listing: Vec<_> = ro
+            .list_path(&mut dev, &format!("/{dir}"))
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.name != "." && e.name != "..")
+            .collect();
+        assert_eq!(listing.len(), n, "{dir}");
+        // Root + dir inode, block-0 peek, then the data blocks in one go.
+        assert!(dev.reads <= 8, "{dir}: listing took {} reads", dev.reads);
+
+        for de in &listing {
+            let path = format!("/{dir}/{}", de.name);
+            let i: usize = de.name.rsplit('_').next().unwrap().parse().unwrap();
+            dev.reset();
+            let attrs = ro.getattr(&mut dev, std::path::Path::new(&path)).unwrap();
+            // Root inode, dir inode, da-node + leaf (or leaf1), one data
+            // block, the target inode.
+            assert!(dev.reads <= 8, "{path}: getattr took {} reads", dev.reads);
+            assert_eq!(attrs.inode, de.inode, "{path}");
+            assert_eq!(attrs.size, (i % 5 + 1) as u64, "{path}");
+        }
+        // Misses still fall back to (and are answered by) the full scan.
+        assert!(
+            ro.lookup_path_ino(&mut dev, &format!("/{dir}/no_such_entry"))
+                .is_err()
+        );
+    }
+}
+
+/// The file reader finds the extent under the read position by binary
+/// search on a sorted list and keeps the first-match scan for an
+/// unsorted one; both read identical bytes, one device read per extent.
+#[test]
+fn file_reader_extent_lookup_matches_linear_scan() {
+    use super::bmbt::{BmbtLayout, Extent};
+    let bs = 512u64;
+    let blocks = 64u64;
+    let pattern = |i: u64| (i.wrapping_mul(13) % 251) as u8;
+    let mut mem = MemoryBackend::new(blocks * bs);
+    let all: Vec<u8> = (0..blocks * bs).map(pattern).collect();
+    mem.write_at(0, &all).unwrap();
+    let ext = |offset, startblock, blockcount| Extent {
+        offset,
+        startblock,
+        blockcount,
+        unwritten: false,
+    };
+    // Logical blocks 0-1 → 10-11, hole at 2, 3 → 40, 4-6 → 20-22.
+    let sorted = vec![ext(0, 10, 2), ext(3, 40, 1), ext(4, 20, 3)];
+    let size = 7 * bs - 10;
+    let mut expect = Vec::new();
+    for lblk in 0..7u64 {
+        let phys = match lblk {
+            0 | 1 => Some(10 + lblk),
+            3 => Some(40),
+            4..=6 => Some(20 + lblk - 4),
+            _ => None,
+        };
+        for b in 0..bs {
+            expect.push(phys.map_or(0, |p| pattern(p * bs + b)));
+        }
+    }
+    expect.truncate(size as usize);
+
+    let mut dev = Counting::new(mem);
+    let mut shuffled = sorted.clone();
+    shuffled.reverse();
+    for extents in [sorted, shuffled] {
+        let extents_sorted = super::ExtentMap::new(&extents).sorted;
+        dev.reset();
+        let mut r = super::XfsFileReader {
+            dev: &mut dev,
+            extents,
+            extents_sorted,
+            blocksize: bs,
+            agblocks: blocks,
+            agblklog: 6,
+            size,
+            pos: 0,
+            inline: None,
+            _layout: BmbtLayout {
+                blocksize: bs as u32,
+                agblocks: blocks as u32,
+                agblklog: 6,
+                is_v5: true,
+            },
+        };
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = std::io::Read::read(&mut r, &mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        drop(r);
+        assert_eq!(got, expect, "sorted={extents_sorted}");
+        // One read per extent; the hole costs none.
+        assert_eq!(dev.reads, 3, "sorted={extents_sorted}");
+    }
+}

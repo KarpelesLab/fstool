@@ -63,6 +63,79 @@ use self::dir::DataEntry;
 use self::inode::{DiFormat, DinodeCore};
 use self::superblock::Superblock;
 
+/// Deepest da-btree (directory hash index) the hashed lookup follows.
+const MAX_DA_DEPTH: usize = 8;
+
+/// Most directory blocks one device read fetches when listing a
+/// leaf / node directory.
+const DIR_READ_BATCH: usize = 64;
+
+/// First index in `0..n` for which `pred` is false, given `pred` is true
+/// on a prefix (`slice::partition_point` over an implicit sequence).
+fn partition_point_n(n: usize, pred: impl Fn(usize) -> bool) -> usize {
+    let (mut lo, mut hi) = (0usize, n);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if pred(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// An extent list indexed for logical-block lookup.
+///
+/// Extent lists decoded from a valid inode are sorted by logical offset
+/// and non-overlapping; then the covering extent is found by binary
+/// search. Anything else (a hostile image) keeps the original
+/// first-match linear scan, so lookups return exactly what they did.
+struct ExtentMap<'e> {
+    extents: &'e [Extent],
+    sorted: bool,
+}
+
+impl<'e> ExtentMap<'e> {
+    fn new(extents: &'e [Extent]) -> Self {
+        let sorted = extents
+            .windows(2)
+            .all(|w| w[0].offset.saturating_add(w[0].blockcount as u64) <= w[1].offset);
+        Self { extents, sorted }
+    }
+
+    /// Index of the extent covering logical block `lblk`, if any.
+    fn position(&self, lblk: u64) -> Option<usize> {
+        let covers = |e: &Extent| lblk >= e.offset && lblk < e.offset + e.blockcount as u64;
+        if self.sorted {
+            let i = self.extents.partition_point(|e| e.offset <= lblk);
+            (i > 0 && covers(&self.extents[i - 1])).then(|| i - 1)
+        } else {
+            self.extents.iter().position(covers)
+        }
+    }
+
+    /// The extent covering logical block `lblk`, if any.
+    fn find(&self, lblk: u64) -> Option<&'e Extent> {
+        self.position(lblk).map(|i| &self.extents[i])
+    }
+
+    /// Logical offset of the first extent starting after `lblk` (the end
+    /// of a hole at `lblk`), if any.
+    fn next_start_after(&self, lblk: u64) -> Option<u64> {
+        if self.sorted {
+            let i = self.extents.partition_point(|e| e.offset <= lblk);
+            self.extents.get(i).map(|e| e.offset)
+        } else {
+            self.extents
+                .iter()
+                .filter(|e| e.offset > lblk)
+                .map(|e| e.offset)
+                .min()
+        }
+    }
+}
+
 /// In-memory state of an opened XFS volume. Owns the parsed superblock; all
 /// other reads go through the passed-in `BlockDevice`. When the volume
 /// was just formatted via [`format()`] (or [`begin_writes`](Xfs::begin_writes)
@@ -223,6 +296,16 @@ impl Xfs {
         let mut cur_buf = buf;
         let mut cur_core = core;
         for part in split_path(path) {
+            // Fast path: the directory's hash index. Anything it cannot
+            // prove (including its own errors on a damaged index) falls
+            // through to the full scan, which decides the answer.
+            if let Ok(Some(ino)) = self.lookup_dir_hashed(dev, &cur_buf, &cur_core, part) {
+                cur_ino = ino;
+                let (b, c) = self.read_inode(dev, cur_ino)?;
+                cur_buf = b;
+                cur_core = c;
+                continue;
+            }
             let dir_entries = self.read_dir_entries(dev, &cur_buf, &cur_core)?;
             // On-disk entry, or one still staged in the directory's batch
             // (created this session but not yet serialized).
@@ -340,8 +423,11 @@ impl Xfs {
         // since extents are stored in FS-block units.
         let leaf_dir_block_addr_fsblk = dir::XFS_DIR2_LEAF_FIRSTDB_BYTES / self.sb.blocksize as u64;
 
+        // Every data-block lookup below goes through one indexed map
+        // instead of a linear extent scan per block.
+        let map = ExtentMap::new(extents);
         // Read the very first block to peek at the magic.
-        let first = self.read_dir_block_at_logical(dev, extents, 0, dir_block_size as usize)?;
+        let first = self.read_dir_block_at_logical(dev, &map, 0, dir_block_size as usize)?;
         let is_v5 = self.sb.is_v5();
         if dir::is_block_format(&first)? {
             // Block format: a single directory block.
@@ -384,21 +470,87 @@ impl Xfs {
         }
         dir_blocks.sort_unstable();
         dir_blocks.dedup();
-        for lblk in dir_blocks {
-            let block =
-                self.read_dir_block_at_logical(dev, extents, lblk, dir_block_size as usize)?;
-            if block.len() >= 4 {
-                let magic = u32::from_be_bytes(block[0..4].try_into().unwrap());
-                if magic == dir::XFS_DIR3_DATA_MAGIC || magic == dir::XFS_DIR2_DATA_MAGIC {
-                    let mut entries = dir::decode_data_block(&block, is_v5)?;
-                    out.append(&mut entries);
+        let dbs = dir_block_size as usize;
+        let mut first = Some(first);
+        let mut batch: Vec<u8> = Vec::new();
+        let mut idx = 0;
+        while idx < dir_blocks.len() {
+            let lblk = dir_blocks[idx];
+            // Consecutive data blocks inside one extent are physically
+            // contiguous: fetch up to `DIR_READ_BATCH` of them per device
+            // read instead of one read each.
+            let n = self.dir_batch_len(&map, &dir_blocks[idx..], fs_blocks_per_dir_block);
+            if n > 1 {
+                let ext = map.find(lblk).expect("dir_batch_len checked coverage");
+                let phys = self.fsb_to_byte(ext.startblock + (lblk - ext.offset));
+                batch.resize(n * dbs, 0);
+                dev.read_at(phys, &mut batch)?;
+                for block in batch.chunks_exact(dbs) {
+                    Self::decode_data_block_into(block, is_v5, &mut out)?;
                 }
-                // Other magics (block / leaf / node / free) are either
-                // skipped (leaf/node/free are pure index) or impossible
-                // here (block-format was handled above).
+                idx += n;
+                continue;
             }
+            let block = match first.take() {
+                Some(b) if lblk == 0 => b,
+                _ => self.read_dir_block_at_logical(dev, &map, lblk, dbs)?,
+            };
+            Self::decode_data_block_into(&block, is_v5, &mut out)?;
+            idx += 1;
         }
         Ok(out)
+    }
+
+    /// Decode one leaf/node-format directory block's entries into `out`
+    /// if it is a data block.
+    fn decode_data_block_into(block: &[u8], is_v5: bool, out: &mut Vec<DataEntry>) -> Result<()> {
+        if block.len() >= 4 {
+            let magic = u32::from_be_bytes(block[0..4].try_into().unwrap());
+            if magic == dir::XFS_DIR3_DATA_MAGIC || magic == dir::XFS_DIR2_DATA_MAGIC {
+                let mut entries = dir::decode_data_block(block, is_v5)?;
+                out.append(&mut entries);
+            }
+            // Other magics (block / leaf / node / free) are either
+            // skipped (leaf/node/free are pure index) or impossible
+            // here (block-format was handled above).
+        }
+        Ok(())
+    }
+
+    /// How many of the (ascending) directory blocks at the head of
+    /// `lblks` can be read with a single device read: consecutive logical
+    /// dir blocks wholly inside the one extent covering the first, within
+    /// one AG. Returns 1 when no batching applies (including for extent
+    /// lists that are not sorted and disjoint, where the per-block lookup
+    /// semantics are kept as-is).
+    fn dir_batch_len(
+        &self,
+        map: &ExtentMap<'_>,
+        lblks: &[u64],
+        fs_blocks_per_dir_block: u64,
+    ) -> usize {
+        if !map.sorted {
+            return 1;
+        }
+        let lblk = lblks[0];
+        let Some(ext) = map.find(lblk) else {
+            return 1;
+        };
+        // Stay inside the extent and inside its AG, so the FS blocks are
+        // physically adjacent on the device.
+        let agblk_mask = (1u64 << self.sb.agblklog as u32) - 1;
+        let phys0 = ext.startblock + (lblk - ext.offset);
+        let ag_room = (self.sb.agblocks as u64).saturating_sub(phys0 & agblk_mask);
+        let end = (ext.offset + ext.blockcount as u64).min(lblk.saturating_add(ag_room));
+        let mut n = 0usize;
+        while n < lblks.len()
+            && n < DIR_READ_BATCH
+            && lblks[n] == lblk + n as u64 * fs_blocks_per_dir_block
+            && lblks[n] + fs_blocks_per_dir_block <= end
+        {
+            n += 1;
+        }
+        n.max(1)
     }
 
     /// Read `dir_block_size` bytes from the directory at logical FS-block
@@ -407,29 +559,144 @@ impl Xfs {
     fn read_dir_block_at_logical(
         &self,
         dev: &mut dyn BlockDevice,
-        extents: &[Extent],
+        extents: &ExtentMap<'_>,
         lblk: u64,
         dir_block_size: usize,
     ) -> Result<Vec<u8>> {
         let bs = self.sb.blocksize as u64;
         let fs_blocks_per_dir_block = (dir_block_size as u64 / bs).max(1);
         let mut out = vec![0u8; dir_block_size];
-        for i in 0..fs_blocks_per_dir_block {
+        let mut i = 0;
+        while i < fs_blocks_per_dir_block {
             let target = lblk + i;
-            let ext = extents
-                .iter()
-                .find(|e| target >= e.offset && target < e.offset + e.blockcount as u64)
-                .ok_or_else(|| {
-                    crate::Error::InvalidImage(format!(
-                        "xfs: dir logical block {target} not covered by extent list"
-                    ))
-                })?;
+            let ext = extents.find(target).ok_or_else(|| {
+                crate::Error::InvalidImage(format!(
+                    "xfs: dir logical block {target} not covered by extent list"
+                ))
+            })?;
+            // Read every FS block of this dir block the extent covers in
+            // one go — they are physically contiguous.
+            let take =
+                (ext.offset + ext.blockcount as u64 - target).min(fs_blocks_per_dir_block - i);
             let phys_fsb = ext.startblock + (target - ext.offset);
             let phys_byte = self.fsb_to_byte(phys_fsb);
             let off = (i * bs) as usize;
-            dev.read_at(phys_byte, &mut out[off..off + bs as usize])?;
+            dev.read_at(phys_byte, &mut out[off..off + (take * bs) as usize])?;
+            i += take;
         }
         Ok(out)
+    }
+
+    /// Look `name` up in a leaf / node / B-tree format directory through
+    /// its hash index instead of decoding every data block: hash the name
+    /// (`xfs_da_hashname`), descend the da-btree to the leaf holding that
+    /// hash, and check the data entries its dataptrs point at.
+    ///
+    /// Returns `Some(inumber)` only for an entry whose name was verified
+    /// in its data block. `None` means "not proven" — shortform / block
+    /// directories, a name that is absent, or an index shape this walk
+    /// does not follow (hash runs spilling into a sibling leaf) — and the
+    /// caller falls back to the full scan, so the answer never changes.
+    fn lookup_dir_hashed(
+        &self,
+        dev: &mut dyn BlockDevice,
+        ino_buf: &[u8],
+        core: &DinodeCore,
+        name: &str,
+    ) -> Result<Option<u64>> {
+        if !core.is_dir() {
+            return Ok(None);
+        }
+        let extents = match core.format {
+            DiFormat::Extents => self.read_extent_list(dev, ino_buf, core)?,
+            DiFormat::Btree => {
+                let lit = core.literal_area(ino_buf, self.sb.inodesize as usize);
+                bmbt::read_btree_dir_extents(dev, &self.bmbt_layout(), lit)?
+            }
+            _ => return Ok(None),
+        };
+        let map = ExtentMap::new(&extents);
+        let bs = self.sb.blocksize as u64;
+        let dir_block_size = self.sb.dir_block_size() as usize;
+        let fs_blocks_per_dir_block = (dir_block_size as u64 / bs).max(1);
+        let leaf_lblk = dir::XFS_DIR2_LEAF_FIRSTDB_BYTES / bs;
+        if map.find(leaf_lblk).is_none() {
+            // Block-format (or empty) directory: no separate hash index.
+            return Ok(None);
+        }
+        let hash = dir::dahashname(name.as_bytes());
+        // Leaf / node header: `xfs_da_blkinfo` (12 bytes, v4) or
+        // `xfs_da3_blkinfo` (56 bytes, v5), then `count` (u16) and
+        // stale / level (u16) — plus 4 bytes of padding on v5. Entries
+        // follow at 16 (v4) or 64 (v5).
+        let (hdr, count_off) = if self.sb.is_v5() { (64, 56) } else { (16, 12) };
+        let mut lblk = leaf_lblk;
+        // A da-btree is a handful of levels deep; the cap stops a cyclic
+        // (hostile) node chain.
+        for _ in 0..MAX_DA_DEPTH {
+            let block = self.read_dir_block_at_logical(dev, &map, lblk, dir_block_size)?;
+            if block.len() < hdr {
+                return Ok(None);
+            }
+            let magic = u16::from_be_bytes([block[8], block[9]]);
+            let count = u16::from_be_bytes([block[count_off], block[count_off + 1]]) as usize;
+            if hdr + count * 8 > block.len() {
+                return Ok(None);
+            }
+            // (hashval, before|address) pairs, both __be32.
+            let pair = |i: usize| {
+                let p = hdr + i * 8;
+                (
+                    u32::from_be_bytes(block[p..p + 4].try_into().unwrap()),
+                    u32::from_be_bytes(block[p + 4..p + 8].try_into().unwrap()),
+                )
+            };
+            match magic {
+                dir::XFS_DA_NODE_MAGIC | dir::XFS_DA3_NODE_MAGIC => {
+                    // First child whose highest hash is >= ours.
+                    let i = partition_point_n(count, |i| pair(i).0 < hash);
+                    if i == count {
+                        return Ok(None);
+                    }
+                    lblk = u64::from(pair(i).1);
+                }
+                dir::XFS_DIR2_LEAF1_MAGIC
+                | dir::XFS_DIR3_LEAF1_MAGIC
+                | dir::XFS_DIR2_LEAFN_MAGIC
+                | dir::XFS_DIR3_LEAFN_MAGIC => {
+                    let mut i = partition_point_n(count, |i| pair(i).0 < hash);
+                    while i < count {
+                        let (h, addr) = pair(i);
+                        if h != hash {
+                            return Ok(None);
+                        }
+                        i += 1;
+                        if addr == 0 {
+                            continue; // stale entry
+                        }
+                        let byte = u64::from(addr) * 8;
+                        let db = byte / dir_block_size as u64;
+                        let off = (byte % dir_block_size as u64) as usize;
+                        if db * fs_blocks_per_dir_block >= leaf_lblk {
+                            return Ok(None);
+                        }
+                        let data = self.read_dir_block_at_logical(
+                            dev,
+                            &map,
+                            db * fs_blocks_per_dir_block,
+                            dir_block_size,
+                        )?;
+                        if let Some(ino) = dir::data_entry_named(&data, off, name.as_bytes()) {
+                            return Ok(Some(ino));
+                        }
+                    }
+                    // The hash run may continue in the next leaf block.
+                    return Ok(None);
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
     }
 
     /// Read a directory's entries given the inode's bytes + core. Handles
@@ -544,9 +811,11 @@ impl Xfs {
                     }
                 }
                 let layout = self.bmbt_layout();
+                let extents_sorted = ExtentMap::new(&extents).sorted;
                 Ok(XfsFileReader {
                     dev,
                     extents,
+                    extents_sorted,
                     blocksize: self.sb.blocksize as u64,
                     agblocks: self.sb.agblocks as u64,
                     agblklog: self.sb.agblklog,
@@ -571,6 +840,7 @@ impl Xfs {
                 Ok(XfsFileReader {
                     dev,
                     extents: Vec::new(),
+                    extents_sorted: true,
                     blocksize: self.sb.blocksize as u64,
                     agblocks: self.sb.agblocks as u64,
                     agblklog: self.sb.agblklog,
@@ -595,6 +865,10 @@ impl Xfs {
 pub struct XfsFileReader<'a> {
     dev: &'a mut dyn BlockDevice,
     extents: Vec<Extent>,
+    /// `extents` is sorted and disjoint, so the extent under the read
+    /// position is found by binary search (see [`ExtentMap`]) rather
+    /// than a scan of every extent per `read` call.
+    extents_sorted: bool,
     blocksize: u64,
     /// AG width in blocks (for FSB → byte translation).
     agblocks: u64,
@@ -647,10 +921,11 @@ impl<'a> std::io::Read for XfsFileReader<'a> {
         // Find the extent covering `pos`. Logical units are FS blocks.
         let pos_blk = self.pos / self.blocksize;
         let pos_off = self.pos % self.blocksize;
-        let extent = self
-            .extents
-            .iter()
-            .find(|e| pos_blk >= e.offset && pos_blk < e.offset + e.blockcount as u64);
+        let map = ExtentMap {
+            extents: &self.extents,
+            sorted: self.extents_sorted,
+        };
+        let extent = map.find(pos_blk).copied();
         let n_done = match extent {
             Some(e) => {
                 // Read across this extent until the next extent boundary
@@ -667,12 +942,7 @@ impl<'a> std::io::Read for XfsFileReader<'a> {
             }
             None => {
                 // Hole — synthesise zeros up to the next extent or EOF.
-                let next_extent_block = self
-                    .extents
-                    .iter()
-                    .filter(|e| e.offset > pos_blk)
-                    .map(|e| e.offset)
-                    .min();
+                let next_extent_block = map.next_start_after(pos_blk);
                 let next_byte = next_extent_block
                     .map(|b| b.saturating_mul(self.blocksize))
                     .unwrap_or(self.size);
