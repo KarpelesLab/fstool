@@ -609,8 +609,7 @@ impl HfsWriter {
             }
             // Zero the slack in this run's tail.
             if run_remaining > 0 {
-                let zero = vec![0u8; run_remaining as usize];
-                dev.write_at(off, &zero)?;
+                dev.zero_range(off, run_remaining)?;
             }
         }
 
@@ -1060,15 +1059,16 @@ fn write_nodes_across(
         if count == 0 {
             continue;
         }
+        if node_i >= nodes.len() {
+            return Ok(());
+        }
         let run_off = alloc_base + u64::from(start) * bs;
         let nodes_in_run = (u64::from(count) * bs / NODE as u64) as usize;
-        for slot in 0..nodes_in_run {
-            if node_i >= nodes.len() {
-                return Ok(());
-            }
-            dev.write_at(run_off + (slot * NODE) as u64, &nodes[node_i])?;
-            node_i += 1;
-        }
+        // The run's nodes are consecutive on disk: one write for all of
+        // them.
+        let take = nodes_in_run.min(nodes.len() - node_i);
+        dev.write_at(run_off, nodes[node_i..node_i + take].as_flattened())?;
+        node_i += take;
     }
     Ok(())
 }
@@ -1312,5 +1312,30 @@ mod tests {
             let ord = w[0].0.cmp(&w[1].0).then(macroman::cmp_ci(&w[0].1, &w[1].1));
             assert_eq!(ord, std::cmp::Ordering::Less, "keys out of order: {w:?}");
         }
+    }
+
+    #[test]
+    fn btree_nodes_go_out_one_write_per_extent() {
+        use crate::block::{MemoryBackend, test_util::Counting};
+        let mut dev = Counting::new(MemoryBackend::new(64 * 1024));
+        let nodes: Vec<[u8; NODE]> = (0..8u8).map(|i| [i + 1; NODE]).collect();
+        // Two runs of 1 KiB allocation blocks: 6 node slots, then 4.
+        let extents: ExtRec = [(10, 3), (20, 2), (0, 0)];
+        write_nodes_across(&mut dev, 4096, 1024, &extents, &nodes).unwrap();
+        assert_eq!(dev.writes, 2);
+        let mut got = [0u8; NODE];
+        for (i, node) in nodes.iter().enumerate() {
+            let at = if i < 6 {
+                4096 + 10 * 1024 + (i * NODE) as u64
+            } else {
+                4096 + 20 * 1024 + ((i - 6) * NODE) as u64
+            };
+            dev.read_at(at, &mut got).unwrap();
+            assert_eq!(&got, node, "node {i}");
+        }
+        // Slots past the last node are left alone.
+        dev.read_at(4096 + 20 * 1024 + 2 * NODE as u64, &mut got)
+            .unwrap();
+        assert_eq!(got, [0u8; NODE]);
     }
 }
