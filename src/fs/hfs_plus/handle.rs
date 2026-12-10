@@ -271,7 +271,7 @@ impl<'a> HfsPlusFileHandle<'a> {
         // drop the writer borrow, then journal/apply the zero-fills.
         let mut staged: Vec<ExtentDescriptor> = Vec::new();
         {
-            let writer = self.fs.writer.as_mut().ok_or_else(|| {
+            let writer = self.fs.writer.get_mut().ok_or_else(|| {
                 crate::Error::InvalidArgument("hfs+: volume opened read-only".into())
             })?;
             while extra_blocks > 0 {
@@ -313,7 +313,7 @@ impl<'a> HfsPlusFileHandle<'a> {
         })?;
         let mut have: u32 = self.total_blocks();
         let writer =
-            self.fs.writer.as_mut().ok_or_else(|| {
+            self.fs.writer.get_mut().ok_or_else(|| {
                 crate::Error::InvalidArgument("hfs+: volume opened read-only".into())
             })?;
         while have > needed_blocks {
@@ -435,7 +435,7 @@ impl<'a> HfsPlusFileHandle<'a> {
             Vec::new()
         };
         let writer =
-            self.fs.writer.as_mut().ok_or_else(|| {
+            self.fs.writer.get_mut().ok_or_else(|| {
                 crate::Error::InvalidArgument("hfs+: volume opened read-only".into())
             })?;
         let new_fork = ForkData {
@@ -634,6 +634,9 @@ pub(super) fn open_file_rw<'a>(
     super::journal::replay(dev, &fs.volume_header)?;
     // A replay may have rewritten B-tree nodes in place.
     fs.caches.get_mut().clear();
+    // A lazily opened volume loads its writer state now, over the
+    // replayed image.
+    fs.load_writer_state(dev)?;
 
     // Resolve to an existing file, optionally creating it. We can't
     // borrow `fs` through the lookup machinery while we also need a
@@ -669,7 +672,7 @@ pub(super) fn open_file_rw<'a>(
     let (file_id, file_size, runs) = {
         let writer = fs
             .writer
-            .as_ref()
+            .get()
             .ok_or_else(|| crate::Error::InvalidArgument("hfs+: volume opened read-only".into()))?;
         let body = writer.catalog.get(&owned_key).ok_or_else(|| {
             crate::Error::InvalidArgument(format!(
@@ -756,7 +759,7 @@ fn lookup_file_for_rw(fs: &HfsPlus, path_str: &str) -> Result<()> {
     let (parent_id, name) = split_parent_and_name(fs, path_str)?;
     let writer = fs
         .writer
-        .as_ref()
+        .get()
         .ok_or_else(|| crate::Error::InvalidArgument("hfs+: volume opened read-only".into()))?;
     let key = OwnedKey {
         parent_id,
@@ -787,7 +790,7 @@ fn split_parent_and_name(fs: &HfsPlus, path_str: &str) -> Result<(u32, UniStr)> 
     let (last, prefix) = parts.split_last().unwrap();
     let writer = fs
         .writer
-        .as_ref()
+        .get()
         .ok_or_else(|| crate::Error::InvalidArgument("hfs+: volume opened read-only".into()))?;
     let mut cnid = super::catalog::ROOT_FOLDER_ID;
     for part in prefix {

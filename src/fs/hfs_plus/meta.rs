@@ -103,15 +103,11 @@ pub struct EntryInfo {
 
 impl HfsPlus {
     fn meta_writer(&self) -> Result<&Writer> {
-        self.writer
-            .as_ref()
-            .ok_or_else(|| crate::Error::InvalidArgument("hfs+: volume is read-only".into()))
+        self.writer_ref()
     }
 
     fn meta_writer_mut(&mut self) -> Result<&mut Writer> {
-        self.writer
-            .as_mut()
-            .ok_or_else(|| crate::Error::InvalidArgument("hfs+: volume is read-only".into()))
+        self.writer_mut()
     }
 
     /// Catalog key of the file/folder record `path` names in the
@@ -425,6 +421,7 @@ impl HfsPlus {
         src: &mut R,
         len: u64,
     ) -> Result<()> {
+        self.load_writer_state(dev)?;
         let (_, target) = self.meta_keys(path)?;
         let w = self.meta_writer_mut()?;
         let body = w
@@ -497,6 +494,7 @@ impl HfsPlus {
         path: &str,
         name: &str,
     ) -> Result<Option<Vec<u8>>> {
+        self.writer_loaded(dev)?;
         match name {
             XATTR_FINDER_INFO => Ok(self.finder_info_xattr(path)?.map(|b| b.to_vec())),
             XATTR_RESOURCE_FORK => {
@@ -539,6 +537,7 @@ impl HfsPlus {
         name: &str,
         value: &[u8],
     ) -> Result<()> {
+        self.load_writer_state(dev)?;
         match name {
             XATTR_FINDER_INFO => self.set_finder_info_xattr(path, value),
             XATTR_RESOURCE_FORK => {
@@ -563,6 +562,7 @@ impl HfsPlus {
         path: &str,
         name: &str,
     ) -> Result<bool> {
+        self.load_writer_state(dev)?;
         match name {
             XATTR_FINDER_INFO => {
                 let existed = self.finder_info_xattr(path)?.is_some();
@@ -765,14 +765,14 @@ mod tests {
     fn xattr_replace_remove_and_entry_removal_free_blocks() {
         let (mut dev, mut hfs) = fresh(0);
         file(&mut hfs, &mut dev, "/f", b"x");
-        let free0 = hfs.writer.as_ref().unwrap().free_blocks;
+        let free0 = hfs.writer.get().unwrap().free_blocks;
         let big = vec![0xAB; 50_000];
         hfs.set_xattr(&mut dev, "/f", "user.big", &big).unwrap();
-        let free1 = hfs.writer.as_ref().unwrap().free_blocks;
+        let free1 = hfs.writer.get().unwrap().free_blocks;
         assert_eq!(free0 - free1, 50_000u32.div_ceil(4096));
         // Replace with an inline value: blocks come back.
         hfs.set_xattr(&mut dev, "/f", "user.big", b"small").unwrap();
-        assert_eq!(hfs.writer.as_ref().unwrap().free_blocks, free0);
+        assert_eq!(hfs.writer.get().unwrap().free_blocks, free0);
         assert!(hfs.remove_xattr(&mut dev, "/f", "user.big").unwrap());
         assert!(!hfs.remove_xattr(&mut dev, "/f", "user.big").unwrap());
         assert_eq!(hfs.get_xattr(&mut dev, "/f", "user.big").unwrap(), None);
@@ -782,10 +782,10 @@ mod tests {
         hfs.write_resource_fork(&mut dev, "/f", &mut &r[..], 9000)
             .unwrap();
         hfs.remove(&mut dev, "/f").unwrap();
-        assert!(hfs.writer.as_ref().unwrap().attrs.is_empty());
+        assert!(hfs.writer.get().unwrap().attrs.is_empty());
         hfs.flush(&mut dev).unwrap();
         let hfs = HfsPlus::open(&mut dev).unwrap();
-        assert!(hfs.writer.as_ref().unwrap().attrs.is_empty());
+        assert!(hfs.writer.get().unwrap().attrs.is_empty());
     }
 
     #[test]
@@ -939,7 +939,7 @@ mod tests {
         }
         let xv: Vec<u8> = (0..10 * 4096u32).map(|i| (i % 253) as u8).collect();
         hfs.set_xattr(&mut dev, "/t", "user.frag", &xv).unwrap();
-        let w = hfs.writer.as_ref().unwrap();
+        let w = hfs.writer.get().unwrap();
         let cnid = hfs.entry_info("/t").unwrap().cnid;
         assert!(
             w.attrs.keys().any(|k| k.0 == cnid && k.2 == 8),

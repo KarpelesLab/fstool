@@ -154,10 +154,14 @@ pub struct HfsPlus {
     private_dir_resolved: std::cell::Cell<bool>,
     /// Cached volume name, taken from the root folder's thread record.
     volume_name: String,
-    /// Writer state, present only while a freshly formatted volume
-    /// (or one re-opened for mutation) is being built. `None` for
-    /// read-only opens.
-    writer: Option<writer::Writer>,
+    /// In-memory writer state (the whole catalog, extents-overflow and
+    /// attribute records plus the allocation bitmap). [`Self::format`]
+    /// and [`Self::open`] fill it up front; [`Self::open_lazy`] leaves it
+    /// empty until the first call that needs it and has a device to
+    /// load it from (see [`Self::load_writer_state`]). It is a
+    /// `OnceCell` so the `&self` readers that consult it (resource forks,
+    /// xattrs) can load it too.
+    writer: std::cell::OnceCell<writer::Writer>,
 }
 
 impl HfsPlus {
@@ -172,6 +176,37 @@ impl HfsPlus {
     /// blocks following a crash mid-`flush`. Replay is idempotent, so
     /// volumes that crashed mid-replay land in the same state.
     pub fn open(dev: &mut dyn BlockDevice) -> Result<Self> {
+        let mut hfs = Self::open_lazy(dev)?;
+        // Reconstruct the in-memory writer state by walking the catalog
+        // leaves and the extents-overflow leaves and loading the on-disk
+        // bitmap. After this, create_* / remove / flush all work on the
+        // live image exactly as they do post-format.
+        hfs.load_writer_state(dev)?;
+        Ok(hfs)
+    }
+
+    /// Open an existing HFS+ volume like [`open`](Self::open), but defer
+    /// loading the in-memory writer state — which reads every catalog,
+    /// extents-overflow and attributes leaf plus the whole allocation
+    /// bitmap — until something needs it. Path lookups, listings, file
+    /// reads and [`getattr`](crate::fs::Filesystem::getattr) never do, so
+    /// a read-only user pays only for the B-tree nodes it touches.
+    ///
+    /// The handle is still writable: every mutating call that takes a
+    /// device (`create_*`, `remove`, `set_attrs`, `set_xattr`,
+    /// `open_file_rw`, …) and the device-taking readers of xattrs and
+    /// resource forks load the state first, so they behave exactly as on
+    /// a handle from [`open`](Self::open). The accessors that take no
+    /// device and read or edit that state ([`entry_info`](Self::entry_info),
+    /// [`finder_info`](Self::finder_info), [`list_xattr_names`](Self::list_xattr_names),
+    /// [`create_file_placed`](Self::create_file_placed), …) return an
+    /// error until it is loaded: call
+    /// [`load_writer_state`](Self::load_writer_state) first.
+    /// [`free_bytes`](Self::free_bytes) reports the volume header's free
+    /// count until then.
+    ///
+    /// A pending journal transaction is replayed here, as in `open`.
+    pub fn open_lazy(dev: &mut dyn BlockDevice) -> Result<Self> {
         // Read the volume header first so we know whether replay is
         // applicable (journaled vs. not) and where the journal lives.
         let vh = read_volume_header(dev)?;
@@ -183,15 +218,7 @@ impl HfsPlus {
         let cat_fork = ForkReader::from_inline(&vh.catalog_file, vh.block_size, "catalog")?;
         let catalog = Catalog::open(dev, cat_fork, hfsx)?;
 
-        // Open the extents-overflow file if its fork has any blocks.
-        // It can be empty on a fresh volume.
-        let overflow = if vh.extents_file.total_blocks > 0 {
-            let ext_fork =
-                ForkReader::from_inline(&vh.extents_file, vh.block_size, "extents-overflow")?;
-            Some(ExtentsOverflow::open(dev, ext_fork)?)
-        } else {
-            None
-        };
+        let overflow = open_overflow(dev, &vh)?;
 
         // Open the attributes B-tree if the volume carries one. This
         // is the table HFSCompression reads `com.apple.decmpfs` from;
@@ -204,12 +231,6 @@ impl HfsPlus {
         let volume_name = lookup_thread_name(dev, &catalog, ROOT_FOLDER_ID)?
             .unwrap_or_else(|| "Untitled".to_string());
 
-        // Reconstruct the in-memory writer state by walking the catalog
-        // leaves and the extents-overflow leaves and loading the on-disk
-        // bitmap. After this, create_* / remove / flush all work on the
-        // live image exactly as they do post-format.
-        let writer = writer::open_writable(dev, &vh, volume_name.clone())?;
-
         Ok(Self {
             volume_header: vh,
             catalog,
@@ -219,7 +240,7 @@ impl HfsPlus {
             private_dir_cnid: std::cell::Cell::new(None),
             private_dir_resolved: std::cell::Cell::new(false),
             volume_name,
-            writer: Some(writer),
+            writer: std::cell::OnceCell::new(),
         })
     }
 
@@ -236,16 +257,7 @@ impl HfsPlus {
 
         let cat_fork = ForkReader::from_inline(&vh_mut.catalog_file, vh_mut.block_size, "catalog")?;
         let catalog = Catalog::open(dev, cat_fork, hfsx)?;
-        let overflow = if vh_mut.extents_file.total_blocks > 0 {
-            let ext_fork = ForkReader::from_inline(
-                &vh_mut.extents_file,
-                vh_mut.block_size,
-                "extents-overflow",
-            )?;
-            Some(ExtentsOverflow::open(dev, ext_fork)?)
-        } else {
-            None
-        };
+        let overflow = open_overflow(dev, &vh_mut)?;
         let attributes = open_attributes(dev, &vh_mut, hfsx)?;
         let volume_name = w.volume_name.clone();
         Ok(Self {
@@ -257,26 +269,55 @@ impl HfsPlus {
             private_dir_cnid: std::cell::Cell::new(None),
             private_dir_resolved: std::cell::Cell::new(false),
             volume_name,
-            writer: Some(w),
+            writer: std::cell::OnceCell::from(w),
         })
+    }
+
+    /// Load the in-memory writer state from `dev` if this handle came
+    /// from [`open_lazy`](Self::open_lazy) and nothing has loaded it yet;
+    /// a no-op otherwise. Needed only before the device-less accessors
+    /// (`entry_info`, `finder_info`, `create_file_placed`, …) on a lazily
+    /// opened handle.
+    pub fn load_writer_state(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
+        self.writer_loaded(dev).map(|_| ())
+    }
+
+    /// The writer state, loading it from `dev` first if needed.
+    fn writer_loaded(&self, dev: &mut dyn BlockDevice) -> Result<&writer::Writer> {
+        if let Some(w) = self.writer.get() {
+            return Ok(w);
+        }
+        // Nothing has mutated the volume yet (every mutation loads the
+        // state first), so the on-disk image is the authoritative state.
+        let w = writer::open_writable(dev, &self.volume_header, self.volume_name.clone())?;
+        Ok(self.writer.get_or_init(|| w))
+    }
+
+    /// The writer state, for callers without a device: errors on a lazily
+    /// opened handle whose state has not been loaded yet.
+    fn writer_ref(&self) -> Result<&writer::Writer> {
+        self.writer.get().ok_or_else(writer_not_loaded)
+    }
+
+    /// Mutable writer state; see [`Self::writer_ref`].
+    fn writer_mut(&mut self) -> Result<&mut writer::Writer> {
+        self.writer.get_mut().ok_or_else(writer_not_loaded)
     }
 
     /// Create a directory at the given absolute path.
     #[allow(clippy::too_many_arguments)]
     pub fn create_dir(
         &mut self,
-        _dev: &mut dyn BlockDevice,
+        dev: &mut dyn BlockDevice,
         path: &str,
         mode: u16,
         uid: u32,
         gid: u32,
         mtime: u32,
     ) -> Result<u32> {
+        self.load_writer_state(dev)?;
         let (parent_id, name) = self.resolve_create_target(path)?;
-        let w = self
-            .writer
-            .as_mut()
-            .ok_or_else(|| crate::Error::InvalidArgument("hfs+: volume is read-only".into()))?;
+        let w = self.writer_mut()?;
         let cnid = w.next_cnid;
         w.next_cnid = w
             .next_cnid
@@ -309,11 +350,9 @@ impl HfsPlus {
         gid: u32,
         mtime: u32,
     ) -> Result<u32> {
+        self.load_writer_state(dev)?;
         let (parent_id, name) = self.resolve_create_target(path)?;
-        let w = self
-            .writer
-            .as_mut()
-            .ok_or_else(|| crate::Error::InvalidArgument("hfs+: volume is read-only".into()))?;
+        let w = self.writer_mut()?;
         let cnid = w.next_cnid;
         w.next_cnid = w
             .next_cnid
@@ -365,10 +404,7 @@ impl HfsPlus {
         mtime: u32,
     ) -> Result<u32> {
         let (parent_id, name) = self.resolve_create_target(path)?;
-        let w = self
-            .writer
-            .as_mut()
-            .ok_or_else(|| crate::Error::InvalidArgument("hfs+: volume is read-only".into()))?;
+        let w = self.writer_mut()?;
         let bs = u64::from(w.block_size);
         if len.div_ceil(bs) != u64::from(block_count) {
             return Err(crate::Error::InvalidArgument(format!(
@@ -435,11 +471,9 @@ impl HfsPlus {
         gid: u32,
         mtime: u32,
     ) -> Result<u32> {
+        self.load_writer_state(dev)?;
         let (parent_id, name) = self.resolve_create_target(path)?;
-        let w = self
-            .writer
-            .as_mut()
-            .ok_or_else(|| crate::Error::InvalidArgument("hfs+: volume is read-only".into()))?;
+        let w = self.writer_mut()?;
         let cnid = w.next_cnid;
         w.next_cnid = w
             .next_cnid
@@ -477,7 +511,7 @@ impl HfsPlus {
     #[allow(clippy::too_many_arguments)]
     pub fn create_device(
         &mut self,
-        _dev: &mut dyn BlockDevice,
+        dev: &mut dyn BlockDevice,
         path: &str,
         kind: crate::fs::DeviceKind,
         major: u32,
@@ -487,11 +521,9 @@ impl HfsPlus {
         gid: u32,
         mtime: u32,
     ) -> Result<u32> {
+        self.load_writer_state(dev)?;
         let (parent_id, name) = self.resolve_create_target(path)?;
-        let w = self
-            .writer
-            .as_mut()
-            .ok_or_else(|| crate::Error::InvalidArgument("hfs+: volume is read-only".into()))?;
+        let w = self.writer_mut()?;
         let cnid = w.next_cnid;
         w.next_cnid = w
             .next_cnid
@@ -541,26 +573,22 @@ impl HfsPlus {
     /// directory, a symlink, or an already-existing hard link.
     pub fn create_hardlink(
         &mut self,
-        _dev: &mut dyn BlockDevice,
+        dev: &mut dyn BlockDevice,
         src_path: &str,
         dst_path: &str,
     ) -> Result<u32> {
+        self.load_writer_state(dev)?;
         let (src_parent, src_name) = self.resolve_create_target(src_path)?;
         let (dst_parent, dst_name) = self.resolve_create_target(dst_path)?;
-        let w = self
-            .writer
-            .as_mut()
-            .ok_or_else(|| crate::Error::InvalidArgument("hfs+: volume is read-only".into()))?;
+        let w = self.writer_mut()?;
         writer::promote_to_hardlink(w, src_parent, &src_name, dst_parent, &dst_name)
     }
 
     /// Remove a file, symlink, or empty directory at `path`.
-    pub fn remove(&mut self, _dev: &mut dyn BlockDevice, path: &str) -> Result<()> {
+    pub fn remove(&mut self, dev: &mut dyn BlockDevice, path: &str) -> Result<()> {
+        self.load_writer_state(dev)?;
         let (parent_id, name) = self.resolve_create_target(path)?;
-        let w = self
-            .writer
-            .as_mut()
-            .ok_or_else(|| crate::Error::InvalidArgument("hfs+: volume is read-only".into()))?;
+        let w = self.writer_mut()?;
         writer::remove_entry(w, parent_id, &name)
     }
 
@@ -577,7 +605,7 @@ impl HfsPlus {
     /// mod date) so they are accepted but not separately stored.
     pub fn set_attrs(
         &mut self,
-        _dev: &mut dyn BlockDevice,
+        dev: &mut dyn BlockDevice,
         path: &str,
         attrs: crate::fs::SetAttrs,
     ) -> Result<()> {
@@ -589,11 +617,9 @@ impl HfsPlus {
         {
             return Ok(());
         }
+        self.load_writer_state(dev)?;
         let (parent_id, name) = self.resolve_create_target(path)?;
-        let w = self
-            .writer
-            .as_mut()
-            .ok_or_else(|| crate::Error::InvalidArgument("hfs+: volume is read-only".into()))?;
+        let w = self.writer_mut()?;
         let key = writer::OwnedKey {
             parent_id,
             name: name.clone(),
@@ -651,13 +677,15 @@ impl HfsPlus {
     #[doc(hidden)]
     #[cfg(test)]
     pub fn test_writer(&self) -> Option<&writer::Writer> {
-        self.writer.as_ref()
+        self.writer.get()
     }
 
     /// Persist in-memory writer state (bitmap, catalog tree, volume
     /// header) to disk. Idempotent; no-op on read-only handles.
     pub fn flush(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
-        let Some(w) = self.writer.as_mut() else {
+        // A lazily opened handle that never loaded its writer state has
+        // made no changes: there is nothing to persist.
+        let Some(w) = self.writer.get_mut() else {
             return Ok(());
         };
         // The B-trees are about to be rewritten in place: cached nodes
@@ -671,6 +699,10 @@ impl HfsPlus {
             "catalog",
         )?;
         self.catalog = Catalog::open(dev, cat_fork, hfsx)?;
+        // The extents-overflow tree was rewritten too (its root and leaf
+        // range move as records come and go): drop the stale header, or a
+        // later lookup descends from a node that is no longer the root.
+        self.overflow = open_overflow(dev, &self.volume_header)?;
         // The flush may have created or grown the attributes B-tree.
         self.attributes = open_attributes(dev, &self.volume_header, hfsx)?;
         w.flushed = false;
@@ -688,10 +720,7 @@ impl HfsPlus {
         }
         let (last, prefix) = parts.split_last().unwrap();
         let mut cnid = ROOT_FOLDER_ID;
-        let w = self
-            .writer
-            .as_ref()
-            .ok_or_else(|| crate::Error::InvalidArgument("hfs+: volume is read-only".into()))?;
+        let w = self.writer_ref()?;
         for part in prefix {
             let name = w.resolve_component(cnid, part)?;
             let (_, child_cnid, rec_type) = w.lookup(cnid, &name).ok_or_else(|| {
@@ -721,7 +750,7 @@ impl HfsPlus {
     /// grow at flush time (an attributes B-tree created lazily, a catalog
     /// past its reserved nodes) also draw from this pool.
     pub fn free_bytes(&self) -> u64 {
-        let free = match &self.writer {
+        let free = match self.writer.get() {
             Some(w) => w.free_blocks,
             None => self.volume_header.free_blocks,
         };
@@ -832,6 +861,7 @@ impl HfsPlus {
         dev: &'a mut dyn BlockDevice,
         path: &str,
     ) -> Result<HfsPlusFileReader<'a>> {
+        self.writer_loaded(dev)?;
         let (file_id, fork) = self.rsrc_fork_of(path)?.ok_or_else(|| {
             crate::Error::InvalidArgument(format!("hfs+: {path:?} has no resource fork"))
         })?;
@@ -842,11 +872,8 @@ impl HfsPlus {
     /// Resource-fork logical size for `path`, or `None` when the file has no
     /// usable resource fork (absent, not a regular file, or HFS-compressed).
     /// Like the reader above, this sees forks written since the last flush.
-    pub fn resource_fork_size(
-        &self,
-        _dev: &mut dyn BlockDevice,
-        path: &str,
-    ) -> Result<Option<u64>> {
+    pub fn resource_fork_size(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<Option<u64>> {
+        self.writer_loaded(dev)?;
         Ok(self.rsrc_fork_of(path)?.map(|(_, f)| f.logical_size))
     }
 
@@ -1632,6 +1659,16 @@ fn lookup_thread_name(
     }
 }
 
+/// Open the extents-overflow B-tree, or return `None` when its fork has
+/// no blocks (permitted, if unusual, on a fresh volume).
+fn open_overflow(dev: &mut dyn BlockDevice, vh: &VolumeHeader) -> Result<Option<ExtentsOverflow>> {
+    if vh.extents_file.total_blocks == 0 {
+        return Ok(None);
+    }
+    let fork = ForkReader::from_inline(&vh.extents_file, vh.block_size, "extents-overflow")?;
+    Ok(Some(ExtentsOverflow::open(dev, fork)?))
+}
+
 /// Open the volume's attributes B-tree (extended-attribute file), or
 /// return `None` if the volume has no attributes file. Image producers
 /// (including our own writer) commonly leave the attributes fork
@@ -1680,6 +1717,16 @@ fn cap_alloc(dev: &dyn BlockDevice, logical_size: u64, what: &str) -> Result<usi
     })
 }
 
+/// Error for a device-less call that needs writer state a lazily opened
+/// handle has not loaded yet.
+fn writer_not_loaded() -> crate::Error {
+    crate::Error::InvalidArgument(
+        "hfs+: writer state not loaded (volume opened with HfsPlus::open_lazy); \
+         call HfsPlus::load_writer_state first"
+            .into(),
+    )
+}
+
 fn split_path(path: &str) -> Vec<&str> {
     path.split('/')
         .filter(|p| !p.is_empty() && *p != ".")
@@ -1701,8 +1748,11 @@ impl crate::fs::FilesystemFactory for HfsPlus {
         Self::format(dev, opts)
     }
 
+    /// Opens lazily ([`HfsPlus::open_lazy`]): every [`crate::fs::Filesystem`]
+    /// method takes the device and loads the writer state when it needs
+    /// it, so a read-only walk never reads the whole catalog.
     fn open(dev: &mut dyn BlockDevice) -> Result<Self> {
-        Self::open(dev)
+        Self::open_lazy(dev)
     }
 
     fn size_plan(opts: &Self::FormatOpts) -> Option<Box<dyn crate::fs::FsSizePlan>> {
@@ -1866,6 +1916,7 @@ impl crate::fs::Filesystem for HfsPlus {
         let s = path
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("hfs+: non-UTF-8 path".into()))?;
+        self.load_writer_state(dev)?;
         let mut out = Vec::new();
         for name in self.list_xattr_names(s)? {
             if name == meta::XATTR_RESOURCE_FORK {
@@ -2563,7 +2614,7 @@ mod tests {
                 150
             );
         }
-        let w = hfs.writer.as_ref().unwrap();
+        let w = hfs.writer.get().unwrap();
         let d15 = w
             .lookup(ROOT_FOLDER_ID, &UniStr::from_str_lossy("d15"))
             .unwrap()
@@ -2611,6 +2662,155 @@ mod tests {
             .unwrap();
         assert_eq!(body, b"hello");
         assert_eq!(hfs.list_path(&mut dev, "/d3").unwrap().len(), 151);
+    }
+
+    /// `flush` rewrites the extents-overflow tree; the handle must pick
+    /// up its new header. A fragmented file written after `format` needs
+    /// overflow records that only exist in the flushed tree, so reading
+    /// it back on the same handle fails against the stale (empty) header.
+    #[test]
+    fn overflow_lookup_after_flush_sees_the_rewritten_tree() {
+        let mut dev = MemoryBackend::new(8 * 1024 * 1024);
+        let mut hfs = HfsPlus::format(&mut dev, &writer::FormatOpts::default()).unwrap();
+        let bs = hfs.block_size() as usize;
+        let mk = |hfs: &mut HfsPlus, dev: &mut MemoryBackend, p: &str, data: &[u8]| {
+            hfs.create_file(
+                dev,
+                p,
+                &mut std::io::Cursor::new(data.to_vec()),
+                data.len() as u64,
+                0o644,
+                0,
+                0,
+                0,
+            )
+            .unwrap();
+        };
+        for i in 0..21 {
+            mk(&mut hfs, &mut dev, &format!("/s{i:02}"), &vec![7u8; bs]);
+        }
+        // Use up the rest of the volume, then punch ten one-block holes:
+        // a nine-block file has to take nine separate extents.
+        let fill = hfs.free_bytes();
+        hfs.create_file(
+            &mut dev,
+            "/filler",
+            &mut std::io::repeat(0).take(fill),
+            fill,
+            0o644,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        for i in (1..21).step_by(2) {
+            hfs.remove(&mut dev, &format!("/s{i:02}")).unwrap();
+        }
+        let body: Vec<u8> = (0..9 * bs as u32).map(|i| (i % 251) as u8).collect();
+        mk(&mut hfs, &mut dev, "/frag", &body);
+        assert!(
+            !hfs.writer.get().unwrap().overflow_extents.is_empty(),
+            "the file should spill into extents-overflow records"
+        );
+
+        hfs.flush(&mut dev).unwrap();
+        let mut got = Vec::new();
+        hfs.open_file_reader(&mut dev, "/frag")
+            .unwrap()
+            .read_to_end(&mut got)
+            .unwrap();
+        assert!(got == body, "fragmented file read back wrong after flush");
+
+        // A second flush (tree rewritten again) and a fresh open agree.
+        hfs.flush(&mut dev).unwrap();
+        got.clear();
+        hfs.open_file_reader(&mut dev, "/frag")
+            .unwrap()
+            .read_to_end(&mut got)
+            .unwrap();
+        assert!(got == body);
+        let hfs = HfsPlus::open_lazy(&mut dev).unwrap();
+        got.clear();
+        hfs.open_file_reader(&mut dev, "/frag")
+            .unwrap()
+            .read_to_end(&mut got)
+            .unwrap();
+        assert!(got == body);
+    }
+
+    /// `open_lazy` + a few lookups reads only the nodes those lookups
+    /// touch, not the whole catalog the eager `open` loads; the first
+    /// mutation loads the writer state and behaves as on an eager handle.
+    #[test]
+    fn lazy_open_reads_only_what_lookups_need() {
+        use crate::fs::Filesystem;
+        use btree::counting::CountingDev;
+        let mut dev = CountingDev::new(many_file_volume(16, 150));
+        let (leaves, node_size) = {
+            let hfs = HfsPlus::open(&mut dev).unwrap();
+            (
+                catalog_leaf_nodes(&hfs, &mut dev),
+                u64::from(hfs.catalog.header.node_size),
+            )
+        };
+        assert!(leaves >= 100, "want a big catalog, got {leaves} leaves");
+
+        dev.reset();
+        let _eager = HfsPlus::open(&mut dev).unwrap();
+        let eager_bytes = dev.read_bytes;
+        assert!(eager_bytes >= leaves as u64 * node_size);
+
+        dev.reset();
+        let mut hfs = HfsPlus::open_lazy(&mut dev).unwrap();
+        assert!(hfs.writer.get().is_none());
+        assert_eq!(hfs.file_size(&mut dev, "/d7/f100.txt").unwrap(), 1);
+        assert_eq!(hfs.list_path(&mut dev, "/d3").unwrap().len(), 150);
+        let mut body = Vec::new();
+        hfs.open_file_reader(&mut dev, "/d12/f042.txt")
+            .unwrap()
+            .read_to_end(&mut body)
+            .unwrap();
+        assert_eq!(body, vec![b'a' + 42 % 26]);
+        let attrs = Filesystem::getattr(&mut hfs, &mut dev, std::path::Path::new("/d5")).unwrap();
+        assert_eq!(attrs.kind, crate::fs::EntryKind::Dir);
+        // Trait `open` is the lazy one too.
+        let _ = <HfsPlus as crate::fs::FilesystemFactory>::open(&mut dev).unwrap();
+        assert!(
+            hfs.writer.get().is_none(),
+            "reads must not load writer state"
+        );
+        let (reads, bytes) = (dev.reads, dev.read_bytes);
+        assert!(
+            reads <= 80 && bytes <= 64 * node_size && bytes * 2 < eager_bytes,
+            "lazy open + lookups: {reads} reads, {bytes} bytes \
+             (eager open alone: {eager_bytes} bytes, {leaves} leaves)"
+        );
+
+        // Device-less accessors need the state; loading it makes them work.
+        assert!(hfs.entry_info("/d3").is_err());
+        hfs.load_writer_state(&mut dev).unwrap();
+        let d3 = hfs.entry_info("/d3").unwrap().cnid;
+        assert_eq!(hfs.list_path(&mut dev, "/").unwrap().len(), 16);
+
+        // A mutation on a fresh lazy handle loads the state by itself.
+        let mut hfs = HfsPlus::open_lazy(&mut dev).unwrap();
+        hfs.create_file(
+            &mut dev,
+            "/d3/new.txt",
+            &mut std::io::Cursor::new(b"hello".to_vec()),
+            5,
+            0o644,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        assert!(hfs.writer.get().is_some());
+        hfs.flush(&mut dev).unwrap();
+        let hfs = HfsPlus::open(&mut dev).unwrap();
+        assert_eq!(hfs.list_path(&mut dev, "/d3").unwrap().len(), 151);
+        assert_eq!(hfs.entry_info("/d3").unwrap().cnid, d3);
+        assert_eq!(hfs.file_size(&mut dev, "/d3/new.txt").unwrap(), 5);
     }
 
     #[test]
@@ -3126,7 +3326,7 @@ mod tests {
             // Read the file record's first inline extent: stored at
             // raw_body[88..96] (start_block, block_count). We grab the
             // run from the writer instead — easier.
-            let w = hfs.writer.as_ref().unwrap();
+            let w = hfs.writer.get().unwrap();
             let body = w
                 .catalog
                 .get(&writer::OwnedKey {
@@ -3766,7 +3966,7 @@ mod tests {
         let attr_bytes_needed = (2 * node_size) as u64;
         let blocks_needed = u32::try_from(attr_bytes_needed.div_ceil(u64::from(block_size)))
             .expect("attribute fork block count fits in u32");
-        let w = hfs.writer.as_mut().unwrap();
+        let w = hfs.writer.get_mut().unwrap();
         let attr_start_block = w.allocate(blocks_needed).expect("allocate attributes file");
 
         // Update writer + VH attributes_file ForkData.
@@ -3874,7 +4074,7 @@ mod tests {
         let attr_bytes_needed = (2 * node_size) as u64;
         let attr_blocks = u32::try_from(attr_bytes_needed.div_ceil(u64::from(block_size))).unwrap();
         let rf_blocks = u32::try_from((rf.len() as u64).div_ceil(u64::from(block_size))).unwrap();
-        let w = hfs.writer.as_mut().unwrap();
+        let w = hfs.writer.get_mut().unwrap();
         let attr_start = w.allocate(attr_blocks).unwrap();
         let rf_start = w.allocate(rf_blocks).unwrap();
 
@@ -3948,7 +4148,7 @@ mod tests {
         let node_size = opts.node_size;
         let attr_bytes_needed = (2 * node_size) as u64;
         let attr_blocks = u32::try_from(attr_bytes_needed.div_ceil(u64::from(block_size))).unwrap();
-        let w = hfs.writer.as_mut().unwrap();
+        let w = hfs.writer.get_mut().unwrap();
         let attr_start = w.allocate(attr_blocks).unwrap();
         let mut attr_fork = ForkData {
             logical_size: attr_bytes_needed,
