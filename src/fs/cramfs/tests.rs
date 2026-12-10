@@ -544,3 +544,32 @@ fn endian_and_boot_pad_options_parse() {
     let mut m = crate::format_opts::OptionMap::from_cli("endian=middle").unwrap();
     assert!(o.apply_options(&mut m).is_err());
 }
+
+#[test]
+fn streaming_a_file_reads_its_block_table_once() {
+    let mut dev = MemoryBackend::new(8 * 1024 * 1024);
+    let mut fs = Cramfs::format(&mut dev, &FormatOpts::default()).unwrap();
+    let body = noise(200 * 4096 + 77, 9);
+    fs.create_file(&mut dev, Path::new("/big"), src(&body), meta(0o644, 0, 0))
+        .unwrap();
+    fs.flush(&mut dev).unwrap();
+
+    let mut dev =
+        crate::block::test_util::Counting::new(MemoryBackend::from_bytes(dev.as_slice().to_vec()));
+    let mut fs = Cramfs::open(&mut dev).unwrap();
+    dev.reset();
+    let mut out = Vec::new();
+    fs.open_file_ro(&mut dev, Path::new("/big"))
+        .unwrap()
+        .read_to_end(&mut out)
+        .unwrap();
+    assert!(out == body, "contents differ");
+    // One read per block, the pointer table once, and the path lookup —
+    // not two pointer reads on top of every block.
+    let blocks = body.len().div_ceil(4096);
+    assert!(
+        dev.reads <= blocks + 16,
+        "{} reads for {blocks} blocks",
+        dev.reads
+    );
+}

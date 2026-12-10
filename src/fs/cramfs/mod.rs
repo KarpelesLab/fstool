@@ -884,6 +884,9 @@ pub struct FileReader<'a> {
     image_size: u64,
     pos: u64,
     cached: Option<(u64, Vec<u8>)>,
+    /// The file's block pointer table, read in one go on first use
+    /// rather than two pointer reads per block.
+    ptrs: Option<Vec<u32>>,
 }
 
 impl<'a> FileReader<'a> {
@@ -914,13 +917,23 @@ impl<'a> FileReader<'a> {
             image_size,
             pos: 0,
             cached: None,
+            ptrs: None,
         })
     }
 
-    fn read_u32(&mut self, at: u64) -> Result<u32> {
-        let mut b = [0u8; 4];
-        self.dev.read_at(at, &mut b)?;
-        Ok(self.endian.u32(&b))
+    /// Block pointer `idx`, from the table loaded on first use. `new`
+    /// checked the table lies inside the image, which bounds its size.
+    fn ptr(&mut self, idx: u64) -> Result<u32> {
+        if self.ptrs.is_none() {
+            let mut raw = vec![0u8; (self.nblocks * 4) as usize];
+            self.dev.read_at(self.table, &mut raw)?;
+            let e = self.endian;
+            self.ptrs = Some(raw.as_chunks::<4>().0.iter().map(|c| e.u32(c)).collect());
+        }
+        let ptrs = self.ptrs.as_ref().expect("loaded above");
+        ptrs.get(idx as usize).copied().ok_or_else(|| {
+            crate::Error::InvalidImage(format!("cramfs: block {idx} past the block table"))
+        })
     }
 
     fn read_u16(&mut self, at: u64) -> Result<u16> {
@@ -933,7 +946,7 @@ impl<'a> FileReader<'a> {
     /// kernel's `cramfs_read_folio`, direct pointers included.
     fn locate(&mut self, idx: u64) -> Result<(u64, u64, bool)> {
         let bs = u64::from(self.block_size);
-        let mut ptr = self.read_u32(self.table + idx * 4)?;
+        let mut ptr = self.ptr(idx)?;
         let (mut uncompressed, mut direct) = (false, false);
         if self.ext_ptrs {
             uncompressed = ptr & BLK_FLAG_UNCOMPRESSED != 0;
@@ -952,7 +965,7 @@ impl<'a> FileReader<'a> {
         } else {
             let mut start = self.table + self.nblocks * 4;
             if idx > 0 {
-                let prev = self.read_u32(self.table + (idx - 1) * 4)?;
+                let prev = self.ptr(idx - 1)?;
                 if self.ext_ptrs && prev & BLK_FLAG_DIRECT_PTR != 0 {
                     let pstart = u64::from(prev & !BLK_FLAGS) << 2;
                     start = if prev & BLK_FLAG_UNCOMPRESSED != 0 {
