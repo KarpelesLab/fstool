@@ -207,6 +207,113 @@ pub fn walk_index_node(
     Ok(children)
 }
 
+/// Outcome of searching one `$I30` index node for a name with
+/// [`search_index_node`].
+#[derive(Debug, Clone)]
+pub enum NodeSearch {
+    /// An entry whose name folds to the target key.
+    Found(IndexEntry),
+    /// The key, if present, lives in the child block at this VCN.
+    Descend(u64),
+    /// The key sorts into a leaf gap: it is not in this subtree.
+    Absent,
+}
+
+/// Search one index node for the `$FILE_NAME` whose name, folded through
+/// `fold`, equals `key` (already folded the same way).
+///
+/// Entries in an `$I30` node are sorted by `COLLATION_FILE_NAME`, which
+/// compares names as folded UTF-16 code units, so the walk stops at the
+/// first entry whose folded name sorts after `key` and descends into its
+/// child (or the terminator's child). Applies the same bounds checks as
+/// [`walk_index_node`]; only the matching entry's key is fully decoded.
+pub fn search_index_node(
+    buf: &[u8],
+    entries_start: usize,
+    bytes_in_use: usize,
+    key: &[u16],
+    fold: impl Fn(u16) -> u16,
+) -> Result<NodeSearch> {
+    let end = entries_start
+        .checked_add(bytes_in_use)
+        .ok_or_else(|| crate::Error::InvalidImage("ntfs: index walk overflow".into()))?;
+    if end > buf.len() {
+        return Err(crate::Error::InvalidImage(
+            "ntfs: index node oversteps buffer".into(),
+        ));
+    }
+    let mut cursor = entries_start;
+    while cursor + 16 <= end {
+        let file_ref = u64::from_le_bytes(buf[cursor..cursor + 8].try_into().unwrap());
+        let entry_len =
+            u16::from_le_bytes(buf[cursor + 8..cursor + 10].try_into().unwrap()) as usize;
+        let key_len =
+            u16::from_le_bytes(buf[cursor + 10..cursor + 12].try_into().unwrap()) as usize;
+        let flags = u32::from_le_bytes(buf[cursor + 12..cursor + 16].try_into().unwrap());
+        if entry_len < 16 || cursor + entry_len > end {
+            return Err(crate::Error::InvalidImage(format!(
+                "ntfs: index entry length {entry_len} oversteps node"
+            )));
+        }
+        let child_vcn = if flags & ENTRY_FLAG_HAS_CHILD != 0 {
+            let vcn_off = cursor + entry_len - 8;
+            Some(u64::from_le_bytes(
+                buf[vcn_off..vcn_off + 8].try_into().unwrap(),
+            ))
+        } else {
+            None
+        };
+        let is_last = flags & ENTRY_FLAG_LAST != 0;
+        if is_last || key_len == 0 {
+            if is_last {
+                return Ok(child_vcn.map_or(NodeSearch::Absent, NodeSearch::Descend));
+            }
+            cursor += entry_len;
+            continue;
+        }
+        let key_start = cursor + 16;
+        let key_end = key_start + key_len;
+        if key_end > cursor + entry_len {
+            return Err(crate::Error::InvalidImage(
+                "ntfs: index entry key oversteps entry".into(),
+            ));
+        }
+        let value = &buf[key_start..key_end];
+        if value.len() < 66 {
+            return Err(crate::Error::InvalidImage(
+                "ntfs: $FILE_NAME too short".into(),
+            ));
+        }
+        let name_len = value[64] as usize;
+        if 66 + name_len * 2 > value.len() {
+            return Err(crate::Error::InvalidImage(
+                "ntfs: $FILE_NAME name oversteps attribute".into(),
+            ));
+        }
+        let units = value[66..66 + name_len * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| fold(u16::from_le_bytes(*c)));
+        match units.cmp(key.iter().copied()) {
+            core::cmp::Ordering::Less => {}
+            core::cmp::Ordering::Equal => {
+                return Ok(NodeSearch::Found(IndexEntry {
+                    file_ref,
+                    file_name: Some(FileName::parse(value)?),
+                    child_vcn,
+                }));
+            }
+            core::cmp::Ordering::Greater => {
+                return Ok(child_vcn.map_or(NodeSearch::Absent, NodeSearch::Descend));
+            }
+        }
+        cursor += entry_len;
+    }
+    // Ran off the node without a terminator: nothing more to search.
+    Ok(NodeSearch::Absent)
+}
+
 /// Decoded $INDEX_ALLOCATION block header (after USA fixup applied).
 #[derive(Debug, Clone)]
 pub struct IndexBlockHeader {

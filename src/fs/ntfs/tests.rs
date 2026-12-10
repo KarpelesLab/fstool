@@ -2463,3 +2463,211 @@ fn create_file_rejects_a_short_source() {
         }
     }
 }
+
+// --- I/O-count regressions for the read paths ---------------------------
+
+use crate::block::test_util::Counting;
+
+/// Byte `i` of the synthetic device pattern used by the reader tests.
+fn pattern_byte(i: u64) -> u8 {
+    (i.wrapping_mul(7) % 251) as u8
+}
+
+fn pattern_device(clusters: u64, cluster_size: u64) -> MemoryBackend {
+    let total = clusters * cluster_size;
+    let mut dev = MemoryBackend::new(total);
+    let bytes: Vec<u8> = (0..total).map(pattern_byte).collect();
+    dev.write_at(0, &bytes).unwrap();
+    dev
+}
+
+/// A non-resident stream is read one device call per contiguous run when
+/// the caller's buffer spans several clusters, and the bytes match a
+/// per-cluster mapping: sparse runs and the tail past `initialized_size`
+/// read as zero.
+#[test]
+fn non_resident_reader_reads_whole_runs() {
+    let cs = 4096u64;
+    let runs = vec![
+        Extent {
+            lcn: Some(10),
+            length: 3,
+        },
+        Extent {
+            lcn: None,
+            length: 2,
+        },
+        Extent {
+            lcn: Some(30),
+            length: 4,
+        },
+        Extent {
+            lcn: Some(5),
+            length: 2,
+        },
+    ];
+    let real_size = 11 * cs - 100;
+    let initialized_size = 7 * cs + 123;
+    // Reference contents, cluster by cluster.
+    let mut expect = Vec::new();
+    for ext in &runs {
+        for k in 0..ext.length {
+            for b in 0..cs {
+                expect.push(match ext.lcn {
+                    Some(lcn) => pattern_byte((lcn + k) * cs + b),
+                    None => 0,
+                });
+            }
+        }
+    }
+    expect.truncate(real_size as usize);
+    for b in expect.iter_mut().skip(initialized_size as usize) {
+        *b = 0;
+    }
+
+    let mut dev = Counting::new(pattern_device(64, cs));
+    for (start, chunk) in [
+        (0u64, 64 * 1024usize),
+        (5000, 64 * 1024),
+        (0, 1000),
+        (777, 3),
+    ] {
+        dev.reset();
+        let mut reader = NonResidentReader {
+            dev: &mut dev,
+            cluster_size: cs,
+            runs: RunMap::new(runs.clone()).unwrap(),
+            real_size,
+            initialized_size,
+            pos: 0,
+            cluster_buf: vec![0u8; cs as usize],
+            cached_vcn: u64::MAX,
+            cached_cluster_filled: false,
+        };
+        std::io::Seek::seek(&mut reader, std::io::SeekFrom::Start(start)).unwrap();
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; chunk];
+        loop {
+            let n = reader.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        drop(reader);
+        assert_eq!(got, expect[start as usize..], "start={start} chunk={chunk}");
+        if chunk > cs as usize {
+            // Initialized data lives in two real runs (the fourth starts
+            // past `initialized_size`): at most one read for each.
+            assert!(dev.reads <= 2, "start={start}: {} reads", dev.reads);
+        }
+    }
+}
+
+/// A compression unit's clusters are fetched one device read per
+/// physically contiguous run, not one per cluster.
+#[test]
+fn compressed_reader_coalesces_cluster_reads() {
+    let cs = 4096u64;
+    let runs = RunMap::new(vec![
+        Extent {
+            lcn: Some(10),
+            length: 3,
+        },
+        Extent {
+            lcn: Some(20),
+            length: 1,
+        },
+        Extent {
+            lcn: None,
+            length: 4,
+        },
+    ])
+    .unwrap();
+    let mut dev = Counting::new(pattern_device(32, cs));
+    let mut buf = vec![0u8; 4 * cs as usize];
+    CompressedReader::read_clusters(&mut dev, &runs, cs, 0, &mut buf, "sparse").unwrap();
+    assert_eq!(dev.reads, 2);
+    let expect: Vec<u8> = (10 * cs..13 * cs)
+        .chain(20 * cs..21 * cs)
+        .map(pattern_byte)
+        .collect();
+    assert_eq!(buf, expect);
+    // A sparse cluster inside the requested range is still an error.
+    let mut buf = vec![0u8; 5 * cs as usize];
+    assert!(CompressedReader::read_clusters(&mut dev, &runs, cs, 0, &mut buf, "sparse").is_err());
+}
+
+/// Path lookups and `getattr` binary-search the `$I30` B-tree instead of
+/// reading every INDX block of the parent, and agree with a full scan.
+#[test]
+fn lookups_search_the_index_btree() {
+    use crate::fs::Filesystem;
+    use std::path::Path;
+
+    let (mut dev, mut ntfs) = fresh_volume(32 * 1024 * 1024);
+    ntfs.create_dir(&mut dev, "/big", FileMeta::default())
+        .unwrap();
+    let n = 1200usize;
+    for i in 0..n {
+        let len = (i % 7 + 1) as u64;
+        ntfs.create_file(
+            &mut dev,
+            &format!("/big/entry_number_{i:04}.dat"),
+            FileSource::Reader {
+                reader: Box::new(std::io::Cursor::new(vec![b'x'; len as usize])),
+                len,
+            },
+            FileMeta::default(),
+        )
+        .unwrap();
+    }
+    ntfs.flush(&mut dev).unwrap();
+
+    let mut dev = Counting::new(dev);
+    let mut ro = Ntfs::open(&mut dev).unwrap();
+    let big = ro.lookup_path(&mut dev, "/big").unwrap();
+    // Reference: a full scan of the directory.
+    dev.reset();
+    let listing = ro.list_path(&mut dev, "/big").unwrap();
+    let scan_reads = dev.reads;
+    assert_eq!(listing.len(), n);
+    assert!(scan_reads >= 30, "full scan took only {scan_reads} reads");
+
+    // Warm the per-volume caches ($UpCase, $Secure) once.
+    ro.getattr(&mut dev, Path::new("/big/entry_number_0000.dat"))
+        .unwrap();
+
+    for de in &listing {
+        let path = format!("/big/{}", de.name);
+        dev.reset();
+        let rec = ro.lookup_path(&mut dev, &path).unwrap();
+        assert!(dev.reads <= 10, "{path}: lookup took {} reads", dev.reads);
+        assert_eq!(rec as u32, de.inode, "{path}");
+        dev.reset();
+        let attrs = ro.getattr(&mut dev, Path::new(&path)).unwrap();
+        assert!(dev.reads <= 24, "{path}: getattr took {} reads", dev.reads);
+        assert_eq!(attrs.size, de.size, "{path}");
+        assert_eq!(attrs.inode, de.inode, "{path}");
+        assert_eq!(attrs.kind, crate::fs::EntryKind::Regular, "{path}");
+    }
+
+    // Case-insensitive matches and misses keep their old answers.
+    let upper = ro
+        .lookup_path(&mut dev, "/BIG/ENTRY_NUMBER_0042.DAT")
+        .unwrap();
+    let exact = ro
+        .lookup_path(&mut dev, "/big/entry_number_0042.dat")
+        .unwrap();
+    assert_eq!(upper, exact);
+    assert!(
+        ro.lookup_path(&mut dev, "/big/entry_number_9999.dat")
+            .is_err()
+    );
+    assert!(
+        ro.getattr(&mut dev, Path::new("/big/ENTRY_NUMBER_0042.DAT"))
+            .is_err()
+    );
+    assert!(ro.getattr(&mut dev, Path::new("/$MFT")).is_err());
+    assert_eq!(ro.lookup_path(&mut dev, "/big").unwrap(), big);
+}

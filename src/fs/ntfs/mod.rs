@@ -115,6 +115,47 @@ fn checked_alloc_len(want: u64, total: u64, what: &str) -> Result<usize> {
         .map_err(|_| crate::Error::InvalidImage(format!("ntfs: {what} size {want} too large")))
 }
 
+/// Byte offset on the device of the `$INDEX_ALLOCATION` block at child
+/// pointer `vcn` (scaled by `vcn_unit`, see [`index::vcn_unit_bytes`]).
+fn index_vcn_offset(
+    alloc_runs: &[Extent],
+    vcn: u64,
+    vcn_unit: u64,
+    cluster_size: u64,
+) -> Result<u64> {
+    let target_bytes = vcn
+        .checked_mul(vcn_unit)
+        .ok_or_else(|| crate::Error::InvalidImage("ntfs: index VCN byte offset overflow".into()))?;
+    let mut walked: u64 = 0;
+    for ext in alloc_runs {
+        let span = ext
+            .length
+            .checked_mul(cluster_size)
+            .ok_or_else(|| crate::Error::InvalidImage("ntfs: index extent span overflow".into()))?;
+        let walked_end = walked.checked_add(span).ok_or_else(|| {
+            crate::Error::InvalidImage("ntfs: index run-list offset overflow".into())
+        })?;
+        if target_bytes < walked_end {
+            let local = target_bytes - walked;
+            let Some(lcn) = ext.lcn else {
+                return Err(crate::Error::InvalidImage(
+                    "ntfs: $INDEX_ALLOCATION points to a sparse VCN".into(),
+                ));
+            };
+            return lcn
+                .checked_mul(cluster_size)
+                .and_then(|b| b.checked_add(local))
+                .ok_or_else(|| {
+                    crate::Error::InvalidImage("ntfs: index LCN byte offset overflow".into())
+                });
+        }
+        walked = walked_end;
+    }
+    Err(crate::Error::InvalidImage(format!(
+        "ntfs: index VCN {vcn} not in run list"
+    )))
+}
+
 /// Validate an attribute's `compression_unit` exponent and return the number
 /// of clusters per compression unit (`1 << compression_unit`). Real NTFS uses
 /// 4 (16-cluster units); we accept up to 16 and reject anything larger so the
@@ -464,11 +505,10 @@ impl Ntfs {
         let rec_size = self.boot.mft_record_size() as usize;
         let mut base = vec![0u8; rec_size];
         self.read_mft_record(dev, rec_no, &mut base)?;
-        let mut records: Vec<(u64, Vec<u8>)> = vec![(rec_no, base)];
-
         // Look for $ATTRIBUTE_LIST in the base record.
-        let base_bytes = records[0].1.clone();
-        let Some(alist_bytes) = self.read_attribute_list(dev, &base_bytes)? else {
+        let alist = self.read_attribute_list(dev, &base)?;
+        let mut records: Vec<(u64, Vec<u8>)> = vec![(rec_no, base)];
+        let Some(alist_bytes) = alist else {
             return Ok(records);
         };
         let entries = attribute_list::decode(&alist_bytes)?;
@@ -499,6 +539,33 @@ impl Ntfs {
         dev: &mut dyn BlockDevice,
         dir_rec: u64,
     ) -> Result<Vec<IndexEntry>> {
+        let (root_value, alloc_runs) = self.load_dir_index(dev, dir_rec)?;
+        let root_hdr = index::IndexRootHeader::parse(&root_value)?;
+        let entries_start = root_hdr.header_offset + root_hdr.first_entry_offset as usize;
+        let entries_len = (root_hdr.bytes_in_use as usize).saturating_sub(16);
+
+        let mut out = Vec::new();
+        let mut visited_blocks = std::collections::HashSet::<u64>::new();
+        let root_children = index::walk_index_node(&root_value, entries_start, entries_len, |e| {
+            out.push(e.clone());
+        })?;
+
+        if let Some(runs) = alloc_runs {
+            let block_size = root_hdr.index_block_size as usize;
+            for vcn in root_children {
+                self.descend_index(dev, &runs, block_size, vcn, &mut out, &mut visited_blocks)?;
+            }
+        }
+        Self::dedup_dos_entries(out)
+    }
+
+    /// Load directory `dir_rec`'s `$INDEX_ROOT:$I30` value and the merged
+    /// `$INDEX_ALLOCATION:$I30` run list (if the index has one).
+    fn load_dir_index(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        dir_rec: u64,
+    ) -> Result<(Vec<u8>, Option<Vec<Extent>>)> {
         // Flush any entries staged for this directory by the writer's
         // batch cache so the on-disk `$I30` we are about to read reflects
         // every child created so far (transparency for list / path
@@ -548,23 +615,11 @@ impl Ntfs {
         let root_value = root_value.ok_or_else(|| {
             crate::Error::InvalidImage(format!("ntfs: record {dir_rec} has no $INDEX_ROOT $I30"))
         })?;
-        let root_hdr = index::IndexRootHeader::parse(&root_value)?;
-        let entries_start = root_hdr.header_offset + root_hdr.first_entry_offset as usize;
-        let entries_len = (root_hdr.bytes_in_use as usize).saturating_sub(16);
+        Ok((root_value, alloc_runs))
+    }
 
-        let mut out = Vec::new();
-        let mut visited_blocks = std::collections::HashSet::<u64>::new();
-        let root_children = index::walk_index_node(&root_value, entries_start, entries_len, |e| {
-            out.push(e.clone());
-        })?;
-
-        if let Some(runs) = alloc_runs {
-            let block_size = root_hdr.index_block_size as usize;
-            for vcn in root_children {
-                self.descend_index(dev, &runs, block_size, vcn, &mut out, &mut visited_blocks)?;
-            }
-        }
-
+    /// Drop DOS-namespace index entries whose file also has a Win32 name.
+    fn dedup_dos_entries(out: Vec<IndexEntry>) -> Result<Vec<IndexEntry>> {
         // Dedup DOS-namespace duplicates: NTFS stores a separate index
         // entry for the DOS short name when the file has both Win32 and
         // DOS names. The same `file_ref` shows up twice in that case;
@@ -625,45 +680,7 @@ impl Ntfs {
                     "ntfs: cycle in $INDEX_ALLOCATION tree".into(),
                 ));
             }
-            let target_bytes = vcn.checked_mul(vcn_unit).ok_or_else(|| {
-                crate::Error::InvalidImage("ntfs: index VCN byte offset overflow".into())
-            })?;
-            let mut walked: u64 = 0;
-            let mut found_offset: Option<u64> = None;
-            for ext in alloc_runs {
-                let span = ext.length.checked_mul(cluster_size).ok_or_else(|| {
-                    crate::Error::InvalidImage("ntfs: index extent span overflow".into())
-                })?;
-                let walked_end = walked.checked_add(span).ok_or_else(|| {
-                    crate::Error::InvalidImage("ntfs: index run-list offset overflow".into())
-                })?;
-                if target_bytes < walked_end {
-                    let local = target_bytes - walked;
-                    match ext.lcn {
-                        Some(lcn) => {
-                            found_offset = Some(
-                                lcn.checked_mul(cluster_size)
-                                    .and_then(|b| b.checked_add(local))
-                                    .ok_or_else(|| {
-                                        crate::Error::InvalidImage(
-                                            "ntfs: index LCN byte offset overflow".into(),
-                                        )
-                                    })?,
-                            );
-                        }
-                        None => {
-                            return Err(crate::Error::InvalidImage(
-                                "ntfs: $INDEX_ALLOCATION points to a sparse VCN".into(),
-                            ));
-                        }
-                    }
-                    break;
-                }
-                walked = walked_end;
-            }
-            let phys = found_offset.ok_or_else(|| {
-                crate::Error::InvalidImage(format!("ntfs: index VCN {vcn} not in run list"))
-            })?;
+            let phys = index_vcn_offset(alloc_runs, vcn, vcn_unit, cluster_size)?;
             dev.read_at(phys, &mut block_buf)?;
             mft::apply_fixup(&mut block_buf, mft::NTFS_BLOCK_SIZE)?;
             let blk_hdr = index::IndexBlockHeader::parse(&block_buf)?;
@@ -675,6 +692,86 @@ impl Ntfs {
             stack.extend(children);
         }
         Ok(())
+    }
+
+    /// Binary-search directory `dir_rec`'s `$I30` B-tree for `name`.
+    ///
+    /// Descends root → leaf along the `COLLATION_FILE_NAME` order (names
+    /// folded through `$UpCase`), reading one INDX block per level instead
+    /// of every block of the directory. Returns an entry whose folded name
+    /// equals the folded `name` — not necessarily the same case, nor the
+    /// only such entry when POSIX-namespace names differ only by case —
+    /// so callers needing an exact answer check the hit and fall back to
+    /// [`Self::read_directory`]. A `None` is likewise only a hint: an
+    /// index that is not collated the way we expect can hide a name.
+    fn search_directory(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        dir_rec: u64,
+        name: &str,
+    ) -> Result<Option<IndexEntry>> {
+        self.ensure_upcase(dev)?;
+        let (root_value, alloc_runs) = self.load_dir_index(dev, dir_rec)?;
+        let upcase = self.upcase.as_ref().expect("ensure_upcase populated it");
+        let key = upcase.fold_str(name);
+        let fold = |u: u16| upcase.fold_unit(u);
+        let root_hdr = index::IndexRootHeader::parse(&root_value)?;
+        let entries_start = root_hdr.header_offset + root_hdr.first_entry_offset as usize;
+        let entries_len = (root_hdr.bytes_in_use as usize).saturating_sub(16);
+        let mut step =
+            index::search_index_node(&root_value, entries_start, entries_len, &key, fold)?;
+        let Some(runs) = alloc_runs else {
+            return Ok(match step {
+                index::NodeSearch::Found(e) => Some(e),
+                _ => None,
+            });
+        };
+        let cluster_size = u64::from(self.boot.cluster_size());
+        let block_size = root_hdr.index_block_size as usize;
+        let block_len = checked_alloc_len(block_size as u64, dev.total_size(), "index block")?;
+        let vcn_unit = index::vcn_unit_bytes(cluster_size, block_size as u64);
+        let mut block_buf = vec![0u8; block_len];
+        let mut visited = std::collections::HashSet::<u64>::new();
+        loop {
+            let vcn = match step {
+                index::NodeSearch::Found(e) => return Ok(Some(e)),
+                index::NodeSearch::Absent => return Ok(None),
+                index::NodeSearch::Descend(vcn) => vcn,
+            };
+            if !visited.insert(vcn) {
+                return Err(crate::Error::InvalidImage(
+                    "ntfs: cycle in $INDEX_ALLOCATION tree".into(),
+                ));
+            }
+            let phys = index_vcn_offset(&runs, vcn, vcn_unit, cluster_size)?;
+            dev.read_at(phys, &mut block_buf)?;
+            mft::apply_fixup(&mut block_buf, mft::NTFS_BLOCK_SIZE)?;
+            let blk_hdr = index::IndexBlockHeader::parse(&block_buf)?;
+            step = index::search_index_node(
+                &block_buf,
+                blk_hdr.entries_start(),
+                blk_hdr.entries_byte_len(),
+                &key,
+                fold,
+            )?;
+        }
+    }
+
+    /// Find the entry named exactly `name` (case-sensitive, non-DOS
+    /// namespace) in directory `dir_rec` through the B-tree search.
+    /// `None` means "not proven by the fast path" — the caller falls back
+    /// to a full [`Self::read_directory`] scan.
+    fn search_directory_exact(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        dir_rec: u64,
+        name: &str,
+    ) -> Result<Option<IndexEntry>> {
+        Ok(self.search_directory(dev, dir_rec, name)?.filter(|e| {
+            e.file_name
+                .as_ref()
+                .is_some_and(|f| f.namespace != FileName::NAMESPACE_DOS && f.name == name)
+        }))
     }
 
     /// Resolve a path to its MFT record number. Path components are matched
@@ -689,6 +786,12 @@ impl Ntfs {
         self.ensure_upcase(dev)?;
         let mut current = MFT_RECORD_ROOT;
         for component in path.split('/').filter(|s| !s.is_empty()) {
+            // Fast path: an exact-case hit from the B-tree search is the
+            // entry the full scan below would pick.
+            if let Some(entry) = self.search_directory_exact(dev, current, component)? {
+                current = entry.file_ref & 0x0000_FFFF_FFFF_FFFF;
+                continue;
+            }
             let entries = self.read_directory(dev, current)?;
             let mut next: Option<u64> = None;
             for entry in entries {
@@ -715,6 +818,59 @@ impl Ntfs {
         Ok(current)
     }
 
+    /// Resolve `path`'s parent directory and the index entry naming it,
+    /// exactly as `list_path(parent)` would report it (exact-case name,
+    /// system files hidden at the root). Backs `getattr`, which used to
+    /// list the whole parent directory per call.
+    fn lookup_entry(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &str,
+    ) -> Result<crate::fs::DirEntry> {
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let parent = if parent.is_empty() { "/" } else { parent };
+        let not_found = || crate::Error::InvalidArgument(format!("ntfs: no entry at {path:?}"));
+        let parent_rec = self.lookup_path(dev, parent)?;
+        if let Some(entry) = self.search_directory_exact(dev, parent_rec, name)? {
+            if parent_rec == MFT_RECORD_ROOT && name.starts_with('$') {
+                return Err(not_found());
+            }
+            if let Some(de) = Self::to_dir_entry(entry) {
+                return Ok(de);
+            }
+        }
+        self.list_path(dev, parent)?
+            .into_iter()
+            .find(|e| e.name == name)
+            .ok_or_else(not_found)
+    }
+
+    /// Map one index entry to the cross-FS [`crate::fs::DirEntry`].
+    fn to_dir_entry(entry: IndexEntry) -> Option<crate::fs::DirEntry> {
+        let fname = entry.file_name?;
+        let kind = if fname.is_directory() {
+            crate::fs::EntryKind::Dir
+        } else {
+            crate::fs::EntryKind::Regular
+        };
+        // The MFT reference's upper 16 bits are the sequence number; the
+        // public inode field is a u32 so we truncate to the low 32 bits of
+        // the record number. Callers doing a real cross-FS map should use
+        // `lookup_path`.
+        let rec_no = (entry.file_ref & 0x0000_FFFF_FFFF_FFFF) as u32;
+        let size = if fname.is_directory() {
+            0
+        } else {
+            fname.real_size
+        };
+        Some(crate::fs::DirEntry {
+            name: fname.name,
+            inode: rec_no,
+            kind,
+            size,
+        })
+    }
+
     /// Public list-path API: walks `path`, returns directory entries.
     pub fn list_path(
         &mut self,
@@ -730,33 +886,11 @@ impl Ntfs {
         // still present on disk for `ntfs-3g` / chkdsk to find.
         let is_root = rec == MFT_RECORD_ROOT;
         let mut out = Vec::with_capacity(entries.len());
-        for entry in entries {
-            if let Some(fname) = entry.file_name {
-                if is_root && fname.name.starts_with('$') {
-                    continue;
-                }
-                let kind = if fname.is_directory() {
-                    crate::fs::EntryKind::Dir
-                } else {
-                    crate::fs::EntryKind::Regular
-                };
-                // The MFT reference's upper 16 bits are the sequence
-                // number; the public inode field is a u32 so we truncate
-                // to the low 32 bits of the record number. Callers
-                // doing a real cross-FS map should use `lookup_path`.
-                let rec_no = (entry.file_ref & 0x0000_FFFF_FFFF_FFFF) as u32;
-                let size = if fname.is_directory() {
-                    0
-                } else {
-                    fname.real_size
-                };
-                out.push(crate::fs::DirEntry {
-                    name: fname.name,
-                    inode: rec_no,
-                    kind,
-                    size,
-                });
+        for de in entries.into_iter().filter_map(Self::to_dir_entry) {
+            if is_root && de.name.starts_with('$') {
+                continue;
             }
+            out.push(de);
         }
         Ok(out)
     }
@@ -1476,6 +1610,47 @@ impl<'a> NonResidentReader<'a> {
             None => Ok(None),
         }
     }
+
+    /// Serve a multi-cluster read starting at VCN `vcn` (`off` bytes into
+    /// it) with a single device read covering the rest of the extent that
+    /// holds `vcn`, clipped to `out`, `real_size` and the initialized /
+    /// uninitialized boundary. Sparse runs and the tail past
+    /// `initialized_size` are zero-filled without touching the device.
+    fn read_span(&mut self, out: &mut [u8], vcn: u64, off: u64) -> std::io::Result<usize> {
+        let mut n = (out.len() as u64).min(self.real_size - self.pos);
+        if self.pos >= self.initialized_size {
+            out[..n as usize].fill(0);
+            self.pos += n;
+            return Ok(n as usize);
+        }
+        n = n.min(self.initialized_size - self.pos);
+        let Some((ext, local)) = self.runs.lookup(vcn) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("ntfs: VCN {vcn} past end of run list"),
+            ));
+        };
+        let run_bytes = (ext.length - local)
+            .saturating_mul(self.cluster_size)
+            .saturating_sub(off);
+        n = n.min(run_bytes);
+        let n_usize = n as usize;
+        match ext.lcn {
+            Some(lcn) => {
+                let phys = lcn
+                    .checked_add(local)
+                    .and_then(|c| c.checked_mul(self.cluster_size))
+                    .and_then(|b| b.checked_add(off))
+                    .ok_or_else(|| std::io::Error::other("ntfs: VCN byte offset overflow"))?;
+                self.dev
+                    .read_at(phys, &mut out[..n_usize])
+                    .map_err(std::io::Error::other)?;
+            }
+            None => out[..n_usize].fill(0),
+        }
+        self.pos += n;
+        Ok(n_usize)
+    }
 }
 
 impl<'a> std::io::Seek for NonResidentReader<'a> {
@@ -1505,6 +1680,12 @@ impl<'a> Read for NonResidentReader<'a> {
         let cs = self.cluster_size;
         let vcn = self.pos / cs;
         let off = (self.pos % cs) as usize;
+        // A request reaching past the current cluster is served straight
+        // from the device, one read per contiguous run, instead of being
+        // bounced cluster by cluster through `cluster_buf`.
+        if out.len() as u64 > cs - off as u64 {
+            return self.read_span(out, vcn, off as u64);
+        }
         if !self.cached_cluster_filled || self.cached_vcn != vcn {
             let phys = self.map_vcn(vcn)?;
             match phys {
@@ -1647,35 +1828,68 @@ impl<'a> CompressedReader<'a> {
             self.out_buf.fill(0);
         } else if real_clusters == self.cu_clusters {
             // Stored verbatim — concatenate every cluster's bytes.
-            for k in 0..self.cu_clusters {
-                let phys = self
-                    .map_vcn(base_vcn + k)?
-                    .ok_or_else(|| std::io::Error::other("ntfs: stored-CU sparse cluster"))?;
-                let lo = (k * self.cluster_size) as usize;
-                let hi = lo + self.cluster_size as usize;
-                self.dev
-                    .read_at(phys, &mut self.out_buf[lo..hi])
-                    .map_err(std::io::Error::other)?;
-            }
+            Self::read_clusters(
+                &mut *self.dev,
+                &self.runs,
+                self.cluster_size,
+                base_vcn,
+                &mut self.out_buf,
+                "ntfs: stored-CU sparse cluster",
+            )?;
         } else {
             // Compressed: first `real_clusters` clusters carry an LZNT1
             // stream; the rest of the CU is sparse padding.
             let src_len = (real_clusters * self.cluster_size) as usize;
             self.src_buf.resize(src_len, 0);
-            for k in 0..real_clusters {
-                let phys = self.map_vcn(base_vcn + k)?.ok_or_else(|| {
-                    std::io::Error::other("ntfs: compressed-CU sparse mid-cluster")
-                })?;
-                let lo = (k * self.cluster_size) as usize;
-                let hi = lo + self.cluster_size as usize;
-                self.dev
-                    .read_at(phys, &mut self.src_buf[lo..hi])
-                    .map_err(std::io::Error::other)?;
-            }
+            Self::read_clusters(
+                &mut *self.dev,
+                &self.runs,
+                self.cluster_size,
+                base_vcn,
+                &mut self.src_buf,
+                "ntfs: compressed-CU sparse mid-cluster",
+            )?;
             compression::decompress_unit(&self.src_buf, &mut self.out_buf)
                 .map_err(std::io::Error::other)?;
         }
         self.cached_cu_index = cu_index;
+        Ok(())
+    }
+
+    /// Fill `buf` (a whole number of clusters) from the clusters starting
+    /// at `base_vcn`, issuing one device read per physically contiguous
+    /// run rather than one per cluster. A sparse cluster is an error
+    /// (`sparse_msg`): callers only ask for the real prefix of a CU.
+    fn read_clusters(
+        dev: &mut dyn BlockDevice,
+        runs: &RunMap,
+        cluster_size: u64,
+        base_vcn: u64,
+        buf: &mut [u8],
+        sparse_msg: &'static str,
+    ) -> std::io::Result<()> {
+        let total = buf.len() as u64 / cluster_size;
+        let mut k = 0u64;
+        while k < total {
+            let vcn = base_vcn + k;
+            let Some((ext, local)) = runs.lookup(vcn) else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("ntfs: VCN {vcn} past end of run list"),
+                ));
+            };
+            let lcn = ext.lcn.ok_or_else(|| std::io::Error::other(sparse_msg))?;
+            let take = (ext.length - local).min(total - k);
+            let phys = lcn
+                .checked_add(local)
+                .and_then(|c| c.checked_mul(cluster_size))
+                .ok_or_else(|| std::io::Error::other("ntfs: VCN byte offset overflow"))?;
+            let lo = (k * cluster_size) as usize;
+            let hi = ((k + take) * cluster_size) as usize;
+            dev.read_at(phys, &mut buf[lo..hi])
+                .map_err(std::io::Error::other)?;
+            k += take;
+        }
         Ok(())
     }
 }
@@ -1966,13 +2180,7 @@ impl crate::fs::Filesystem for Ntfs {
         }
         // kind / size / inode from the parent's index — the same source
         // the trait default uses, and the only authoritative file size.
-        let (parent, name) = norm.rsplit_once('/').unwrap_or(("", norm));
-        let parent = if parent.is_empty() { "/" } else { parent };
-        let de = self
-            .list_path(dev, parent)?
-            .into_iter()
-            .find(|e| e.name == name)
-            .ok_or_else(|| crate::Error::InvalidArgument(format!("ntfs: no entry at {s:?}")))?;
+        let de = self.lookup_entry(dev, norm)?;
 
         // mode + times from $STANDARD_INFORMATION (surfaced as xattrs).
         let xa = self.read_xattrs(dev, s).unwrap_or_default();
