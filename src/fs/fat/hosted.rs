@@ -265,9 +265,7 @@ impl DirLayout {
     ) -> Result<()> {
         let first = start / self.chunk_bytes;
         let last = (end - 1) / self.chunk_bytes;
-        for i in first..=last {
-            let (off, n) = self.chunks[i];
-            let at = i * self.chunk_bytes;
+        for (off, at, n) in self.runs(first, last + 1) {
             dev.write_at(off, &bytes[at..at + n])?;
         }
         Ok(())
@@ -276,13 +274,76 @@ impl DirLayout {
     /// Read the whole directory into one flat buffer.
     pub(super) fn read_all(&self, dev: &mut dyn BlockDevice) -> Result<Vec<u8>> {
         let mut buf = vec![0u8; self.len()];
-        let mut at = 0usize;
-        for &(off, n) in &self.chunks {
+        for (off, at, n) in self.runs(0, self.chunks.len()) {
             dev.read_at(off, &mut buf[at..at + n])?;
-            at += n;
         }
         Ok(buf)
     }
+
+    /// Chunks `[first, end)` merged into device-contiguous runs, as
+    /// `(device offset, position in the flat buffer, byte length)` — so a
+    /// directory whose clusters sit back to back (the usual case) moves in
+    /// one transfer instead of one per cluster.
+    fn runs(&self, first: usize, end: usize) -> Vec<(u64, usize, usize)> {
+        let mut out: Vec<(u64, usize, usize)> = Vec::new();
+        for i in first..end {
+            let (off, n) = self.chunks[i];
+            let at = i * self.chunk_bytes;
+            match out.last_mut() {
+                Some(run) if run.0 + run.2 as u64 == off && run.1 + run.2 == at => run.2 += n,
+                _ => out.push((off, at, n)),
+            }
+        }
+        out
+    }
+}
+
+/// Cap on the bytes one streamed copy stages in memory between the
+/// source reader and the device, so a large contiguous file goes out in a
+/// few big transfers without ever being held whole.
+const STREAM_CHUNK: usize = 1 << 20;
+
+/// The first device extent backing the file byte range `[pos, pos + len)`
+/// of a file laid out on `chain`, merging physically consecutive clusters
+/// into one extent: `(device offset, length)`. `None` when `pos` lies past
+/// the end of the chain.
+pub(super) fn first_extent(
+    chain: &[u32],
+    cluster_bytes: u64,
+    data_start: u64,
+    pos: u64,
+    len: u64,
+) -> Option<(u64, u64)> {
+    if len == 0 {
+        return None;
+    }
+    let mut idx = usize::try_from(pos / cluster_bytes).ok()?;
+    let start_cluster = *chain.get(idx)?;
+    let in_cluster = pos % cluster_bytes;
+    let mut avail = cluster_bytes - in_cluster;
+    while avail < len && idx + 1 < chain.len() && chain[idx + 1] == chain[idx].wrapping_add(1) {
+        idx += 1;
+        avail += cluster_bytes;
+    }
+    let off = data_start + u64::from(start_cluster.wrapping_sub(2)) * cluster_bytes + in_cluster;
+    Some((off, avail.min(len)))
+}
+
+/// Every device extent backing `[pos, pos + len)`, in order, each one
+/// as long as physical contiguity allows. Stops at the end of the chain.
+pub(super) fn extents(
+    chain: &[u32],
+    cluster_bytes: u64,
+    data_start: u64,
+    pos: u64,
+    len: u64,
+) -> impl Iterator<Item = (u64, u64)> + '_ {
+    let mut done = 0u64;
+    core::iter::from_fn(move || {
+        let (off, n) = first_extent(chain, cluster_bytes, data_start, pos + done, len - done)?;
+        done += n;
+        Some((off, n))
+    })
 }
 
 /// An open FAT12 / FAT16 / FAT32 filesystem.
@@ -311,6 +372,11 @@ pub struct Fat32 {
     /// so a generated short name can be checked for uniqueness against
     /// siblings that are not on disk yet (the on-disk ones are scanned).
     pending_shorts: BTreeMap<u32, BTreeSet<[u8; 11]>>,
+    /// Name index per directory start cluster, built on the first lookup
+    /// in that directory and kept current as children are staged, so a
+    /// path walk or a create costs no directory read once warm. Dropped
+    /// for a directory whose slots change behind its back (a remove).
+    dir_index: BTreeMap<u32, mutate::DirIndex>,
 }
 
 impl Fat32 {
@@ -515,6 +581,7 @@ impl Fat32 {
             dir_batch: DirBatch::new(DEFAULT_CAPACITY),
             pending_names: BTreeMap::new(),
             pending_shorts: BTreeMap::new(),
+            dir_index: BTreeMap::new(),
         };
         // Zero only the metadata, not the whole device: the reserved
         // sectors + every FAT copy + (on FAT12/16) the fixed root region —
@@ -673,14 +740,53 @@ impl Fat32 {
     /// Write `data` across the cluster `chain` (the chain must be large
     /// enough). The final cluster's slack is left zero.
     fn write_chain(&self, dev: &mut dyn BlockDevice, chain: &[u32], data: &[u8]) -> Result<()> {
-        let cb = self.cluster_bytes() as usize;
-        for (i, &c) in chain.iter().enumerate() {
-            let start = i * cb;
-            if start >= data.len() {
-                break;
-            }
-            let end = (start + cb).min(data.len());
-            dev.write_at(self.cluster_offset(c), &data[start..end])?;
+        let mut at = 0usize;
+        for (off, n) in extents(
+            chain,
+            self.cluster_bytes(),
+            self.data_start_bytes(),
+            0,
+            data.len() as u64,
+        ) {
+            let n = n as usize;
+            dev.write_at(off, &data[at..at + n])?;
+            at += n;
+        }
+        Ok(())
+    }
+
+    /// Device byte offset of the data area (cluster 2).
+    pub(super) fn data_start_bytes(&self) -> u64 {
+        u64::from(self.boot.data_start_sector()) * u64::from(SECTOR)
+    }
+
+    /// Copy `size` bytes from `reader` onto `chain`, one physically
+    /// contiguous run (capped at [`STREAM_CHUNK`]) per device write. Bytes
+    /// past `size` in the last cluster are left as they are.
+    pub(super) fn stream_into_chain(
+        &self,
+        dev: &mut dyn BlockDevice,
+        reader: &mut dyn Read,
+        chain: &[u32],
+        size: u64,
+    ) -> Result<()> {
+        if size == 0 {
+            return Ok(());
+        }
+        let cb = self.cluster_bytes();
+        let data_start = self.data_start_bytes();
+        let cap = (STREAM_CHUNK as u64).max(cb).min(size);
+        let mut buf = vec![0u8; cap as usize];
+        let mut pos = 0u64;
+        while pos < size {
+            let want = (size - pos).min(cap);
+            let (off, n) = first_extent(chain, cb, data_start, pos, want).ok_or_else(|| {
+                crate::Error::InvalidArgument("fat: cluster chain shorter than the file".into())
+            })?;
+            let n = n as usize;
+            reader.read_exact(&mut buf[..n])?;
+            dev.write_at(off, &buf[..n])?;
+            pos += n as u64;
         }
         Ok(())
     }
@@ -735,28 +841,28 @@ impl Fat32 {
             }
         }
 
-        let fat_bytes = self.fat.encode();
-        for i in 0..self.boot.num_fats as u32 {
-            let off = (self.boot.reserved_sector_count as u64
-                + i as u64 * self.boot.fat_size as u64)
-                * SECTOR as u64;
-            dev.write_at(off, &fat_bytes)?;
+        // Only the sectors of the table that changed since the last write
+        // go out (the whole table for a freshly formatted volume) — to
+        // every copy, so the mirrors stay identical.
+        for (start, end) in self.fat.dirty_byte_ranges() {
+            let bytes = self.fat.encode_range(start, end);
+            for i in 0..self.boot.num_fats as u32 {
+                let off = (self.boot.reserved_sector_count as u64
+                    + i as u64 * self.boot.fat_size as u64)
+                    * SECTOR as u64;
+                dev.write_at(off + start as u64, &bytes)?;
+            }
         }
         self.fat.mark_clean();
         Ok(())
     }
 
     /// Count clusters whose FAT entry is FREE, across the data-cluster
-    /// range `[2, cluster_count + 2)`.
-    fn count_free_clusters(&self) -> u32 {
-        let clusters = self.boot.cluster_count();
-        let mut n = 0u32;
-        for c in 2..(2 + clusters) {
-            if self.fat.get(c) == table::FREE {
-                n += 1;
-            }
-        }
-        n
+    /// range `[2, cluster_count + 2)`. Swept once, then kept current as
+    /// entries change.
+    fn count_free_clusters(&mut self) -> u32 {
+        let limit = self.boot.cluster_count() + 2;
+        self.fat.free_count(limit)
     }
 
     /// One-shot: format `dev` to `total_sectors` and copy a host directory
@@ -790,6 +896,9 @@ impl Fat32 {
     #[cfg(feature = "std")]
     pub fn populate_from_host_dir(&mut self, dev: &mut dyn BlockDevice, src: &Path) -> Result<()> {
         let root_cluster = self.boot.root_cluster;
+        // The tree writer lays directories down wholesale, behind the
+        // name indexes' backs.
+        self.dir_index.clear();
         // Root is its own "parent" placeholder; parent_cluster is unused when
         // is_root = true.
         self.write_dir_tree(dev, src, root_cluster, true, root_cluster)
@@ -1008,21 +1117,8 @@ impl Fat32 {
         if size == 0 {
             return Ok(());
         }
-        let cb = self.cluster_bytes() as usize;
         let mut file = std::fs::File::open(host)?;
-        let mut buf = vec![0u8; cb];
-        let mut remaining = size;
-        for &c in chain {
-            let want = remaining.min(cb as u64) as usize;
-            buf[..want].fill(0);
-            file.read_exact(&mut buf[..want])?;
-            dev.write_at(self.cluster_offset(c), &buf[..want])?;
-            remaining -= want as u64;
-            if remaining == 0 {
-                break;
-            }
-        }
-        Ok(())
+        self.stream_into_chain(dev, &mut file, chain, size)
     }
 
     #[cfg(feature = "std")]
@@ -1101,6 +1197,7 @@ impl Fat32 {
             dir_batch: DirBatch::new(DEFAULT_CAPACITY),
             pending_names: BTreeMap::new(),
             pending_shorts: BTreeMap::new(),
+            dir_index: BTreeMap::new(),
         })
     }
 
@@ -1157,30 +1254,34 @@ impl Fat32 {
         dev: &'a mut dyn BlockDevice,
         path: &str,
     ) -> Result<FatFileReader<'a>> {
-        let (entry, dir_cluster) = self.resolve_entry(dev, path)?;
+        let (entry, _dir_cluster) = self.resolve_entry(dev, path)?;
+        self.reader_for_entry(dev, path, entry)
+    }
+
+    /// A streaming reader over the file `entry` (found at `path`).
+    fn reader_for_entry<'a>(
+        &self,
+        dev: &'a mut dyn BlockDevice,
+        path: &str,
+        entry: dir::DirEntry,
+    ) -> Result<FatFileReader<'a>> {
         if entry.attr & dir::ATTR_DIRECTORY != 0 {
             return Err(crate::Error::InvalidArgument(format!(
                 "fat32: {path:?} is a directory, not a file"
             )));
         }
-        let _ = dir_cluster; // unused once we have the leaf
         let chain = if entry.first_cluster < 2 {
             Vec::new() // zero-length file
         } else {
             self.chain_of(entry.first_cluster)?
         };
-        let cluster_bytes = self.cluster_bytes();
-        let data_start = self.boot.data_start_sector() as u64 * SECTOR as u64;
-        let spc = self.boot.sectors_per_cluster;
         Ok(FatFileReader {
             dev,
             chain,
-            cluster_bytes,
-            data_start,
-            spc,
+            cluster_bytes: self.cluster_bytes(),
+            data_start: self.data_start_bytes(),
             remaining: entry.file_size as u64,
-            cluster_idx: 0,
-            cluster_off: 0,
+            pos: 0,
         })
     }
 
@@ -1250,6 +1351,81 @@ impl Fat32 {
                 next.1.first_cluster
             };
         }
+        let entries = self.list_cluster_raw(dev, cluster)?;
+        let found = entries
+            .into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(last))
+            .ok_or_else(|| {
+                crate::Error::InvalidArgument(format!(
+                    "fat32: no such entry {last:?} under {path:?}"
+                ))
+            })?;
+        Ok((found.1, cluster))
+    }
+
+    /// Walk the directories `parts` down from the root, the way
+    /// [`resolve_dir`](Self::resolve_dir) does — matching each component
+    /// against the names a listing reports, with the same errors — but
+    /// through the directory name indexes, so a warm walk reads nothing.
+    fn walk_dirs_indexed(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        parts: &[&str],
+        path: &str,
+    ) -> Result<u32> {
+        let mut cluster = self.boot.root_cluster;
+        for part in parts {
+            let no_such = || {
+                crate::Error::InvalidArgument(format!(
+                    "fat32: no such entry {part:?} under {path:?}"
+                ))
+            };
+            let (first_cluster, is_dir) = match self.dir_index_of(dev, cluster)?.get(part) {
+                Some(child) if child.listed => (child.first_cluster, child.is_dir),
+                // Every listing name is a key, so a miss is a miss.
+                None => return Err(no_such()),
+                // The key belongs to some entry, but not as its listing
+                // name (an earlier sibling's short name, or a dot entry):
+                // settle it with the listing scan itself.
+                Some(_) => {
+                    let entries = self.list_cluster_raw(dev, cluster)?;
+                    let (_, e) = entries
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case(part))
+                        .ok_or_else(no_such)?;
+                    (e.first_cluster, e.attr & dir::ATTR_DIRECTORY != 0)
+                }
+            };
+            if !is_dir {
+                return Err(crate::Error::InvalidArgument(format!(
+                    "fat32: {part:?} is not a directory"
+                )));
+            }
+            // For ".." pointing at the root, the on-disk first_cluster is 0.
+            cluster = if first_cluster == 0 {
+                self.boot.root_cluster
+            } else {
+                first_cluster
+            };
+        }
+        Ok(cluster)
+    }
+
+    /// [`resolve_entry`](Self::resolve_entry) with the directory part of
+    /// the walk served by the name indexes. The leaf is still read from
+    /// disk: its size and first cluster can change under a write handle.
+    fn resolve_entry_indexed(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &str,
+    ) -> Result<(dir::DirEntry, u32)> {
+        let parts = split_path(path);
+        let Some((last, prefix)) = parts.split_last() else {
+            return Err(crate::Error::InvalidArgument(
+                "fat32: cannot resolve root \"/\" as a file entry".into(),
+            ));
+        };
+        let cluster = self.walk_dirs_indexed(dev, prefix, path)?;
         let entries = self.list_cluster_raw(dev, cluster)?;
         let found = entries
             .into_iter()
@@ -1368,36 +1544,34 @@ pub struct FatFileReader<'a> {
     chain: Vec<u32>,
     cluster_bytes: u64,
     data_start: u64,
-    spc: u8,
     /// Bytes of the file still to be returned.
     remaining: u64,
-    /// Index into `chain` of the cluster currently being read from.
-    cluster_idx: usize,
-    /// Byte offset into the current cluster.
-    cluster_off: u64,
+    /// Bytes of the file already returned.
+    pos: u64,
 }
 
 impl<'a> Read for FatFileReader<'a> {
+    /// Fills as much of `buf` as one physically contiguous run of the
+    /// chain allows — a whole unfragmented file in a single device read
+    /// when `buf` is large enough.
     fn read(&mut self, buf: &mut [u8]) -> crate::io::Result<usize> {
-        if self.remaining == 0 || self.cluster_idx >= self.chain.len() {
+        let want = (buf.len() as u64).min(self.remaining);
+        let Some((off, n)) = first_extent(
+            &self.chain,
+            self.cluster_bytes,
+            self.data_start,
+            self.pos,
+            want,
+        ) else {
             return Ok(0);
-        }
-        let avail_in_cluster = self.cluster_bytes - self.cluster_off;
-        let want = (buf.len() as u64).min(avail_in_cluster).min(self.remaining) as usize;
-        let cluster = self.chain[self.cluster_idx];
-        let cluster_start =
-            self.data_start + (cluster as u64 - 2) * self.spc as u64 * SECTOR as u64;
-        let off = cluster_start + self.cluster_off;
+        };
+        let n = n as usize;
         self.dev
-            .read_at(off, &mut buf[..want])
+            .read_at(off, &mut buf[..n])
             .map_err(crate::io::Error::other)?;
-        self.cluster_off += want as u64;
-        self.remaining -= want as u64;
-        if self.cluster_off == self.cluster_bytes {
-            self.cluster_idx += 1;
-            self.cluster_off = 0;
-        }
-        Ok(want)
+        self.pos += n as u64;
+        self.remaining -= n as u64;
+        Ok(n)
     }
 }
 
@@ -1513,7 +1687,8 @@ impl crate::fs::Filesystem for Fat32 {
         // Materialize staged directory entries so the listing (and any
         // ancestor lookups along the way) reflect them.
         self.flush_dir_batches(dev)?;
-        self.list_path(dev, s)
+        let cluster = self.walk_dirs_indexed(dev, &split_path(s), s)?;
+        self.list_cluster(dev, cluster)
     }
 
     /// Surface the entry's modification time. The trait default fills the
@@ -1531,7 +1706,7 @@ impl crate::fs::Filesystem for Fat32 {
             .ok_or_else(|| crate::Error::InvalidArgument("fat32: non-UTF-8 path".into()))?;
         // A freshly `put` file may still be staged; materialize first.
         self.flush_dir_batches(dev)?;
-        let (entry, _dir_cluster) = self.resolve_entry(dev, s)?;
+        let (entry, _dir_cluster) = self.resolve_entry_indexed(dev, s)?;
         let kind = if entry.attr & dir::ATTR_DIRECTORY != 0 {
             EntryKind::Dir
         } else {
@@ -1596,7 +1771,8 @@ impl crate::fs::Filesystem for Fat32 {
         // already flush for the same reason; do it here too so callers like
         // `FsSink::materialise_copy` can read back a just-written file.
         self.flush_dir_batches(dev)?;
-        let r = self.open_file_reader(dev, s)?;
+        let (entry, _) = self.resolve_entry_indexed(dev, s)?;
+        let r = self.reader_for_entry(dev, s, entry)?;
         Ok(Box::new(r))
     }
 
@@ -2708,5 +2884,425 @@ mod tests {
                 b"z"
             );
         }
+    }
+
+    // -- I/O-count regression tests ----------------------------------------
+
+    /// A [`MemoryBackend`] that counts the positional transfers made
+    /// through it — calls and bytes — so a test can bound the I/O an
+    /// operation costs.
+    struct IoCounter {
+        inner: MemoryBackend,
+        reads: usize,
+        read_bytes: u64,
+        writes: usize,
+        write_bytes: u64,
+        zeroes: usize,
+        zero_bytes: u64,
+    }
+
+    impl IoCounter {
+        fn new(inner: MemoryBackend) -> Self {
+            Self {
+                inner,
+                reads: 0,
+                read_bytes: 0,
+                writes: 0,
+                write_bytes: 0,
+                zeroes: 0,
+                zero_bytes: 0,
+            }
+        }
+
+        fn reset(&mut self) {
+            *self = Self::new(core::mem::replace(&mut self.inner, MemoryBackend::new(0)));
+        }
+    }
+
+    impl crate::io::Read for IoCounter {
+        fn read(&mut self, buf: &mut [u8]) -> crate::io::Result<usize> {
+            self.reads += 1;
+            self.read_bytes += buf.len() as u64;
+            self.inner.read(buf)
+        }
+    }
+
+    impl crate::io::Write for IoCounter {
+        fn write(&mut self, buf: &[u8]) -> crate::io::Result<usize> {
+            self.writes += 1;
+            self.write_bytes += buf.len() as u64;
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> crate::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl crate::io::Seek for IoCounter {
+        fn seek(&mut self, pos: SeekFrom) -> crate::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    impl BlockDevice for IoCounter {
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+
+        fn total_size(&self) -> u64 {
+            self.inner.total_size()
+        }
+
+        fn sync(&mut self) -> Result<()> {
+            self.inner.sync()
+        }
+
+        fn zero_range(&mut self, offset: u64, len: u64) -> Result<()> {
+            self.zeroes += 1;
+            self.zero_bytes += len;
+            self.inner.zero_range(offset, len)
+        }
+
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            self.reads += 1;
+            self.read_bytes += buf.len() as u64;
+            self.inner.read_at(offset, buf)
+        }
+
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
+            self.writes += 1;
+            self.write_bytes += buf.len() as u64;
+            self.inner.write_at(offset, buf)
+        }
+    }
+
+    /// A deterministic, non-repeating-looking payload.
+    fn payload(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i * 31 + i / 509) as u8).collect()
+    }
+
+    /// A file streamed onto contiguous clusters goes out in one device
+    /// write, and a large read comes back in one device read — not one
+    /// transfer per (here 512-byte) cluster.
+    #[test]
+    fn contiguous_file_moves_in_one_transfer_each_way() {
+        let (mem, _) = fresh_volume();
+        let mut dev = IoCounter::new(mem);
+        let mut fs = Fat32::open(&mut dev).unwrap();
+        assert_eq!(fs.cluster_bytes(), 512);
+        let data = payload(200 * 512 + 100);
+
+        dev.reset();
+        fs.add_file_from_reader(&mut dev, "/big.bin", &mut &data[..], data.len() as u64, 0)
+            .unwrap();
+        // Data: one write. (The parent's entry is only staged.)
+        assert_eq!(dev.writes, 1, "data writes");
+        assert_eq!(dev.write_bytes, data.len() as u64);
+        fs.flush(&mut dev).unwrap();
+
+        // Streaming reader: one read_at for the whole file, on top of what
+        // opening it costs.
+        let mut fs = Fat32::open(&mut dev).unwrap();
+        dev.reset();
+        drop(fs.open_file_reader(&mut dev, "/big.bin").unwrap());
+        let open_reads = dev.reads;
+        dev.reset();
+        let mut got = vec![0u8; data.len()];
+        {
+            let mut r = fs.open_file_reader(&mut dev, "/big.bin").unwrap();
+            crate::io::Read::read_exact(&mut r, &mut got).unwrap();
+        }
+        assert_eq!(got, data);
+        assert_eq!(dev.reads - open_reads, 1, "reader device reads");
+
+        // Seekable handle: one read_at for the whole file, too.
+        drop(fs.open_file_ro(&mut dev, Path::new("/big.bin")).unwrap());
+        dev.reset();
+        drop(fs.open_file_ro(&mut dev, Path::new("/big.bin")).unwrap());
+        let open_reads = dev.reads;
+        dev.reset();
+        let mut got = vec![0u8; data.len()];
+        {
+            let mut h = fs.open_file_ro(&mut dev, Path::new("/big.bin")).unwrap();
+            crate::io::Read::read_exact(&mut h, &mut got).unwrap();
+        }
+        assert_eq!(got, data);
+        assert_eq!(dev.reads - open_reads, 1, "handle device reads");
+        assert_eq!(dev.writes, 0);
+    }
+
+    /// The handle's read path coalesces contiguous clusters too.
+    #[test]
+    fn handle_reads_and_writes_coalesce_contiguous_clusters() {
+        let (mem, _) = fresh_volume();
+        let mut dev = IoCounter::new(mem);
+        let mut fs = Fat32::open(&mut dev).unwrap();
+        let data = payload(64 * 512);
+        {
+            let mut h = fs
+                .open_file_rw(
+                    &mut dev,
+                    Path::new("/w.bin"),
+                    OpenFlags {
+                        create: true,
+                        ..Default::default()
+                    },
+                    Some(FileMeta::default()),
+                )
+                .unwrap();
+            h.write_all(&data).unwrap();
+            h.sync().unwrap();
+        }
+        assert_eq!(read_all(&mut fs, &mut dev, "/w.bin"), data);
+
+        // What opening (and dropping, clean) a handle costs on its own.
+        let open = |fs: &mut Fat32, dev: &mut IoCounter| {
+            drop(
+                fs.open_file_rw(dev, Path::new("/w.bin"), OpenFlags::default(), None)
+                    .unwrap(),
+            );
+        };
+        open(&mut fs, &mut dev);
+        dev.reset();
+        open(&mut fs, &mut dev);
+        let (open_reads, open_writes) = (dev.reads, dev.writes);
+        assert_eq!(open_writes, 0);
+
+        // One bulk overwrite of the existing clusters, then a bulk read
+        // back: one transfer each, plus the entry rewrite on drop (the FAT
+        // is unchanged, so the flush writes nothing else).
+        let fresh = payload(64 * 512 + 7);
+        let fresh = &fresh[7..];
+        dev.reset();
+        let mut got = vec![0u8; fresh.len()];
+        {
+            let mut h = fs
+                .open_file_rw(&mut dev, Path::new("/w.bin"), OpenFlags::default(), None)
+                .unwrap();
+            h.write_all(fresh).unwrap();
+            h.seek(SeekFrom::Start(0)).unwrap();
+            crate::io::Read::read_exact(&mut h, &mut got).unwrap();
+        }
+        assert_eq!(got, fresh);
+        assert_eq!(dev.reads - open_reads, 1, "handle data reads");
+        assert_eq!(dev.writes - open_writes, 2, "handle data + entry writes");
+        assert_eq!(read_all(&mut fs, &mut dev, "/w.bin"), fresh);
+    }
+
+    /// Growing a file through a handle zeroes only the slack the write
+    /// does not cover — it does not zero whole new clusters and then
+    /// overwrite them — and the on-disk bytes stay what they were: data,
+    /// then zeros to the end of the last cluster.
+    #[test]
+    fn handle_growth_does_not_zero_what_it_then_writes() {
+        let (mem, _) = fresh_volume();
+        let mut dev = IoCounter::new(mem);
+        let mut fs = Fat32::open(&mut dev).unwrap();
+        // Dirty the free space, so a missing zero fill would show.
+        let junk = vec![0xA5u8; 4096 * 512];
+        let first_free = fs.cluster_offset(3);
+        dev.write_at(first_free, &junk).unwrap();
+
+        let data = payload(40 * 512 + 300);
+        dev.reset();
+        {
+            let mut h = fs
+                .open_file_rw(
+                    &mut dev,
+                    Path::new("/g.bin"),
+                    OpenFlags {
+                        create: true,
+                        ..Default::default()
+                    },
+                    Some(FileMeta::default()),
+                )
+                .unwrap();
+            h.write_all(&data).unwrap();
+            h.sync().unwrap();
+        }
+        // Only the 212-byte tail of the last cluster is zeroed.
+        assert_eq!(dev.zero_bytes, 512 - 300, "zeroed bytes");
+
+        let (entry, _) = fs.resolve_entry(&mut dev, "/g.bin").unwrap();
+        let chain = fs.chain_of(entry.first_cluster).unwrap();
+        assert_eq!(chain.len(), 41);
+        let mut raw = vec![0u8; 41 * 512];
+        let base = fs.cluster_offset(chain[0]);
+        assert!(chain.windows(2).all(|w| w[1] == w[0] + 1));
+        dev.read_at(base, &mut raw).unwrap();
+        assert_eq!(&raw[..data.len()], &data[..]);
+        assert!(
+            raw[data.len()..].iter().all(|&b| b == 0),
+            "slack not zeroed"
+        );
+
+        // A seek past EOF then write: the gap reads as zeros.
+        {
+            let mut h = fs
+                .open_file_rw(&mut dev, Path::new("/g.bin"), OpenFlags::default(), None)
+                .unwrap();
+            h.seek(SeekFrom::Start(data.len() as u64 + 2000)).unwrap();
+            h.write_all(b"tail").unwrap();
+            h.sync().unwrap();
+        }
+        let got = read_all(&mut fs, &mut dev, "/g.bin");
+        assert_eq!(got.len(), data.len() + 2004);
+        assert_eq!(&got[..data.len()], &data[..]);
+        assert!(got[data.len()..data.len() + 2000].iter().all(|&b| b == 0));
+        assert_eq!(&got[data.len() + 2000..], b"tail");
+    }
+
+    /// A flush after a small change rewrites only the FAT sectors that
+    /// changed (in every copy), not the whole table — and the copies stay
+    /// identical.
+    #[test]
+    fn flush_writes_only_dirty_fat_sectors() {
+        let (mem, _) = fresh_volume();
+        let mut dev = IoCounter::new(mem);
+        let mut fs = Fat32::open(&mut dev).unwrap();
+        let fat_bytes = u64::from(fs.boot.fat_size) * u64::from(SECTOR);
+        assert!(fat_bytes > 64 * 1024, "volume too small for the test");
+
+        fs.add_file_from_reader(&mut dev, "/a.txt", &mut &b"abc"[..], 3, 0)
+            .unwrap();
+        dev.reset();
+        fs.flush(&mut dev).unwrap();
+        // Boot + backup boot + 2 FSInfo + one FAT sector per copy + the
+        // root directory's cluster.
+        assert!(
+            dev.write_bytes <= 16 * 1024,
+            "flush wrote {} bytes (FAT is {fat_bytes} per copy)",
+            dev.write_bytes
+        );
+
+        let mut copies = Vec::new();
+        for i in 0..u64::from(fs.boot.num_fats) {
+            let off = (u64::from(fs.boot.reserved_sector_count) + i * u64::from(fs.boot.fat_size))
+                * u64::from(SECTOR);
+            let mut b = vec![0u8; fat_bytes as usize];
+            dev.read_at(off, &mut b).unwrap();
+            copies.push(b);
+        }
+        assert!(copies.len() >= 2);
+        assert!(copies.windows(2).all(|w| w[0] == w[1]), "FAT copies differ");
+        assert_eq!(copies[0], fs.fat().encode(), "FAT on disk != in memory");
+
+        // FSInfo carries the right free count, kept incrementally.
+        let mut fs2 = Fat32::open(&mut dev).unwrap();
+        let mut fsinfo = [0u8; 512];
+        dev.read_at(u64::from(fs2.boot.fs_info_sector) * 512, &mut fsinfo)
+            .unwrap();
+        let stored = u32::from_le_bytes(fsinfo[488..492].try_into().unwrap());
+        let swept = (2..fs2.boot.cluster_count() + 2)
+            .filter(|&c| fs2.fat().get(c) == table::FREE)
+            .count() as u32;
+        assert_eq!(stored, swept);
+        assert_eq!(read_all(&mut fs2, &mut dev, "/a.txt"), b"abc");
+    }
+
+    /// Creating many files in one directory of an opened volume reads
+    /// that directory (and its ancestors) once, not once per file — and
+    /// the generated short names stay distinct.
+    #[test]
+    fn bulk_create_reads_each_directory_once() {
+        let (mem, _) = fresh_volume();
+        let mut dev = IoCounter::new(mem);
+        let mut fs = Fat32::open(&mut dev).unwrap();
+        fs.add_dir(&mut dev, "/d", 0).unwrap();
+        fs.add_dir(&mut dev, "/d/e", 0).unwrap();
+        fs.flush(&mut dev).unwrap();
+
+        let mut fs = Fat32::open(&mut dev).unwrap();
+        dev.reset();
+        let n = 300;
+        for i in 0..n {
+            let p = alloc::format!("/d/e/a long file name number {i}.txt");
+            fs.add_file_from_reader(&mut dev, &p, &mut &b"x"[..], 1, 0)
+                .unwrap();
+        }
+        // Root, /d and /d/e: one read each (plus slack for FAT-free
+        // metadata). The old path read /, /d and /d/e for every file.
+        assert!(dev.reads <= 6, "{} device reads for {n} creates", dev.reads);
+        fs.flush(&mut dev).unwrap();
+
+        let mut fs = Fat32::open(&mut dev).unwrap();
+        let listed = fs.list(&mut dev, Path::new("/d/e")).unwrap();
+        assert_eq!(listed.len(), n);
+        let mut shorts = BTreeSet::new();
+        for i in 0..n {
+            let p = alloc::format!("/d/e/a long file name number {i}.txt");
+            assert!(shorts.insert(short_name_of(&mut fs, &mut dev, &p)));
+            assert_eq!(read_all(&mut fs, &mut dev, &p), b"x");
+        }
+        // A duplicate is still refused, on disk and by its short name.
+        assert!(
+            fs.add_file_from_reader(
+                &mut dev,
+                "/d/e/A LONG FILE NAME NUMBER 7.TXT",
+                &mut &b""[..],
+                0,
+                0
+            )
+            .is_err()
+        );
+    }
+
+    /// Reading many files through the trait reads each ancestor
+    /// directory once, then only the leaf's directory per file.
+    #[test]
+    fn trait_reads_walk_ancestors_from_the_index() {
+        let (mut mem, mut fs) = fresh_volume();
+        fs.add_dir(&mut mem, "/a", 0).unwrap();
+        fs.add_dir(&mut mem, "/a/b", 0).unwrap();
+        for i in 0..5 {
+            let p = alloc::format!("/a/b/f{i}");
+            fs.add_file_from_reader(&mut mem, &p, &mut &b"hi"[..], 2, 0)
+                .unwrap();
+        }
+        fs.flush(&mut mem).unwrap();
+        let mut dev = IoCounter::new(mem);
+        let mut fs = Fat32::open(&mut dev).unwrap();
+        dev.reset();
+        for i in 0..5 {
+            let p = alloc::format!("/a/b/f{i}");
+            let attrs = fs.getattr(&mut dev, Path::new(&p)).unwrap();
+            assert_eq!(attrs.size, 2);
+        }
+        // / and /a once each, then one read of /a/b (a single cluster)
+        // per file. The un-indexed walk read all three for every file.
+        assert!(dev.reads <= 2 + 5, "{} device reads", dev.reads);
+        // Unknown and non-directory components still fail as before.
+        assert!(fs.getattr(&mut dev, Path::new("/a/nope/f1")).is_err());
+        assert!(fs.getattr(&mut dev, Path::new("/a/b/f1/x")).is_err());
+        assert!(fs.list(&mut dev, Path::new("/a/b/f1")).is_err());
+        assert_eq!(fs.list(&mut dev, Path::new("/A/B")).unwrap().len(), 5);
+    }
+
+    /// The name index follows removes: a removed directory's name (and
+    /// its recycled cluster) can be created again and resolved.
+    #[test]
+    fn dir_index_follows_removes() {
+        let (mut dev, mut fs) = fresh_volume();
+        fs.add_dir(&mut dev, "/x", 0).unwrap();
+        fs.add_file_from_reader(&mut dev, "/x/f", &mut &b"1"[..], 1, 0)
+            .unwrap();
+        fs.remove(&mut dev, "/x/f").unwrap();
+        fs.remove(&mut dev, "/x").unwrap();
+        assert!(
+            fs.add_file_from_reader(&mut dev, "/x/f", &mut &b"2"[..], 1, 0)
+                .is_err()
+        );
+        fs.add_dir(&mut dev, "/y", 0).unwrap();
+        fs.add_dir(&mut dev, "/x", 0).unwrap();
+        fs.add_file_from_reader(&mut dev, "/x/f", &mut &b"3"[..], 1, 0)
+            .unwrap();
+        fs.add_file_from_reader(&mut dev, "/y/g", &mut &b"4"[..], 1, 0)
+            .unwrap();
+        fs.flush(&mut dev).unwrap();
+        let mut fs = Fat32::open(&mut dev).unwrap();
+        assert_eq!(read_all(&mut fs, &mut dev, "/x/f"), b"3");
+        assert_eq!(read_all(&mut fs, &mut dev, "/y/g"), b"4");
+        assert_eq!(fs.list(&mut dev, Path::new("/")).unwrap().len(), 2);
     }
 }

@@ -47,6 +47,28 @@ pub struct Fat {
     /// True when an entry changed since the table was last written (or
     /// since it was built — a fresh table has never been written).
     dirty: bool,
+    /// The whole table needs writing (a fresh table that was never on
+    /// disk). When false, only the sectors flagged in `dirty_sectors`
+    /// differ from what is on disk.
+    all_dirty: bool,
+    /// One bit per [`DIRTY_GRANULE`]-byte block of the encoded table: set
+    /// when an entry stored in that block changed since the last write.
+    /// Lets a flush rewrite the few sectors an operation touched instead
+    /// of the whole table (32 MiB per copy on a large FAT32 volume).
+    dirty_sectors: Vec<u64>,
+    /// Cached count of free entries in `[2, limit)`, kept current by
+    /// [`Fat::set`] once computed, so FSInfo's free count does not cost a
+    /// sweep of the whole table on every flush.
+    free_cache: Option<FreeCache>,
+}
+
+/// Size of the blocks [`Fat`] tracks dirtiness in: one 512-byte sector.
+pub(crate) const DIRTY_GRANULE: usize = 512;
+
+#[derive(Debug, Clone, Copy)]
+struct FreeCache {
+    limit: u32,
+    count: u32,
 }
 
 impl Fat {
@@ -62,6 +84,9 @@ impl Fat {
             byte_len,
             entries,
             dirty: true,
+            all_dirty: true,
+            dirty_sectors: vec![0; byte_len.div_ceil(DIRTY_GRANULE).div_ceil(64)],
+            free_cache: None,
         }
     }
 
@@ -74,6 +99,98 @@ impl Fat {
     /// Record that the table has been written out as it is now.
     pub fn mark_clean(&mut self) {
         self.dirty = false;
+        self.all_dirty = false;
+        self.dirty_sectors.fill(0);
+    }
+
+    /// Flag the granule holding byte `at` of the encoded table as dirty.
+    fn mark_byte_dirty(&mut self, at: usize) {
+        let g = at / DIRTY_GRANULE;
+        if let Some(word) = self.dirty_sectors.get_mut(g / 64) {
+            *word |= 1 << (g % 64);
+        }
+    }
+
+    /// The byte ranges of the encoded table that changed since the last
+    /// [`Fat::mark_clean`], as sorted, non-overlapping, coalesced
+    /// `[start, end)` pairs. The whole table when it was never written.
+    pub(crate) fn dirty_byte_ranges(&self) -> Vec<(usize, usize)> {
+        if !self.dirty {
+            return Vec::new();
+        }
+        if self.all_dirty {
+            return vec![(0, self.byte_len)];
+        }
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for (wi, &word) in self.dirty_sectors.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let start = (wi * 64 + bit) * DIRTY_GRANULE;
+                if start >= self.byte_len {
+                    break;
+                }
+                let end = (start + DIRTY_GRANULE).min(self.byte_len);
+                match out.last_mut() {
+                    Some(last) if last.1 == start => last.1 = end,
+                    _ => out.push((start, end)),
+                }
+            }
+        }
+        out
+    }
+
+    /// Encode the byte range `[start, end)` of the on-disk image of one
+    /// FAT copy — the same bytes `encode()[start..end]` would hold,
+    /// without materialising the rest of the table.
+    pub(crate) fn encode_range(&self, start: usize, end: usize) -> Vec<u8> {
+        let end = end.min(self.byte_len);
+        let start = start.min(end);
+        match self.kind {
+            // FAT12 packs entries across byte (and sector) boundaries,
+            // and its table is at most a few KiB: slice a full encode.
+            FatKind::Fat12 => self.encode()[start..end].to_vec(),
+            FatKind::Fat16 | FatKind::Fat32 => {
+                let width = if self.kind == FatKind::Fat16 { 2 } else { 4 };
+                let mut out = vec![0u8; end - start];
+                let first = start / width;
+                let last = end.div_ceil(width).min(self.entries.len());
+                for (i, e) in self.entries.iter().enumerate().take(last).skip(first) {
+                    let bytes = e.to_le_bytes();
+                    for (k, &b) in bytes[..width].iter().enumerate() {
+                        let at = i * width + k;
+                        if at >= start && at < end {
+                            out[at - start] = b;
+                        }
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// Number of free entries among clusters `[2, limit)`. Computed once,
+    /// then maintained incrementally by [`Fat::set`].
+    pub(crate) fn free_count(&mut self, limit: u32) -> u32 {
+        if let Some(c) = self.free_cache
+            && c.limit == limit
+        {
+            return c.count;
+        }
+        let mask = self.kind.entry_mask();
+        let hi = (limit as usize).min(self.entries.len());
+        let mut count = 0u32;
+        if hi > 2 {
+            for &e in &self.entries[2..hi] {
+                if e & mask == FREE {
+                    count += 1;
+                }
+            }
+        }
+        // Clusters past the table read as "bad", never free.
+        self.free_cache = Some(FreeCache { limit, count });
+        count
     }
 
     /// The entry width this table was built for.
@@ -114,11 +231,35 @@ impl Fat {
     /// on FAT32 the reserved top 4 bits are kept zero. A cluster past the
     /// table's capacity is ignored rather than panicking.
     pub fn set(&mut self, cluster: u32, value: u32) {
+        let mask = self.kind.entry_mask();
         if let Some(slot) = self.entries.get_mut(cluster as usize) {
-            let value = value & self.kind.entry_mask();
+            let value = value & mask;
             if *slot != value {
+                let was_free = *slot & mask == FREE;
                 *slot = value;
                 self.dirty = true;
+                let i = cluster as usize;
+                match self.kind {
+                    FatKind::Fat12 => {
+                        // 1.5 bytes: the entry can straddle two sectors.
+                        let at = i * 3 / 2;
+                        self.mark_byte_dirty(at);
+                        self.mark_byte_dirty(at + 1);
+                    }
+                    FatKind::Fat16 => self.mark_byte_dirty(i * 2),
+                    FatKind::Fat32 => self.mark_byte_dirty(i * 4),
+                }
+                if let Some(c) = &mut self.free_cache
+                    && cluster >= 2
+                    && cluster < c.limit
+                {
+                    let is_free = value == FREE;
+                    if was_free && !is_free {
+                        c.count -= 1;
+                    } else if !was_free && is_free {
+                        c.count += 1;
+                    }
+                }
             }
         }
     }
@@ -198,6 +339,9 @@ impl Fat {
             byte_len: bytes.len(),
             entries,
             dirty: false,
+            all_dirty: false,
+            dirty_sectors: vec![0; bytes.len().div_ceil(DIRTY_GRANULE).div_ceil(64)],
+            free_cache: None,
         }
     }
 
@@ -342,5 +486,61 @@ mod tests {
         let mut fat = Fat::new(FatKind::Fat32, 512, 0xF8);
         fat.set(2, 3); // 3 is still FREE
         assert!(fat.chain(2, 62).is_err());
+    }
+
+    /// `encode_range` is a window onto `encode`, for every width and for
+    /// windows that cut entries in half.
+    #[test]
+    fn encode_range_matches_full_encode() {
+        for kind in [FatKind::Fat12, FatKind::Fat16, FatKind::Fat32] {
+            let mut fat = Fat::new(kind, 4 * 512, 0xF8);
+            for c in 2..fat.capacity() as u32 {
+                fat.set(c, c.wrapping_mul(2654435761) & kind.entry_mask());
+            }
+            let full = fat.encode();
+            for (s, e) in [(0, 2048), (0, 1), (1, 7), (511, 1025), (1536, 2048), (3, 3)] {
+                assert_eq!(fat.encode_range(s, e), &full[s..e], "{kind:?} {s}..{e}");
+            }
+        }
+    }
+
+    /// Only the sectors holding changed entries are reported dirty, merged
+    /// into runs; a fresh table is dirty as a whole; a clean one not at all.
+    #[test]
+    fn dirty_ranges_track_changed_sectors() {
+        let mut fat = Fat::new(FatKind::Fat32, 8 * 512, 0xF8);
+        assert_eq!(fat.dirty_byte_ranges(), vec![(0, 8 * 512)]);
+        fat.mark_clean();
+        assert!(fat.dirty_byte_ranges().is_empty());
+        fat.set(5, 6); // sector 0
+        fat.set(128, 9); // sector 1
+        fat.set(700, 1); // sector 5
+        fat.set(701, 1);
+        assert_eq!(fat.dirty_byte_ranges(), vec![(0, 1024), (2560, 3072)]);
+        fat.mark_clean();
+        fat.set(5, 6); // unchanged value: still clean
+        assert!(fat.dirty_byte_ranges().is_empty());
+
+        // FAT12: an entry straddling a sector boundary dirties both.
+        let mut fat = Fat::decode(FatKind::Fat12, &[0u8; 3 * 512]);
+        fat.set(341, 0xABC); // bytes 511..513
+        assert_eq!(fat.dirty_byte_ranges(), vec![(0, 1024)]);
+    }
+
+    /// The cached free count follows every `set` and agrees with a sweep.
+    #[test]
+    fn free_count_is_maintained_incrementally() {
+        let mut fat = Fat::new(FatKind::Fat16, 512, 0xF8);
+        let limit = 200;
+        let sweep = |fat: &Fat| (2..limit).filter(|&c| fat.get(c) == FREE).count() as u32;
+        assert_eq!(fat.free_count(limit), sweep(&fat));
+        fat.set(2, 3);
+        fat.set(3, fat.eoc());
+        fat.set(250, 1); // past the limit: not counted
+        assert_eq!(fat.free_count(limit), sweep(&fat));
+        fat.set(2, FREE);
+        fat.set(3, 7); // used -> used
+        assert_eq!(fat.free_count(limit), sweep(&fat));
+        assert_eq!(fat.free_count(limit), limit - 2 - 1);
     }
 }

@@ -10,10 +10,9 @@
 use crate::io::Read;
 #[cfg(feature = "std")]
 use crate::path::Path;
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{DirLayout, Fat32, SECTOR, dir, table};
@@ -31,6 +30,78 @@ pub(super) struct PendingEntry {
     pub(super) name: String,
     pub(super) first_cluster: u32,
     pub(super) is_dir: bool,
+}
+
+/// What a directory's name index records about one child.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct IndexedChild {
+    /// First cluster — directories only (a file's can change under an
+    /// open handle, so it is never cached; it reads as 0).
+    pub(super) first_cluster: u32,
+    pub(super) is_dir: bool,
+    /// The key is the name a listing reports for this entry (its long
+    /// name, or its short name when it has none) and the entry is not
+    /// `.` / `..`. Path walks that match listing names only — the
+    /// read-side resolvers — trust a hit only when this is set.
+    pub(super) listed: bool,
+}
+
+/// One directory's names, built from a single scan of its slots and then
+/// kept current as this session stages children into it. Replaces a
+/// whole-directory read (and, for creates, a rebuild of the short-name
+/// set) per path component per operation — which made copying a tree
+/// into a volume quadratic in directory size.
+#[derive(Debug, Default)]
+pub(super) struct DirIndex {
+    /// ASCII-lower-cased long and short names. When several entries
+    /// answer to one key, the first in directory order wins — the one an
+    /// on-disk scan would find.
+    names: BTreeMap<String, IndexedChild>,
+    /// Every 8.3 name in use, for generated-short-name uniqueness.
+    shorts: BTreeSet<[u8; 11]>,
+}
+
+impl DirIndex {
+    /// Record one entry. `long` is its assembled long name, if any.
+    fn insert(&mut self, name_83: [u8; 11], short: &str, long: Option<&str>, child: IndexedChild) {
+        let dot = short == "." || short == "..";
+        let display = long.unwrap_or(short).to_ascii_lowercase();
+        let short_key = short.to_ascii_lowercase();
+        let short_key = (short_key != display).then_some(short_key);
+        for key in [Some(display.clone()), short_key].into_iter().flatten() {
+            let listed = !dot && key == display;
+            self.names
+                .entry(key)
+                .or_insert(IndexedChild { listed, ..child });
+        }
+        self.shorts.insert(name_83);
+    }
+
+    /// Record a child staged this session (not yet on disk). Its 8.3
+    /// entry is the last slot of its run.
+    fn insert_staged(&mut self, e: &PendingEntry) {
+        let Some(slot) = e.bytes.len().checked_sub(dir::ENTRY_SIZE) else {
+            return;
+        };
+        let Some(decoded) = dir::DirEntry::decode(&e.bytes[slot..]) else {
+            return;
+        };
+        self.insert(
+            decoded.name_83,
+            &decoded.short_name_string(),
+            Some(&e.name),
+            IndexedChild {
+                first_cluster: if e.is_dir { e.first_cluster } else { 0 },
+                is_dir: e.is_dir,
+                listed: true,
+            },
+        );
+    }
+
+    /// Look `name` up, case-insensitively.
+    pub(super) fn get(&self, name: &str) -> Option<IndexedChild> {
+        self.names.get(&name.to_ascii_lowercase()).copied()
+    }
 }
 
 /// Result of [`Fat32::find_entry`] — a directory's loaded byte buffer plus
@@ -60,7 +131,15 @@ impl Fat32 {
         }
         let clusters = self.boot.cluster_count();
         let mut found: Vec<u32> = Vec::with_capacity(n as usize);
-        let mut cur = self.next_free.clamp(2, clusters + 1);
+        // An out-of-range cursor (an opened volume starts with one past
+        // the end) restarts the search at the first data cluster. Clamping
+        // it to the *last* cluster instead handed that one out first and
+        // then wrapped, splitting the session's first file in two.
+        let mut cur = if (2..clusters + 2).contains(&self.next_free) {
+            self.next_free
+        } else {
+            2
+        };
         // Scan up to two full sweeps before giving up.
         for _ in 0..(2 * clusters) {
             if cur >= clusters + 2 {
@@ -276,11 +355,11 @@ impl Fat32 {
         }
         let (parent_cluster, leaf) = self.resolve_parent(dev, dest_path)?;
         validate_leaf_name(&leaf)?;
-        let Some(taken) = self.scan_dir_for_create(dev, parent_cluster, &leaf)? else {
+        if !self.scan_dir_for_create(dev, parent_cluster, &leaf)? {
             return Err(crate::Error::InvalidArgument(format!(
                 "fat32: {dest_path:?} already exists"
             )));
-        };
+        }
         let cb = self.cluster_bytes();
         let chain = if size == 0 {
             Vec::new()
@@ -288,7 +367,7 @@ impl Fat32 {
             let n = size.div_ceil(cb) as u32;
             self.alloc_free_clusters(n)?
         };
-        self.stream_reader_chain(dev, reader, &chain, size)?;
+        self.stream_into_chain(dev, reader, &chain, size)?;
         let first = chain.first().copied().unwrap_or(0);
         let mut entries: Vec<u8> = Vec::new();
         self.push_dir_entry(
@@ -298,7 +377,7 @@ impl Fat32 {
             first,
             size as u32,
             mtime,
-            &taken,
+            parent_cluster,
         )?;
         self.stage_dir_entry(
             dev,
@@ -312,32 +391,6 @@ impl Fat32 {
         )
     }
 
-    fn stream_reader_chain(
-        &self,
-        dev: &mut dyn BlockDevice,
-        reader: &mut dyn Read,
-        chain: &[u32],
-        size: u64,
-    ) -> Result<()> {
-        if size == 0 {
-            return Ok(());
-        }
-        let cb = self.cluster_bytes() as usize;
-        let mut buf = vec![0u8; cb];
-        let mut remaining = size;
-        for &c in chain {
-            let want = remaining.min(cb as u64) as usize;
-            buf[..want].fill(0);
-            reader.read_exact(&mut buf[..want])?;
-            dev.write_at(self.cluster_offset(c), &buf[..want])?;
-            remaining -= want as u64;
-            if remaining == 0 {
-                break;
-            }
-        }
-        Ok(())
-    }
-
     /// Create a directory at `dest_path`. The parent must already exist.
     /// `mtime` is Unix epoch seconds (`0` for none).
     pub fn add_dir(
@@ -348,11 +401,11 @@ impl Fat32 {
     ) -> Result<()> {
         let (parent_cluster, leaf) = self.resolve_parent(dev, dest_path)?;
         validate_leaf_name(&leaf)?;
-        let Some(taken) = self.scan_dir_for_create(dev, parent_cluster, &leaf)? else {
+        if !self.scan_dir_for_create(dev, parent_cluster, &leaf)? {
             return Err(crate::Error::InvalidArgument(format!(
                 "fat32: {dest_path:?} already exists"
             )));
-        };
+        }
         let chain = self.alloc_free_clusters(1)?;
         let child_cluster = chain[0];
         // Initialise the new directory with "." and ".." entries.
@@ -376,7 +429,7 @@ impl Fat32 {
             child_cluster,
             0,
             mtime,
-            &taken,
+            parent_cluster,
         )?;
         self.stage_dir_entry(
             dev,
@@ -415,6 +468,9 @@ impl Fat32 {
                 .entry(parent_cluster)
                 .or_default()
                 .insert(short);
+        }
+        if let Some(ix) = self.dir_index.get_mut(&parent_cluster) {
+            ix.insert_staged(&entry);
         }
         if let Some((victim, entries)) = self.dir_batch.stage(parent_cluster, entry) {
             self.serialize_one_dir(dev, victim, entries)?;
@@ -460,55 +516,87 @@ impl Fat32 {
             .map(|e| (e.first_cluster, e.is_dir))
     }
 
-    /// One directory scan in preparation for creating `name` under
-    /// `dir_cluster`: `Ok(None)` if the name already exists (on disk or
-    /// staged in the pending batch), otherwise the set of 8.3 names
-    /// already in use in that directory — on disk plus staged — so the
-    /// caller can pick a generated short name that does not collide.
+    /// The name index of the directory at `dir_cluster`, scanning its
+    /// slots once to build it on first use. Children staged in the
+    /// directory's pending batch are folded in, so the index answers for
+    /// on-disk and staged entries alike.
+    pub(super) fn dir_index_of(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        dir_cluster: u32,
+    ) -> Result<&DirIndex> {
+        if !self.dir_index.contains_key(&dir_cluster) {
+            let bytes = self.read_dir_bytes(dev, dir_cluster)?;
+            let mut ix = DirIndex::default();
+            let mut lfn_run: Vec<dir::LfnFragment> = Vec::new();
+            for slot in bytes.as_chunks::<{ dir::ENTRY_SIZE }>().0 {
+                match dir::classify_slot(slot) {
+                    dir::RawSlot::End => break,
+                    dir::RawSlot::Deleted => lfn_run.clear(),
+                    dir::RawSlot::Lfn(frag) => lfn_run.push(frag),
+                    dir::RawSlot::ShortEntry(entry) => {
+                        if entry.attr & dir::ATTR_VOLUME_ID != 0
+                            && entry.attr & dir::ATTR_DIRECTORY == 0
+                        {
+                            lfn_run.clear();
+                            continue;
+                        }
+                        let is_dir = entry.attr & dir::ATTR_DIRECTORY != 0;
+                        let first_cluster = if is_dir {
+                            self.first_cluster_for_kind(entry.first_cluster)
+                        } else {
+                            0
+                        };
+                        let long = dir::assemble_lfn(&lfn_run, &entry.name_83);
+                        lfn_run.clear();
+                        ix.insert(
+                            entry.name_83,
+                            &entry.short_name_string(),
+                            long.as_deref(),
+                            IndexedChild {
+                                first_cluster,
+                                is_dir,
+                                listed: false,
+                            },
+                        );
+                    }
+                }
+            }
+            if let Some(staged) = self.dir_batch.peek(&dir_cluster) {
+                for e in staged {
+                    ix.insert_staged(e);
+                }
+            }
+            self.dir_index.insert(dir_cluster, ix);
+        }
+        Ok(&self.dir_index[&dir_cluster])
+    }
+
+    /// Forget the name index of `dir_cluster` — its slots changed in a way
+    /// the index does not track (an entry was removed).
+    pub(super) fn drop_dir_index(&mut self, dir_cluster: u32) {
+        self.dir_index.remove(&dir_cluster);
+    }
+
+    /// Whether `name` is free to create under `dir_cluster`: `false` if it
+    /// already exists, on disk or staged. Answered from the directory's
+    /// name index, which [`push_dir_entry`](Self::push_dir_entry) then
+    /// consults for the 8.3 names already in use.
     fn scan_dir_for_create(
-        &self,
+        &mut self,
         dev: &mut dyn BlockDevice,
         dir_cluster: u32,
         name: &str,
-    ) -> Result<Option<BTreeSet<[u8; 11]>>> {
+    ) -> Result<bool> {
         // O(1) check against the per-parent name index — covers both
         // currently-pending entries and any already serialised in this
         // session (`pending_names` only shrinks on `remove`).
         if let Some(set) = self.pending_names.get(&dir_cluster)
             && set.contains(&name.to_ascii_lowercase())
         {
-            return Ok(None);
+            return Ok(false);
         }
-        let bytes = self.read_dir_bytes(dev, dir_cluster)?;
-        let mut taken: BTreeSet<[u8; 11]> = BTreeSet::new();
-        let mut lfn_run: Vec<dir::LfnFragment> = Vec::new();
-        for slot in bytes.as_chunks::<{ dir::ENTRY_SIZE }>().0 {
-            match dir::classify_slot(slot) {
-                dir::RawSlot::End => break,
-                dir::RawSlot::Deleted => lfn_run.clear(),
-                dir::RawSlot::Lfn(frag) => lfn_run.push(frag),
-                dir::RawSlot::ShortEntry(entry) => {
-                    if entry.attr & dir::ATTR_VOLUME_ID != 0
-                        && entry.attr & dir::ATTR_DIRECTORY == 0
-                    {
-                        lfn_run.clear();
-                        continue;
-                    }
-                    let matches_short = entry.short_name_string().eq_ignore_ascii_case(name);
-                    let matches_long = dir::assemble_lfn(&lfn_run, &entry.name_83)
-                        .is_some_and(|l| l.eq_ignore_ascii_case(name));
-                    lfn_run.clear();
-                    if matches_short || matches_long {
-                        return Ok(None);
-                    }
-                    taken.insert(entry.name_83);
-                }
-            }
-        }
-        if let Some(staged) = self.pending_shorts.get(&dir_cluster) {
-            taken.extend(staged.iter().copied());
-        }
-        Ok(Some(taken))
+        Ok(self.dir_index_of(dev, dir_cluster)?.get(name).is_none())
     }
 
     /// Pick the 8.3 name for `name`: the name itself when it already is a
@@ -517,11 +605,23 @@ impl Fat32 {
     /// names). The sequence starts at the entry's first cluster — unique
     /// volume-wide — or, for an entry with no cluster (an empty file), at
     /// a hash of the long name, and probes upward until it is free.
+    #[cfg(test)]
     pub(super) fn unique_short_name(
         &self,
         name: &str,
         first_cluster: u32,
         taken: &BTreeSet<[u8; 11]>,
+    ) -> Result<([u8; 11], bool)> {
+        self.unique_short_name_by(name, first_cluster, |c| taken.contains(c))
+    }
+
+    /// [`unique_short_name`](Self::unique_short_name) against any
+    /// membership test.
+    fn unique_short_name_by(
+        &self,
+        name: &str,
+        first_cluster: u32,
+        is_taken: impl Fn(&[u8; 11]) -> bool,
     ) -> Result<([u8; 11], bool)> {
         let upper = name.to_ascii_uppercase();
         if dir::is_valid_83(&upper) {
@@ -536,7 +636,7 @@ impl Fat32 {
         // the hard bound on the probe.
         for k in 0..(1u32 << 24) {
             let candidate = dir::generate_83(name, seed.wrapping_add(k));
-            if !taken.contains(&candidate) {
+            if !is_taken(&candidate) {
                 return Ok((candidate, true));
             }
         }
@@ -590,6 +690,12 @@ impl Fat32 {
             self.free_chain(entry.first_cluster)?;
         }
         self.mark_entries_deleted(dev, &layout, &mut bytes, run_start, entry_pos)?;
+        // The parent lost a name; a removed directory's cluster is free
+        // for reuse. Neither index may answer for what is gone.
+        self.drop_dir_index(parent_cluster);
+        if entry.attr & dir::ATTR_DIRECTORY != 0 {
+            self.drop_dir_index(entry.first_cluster);
+        }
         // The name is gone from disk; forget it in the session indexes so
         // it can be created again.
         if let Some(set) = self.pending_names.get_mut(&parent_cluster) {
@@ -649,7 +755,7 @@ impl Fat32 {
     /// Split `path` into (parent_dir_cluster, leaf_name). Errors if the
     /// path is `/` or if the parent doesn't exist.
     pub(super) fn resolve_parent(
-        &self,
+        &mut self,
         dev: &mut dyn BlockDevice,
         path: &str,
     ) -> Result<(u32, String)> {
@@ -664,11 +770,8 @@ impl Fat32 {
         for part in prefix {
             // On-disk entry, or one still staged in this directory's batch
             // (created this session, not yet serialized).
-            let (first_cluster, is_dir) = match self.find_entry(dev, cluster, part)? {
-                Some(found) => (
-                    found.entry.first_cluster,
-                    found.entry.attr & dir::ATTR_DIRECTORY != 0,
-                ),
+            let (first_cluster, is_dir) = match self.dir_index_of(dev, cluster)?.get(part) {
+                Some(child) => (child.first_cluster, child.is_dir),
                 None => self.pending_child(cluster, part).ok_or_else(|| {
                     crate::Error::InvalidArgument(format!(
                         "fat32: parent {part:?} of {path:?} does not exist"
@@ -701,10 +804,10 @@ impl Fat32 {
     }
 
     /// Append a "long-name-aware" directory entry run (LFN fragments + 8.3
-    /// entry) for `name` into `entries`. `taken` is the directory's set of
-    /// short names already in use (see
-    /// [`scan_dir_for_create`](Self::scan_dir_for_create)), which a
-    /// generated 8.3 name must not collide with.
+    /// entry) for `name` into `entries`. A generated 8.3 name must not
+    /// collide with one already in use in `dir_cluster` — on disk (its name
+    /// index, built by [`scan_dir_for_create`](Self::scan_dir_for_create))
+    /// or staged this session.
     #[allow(clippy::too_many_arguments)]
     fn push_dir_entry(
         &self,
@@ -714,9 +817,13 @@ impl Fat32 {
         first_cluster: u32,
         file_size: u32,
         mtime: u32,
-        taken: &BTreeSet<[u8; 11]>,
+        dir_cluster: u32,
     ) -> Result<()> {
-        let (name_83, need_lfn) = self.unique_short_name(name, first_cluster, taken)?;
+        let on_disk = self.dir_index.get(&dir_cluster).map(|ix| &ix.shorts);
+        let staged = self.pending_shorts.get(&dir_cluster);
+        let (name_83, need_lfn) = self.unique_short_name_by(name, first_cluster, |c| {
+            on_disk.is_some_and(|s| s.contains(c)) || staged.is_some_and(|s| s.contains(c))
+        })?;
         if need_lfn {
             let csum = dir::lfn_checksum(&name_83);
             for frag in dir::encode_lfn_run(name, csum) {

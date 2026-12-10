@@ -13,7 +13,6 @@
 //! full lifetime, matching the trait signature.
 
 use crate::io::{self, Read, Seek, SeekFrom, Write};
-use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{DirLayout, Fat32, SECTOR, dir};
@@ -89,11 +88,12 @@ impl<'a> FatFileHandle<'a> {
         self.fs.boot_sector().sectors_per_cluster as u64 * SECTOR as u64
     }
 
-    /// Absolute byte offset of a data cluster's first sector.
-    fn cluster_offset(&self, cluster: u32) -> u64 {
-        let boot = self.fs.boot_sector();
-        let sector = boot.data_start_sector() + (cluster - 2) * boot.sectors_per_cluster as u32;
-        sector as u64 * SECTOR as u64
+    /// Device extents backing the file byte range `[pos, pos + len)`,
+    /// physically consecutive clusters merged into one extent each:
+    /// `(device offset, length)`. Collected so the caller can then borrow
+    /// the device mutably.
+    fn extents(&self, pos: u64, len: u64) -> Vec<(u64, u64)> {
+        super::extents(&self.chain, self.cb(), self.fs.data_start_bytes(), pos, len).collect()
     }
 
     /// Read `buf.len()` bytes starting at the current cursor — up to EOF.
@@ -102,34 +102,29 @@ impl<'a> FatFileHandle<'a> {
         if self.pos >= self.file_size || buf.is_empty() {
             return Ok(0);
         }
-        let cb = self.cb();
         let remaining_in_file = self.file_size - self.pos;
         let want = (buf.len() as u64).min(remaining_in_file);
-        let mut written: u64 = 0;
-        while written < want {
-            let pos = self.pos + written;
-            let cluster_idx = (pos / cb) as usize;
-            let in_cluster = pos % cb;
-            let chunk = (cb - in_cluster).min(want - written);
-            if cluster_idx >= self.chain.len() {
-                break;
-            }
-            let cluster = self.chain[cluster_idx];
-            let off = self.cluster_offset(cluster) + in_cluster;
-            let dst_start = written as usize;
-            let dst_end = dst_start + chunk as usize;
+        let mut written = 0usize;
+        // One device read per physically contiguous run, not per cluster.
+        for (off, n) in self.extents(self.pos, want) {
+            let n = n as usize;
             self.dev
-                .read_at(off, &mut buf[dst_start..dst_end])
+                .read_at(off, &mut buf[written..written + n])
                 .map_err(io::Error::other)?;
-            written += chunk;
+            written += n;
         }
-        self.pos += written;
-        Ok(written as usize)
+        self.pos += written as u64;
+        Ok(written)
     }
 
     /// Extend the file's cluster chain so it covers at least `needed_clusters`.
     /// New clusters are appended; the FAT links are updated in memory.
-    fn ensure_chain_clusters(&mut self, needed: u32) -> Result<()> {
+    ///
+    /// Newly allocated clusters are zeroed so reads of holes see zeros —
+    /// except the file byte range `covered`, which the caller is about to
+    /// write in full itself (with data, or with zeros for a gap), so
+    /// zeroing it first would only write those bytes twice.
+    fn ensure_chain_clusters(&mut self, needed: u32, covered: (u64, u64)) -> Result<()> {
         if self.chain.len() as u32 >= needed {
             return Ok(());
         }
@@ -139,13 +134,28 @@ impl<'a> FatFileHandle<'a> {
             // The previous tail is no longer EOC — link it to the new head.
             self.fs.fat_mut().set(last, new_clusters[0]);
         }
-        // Zero the newly-allocated clusters so reads of holes see zeros.
         let cb = self.cb();
-        let zero = vec![0u8; cb as usize];
-        for &c in &new_clusters {
-            self.dev.write_at(self.cluster_offset(c), &zero)?;
-        }
+        let new_start = self.chain.len() as u64 * cb;
+        let new_end = u64::from(needed) * cb;
         self.chain.extend_from_slice(&new_clusters);
+        // The new clusters' bytes outside `covered`: before it, and after.
+        let (cov_lo, cov_hi) = covered;
+        let before = (new_start, cov_lo.clamp(new_start, new_end));
+        let after = (cov_hi.clamp(new_start, new_end).max(before.1), new_end);
+        for (lo, hi) in [before, after] {
+            if hi > lo {
+                self.zero_file_range(lo, hi)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Zero the file byte range `[start, end)` on the device, one
+    /// `zero_range` per physically contiguous run. The chain must cover it.
+    fn zero_file_range(&mut self, start: u64, end: u64) -> Result<()> {
+        for (off, n) in self.extents(start, end - start) {
+            self.dev.zero_range(off, n)?;
+        }
         Ok(())
     }
 
@@ -173,22 +183,19 @@ impl<'a> FatFileHandle<'a> {
     /// Write `data` into the cluster chain starting at byte offset `off`. The
     /// chain must already be large enough to cover `off + data.len()` bytes.
     fn write_into_chain(&mut self, off: u64, data: &[u8]) -> io::Result<()> {
-        let cb = self.cb();
-        let mut written: u64 = 0;
-        let total = data.len() as u64;
-        while written < total {
-            let pos = off + written;
-            let cluster_idx = (pos / cb) as usize;
-            let in_cluster = pos % cb;
-            let chunk = (cb - in_cluster).min(total - written);
-            let cluster = self.chain[cluster_idx];
-            let dst = self.cluster_offset(cluster) + in_cluster;
-            let src_start = written as usize;
-            let src_end = src_start + chunk as usize;
+        let mut written = 0usize;
+        // One device write per physically contiguous run, not per cluster.
+        for (dst, n) in self.extents(off, data.len() as u64) {
+            let n = n as usize;
             self.dev
-                .write_at(dst, &data[src_start..src_end])
+                .write_at(dst, &data[written..written + n])
                 .map_err(io::Error::other)?;
-            written += chunk;
+            written += n;
+        }
+        if written != data.len() {
+            return Err(io::Error::other(
+                "fat: cluster chain shorter than the write",
+            ));
         }
         Ok(())
     }
@@ -218,21 +225,7 @@ impl<'a> FatFileHandle<'a> {
         if end <= start {
             return Ok(());
         }
-        let cb = self.cb();
-        let zero = vec![0u8; cb as usize];
-        let mut pos = start;
-        while pos < end {
-            let cluster_idx = (pos / cb) as usize;
-            let in_cluster = pos % cb;
-            let chunk = (cb - in_cluster).min(end - pos);
-            let cluster = self.chain[cluster_idx];
-            let dst = self.cluster_offset(cluster) + in_cluster;
-            self.dev
-                .write_at(dst, &zero[..chunk as usize])
-                .map_err(io::Error::other)?;
-            pos += chunk;
-        }
-        Ok(())
+        self.zero_file_range(start, end).map_err(io::Error::other)
     }
 
     /// Internal write path: extends the chain as needed, writes the bytes,
@@ -259,7 +252,9 @@ impl<'a> FatFileHandle<'a> {
         // current EOF cluster also need to be zeroed — handled below.
         let gap_start = self.file_size;
         let gap_end = self.pos.min(new_end);
-        self.ensure_chain_clusters(needed_clusters)
+        // Everything from the start of the gap (or of the write, when
+        // there is none) to the end of the write is about to be written.
+        self.ensure_chain_clusters(needed_clusters, (gap_start.min(self.pos), new_end))
             .map_err(io::Error::other)?;
         // Zero the gap (between old EOF and the cursor) so unwritten bytes
         // read back as zero. Newly-allocated clusters are already zeroed,
@@ -282,8 +277,8 @@ impl<'a> FatFileHandle<'a> {
         let cb = self.cb();
         let needed_clusters = new_len.div_ceil(cb) as u32;
         if new_len > self.file_size {
-            // Grow.
-            self.ensure_chain_clusters(needed_clusters)?;
+            // Grow. `zero_range` below writes the old-EOF..new-EOF span.
+            self.ensure_chain_clusters(needed_clusters, (self.file_size, new_len))?;
             // Fill the gap between old EOF and new EOF with zeros.
             let old_len = self.file_size;
             self.file_size = new_len;
