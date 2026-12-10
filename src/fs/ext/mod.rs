@@ -399,6 +399,14 @@ pub struct Ext {
     /// many-files build O(n²)). Maintained at every `inodes` mutation;
     /// `inodes` is never cleared at flush, so neither is this.
     inode_idx: std::collections::HashMap<u32, usize>,
+    /// Staged inodes changed since the last flush. `inodes` keeps every
+    /// inode staged for the whole session (open handles rely on it), so
+    /// writing all of them back on each flush made a session with many
+    /// flushes rewrite every inode-table block it had ever touched, every
+    /// time. Everything that can change a staged inode goes through
+    /// [`Self::push_inode`] or [`Self::staged_inode_mut`], which record it
+    /// here; a flush writes only these and then clears the set.
+    dirty_inodes: std::collections::HashSet<u32>,
     /// Bytes `128..inode_size` of the on-disk slot for inodes this
     /// session *created* (or freed): `i_extra_isize` plus the extended
     /// fields and the in-inode xattr area. Inodes staged from disk have
@@ -631,6 +639,7 @@ impl Ext {
             dx_root_blocks: Vec::new(),
             dx_node_blocks: Vec::new(),
             inode_idx: std::collections::HashMap::new(),
+            dirty_inodes: std::collections::HashSet::new(),
             inode_tails: std::collections::HashMap::new(),
             data_block_idx: std::collections::HashMap::new(),
             dir_fill_hints: std::collections::HashMap::new(),
@@ -1260,6 +1269,7 @@ impl Ext {
     /// read-modify-write at flush. Newly created inodes go through
     /// [`Self::push_new_inode`] so their tail is initialised.
     fn push_inode(&mut self, ino: u32, inode: Inode) {
+        self.dirty_inodes.insert(ino);
         // Replace, never duplicate. `alloc_inode` reuses a slot as soon
         // as it is freed, so the same inode number can be staged twice
         // in one session: once as the zeroed tombstone `remove` leaves
@@ -1386,8 +1396,13 @@ impl Ext {
     }
 
     /// Mutable counterpart of [`Self::staged_inode`].
+    ///
+    /// Marks the inode dirty: the caller may change it, so the next flush
+    /// writes it back.
     pub(crate) fn staged_inode_mut(&mut self, ino: u32) -> Option<&mut Inode> {
-        self.inode_pos(ino).map(|p| &mut self.inodes[p].1)
+        let p = self.inode_pos(ino)?;
+        self.dirty_inodes.insert(ino);
+        Some(&mut self.inodes[p].1)
     }
 
     /// Stage a data block, replacing any image already staged for that
@@ -2337,6 +2352,7 @@ impl Ext {
             g.dirty = false;
         }
         self.gdt_ctx = Some(self.current_gdt_ctx());
+        self.dirty_inodes.clear();
 
         // The staged dir / extent leaf / indirect data blocks have
         // landed on disk; drop them so the next flush only journals
@@ -2365,8 +2381,10 @@ impl Ext {
             return;
         }
         let ipg = self.layout.inodes_per_group;
+        // Groups this flush writes an inode into (the same set
+        // `collect_metadata_images` emits table blocks for).
         let mut touched = vec![false; self.groups.len()];
-        for (ino, _) in &self.inodes {
+        for ino in &self.dirty_inodes {
             let (g, _) = self.inode_location(*ino);
             touched[g as usize] = true;
         }
@@ -2586,6 +2604,10 @@ impl Ext {
         // (which cost inodes x table blocks map inserts).
         let mut tail_groups: std::collections::HashSet<u32> = std::collections::HashSet::new();
         for (ino, inode) in &self.inodes {
+            if !self.dirty_inodes.contains(ino) {
+                // Unchanged since the last flush wrote it.
+                continue;
+            }
             let (group, idx_in_group) = self.inode_location(*ino);
             let table_block = self.layout.groups[group as usize].inode_table;
             let block_off = idx_in_group / inodes_per_block;
@@ -4510,6 +4532,7 @@ impl Ext {
             dx_root_blocks: Vec::new(),
             dx_node_blocks: Vec::new(),
             inode_idx: std::collections::HashMap::new(),
+            dirty_inodes: std::collections::HashSet::new(),
             inode_tails: std::collections::HashMap::new(),
             data_block_idx: std::collections::HashMap::new(),
             dir_fill_hints: std::collections::HashMap::new(),
@@ -4536,6 +4559,9 @@ impl Ext {
     pub(crate) fn reload_groups_from_disk(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
         // A replay may have rewritten directory blocks.
         self.dir_fill_hints.clear();
+        // ... and inode-table blocks: the next flush writes every staged
+        // inode back over them, as it always did.
+        self.dirty_inodes = self.inodes.iter().map(|(ino, _)| *ino).collect();
         let gdt = read_gdt(dev, &self.layout)?;
         // Same path as `open`, so `*_UNINIT` groups are synthesised (and
         // never trusted verbatim) after a replay too.

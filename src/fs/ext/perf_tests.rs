@@ -659,3 +659,38 @@ fn bit_helpers_match_bit_by_bit() {
     assert_eq!(last_set_bit(&sparse, 128), Some(28));
     assert_eq!(last_set_bit(&sparse, 28), None);
 }
+
+/// Inodes stay staged for the whole session, and every flush used to
+/// read-modify-write the inode-table block of every one of them. Now a
+/// flush writes back only the inodes changed since the previous one.
+#[test]
+fn flush_writes_only_changed_inodes() {
+    let (mut ext, mut dev) = format(FsKind::Ext2, 1024, 8192, 1024);
+    let mut inos = Vec::new();
+    for i in 0..400u32 {
+        inos.push(add_file(&mut ext, &mut dev, &format!("c{i:03}"), b"m"));
+    }
+    ext.flush(&mut dev).unwrap();
+    for (round, &ino) in inos.iter().step_by(80).enumerate() {
+        ext.chmod(&mut dev, ino, 0o600 + round as u16).unwrap();
+        dev.reset();
+        ext.flush(&mut dev).unwrap();
+        // One inode-table block (read + write) and the superblock; the
+        // 50 table blocks of all 400 staged inodes were rewritten before.
+        assert!(dev.reads <= 2, "round {round}: {} reads", dev.reads);
+        assert!(
+            dev.write_bytes <= 4 * 1024,
+            "round {round}: {} bytes written",
+            dev.write_bytes
+        );
+    }
+    let re = Ext::open(&mut dev).unwrap();
+    for (round, &ino) in inos.iter().step_by(80).enumerate() {
+        let inode = re.read_inode(&mut dev, ino).unwrap();
+        assert_eq!(inode.mode & 0o7777, 0o600 + round as u16);
+    }
+    for &ino in &inos {
+        let inode = re.read_inode(&mut dev, ino).unwrap();
+        assert_eq!(inode.file_size(), 1);
+    }
+}
