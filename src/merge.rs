@@ -133,35 +133,32 @@ impl MergeModel {
         }
     }
 
+    /// Every strict descendant of `path` in the model. `Path` orders
+    /// component-wise, so a path's descendants form one contiguous run of
+    /// keys right after it (`/a/x` < `/a/y/z` < `/a-b`): a range scan
+    /// touches only the subtree, where a whole-map `retain` costs O(model)
+    /// per whiteout — O(N·W) for a layer that deletes W paths.
+    fn descendants(&self, path: &Path) -> Vec<PathBuf> {
+        use std::ops::Bound;
+        self.nodes
+            .range::<Path, _>((Bound::Excluded(path), Bound::Unbounded))
+            .map(|(k, _)| k)
+            .take_while(|k| k.starts_with(path))
+            .cloned()
+            .collect()
+    }
+
     /// Drop `path` and every descendant. Used by tombstone application.
     fn remove_subtree(&mut self, path: &Path) {
-        let prefix = path.to_path_buf();
-        let prefix_sep = {
-            let mut s = prefix.to_string_lossy().into_owned();
-            if !s.ends_with('/') {
-                s.push('/');
-            }
-            s
-        };
-        self.nodes.retain(|k, _| {
-            let s = k.to_string_lossy();
-            *k != prefix && !s.starts_with(&prefix_sep)
-        });
+        self.make_opaque(path);
+        self.nodes.remove(path);
     }
 
     /// Drop every descendant of `path` but keep `path` itself.
     fn make_opaque(&mut self, path: &Path) {
-        let prefix_sep = {
-            let mut s = path.to_string_lossy().into_owned();
-            if !s.ends_with('/') {
-                s.push('/');
-            }
-            s
-        };
-        self.nodes.retain(|k, _| {
-            let s = k.to_string_lossy();
-            !s.starts_with(&prefix_sep)
-        });
+        for k in self.descendants(path) {
+            self.nodes.remove(&k);
+        }
     }
 
     fn insert(&mut self, path: PathBuf, node: Node) {
@@ -338,14 +335,47 @@ impl MergeModel {
         //     `apply_layer` refuses them — so there is nothing to stream.)
         #[cfg(not(feature = "tar"))]
         let _ = layers;
+        let wants_bodies = sink.reads_bodies();
         #[cfg(feature = "tar")]
-        {
+        if wants_bodies {
             let mut flat = Vec::new();
             Self::flatten_layers(layers, &mut flat);
             for (idx, layer) in flat.into_iter().enumerate() {
                 if let Source::TarArchive { path, codec } = layer {
                     stream_tar_layer_winners(self, idx, path, *codec, sink, to_meta, &to_xattrs)?;
                 }
+            }
+        } else {
+            // A sink that never reads bodies (sizing / analysis) gets the
+            // winners straight from the model, in the very order the
+            // forward walk would emit them — layer by layer, archive order
+            // within a layer — without decompressing any layer again.
+            let mut winners: Vec<(usize, u64, u64, &Path, &Node)> = self
+                .nodes
+                .iter()
+                .filter_map(|(p, n)| match n.body {
+                    BodyRef::Tar {
+                        layer,
+                        body_offset,
+                        size,
+                    } if matches!(n.kind, EntryKind::Regular) => {
+                        Some((layer, body_offset, size, p.as_path(), n))
+                    }
+                    _ => None,
+                })
+                .collect();
+            winners.sort_unstable_by_key(|w| (w.0, w.1));
+            for (_, _, size, path, node) in winners {
+                let p = path_str(path)?;
+                sink.put_file(
+                    &p,
+                    &mut std::io::empty(),
+                    size,
+                    to_meta(node),
+                    &to_xattrs(node),
+                )?;
+                crate::repack::note(&p);
+                crate::repack::note_bytes(size);
             }
         }
 
@@ -357,9 +387,18 @@ impl MergeModel {
             let p_str = path_str(path)?;
             match &node.body {
                 BodyRef::Host(host) => {
-                    let mut f = std::fs::File::open(host)?;
-                    let len = std::fs::metadata(host)?.len();
-                    sink.put_file(&p_str, &mut f, len, to_meta(node), &to_xattrs(node))?;
+                    let len = if wants_bodies {
+                        // `fstat` on the open handle: no second path walk.
+                        let mut f = std::fs::File::open(host)?;
+                        let len = f.metadata()?.len();
+                        sink.put_file(&p_str, &mut f, len, to_meta(node), &to_xattrs(node))?;
+                        len
+                    } else {
+                        let len = std::fs::metadata(host)?.len();
+                        let mut empty = std::io::empty();
+                        sink.put_file(&p_str, &mut empty, len, to_meta(node), &to_xattrs(node))?;
+                        len
+                    };
                     crate::repack::note(&p_str);
                     crate::repack::note_bytes(len);
                 }
@@ -973,4 +1012,145 @@ fn host_attrs(meta: &std::fs::Metadata) -> (u32, u32, u32, i64) {
 #[cfg(not(unix))]
 fn host_attrs(_meta: &std::fs::Metadata) -> (u32, u32, u32, i64) {
     (0, 0, 0o644, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(kind: EntryKind) -> Node {
+        Node {
+            kind,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            dev_major: 0,
+            dev_minor: 0,
+            target: None,
+            xattrs: Vec::new(),
+            body: BodyRef::None,
+        }
+    }
+
+    fn model_of(paths: &[(&str, EntryKind)]) -> MergeModel {
+        let mut m = MergeModel::new();
+        for (p, k) in paths {
+            m.nodes.insert(PathBuf::from(p), node(*k));
+        }
+        m
+    }
+
+    fn keys(m: &MergeModel) -> Vec<String> {
+        m.nodes
+            .keys()
+            .map(|k| k.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Whiteouts drop exactly the subtree: siblings whose names merely
+    /// share a prefix (`/a-b`, `/a.b`, `/ab`) survive, which is what the
+    /// component-ordered range scan relies on.
+    #[test]
+    fn whiteouts_remove_exactly_the_subtree() {
+        use EntryKind::{Dir, Regular};
+        let tree = [
+            ("/", Dir),
+            ("/a", Dir),
+            ("/a/x", Dir),
+            ("/a/x/y", Regular),
+            ("/a/z", Regular),
+            ("/a-b", Regular),
+            ("/a.b", Regular),
+            ("/ab", Dir),
+            ("/ab/c", Regular),
+            ("/b", Dir),
+            ("/b/c", Regular),
+            ("/b/d", Dir),
+            ("/b/d/e", Regular),
+            ("/c", Regular),
+        ];
+        let mut m = model_of(&tree);
+        m.remove_subtree(Path::new("/a"));
+        m.make_opaque(Path::new("/b"));
+        assert_eq!(keys(&m), ["/", "/a-b", "/a.b", "/ab", "/ab/c", "/b", "/c"]);
+
+        // Removing a leaf, or a path that isn't there, touches nothing else.
+        m.remove_subtree(Path::new("/a.b"));
+        m.remove_subtree(Path::new("/nope"));
+        m.make_opaque(Path::new("/c"));
+        assert_eq!(keys(&m), ["/", "/a-b", "/ab", "/ab/c", "/b", "/c"]);
+    }
+
+    /// A metadata-only sink gets the tar-layer winners from the model —
+    /// no second decompression of any layer — in exactly the order, and
+    /// with exactly the lengths, the body-streaming walk produces.
+    #[cfg(feature = "tar")]
+    #[test]
+    fn metadata_only_walk_matches_streaming_walk_order() {
+        use crate::fs::tar::{TarEntryMeta, TarStreamWriter};
+        use crate::repack::walk_test_support::{RecordingSink, without_bodies};
+
+        let dir = tempfile::tempdir().unwrap();
+        let write_tar = |name: &str, files: &[(&str, &[u8])], whiteouts: &[&str]| {
+            let mut buf = Vec::new();
+            {
+                let mut w = TarStreamWriter::new(&mut buf);
+                for (p, body) in files {
+                    w.add_file(
+                        p,
+                        &mut &body[..],
+                        body.len() as u64,
+                        TarEntryMeta::default(),
+                        &[],
+                    )
+                    .unwrap();
+                }
+                for p in whiteouts {
+                    w.add_file(p, &mut &b""[..], 0, TarEntryMeta::default(), &[])
+                        .unwrap();
+                }
+                w.finish().unwrap();
+            }
+            let path = dir.path().join(name);
+            std::fs::write(&path, buf).unwrap();
+            Source::TarArchive { path, codec: None }
+        };
+        let lower = write_tar(
+            "lower.tar",
+            &[
+                ("z/late", b"lower z"),
+                ("a/one", b"lower one"),
+                ("a/two", b"lower two"),
+                ("gone/x", b"x"),
+            ],
+            &[],
+        );
+        let upper = write_tar(
+            "upper.tar",
+            &[
+                ("a/two", b"upper two!"),
+                ("m/new", b"new"),
+                ("a/two", b"again"),
+            ],
+            &["gone/.wh.x"],
+        );
+        let layers = vec![lower, upper];
+        let model = MergeModel::build(&layers).unwrap();
+
+        let mut streamed = RecordingSink::new(true);
+        model.walk_into_sink(&layers, &mut streamed).unwrap();
+        let mut meta_only = RecordingSink::new(false);
+        model.walk_into_sink(&layers, &mut meta_only).unwrap();
+
+        assert_eq!(meta_only.log, without_bodies(&streamed.log));
+        // The last duplicate in the upper layer won, and the whiteout held.
+        assert!(
+            streamed
+                .log
+                .iter()
+                .any(|l| l.starts_with("file /a/two 5 ") && l.contains("body=[97, 103"))
+        );
+        assert!(!streamed.log.iter().any(|l| l.starts_with("file /gone/x")));
+    }
 }
