@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.7](https://github.com/KarpelesLab/fstool/compare/v0.5.6...v0.5.7) - 2026-12-10
+
+### Added
+
+- *(squashfs)* inode-reference read API, Sync reader, owned read handles
+- *(squashfs)* bounded, thread-safe cache of decoded metadata blocks
+
+### Fixed
+
+- keep the source error when crossing into io::Error
+
+### Other
+
+- *(squashfs)* drop link to the test-only XattrReader::new
+- *(squashfs)* cache fragment-table lookups across read handles
+- *(squashfs)* read xattr K/V metablocks through the metadata cache
+- *(squashfs)* keep the writer's pipeline state Sync
+
 ## [0.5.6](https://github.com/KarpelesLab/fstool/compare/v0.5.5...v0.5.6) - 2026-12-09
 
 ### Fixed
