@@ -81,6 +81,14 @@ pub fn apply_fixup(buf: &mut [u8], sector_size: usize) -> Result<()> {
     Ok(())
 }
 
+/// The update sequence number stamped in a raw (fixup-installed) record
+/// or INDX block, or `None` when its USA offset is out of range.
+pub(crate) fn record_usn(buf: &[u8]) -> Option<u16> {
+    let usa_offset = u16::from_le_bytes([*buf.get(4)?, *buf.get(5)?]) as usize;
+    let b = buf.get(usa_offset..usa_offset.checked_add(2)?)?;
+    Some(u16::from_le_bytes([b[0], b[1]]))
+}
+
 /// Apply the inverse fixup transform. Used both by test fixtures and by
 /// the writer when emitting fresh MFT / INDX records: place the original
 /// last-two-bytes of every sector into the USA, then stamp the USN into

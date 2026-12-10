@@ -423,8 +423,7 @@ impl super::Ntfs {
             mft::NTFS_BLOCK_SIZE,
             1,
         )?;
-        let off = writer.mft_offset(rec_no)?;
-        dev.write_at(off, &rec_buf)?;
+        self.store_record(dev, rec_no, rec_buf)?;
 
         // Stage parent index entry.
         self.add_entry_to_dir(dev, parent_rec, &fn_value, rec_no, false)?;
@@ -492,8 +491,7 @@ impl super::Ntfs {
             mft::NTFS_BLOCK_SIZE,
             1,
         )?;
-        let off = writer.mft_offset(rec_no)?;
-        dev.write_at(off, &rec_buf)?;
+        self.store_record(dev, rec_no, rec_buf)?;
 
         // Stage parent index entry.
         self.add_entry_to_dir(dev, parent_rec, &fn_value, rec_no, true)?;
@@ -593,8 +591,7 @@ impl super::Ntfs {
             mft::NTFS_BLOCK_SIZE,
             1,
         )?;
-        let off = writer.mft_offset(rec_no)?;
-        dev.write_at(off, &rec_buf)?;
+        self.store_record(dev, rec_no, rec_buf)?;
 
         self.add_entry_to_dir(dev, parent_rec, &fn_value, rec_no, false)?;
         Ok(())
@@ -758,13 +755,8 @@ impl super::Ntfs {
             let mut rec_buf = target_rec_bytes.clone();
             let new_lc = link_count - 1;
             rec_buf[0x12..0x14].copy_from_slice(&new_lc.to_le_bytes());
-            let off = self
-                .writer
-                .as_ref()
-                .expect("writer present")
-                .mft_offset(target_rec)?;
             mft::install_fixup(&mut rec_buf, mft::NTFS_BLOCK_SIZE, 1);
-            dev.write_at(off, &rec_buf)?;
+            self.store_record(dev, target_rec, rec_buf)?;
         } else {
             // 2) Free clusters from every non-resident stream.
             self.free_runlist_clusters(&target_rec_bytes)?;
@@ -796,14 +788,7 @@ impl super::Ntfs {
             let w = self.writer.as_ref().expect("writer present");
             (w.layout.mft_record_size as usize, mft::NTFS_BLOCK_SIZE)
         };
-        let off = self
-            .writer
-            .as_ref()
-            .expect("writer present")
-            .mft_offset(parent_rec)?;
-        let mut rec = vec![0u8; rec_size];
-        dev.read_at(off, &mut rec)?;
-        mft::apply_fixup(&mut rec, sector_size)?;
+        let mut rec = self.writer_record(dev, parent_rec)?;
 
         let current =
             extract_resident_attr_value(&rec, TYPE_INDEX_ROOT, "$I30").ok_or_else(|| {
@@ -819,8 +804,7 @@ impl super::Ntfs {
             let new_value = format::remove_entry_from_index_root(&current, target_rec)?;
             rewrite_resident_attr(&mut rec, rec_size, TYPE_INDEX_ROOT, "$I30", &new_value)?;
             mft::install_fixup(&mut rec, sector_size, 1);
-            dev.write_at(off, &rec)?;
-            Ok(())
+            self.store_record(dev, parent_rec, rec)
         }
     }
 
@@ -844,9 +828,14 @@ impl super::Ntfs {
     /// `$Bitmap`.
     fn free_runlist_clusters(&mut self, rec_bytes: &[u8]) -> Result<()> {
         let writer = self.writer.as_mut().expect("writer present");
+        let cs = writer.cluster_size;
         for (_tc, _name, runs) in for_each_non_resident_attr(rec_bytes) {
             for (lcn, length) in runs {
                 writer.layout.bitmap.clear_range(lcn, length);
+                // Freed `$INDEX_ALLOCATION` clusters may be reused for
+                // anything; their cached INDX blocks must go.
+                self.indx_cache
+                    .purge(lcn.saturating_mul(cs), length.saturating_mul(cs));
             }
         }
         writer.dirty = true;
@@ -864,9 +853,7 @@ impl super::Ntfs {
         target_rec: u64,
         mut rec_bytes: Vec<u8>,
     ) -> Result<()> {
-        let writer = self.writer.as_mut().expect("writer present");
         let sector_size = mft::NTFS_BLOCK_SIZE;
-        let off = writer.mft_offset(target_rec)?;
 
         // Header: flags at 0x16 (u16), seq at 0x10 (u16).
         let mut flags = u16::from_le_bytes(rec_bytes[0x16..0x18].try_into().unwrap());
@@ -880,9 +867,10 @@ impl super::Ntfs {
         rec_bytes[0x10..0x12].copy_from_slice(&new_seq.to_le_bytes());
 
         mft::install_fixup(&mut rec_bytes, sector_size, 1);
-        dev.write_at(off, &rec_bytes)?;
+        self.store_record(dev, target_rec, rec_bytes)?;
 
         // Clear the MFT bitmap bit + lower the allocation hint.
+        let writer = self.writer.as_mut().expect("writer present");
         let i = (target_rec / 8) as usize;
         let m = 1u8 << ((target_rec % 8) as u8);
         if i < writer.mft_bitmap.len() {
@@ -1051,6 +1039,8 @@ impl super::Ntfs {
         for (dir_rec, entries) in pending {
             self.serialize_dir(dev, dir_rec, &entries)?;
         }
+        // Records whose `set_attrs` update was deferred.
+        self.write_back_records(dev)?;
 
         let Some(w) = self.writer.as_mut() else {
             return Ok(());
@@ -1068,27 +1058,57 @@ impl super::Ntfs {
         // last sector (where the backup boot sector lives).
         let bpb_total_sectors = self.boot.total_sectors;
 
+        // What the previous flush left on disk; the first flush of a
+        // handle (or one after the MFT bitmap moved) rewrites in full.
+        let prev = self.flushed_bitmaps.take();
         // 1) Restamp $Bitmap data.
         {
             let off = w.layout.bitmap_lcn * cluster_size;
-            dev.write_at(off, &w.layout.bitmap.bytes)?;
-            let padded = w.layout.bitmap_clusters * cluster_size;
-            if (w.layout.bitmap.bytes.len() as u64) < padded {
-                let pad = vec![0u8; (padded - w.layout.bitmap.bytes.len() as u64) as usize];
-                dev.write_at(off + w.layout.bitmap.bytes.len() as u64, &pad)?;
+            match prev.as_ref() {
+                Some(p) if p.bitmap_lcn == w.layout.bitmap_lcn => {
+                    write_changed_bytes(dev, off, &p.bitmap, &w.layout.bitmap.bytes)?;
+                }
+                _ => {
+                    dev.write_at(off, &w.layout.bitmap.bytes)?;
+                    let padded = w.layout.bitmap_clusters * cluster_size;
+                    if (w.layout.bitmap.bytes.len() as u64) < padded {
+                        dev.zero_range(
+                            off + w.layout.bitmap.bytes.len() as u64,
+                            padded - w.layout.bitmap.bytes.len() as u64,
+                        )?;
+                    }
+                }
             }
         }
         // 2) Restamp MFT-internal bitmap (padded to its full region; bits
         //    past the record count read as free).
         {
             let off = w.layout.mft_bitmap_lcn * cluster_size;
-            dev.write_at(off, &w.mft_bitmap)?;
-            let region = w.layout.mft_bitmap_clusters * cluster_size;
-            if (w.mft_bitmap.len() as u64) < region {
-                let pad = vec![0u8; (region - w.mft_bitmap.len() as u64) as usize];
-                dev.write_at(off + w.mft_bitmap.len() as u64, &pad)?;
+            match prev.as_ref() {
+                Some(p)
+                    if p.mft_bitmap_lcn == w.layout.mft_bitmap_lcn
+                        && p.mft_bitmap_clusters == w.layout.mft_bitmap_clusters =>
+                {
+                    write_changed_bytes(dev, off, &p.mft_bitmap, &w.mft_bitmap)?;
+                }
+                _ => {
+                    dev.write_at(off, &w.mft_bitmap)?;
+                    let region = w.layout.mft_bitmap_clusters * cluster_size;
+                    if (w.mft_bitmap.len() as u64) < region {
+                        dev.zero_range(
+                            off + w.mft_bitmap.len() as u64,
+                            region - w.mft_bitmap.len() as u64,
+                        )?;
+                    }
+                }
             }
         }
+        let mut snapshot = prev.unwrap_or_default();
+        snapshot.bitmap_lcn = w.layout.bitmap_lcn;
+        snapshot.bitmap.clone_from(&w.layout.bitmap.bytes);
+        snapshot.mft_bitmap_lcn = w.layout.mft_bitmap_lcn;
+        snapshot.mft_bitmap_clusters = w.layout.mft_bitmap_clusters;
+        snapshot.mft_bitmap.clone_from(&w.mft_bitmap);
         // 3) Re-stamp $MFT record 0 with the updated $DATA run list.
         {
             let mut rec_buf = vec![0u8; rec_size];
@@ -1109,6 +1129,7 @@ impl super::Ntfs {
             // First extent's start is record 0's home.
             let off = w.layout.mft_extents[0].0 * cluster_size;
             dev.write_at(off, &rec_buf)?;
+            self.wrecs.forget(0);
         }
         // 3b) Re-sync $MFTMirr with the current first four MFT records.
         //     Record 0's $DATA runlist changes when the MFT grows, so the
@@ -1131,7 +1152,162 @@ impl super::Ntfs {
             dev.write_at(last_lba_offset, &boot_buf)?;
         }
         w.dirty = false;
+        self.flushed_bitmaps = Some(snapshot);
         dev.sync()?;
+        Ok(())
+    }
+
+    /// Fixed-up copy of MFT record `rec_no`, served from the writer's
+    /// record cache when it holds one (which may carry a `set_attrs`
+    /// change not yet written).
+    pub(super) fn writer_record(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        rec_no: u64,
+    ) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; self.boot.mft_record_size() as usize];
+        self.read_mft_record(dev, rec_no, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// Write `raw` (a record with its fixup installed) to MFT slot
+    /// `rec_no` and keep its fixed-up form in the writer's record cache.
+    /// Every record write the writer makes goes through here, which is
+    /// what keeps that cache coherent.
+    pub(super) fn store_record(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        rec_no: u64,
+        mut raw: Vec<u8>,
+    ) -> Result<()> {
+        let off = self
+            .writer
+            .as_ref()
+            .expect("writer present")
+            .mft_offset(rec_no)?;
+        dev.write_at(off, &raw)?;
+        match mft::record_usn(&raw) {
+            Some(usn) if mft::apply_fixup(&mut raw, mft::NTFS_BLOCK_SIZE).is_ok() => {
+                self.wrecs.put_clean(rec_no, raw, usn);
+            }
+            _ => self.wrecs.forget(rec_no),
+        }
+        Ok(())
+    }
+
+    /// Write every record whose update was deferred (see `set_attrs`),
+    /// in record order, one device write per physically contiguous run.
+    /// Each record's USN is bumped, as a direct rewrite would.
+    pub(super) fn write_back_records(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
+        if !self.wrecs.has_dirty() {
+            return Ok(());
+        }
+        let dirty = self.wrecs.take_dirty();
+        let w = self.writer.as_ref().expect("writer present");
+        // Cap one coalesced write at 1 MiB.
+        const MAX_RUN: usize = 1024 * 1024;
+        let mut run_off = 0u64;
+        let mut run: Vec<u8> = Vec::new();
+        for (rec_no, cached) in dirty {
+            let off = w.mft_offset(rec_no)?;
+            let usn = cached.usn.wrapping_add(1);
+            let mut raw = cached.bytes;
+            mft::install_fixup(&mut raw, mft::NTFS_BLOCK_SIZE, usn);
+            self.wrecs.set_usn(rec_no, usn);
+            if !run.is_empty() && run_off + run.len() as u64 == off && run.len() < MAX_RUN {
+                run.extend_from_slice(&raw);
+                continue;
+            }
+            if !run.is_empty() {
+                dev.write_at(run_off, &run)?;
+            }
+            run_off = off;
+            run = raw;
+        }
+        if !run.is_empty() {
+            dev.write_at(run_off, &run)?;
+        }
+        Ok(())
+    }
+
+    /// True when this handle holds changes `flush` has not written yet:
+    /// staged directory entries, a dirty allocation state, or deferred
+    /// record updates.
+    pub(super) fn has_unflushed_state(&self) -> bool {
+        self.wrecs.has_dirty()
+            || self
+                .writer
+                .as_ref()
+                .is_some_and(|w| w.dirty || !w.dir_batch.is_empty())
+    }
+
+    /// Resolve `path` for a writer operation without serializing the
+    /// parent's pending index entries when it can: directories created
+    /// (or resolved) by this handle come from `dir_cache`, children whose
+    /// index entry is still staged from `staged_names`. Anything else
+    /// takes the regular [`Self::lookup_path`].
+    pub(super) fn writer_lookup(&mut self, dev: &mut dyn BlockDevice, path: &str) -> Result<u64> {
+        let norm = normalize_path(path);
+        if let Some(w) = self.writer.as_ref()
+            && let Some(&rec) = w.dir_cache.get(&norm)
+        {
+            return Ok(rec);
+        }
+        if norm != "/" && !self.staged_names.is_empty() {
+            let (parent, name) = split_parent(&norm)?;
+            let parent_rec = self.resolve_dir(dev, &parent)?;
+            if let Some(&rec) = self.staged_names.get(&(parent_rec, name.to_string())) {
+                return Ok(rec);
+            }
+        }
+        self.lookup_path(dev, &norm)
+    }
+
+    /// Read the INDX block at `byte_off` of an `$INDEX_ALLOCATION` with
+    /// run list `runs` into `buf` and apply its fixup, through the INDX
+    /// block cache when the block is physically contiguous.
+    fn read_alloc_block(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        runs: &[Extent],
+        byte_off: u64,
+        buf: &mut [u8],
+    ) -> Result<()> {
+        let cs = self.writer.as_ref().expect("writer present").cluster_size;
+        if let Some((disk, left)) = alloc_byte_to_disk(runs, cs, byte_off)
+            && left >= buf.len() as u64
+        {
+            return super::read_index_block(&mut self.indx_cache, dev, disk, buf);
+        }
+        read_alloc_bytes(dev, runs, cs, byte_off, buf)?;
+        mft::apply_fixup(buf, mft::NTFS_BLOCK_SIZE)
+    }
+
+    /// Write INDX block `raw` (fixup installed) at `byte_off` of an
+    /// `$INDEX_ALLOCATION` with run list `runs`, keeping the INDX block
+    /// cache in step.
+    fn write_alloc_block(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        runs: &[Extent],
+        byte_off: u64,
+        mut raw: Vec<u8>,
+    ) -> Result<()> {
+        let cs = self.writer.as_ref().expect("writer present").cluster_size;
+        write_alloc_bytes(dev, runs, cs, byte_off, &raw)?;
+        match alloc_byte_to_disk(runs, cs, byte_off) {
+            Some((disk, left)) if left >= raw.len() as u64 => {
+                let len = raw.len() as u64;
+                if mft::apply_fixup(&mut raw, mft::NTFS_BLOCK_SIZE).is_ok() {
+                    self.indx_cache.insert(disk, raw);
+                } else {
+                    self.indx_cache.purge(disk, len);
+                }
+            }
+            // A block straddling extents is never served from the cache;
+            // drop anything that might overlap one of its pieces.
+            _ => self.indx_cache.clear(),
+        }
         Ok(())
     }
 
@@ -1170,6 +1346,10 @@ impl super::Ntfs {
     ) -> Result<()> {
         let file_ref = pack_mft_ref(file_rec, 1);
         let entry = build_index_entry(file_ref, file_name_value, 0, None);
+        // Resolvable without serializing the parent (see `writer_lookup`).
+        if let Ok(f) = FileName::parse(file_name_value) {
+            self.staged_names.insert((dir_rec, f.name), file_rec);
+        }
         let writer = self.writer.as_mut().expect("writer present");
         // A staged create changes the volume; make sure flush re-stamps.
         writer.dirty = true;
@@ -1196,14 +1376,26 @@ impl super::Ntfs {
         if entries.is_empty() {
             return Ok(());
         }
-        let writer = self.writer.as_mut().expect("writer present");
-        let rec_size = writer.layout.mft_record_size as usize;
+        // These children are about to be findable through the on-disk
+        // index; stop shadowing them.
+        if !self.staged_names.is_empty() {
+            for e in entries {
+                if let Some(key) = e.get(16..)
+                    && let Ok(f) = FileName::parse(key)
+                {
+                    self.staged_names.remove(&(dir_rec, f.name));
+                }
+            }
+        }
+        let rec_size = self
+            .writer
+            .as_ref()
+            .expect("writer present")
+            .layout
+            .mft_record_size as usize;
         let sector_size = mft::NTFS_BLOCK_SIZE;
         // Read the directory record.
-        let off = writer.mft_offset(dir_rec)?;
-        let mut rec = vec![0u8; rec_size];
-        dev.read_at(off, &mut rec)?;
-        mft::apply_fixup(&mut rec, sector_size)?;
+        let mut rec = self.writer_record(dev, dir_rec)?;
 
         // Find current $INDEX_ROOT $I30 value.
         let current =
@@ -1224,8 +1416,7 @@ impl super::Ntfs {
                 rewrite_resident_attr(&mut rec, rec_size, TYPE_INDEX_ROOT, "$I30", &new_value)?;
                 // Re-install fixup and write.
                 mft::install_fixup(&mut rec, sector_size, 1);
-                dev.write_at(off, &rec)?;
-                Ok(())
+                self.store_record(dev, dir_rec, rec)
             }
             Err(crate::Error::Unsupported(_)) => {
                 // Promote the directory to $INDEX_ALLOCATION.
@@ -1276,14 +1467,7 @@ impl super::Ntfs {
             (w.layout.mft_record_size as usize, w.cluster_size)
         };
         let sector_size = mft::NTFS_BLOCK_SIZE;
-        let off = self
-            .writer
-            .as_ref()
-            .expect("writer present")
-            .mft_offset(dir_rec)?;
-        let mut rec = vec![0u8; rec_size];
-        dev.read_at(off, &mut rec)?;
-        mft::apply_fixup(&mut rec, sector_size)?;
+        let mut rec = self.writer_record(dev, dir_rec)?;
 
         let root = extract_resident_attr_value(&rec, TYPE_INDEX_ROOT, "$I30").ok_or_else(|| {
             crate::Error::InvalidImage("ntfs: promoted directory missing $INDEX_ROOT".into())
@@ -1312,8 +1496,7 @@ impl super::Ntfs {
                     "ntfs: cycle in $INDEX_ALLOCATION tree".into(),
                 ));
             }
-            read_alloc_bytes(dev, &runs, cluster_size, vcn * geom.vcn_unit, &mut block)?;
-            mft::apply_fixup(&mut block, sector_size)?;
+            self.read_alloc_block(dev, &runs, vcn * geom.vcn_unit, &mut block)?;
             let hdr = super::index::IndexBlockHeader::parse(&block)?;
             let (found, kids) =
                 split_node_entries(&block, hdr.entries_start(), hdr.entries_byte_len())?;
@@ -1341,9 +1524,15 @@ impl super::Ntfs {
                     for c in old..old.saturating_add(r.length) {
                         w.layout.bitmap.clear(c);
                     }
+                    self.indx_cache.purge(
+                        old.saturating_mul(cluster_size),
+                        r.length.saturating_mul(cluster_size),
+                    );
                 }
             }
             dev.zero_range(lcn * cluster_size, needed * cluster_size)?;
+            self.indx_cache
+                .purge(lcn * cluster_size, needed * cluster_size);
             let alloc_bytes = needed * cluster_size;
             let attr = build_non_resident_attr(
                 TYPE_INDEX_ALLOCATION,
@@ -1365,8 +1554,8 @@ impl super::Ntfs {
         } else {
             runs
         };
-        for (vcn, bytes) in &blocks {
-            write_alloc_bytes(dev, &runs, cluster_size, vcn * geom.vcn_unit, bytes)?;
+        for (vcn, bytes) in blocks {
+            self.write_alloc_block(dev, &runs, vcn * geom.vcn_unit, bytes)?;
         }
 
         let capacity_blocks =
@@ -1383,7 +1572,7 @@ impl super::Ntfs {
             &bm,
         )?;
         mft::install_fixup(&mut rec, sector_size, 1);
-        dev.write_at(off, &rec)?;
+        self.store_record(dev, dir_rec, rec)?;
         self.writer.as_mut().expect("writer present").dirty = true;
         Ok(())
     }
@@ -1405,10 +1594,7 @@ impl super::Ntfs {
         let geom = IndexGeom::new(cluster_size, writer.layout.index_record_size as usize)?;
 
         // Read current directory record.
-        let off = writer.mft_offset(dir_rec)?;
-        let mut rec = vec![0u8; rec_size];
-        dev.read_at(off, &mut rec)?;
-        mft::apply_fixup(&mut rec, sector_size)?;
+        let mut rec = self.writer_record(dev, dir_rec)?;
 
         // Pull the existing entries out of the root.
         let current =
@@ -1434,14 +1620,20 @@ impl super::Ntfs {
             build_index_btree(&entries, geom.block_size, sector_size, geom.vcn_stride)?;
         let nblocks = blocks.len() as u64;
         let needed = geom.clusters_for_blocks(nblocks);
-        let alloc_lcn = writer.alloc_clusters(needed)?;
+        let alloc_lcn = self
+            .writer
+            .as_mut()
+            .expect("writer present")
+            .alloc_clusters(needed)?;
         let runs = vec![Extent {
             lcn: Some(alloc_lcn),
             length: needed,
         }];
         dev.zero_range(alloc_lcn * cluster_size, needed * cluster_size)?;
-        for (vcn, bytes) in &blocks {
-            write_alloc_bytes(dev, &runs, cluster_size, vcn * geom.vcn_unit, bytes)?;
+        self.indx_cache
+            .purge(alloc_lcn * cluster_size, needed * cluster_size);
+        for (vcn, bytes) in blocks {
+            self.write_alloc_block(dev, &runs, vcn * geom.vcn_unit, bytes)?;
         }
 
         // $INDEX_ROOT: LARGE_INDEX with a single child terminator pointing
@@ -1474,9 +1666,45 @@ impl super::Ntfs {
         );
         append_attrs(&mut rec, rec_size, &[alloc_attr, bm_attr])?;
         mft::install_fixup(&mut rec, sector_size, 1);
-        dev.write_at(off, &rec)?;
-        Ok(())
+        self.store_record(dev, dir_rec, rec)
     }
+}
+
+/// `$Bitmap` and MFT-bitmap contents (and where they live) as the last
+/// [`super::Ntfs::flush`] wrote them, so the next one only rewrites the
+/// bytes that changed since.
+#[derive(Debug, Default)]
+pub(super) struct FlushedBitmaps {
+    bitmap_lcn: u64,
+    bitmap: Vec<u8>,
+    mft_bitmap_lcn: u64,
+    mft_bitmap_clusters: u64,
+    mft_bitmap: Vec<u8>,
+}
+
+/// Write the parts of `new` that differ from `old` (what the device holds
+/// at `base`), in 4 KiB granules, one device write per run of changed
+/// granules. Falls back to a whole write when the lengths differ.
+fn write_changed_bytes(dev: &mut dyn BlockDevice, base: u64, old: &[u8], new: &[u8]) -> Result<()> {
+    const GRANULE: usize = 4096;
+    if old.len() != new.len() {
+        return dev.write_at(base, new);
+    }
+    let mut run: Option<(usize, usize)> = None;
+    let mut at = 0;
+    while at < new.len() {
+        let end = (at + GRANULE).min(new.len());
+        if old[at..end] != new[at..end] {
+            run = Some(run.map_or((at, end), |(s, _)| (s, end)));
+        } else if let Some((s, e)) = run.take() {
+            dev.write_at(base + s as u64, &new[s..e])?;
+        }
+        at = end;
+    }
+    if let Some((s, e)) = run {
+        dev.write_at(base + s as u64, &new[s..e])?;
+    }
+    Ok(())
 }
 
 /// Low 48 bits of an MFT reference: the record number.

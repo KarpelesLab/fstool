@@ -723,6 +723,28 @@ pub(super) fn commit_txn(
     dev: &mut dyn BlockDevice,
     entries: &[super::logfile::RedoEntry],
 ) -> Result<()> {
+    // The redo entries rewrite records / INDX blocks in place without
+    // going through the writer's caches, so drop what they may shadow.
+    // (Deferred records cannot exist here: `open_file_rw` writes them
+    // back first, and `set_attrs` journals only when none are pending.)
+    fs.wrecs.clear_clean();
+    for e in entries {
+        fs.indx_cache
+            .purge(e.target_offset, e.redo_bytes.len() as u64);
+    }
+    // Until this transaction stamps the log clean again, it isn't; a
+    // completed one leaves it as clean as it found it.
+    let was_checked = std::mem::replace(&mut fs.log_checked, false);
+    commit_txn_inner(fs, dev, entries)?;
+    fs.log_checked = was_checked;
+    Ok(())
+}
+
+fn commit_txn_inner(
+    fs: &mut super::Ntfs,
+    dev: &mut dyn BlockDevice,
+    entries: &[super::logfile::RedoEntry],
+) -> Result<()> {
     {
         if entries.is_empty() {
             return Ok(());
@@ -1057,6 +1079,9 @@ impl super::Ntfs {
         // `writer: None`; reconstruct it from disk so reopened volumes
         // (e.g. NTFS inside a qcow2) accept byte-level edits.
         self.ensure_writer(dev)?;
+        // The handle reads and journals records straight off the device;
+        // land any deferred `set_attrs` updates there first.
+        self.write_back_records(dev)?;
 
         // Refuse if the existing $LogFile has non-zero content — that
         // would mean the volume carries a real journal we don't
@@ -1224,6 +1249,12 @@ impl super::Ntfs {
                 // restart pages as clean.
                 let entries = super::logfile::walk_records(dev, logfile_offset, log_size)?;
                 let seq = super::logfile::lsn_seq(view.current_lsn).max(1);
+                // Replay rewrites records / INDX blocks behind the caches.
+                fs.wrecs.clear_clean();
+                for e in &entries {
+                    fs.indx_cache
+                        .purge(e.target_offset, e.redo_bytes.len() as u64);
+                }
                 replay_and_clean(dev, logfile_offset, log_size, &entries, seq)
             }
             None => Err(crate::Error::Unsupported(

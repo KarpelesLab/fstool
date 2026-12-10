@@ -2924,3 +2924,331 @@ fn bitmap_alloc_matches_bitwise_first_fit() {
         }
     }
 }
+
+// --- writer-side caching / deferral ------------------------------------
+
+/// `SetAttrs` for chmod 0o444 + an mtime.
+fn ro_attrs(mtime: u32) -> crate::fs::SetAttrs {
+    crate::fs::SetAttrs {
+        mode: Some(0o444),
+        uid: None,
+        gid: None,
+        atime: None,
+        mtime: Some(mtime),
+        ctime: None,
+    }
+}
+
+/// While the handle holds unflushed changes (a bulk build in progress),
+/// `set_attrs` patches the cached record and leaves the write to the next
+/// flush: no device I/O per call (it used to journal the record — ~7
+/// writes — and then run a full `flush`, which serialized every staged
+/// directory and rewrote both bitmaps), and the flush writes the deferred
+/// records coalesced. The change is visible through the handle at once
+/// and on disk after the flush.
+#[test]
+fn set_attrs_defers_to_flush_while_changes_are_pending() {
+    use crate::fs::Filesystem;
+    use std::path::Path;
+
+    const N: u32 = 500;
+    let (dev, mut ntfs) = fresh_volume(32 * 1024 * 1024);
+    let mut dev = Counting::new(dev);
+    for i in 0..N {
+        put_file(&mut ntfs, &mut dev, &format!("/f{i:04}"), b"body", 0);
+    }
+
+    dev.reset();
+    for i in 0..N {
+        ntfs.set_attrs(
+            &mut dev,
+            Path::new(&format!("/f{i:04}")),
+            ro_attrs(1_600_000_000 + i),
+        )
+        .unwrap();
+    }
+    assert!(
+        dev.reads <= 4 && dev.writes <= 4,
+        "{N} deferred set_attrs cost {} reads / {} writes",
+        dev.reads,
+        dev.writes
+    );
+
+    // Visible through the same handle before the flush.
+    let a = ntfs.getattr(&mut dev, Path::new("/f0007")).unwrap();
+    assert_eq!((a.mode, a.mtime), (0o444, 1_600_000_007));
+
+    dev.reset();
+    ntfs.flush(&mut dev).unwrap();
+    assert!(
+        dev.writes <= 64,
+        "flush of {N} deferred records took {} writes",
+        dev.writes
+    );
+
+    let mut ro = Ntfs::open(&mut dev).unwrap();
+    for i in [0, 1, 7, 255, 256, N - 1] {
+        let a = ro
+            .getattr(&mut dev, Path::new(&format!("/f{i:04}")))
+            .unwrap();
+        assert_eq!((a.mode, a.mtime), (0o444, 1_600_000_000 + i), "f{i:04}");
+        let mut body = Vec::new();
+        ro.open_file_reader(&mut dev, &format!("/f{i:04}"))
+            .unwrap()
+            .read_to_end(&mut body)
+            .unwrap();
+        assert_eq!(body, b"body");
+    }
+    assert_eq!(ro.list_path(&mut dev, "/").unwrap().len(), N as usize);
+
+    // Once flushed, the next set_attrs writes straight through (and a
+    // second change to an already-written record lands as well).
+    ntfs.set_attrs(&mut dev, Path::new("/f0003"), ro_attrs(42))
+        .unwrap();
+    let mut again = Ntfs::open(&mut dev).unwrap();
+    assert_eq!(
+        again.getattr(&mut dev, Path::new("/f0003")).unwrap().mtime,
+        42
+    );
+}
+
+/// Deferred records must not be lost or overwritten by other writer
+/// paths: a staged directory's own record, a record later rewritten by
+/// `open_file_rw`, and one freed by `remove`.
+#[test]
+fn deferred_set_attrs_stay_coherent_with_other_writes() {
+    use crate::fs::{Filesystem, OpenFlags};
+    use std::io::Write as _;
+    use std::path::Path;
+
+    let (mut dev, mut ntfs) = fresh_volume(16 * 1024 * 1024);
+    ntfs.create_dir(&mut dev, "/d", FileMeta::default())
+        .unwrap();
+    put_file(&mut ntfs, &mut dev, "/d/a", b"aaaa", 0);
+    put_file(&mut ntfs, &mut dev, "/d/b", b"bbbb", 0);
+    put_file(&mut ntfs, &mut dev, "/d/gone", b"x", 0);
+    // Directory record changed in memory, then its index serialized
+    // (which rewrites the same record) by adding more children.
+    ntfs.set_attrs(&mut dev, Path::new("/d"), ro_attrs(1_000))
+        .unwrap();
+    ntfs.set_attrs(&mut dev, Path::new("/d/a"), ro_attrs(2_000))
+        .unwrap();
+    ntfs.set_attrs(&mut dev, Path::new("/d/gone"), ro_attrs(3_000))
+        .unwrap();
+    for i in 0..20 {
+        put_file(&mut ntfs, &mut dev, &format!("/d/n{i:02}"), b"n", 0);
+    }
+    ntfs.remove(&mut dev, "/d/gone").unwrap();
+    {
+        let mut h = Filesystem::open_file_rw(
+            &mut ntfs,
+            &mut dev,
+            Path::new("/d/a"),
+            OpenFlags::default(),
+            None,
+        )
+        .unwrap();
+        h.write_all(b"AAAAAAAA").unwrap();
+        h.sync().unwrap();
+    }
+    ntfs.set_attrs(&mut dev, Path::new("/d/b"), ro_attrs(4_000))
+        .unwrap();
+    ntfs.flush(&mut dev).unwrap();
+
+    let mut ro = Ntfs::open(&mut dev).unwrap();
+    let d = ro.getattr(&mut dev, Path::new("/d")).unwrap();
+    assert_eq!(d.mtime, 1_000);
+    let a = ro.getattr(&mut dev, Path::new("/d/a")).unwrap();
+    assert_eq!((a.mode, a.mtime, a.size), (0o444, 2_000, 8));
+    let b = ro.getattr(&mut dev, Path::new("/d/b")).unwrap();
+    assert_eq!((b.mode, b.mtime), (0o444, 4_000));
+    assert!(ro.getattr(&mut dev, Path::new("/d/gone")).is_err());
+    let names = ro.list_path(&mut dev, "/d").unwrap();
+    assert_eq!(names.len(), 22);
+    let mut body = Vec::new();
+    ro.open_file_reader(&mut dev, "/d/a")
+        .unwrap()
+        .read_to_end(&mut body)
+        .unwrap();
+    assert_eq!(body, b"AAAAAAAA");
+}
+
+/// Building a tree reads (almost) nothing back: directory records the
+/// writer wrote stay in its record cache and INDX blocks in the block
+/// cache, so serializing evicted / re-staged directories — here more
+/// directories than the batch cache holds, each promoted to
+/// `$INDEX_ALLOCATION` — no longer re-reads them from the device.
+#[test]
+fn bulk_build_reads_are_bounded() {
+    const DIRS: usize = 80; // > dir_batch::DEFAULT_CAPACITY (64)
+    const FILES: usize = 12; // enough to promote each directory
+    let (dev, mut ntfs) = fresh_volume(48 * 1024 * 1024);
+    let mut dev = Counting::new(dev);
+    for d in 0..DIRS {
+        ntfs.create_dir(&mut dev, &format!("/dir{d:03}"), FileMeta::default())
+            .unwrap();
+        for f in 0..FILES {
+            put_file(
+                &mut ntfs,
+                &mut dev,
+                &format!("/dir{d:03}/file{f:02}"),
+                format!("{d}/{f}").as_bytes(),
+                0,
+            );
+        }
+    }
+    ntfs.flush(&mut dev).unwrap();
+    assert!(
+        dev.reads <= 16,
+        "building {} entries took {} device reads",
+        DIRS * (FILES + 1),
+        dev.reads
+    );
+
+    let mut ro = Ntfs::open(&mut dev).unwrap();
+    assert_eq!(ro.list_path(&mut dev, "/").unwrap().len(), DIRS);
+    for d in [0, 1, 40, DIRS - 1] {
+        let names = ro.list_path(&mut dev, &format!("/dir{d:03}")).unwrap();
+        assert_eq!(names.len(), FILES, "/dir{d:03}");
+        let mut body = Vec::new();
+        ro.open_file_reader(&mut dev, &format!("/dir{d:03}/file{:02}", FILES - 1))
+            .unwrap()
+            .read_to_end(&mut body)
+            .unwrap();
+        assert_eq!(body, format!("{d}/{}", FILES - 1).as_bytes());
+    }
+}
+
+/// Records where every write lands, to check which regions a flush
+/// touches.
+struct WriteLog {
+    inner: MemoryBackend,
+    writes: Vec<(u64, u64)>,
+}
+
+impl std::io::Read for WriteLog {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl std::io::Write for WriteLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use std::io::Seek as _;
+        let pos = self.inner.stream_position()?;
+        self.writes.push((pos, buf.len() as u64));
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl std::io::Seek for WriteLog {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+impl BlockDevice for WriteLog {
+    fn block_size(&self) -> u32 {
+        self.inner.block_size()
+    }
+    fn total_size(&self) -> u64 {
+        self.inner.total_size()
+    }
+    fn zero_range(&mut self, offset: u64, len: u64) -> crate::Result<()> {
+        self.writes.push((offset, len));
+        self.inner.zero_range(offset, len)
+    }
+    fn sync(&mut self) -> crate::Result<()> {
+        self.inner.sync()
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> crate::Result<()> {
+        self.inner.read_at(offset, buf)
+    }
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> crate::Result<()> {
+        self.writes.push((offset, buf.len() as u64));
+        self.inner.write_at(offset, buf)
+    }
+}
+
+/// After the first flush, `flush` rewrites only the parts of `$Bitmap`
+/// and the MFT bitmap that changed — nothing of `$Bitmap` when no cluster
+/// was allocated or freed — and what is on disk still matches the
+/// allocator.
+#[test]
+fn flush_rewrites_only_changed_bitmap_bytes() {
+    let (dev, mut ntfs) = fresh_volume(16 * 1024 * 1024);
+    let mut dev = WriteLog {
+        inner: dev,
+        writes: Vec::new(),
+    };
+    ntfs.create_dir(&mut dev, "/d", FileMeta::default())
+        .unwrap();
+    ntfs.flush(&mut dev).unwrap();
+
+    // (`$Bitmap` region, MFT bitmap region) as device byte ranges.
+    let regions = |ntfs: &Ntfs| {
+        let w = ntfs.writer.as_ref().unwrap();
+        let cs = w.cluster_size;
+        (
+            (
+                w.layout.bitmap_lcn * cs,
+                (w.layout.bitmap_lcn + w.layout.bitmap_clusters) * cs,
+            ),
+            (
+                w.layout.mft_bitmap_lcn * cs,
+                (w.layout.mft_bitmap_lcn + w.layout.mft_bitmap_clusters) * cs,
+            ),
+        )
+    };
+    let bytes_in = |writes: &[(u64, u64)], (lo, hi): (u64, u64)| -> u64 {
+        writes
+            .iter()
+            .map(|&(o, l)| (o + l).min(hi).saturating_sub(o.max(lo)))
+            .sum()
+    };
+    let on_disk_matches = |ntfs: &Ntfs, dev: &mut WriteLog| {
+        let w = ntfs.writer.as_ref().unwrap();
+        let cs = w.cluster_size;
+        let mut b = vec![0u8; w.layout.bitmap.bytes.len()];
+        dev.read_at(w.layout.bitmap_lcn * cs, &mut b).unwrap();
+        assert!(b == w.layout.bitmap.bytes, "$Bitmap on disk is stale");
+        let mut m = vec![0u8; w.mft_bitmap.len()];
+        dev.read_at(w.layout.mft_bitmap_lcn * cs, &mut m).unwrap();
+        assert!(m == w.mft_bitmap, "MFT bitmap on disk is stale");
+    };
+
+    // A resident file: one new MFT record, no clusters.
+    put_file(&mut ntfs, &mut dev, "/d/small", b"tiny", 0);
+    dev.writes.clear();
+    ntfs.flush(&mut dev).unwrap();
+    let (bm, mbm) = regions(&ntfs);
+    assert_eq!(bytes_in(&dev.writes, bm), 0, "$Bitmap rewritten");
+    let mft_bm_len = ntfs.writer.as_ref().unwrap().mft_bitmap.len() as u64;
+    assert!(bytes_in(&dev.writes, mbm) <= mft_bm_len.min(4096));
+    on_disk_matches(&ntfs, &mut dev);
+
+    // A non-resident file allocates clusters: one granule of $Bitmap.
+    put_file(&mut ntfs, &mut dev, "/d/big", &vec![7u8; 64 * 1024], 0);
+    dev.writes.clear();
+    ntfs.flush(&mut dev).unwrap();
+    let (bm, _) = regions(&ntfs);
+    let n = bytes_in(&dev.writes, bm);
+    assert!(n > 0 && n <= 2 * 4096, "$Bitmap bytes written: {n}");
+    on_disk_matches(&ntfs, &mut dev);
+
+    // ... and freeing them is written back too.
+    ntfs.remove(&mut dev, "/d/big").unwrap();
+    ntfs.flush(&mut dev).unwrap();
+    on_disk_matches(&ntfs, &mut dev);
+    let mut ro = Ntfs::open(&mut dev).unwrap();
+    let names: Vec<String> = ro
+        .list_path(&mut dev, "/d")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, vec!["small".to_string()]);
+}

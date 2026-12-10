@@ -61,6 +61,7 @@ use crate::block::BlockDevice;
 pub mod attribute;
 pub mod attribute_list;
 pub mod boot;
+mod cache;
 pub mod compression;
 pub mod format;
 pub mod index;
@@ -199,6 +200,24 @@ fn index_vcn_offset(
     )))
 }
 
+/// Read the INDX block at device offset `phys` into `buf` and apply its
+/// fixup, serving it from (and filling) `cache`.
+fn read_index_block(
+    cache: &mut cache::IndexBlockCache,
+    dev: &mut dyn BlockDevice,
+    phys: u64,
+    buf: &mut [u8],
+) -> Result<()> {
+    if let Some(hit) = cache.get(phys, buf.len()) {
+        buf.copy_from_slice(hit);
+        return Ok(());
+    }
+    dev.read_at(phys, buf)?;
+    mft::apply_fixup(buf, mft::NTFS_BLOCK_SIZE)?;
+    cache.insert(phys, buf.to_vec());
+    Ok(())
+}
+
 /// Validate an attribute's `compression_unit` exponent and return the number
 /// of clusters per compression unit (`1 << compression_unit`). Real NTFS uses
 /// 4 (16-cluster units); we accept up to 16 and reject anything larger so the
@@ -244,6 +263,22 @@ pub struct Ntfs {
     sd_cache: HashMap<u32, Option<Vec<u8>>>,
     /// Recently read directory records (read-only mode only).
     mft_cache: MftRecordCache,
+    /// MFT records the writer has read / written, plus deferred
+    /// `set_attrs` updates (writer mode only; see [`cache`]).
+    wrecs: cache::WriterRecordCache,
+    /// Fixed-up INDX blocks by device offset (see [`cache`]).
+    indx_cache: cache::IndexBlockCache,
+    /// `(parent record, name)` → record of every child whose index entry
+    /// is still staged in the writer's directory batch, so resolving it
+    /// does not force the parent's index to be serialized.
+    staged_names: HashMap<(u64, String), u64>,
+    /// `$LogFile` was found clean by this handle and every journalled
+    /// transaction since has completed, so `ensure_clean_log` can skip
+    /// re-reading it.
+    log_checked: bool,
+    /// What the last `flush` left on disk for `$Bitmap` / the MFT bitmap,
+    /// so the next one rewrites only the bytes that changed.
+    flushed_bitmaps: Option<writer::FlushedBitmaps>,
     /// Writer state — populated only after `Ntfs::format` (or
     /// `Ntfs::open_for_write`). Read-only opens leave this `None`.
     writer: Option<writer::WriterState>,
@@ -290,6 +325,11 @@ impl Ntfs {
             sii_cache: None,
             sd_cache: HashMap::new(),
             mft_cache: MftRecordCache::default(),
+            wrecs: cache::WriterRecordCache::default(),
+            indx_cache: cache::IndexBlockCache::default(),
+            staged_names: HashMap::new(),
+            log_checked: false,
+            flushed_bitmaps: None,
             writer: None,
         })
     }
@@ -345,8 +385,17 @@ impl Ntfs {
         // Directory records are cached while the volume is read-only. A
         // writer may rewrite any record behind our back, so its presence
         // turns the cache off (and empties it on the first such call).
+        // With a writer, its own record cache takes over: every record
+        // write goes through it, so a hit is current (and includes any
+        // `set_attrs` change deferred to the next flush).
         if self.writer.is_some() {
             self.mft_cache.clear();
+            if let Some(cached) = self.wrecs.get(rec)
+                && cached.bytes.len() == out.len()
+            {
+                out.copy_from_slice(&cached.bytes);
+                return Ok(());
+            }
         } else if let Some(cached) = self.mft_cache.get(rec) {
             out.copy_from_slice(cached);
             return Ok(());
@@ -405,9 +454,13 @@ impl Ntfs {
                 crate::Error::InvalidImage("ntfs: MFT record byte offset overflow".into())
             })?;
         dev.read_at(phys, out)?;
+        let usn = mft::record_usn(out);
         mft::apply_fixup(out, mft::NTFS_BLOCK_SIZE)?;
-        if self.writer.is_none()
-            && let Ok(hdr) = mft::RecordHeader::parse(out)
+        if self.writer.is_some() {
+            if let Some(usn) = usn {
+                self.wrecs.put_clean(rec, out.to_vec(), usn);
+            }
+        } else if let Ok(hdr) = mft::RecordHeader::parse(out)
             && hdr.is_in_use()
             && hdr.is_directory()
         {
@@ -745,8 +798,7 @@ impl Ntfs {
                 ));
             }
             let phys = index_vcn_offset(alloc_runs, vcn, vcn_unit, cluster_size)?;
-            dev.read_at(phys, &mut block_buf)?;
-            mft::apply_fixup(&mut block_buf, mft::NTFS_BLOCK_SIZE)?;
+            read_index_block(&mut self.indx_cache, dev, phys, &mut block_buf)?;
             let blk_hdr = index::IndexBlockHeader::parse(&block_buf)?;
             let entries_start = blk_hdr.entries_start();
             let entries_len = blk_hdr.entries_byte_len();
@@ -809,8 +861,7 @@ impl Ntfs {
                 ));
             }
             let phys = index_vcn_offset(&runs, vcn, vcn_unit, cluster_size)?;
-            dev.read_at(phys, &mut block_buf)?;
-            mft::apply_fixup(&mut block_buf, mft::NTFS_BLOCK_SIZE)?;
+            read_index_block(&mut self.indx_cache, dev, phys, &mut block_buf)?;
             let blk_hdr = index::IndexBlockHeader::parse(&block_buf)?;
             step = index::search_index_node(
                 &block_buf,
@@ -2249,10 +2300,18 @@ impl crate::fs::Filesystem for Ntfs {
     /// FILETIME fields when supplied. `uid` / `gid` carry no NTFS meaning
     /// and are silently ignored (never an error).
     ///
-    /// The whole MFT record is rewritten through the LFS journal via
-    /// `rw::commit_txn`, the same redo/undo machinery the file-handle
-    /// `flush_record` path uses, so a subsequent reopen sees the change
-    /// and `ntfsfix` stays happy.
+    /// On a handle with nothing pending, the whole MFT record is
+    /// rewritten through the LFS journal via `rw::commit_txn`, the same
+    /// redo/undo machinery the file-handle `flush_record` path uses, so a
+    /// subsequent reopen sees the change and `ntfsfix` stays happy.
+    ///
+    /// When the handle already holds unflushed changes (staged directory
+    /// entries, allocation state — e.g. midway through a repack), the
+    /// volume is not consistent on disk until the next
+    /// [`crate::fs::Filesystem::flush`] anyway, so the patched record is
+    /// kept in the writer's record cache instead and written by that
+    /// flush, coalesced with every other deferred record. Reads through
+    /// this handle see the change immediately either way.
     fn set_attrs(
         &mut self,
         dev: &mut dyn BlockDevice,
@@ -2278,9 +2337,15 @@ impl crate::fs::Filesystem for Ntfs {
         // reopened (already-formatted) volumes accept the edit. Also make
         // sure we're not sitting on a foreign / dirty journal.
         self.ensure_writer(dev)?;
-        Self::ensure_clean_log(self, dev)?;
+        let deferred = self.has_unflushed_state();
+        if !deferred && !self.log_checked {
+            Self::ensure_clean_log(self, dev)?;
+            self.log_checked = true;
+        }
 
-        let rec_no = self.lookup_path(dev, s)?;
+        // Resolving through the writer's caches keeps a staged parent
+        // index staged (a plain lookup would serialize it).
+        let rec_no = self.writer_lookup(dev, s)?;
 
         let rec_size = self
             .writer
@@ -2295,12 +2360,18 @@ impl crate::fs::Filesystem for Ntfs {
             .expect("writer present")
             .mft_offset(rec_no)?;
 
-        // Read the raw (fixup-installed) record so we have exact undo
-        // bytes, then a fixed-up logical copy to patch.
-        let mut raw = vec![0u8; rec_size];
-        dev.read_at(mft_off, &mut raw)?;
-        let mut rec = raw.clone();
-        mft::apply_fixup(&mut rec, sector_size)?;
+        // Deferred: patch the (cached) logical record. Immediate: read
+        // the raw (fixup-installed) record so we have exact undo bytes,
+        // then a fixed-up logical copy to patch.
+        let (mut rec, raw) = if deferred {
+            (self.writer_record(dev, rec_no)?, None)
+        } else {
+            let mut raw = vec![0u8; rec_size];
+            dev.read_at(mft_off, &mut raw)?;
+            let mut rec = raw.clone();
+            mft::apply_fixup(&mut rec, sector_size)?;
+            (rec, Some(raw))
+        };
         let hdr = mft::RecordHeader::parse(&rec)?;
 
         // Locate the resident $STANDARD_INFORMATION value within the record.
@@ -2355,6 +2426,18 @@ impl crate::fs::Filesystem for Ntfs {
             put_time(0x18, t);
         }
 
+        let Some(raw) = raw else {
+            // `writer_record` left the on-disk USN in the cache entry.
+            let usn = self.wrecs.get(rec_no).map(|c| c.usn).ok_or_else(|| {
+                crate::Error::InvalidImage(format!("ntfs: record {rec_no} has no usable USA"))
+            })?;
+            self.wrecs.put_dirty(rec_no, rec, usn);
+            if self.wrecs.dirty_len() > cache::WRITER_DIRTY_RECORDS {
+                self.write_back_records(dev)?;
+            }
+            return Ok(());
+        };
+
         // Re-install the update sequence array (bump the USN so a reopen's
         // apply_fixup accepts the rewritten record) and journal the whole
         // record as one redo/undo pair.
@@ -2367,11 +2450,9 @@ impl crate::fs::Filesystem for Ntfs {
             redo_bytes: rec,
             undo_bytes: raw,
         };
-        rw::commit_txn(self, dev, &[entry])?;
-
-        // Push volume-level state so a reopen sees the rewritten record.
-        self.flush(dev)?;
-        Ok(())
+        // Nothing else is pending (that is what made this path
+        // immediate), so there is no volume state left to flush.
+        rw::commit_txn(self, dev, &[entry])
     }
 
     /// Surface NTFS's native metadata (DOS attributes, object id, reparse
