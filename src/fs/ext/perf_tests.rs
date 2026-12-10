@@ -173,7 +173,7 @@ fn assert_runs_match_file_block(ext: &Ext, dev: &mut CountingDev, ino: u32) {
                 n + k
             );
         }
-        n += run.len;
+        n = n.saturating_add(run.len);
     }
 }
 
