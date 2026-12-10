@@ -416,6 +416,10 @@ fn tid_geq(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) >= 0
 }
 
+/// Most journal payload blocks [`replay_journal`] reads with one device
+/// read (bounds the run buffer).
+const REPLAY_MAX_RUN: usize = 256;
+
 /// One data block staged by a committed transaction.
 struct StagedBlock {
     /// Target block on the filesystem.
@@ -564,20 +568,72 @@ pub(crate) fn replay_journal(ext: &super::Ext, dev: &mut dyn BlockDevice) -> Res
     //
     // Now that the whole revoke table is known, apply each committed
     // transaction in order.
+    //
+    // A descriptor's payload blocks sit at consecutive journal indices,
+    // so they are read a physically-contiguous run at a time (one device
+    // read per run instead of one per block), and runs of consecutive
+    // target blocks land with one write. Blocks are still applied in log
+    // order, and a revoked block is never written.
+    let bsz = bs as usize;
+    let mut run_buf: Vec<u8> = Vec::new();
+    let mut out_buf: Vec<u8> = Vec::new();
     for txn in &staged {
-        for b in &txn.blocks {
-            if let Some(&revoked_at) = revoke_table.get(&b.fs_block)
-                && tid_geq(revoked_at, txn.tid)
+        let blocks = &txn.blocks;
+        let mut i = 0usize;
+        while i < blocks.len() {
+            // Longest prefix of `blocks[i..]` whose journal payloads are
+            // consecutive ring indices backed by contiguous physical
+            // blocks (a ring wrap or a fragmented journal ends it).
+            let idx0 = blocks[i].journal_idx;
+            let run = ext.file_block_run(dev, &journal_inode, idx0)?;
+            if run.phys == 0 {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ext: journal block {idx0} unmapped"
+                )));
+            }
+            let mut j = i + 1;
+            while j < blocks.len()
+                && j - i < REPLAY_MAX_RUN
+                && ((j - i) as u32) < run.len
+                && idx0.checked_add((j - i) as u32) == Some(blocks[j].journal_idx)
             {
-                // Revoked by this or a later transaction — the block was
-                // freed and may now hold unrelated data. Leave it alone.
-                continue;
+                j += 1;
             }
-            let mut payload = read_journal_block(ext, dev, &journal_inode, b.journal_idx)?;
-            if b.flags & JBD2_FLAG_ESCAPE != 0 {
-                payload[0..4].copy_from_slice(&JBD2_MAGIC.to_be_bytes());
+            run_buf.resize((j - i) * bsz, 0);
+            dev.read_at(run.phys as u64 * bs as u64, &mut run_buf)?;
+
+            // Apply the run's blocks in order, merging writes to
+            // consecutive filesystem blocks.
+            let mut pending: Option<u64> = None; // first fs block of `out_buf`
+            out_buf.clear();
+            for (k, b) in blocks[i..j].iter().enumerate() {
+                if let Some(&revoked_at) = revoke_table.get(&b.fs_block)
+                    && tid_geq(revoked_at, txn.tid)
+                {
+                    // Revoked by this or a later transaction — the block
+                    // was freed and may now hold unrelated data. Leave it
+                    // alone.
+                    continue;
+                }
+                let extends = matches!(pending, Some(first)
+                    if first.checked_add((out_buf.len() / bsz) as u64) == Some(b.fs_block));
+                if !extends {
+                    if let Some(first) = pending.take() {
+                        dev.write_at(first * bs as u64, &out_buf)?;
+                    }
+                    out_buf.clear();
+                    pending = Some(b.fs_block);
+                }
+                let at = out_buf.len();
+                out_buf.extend_from_slice(&run_buf[k * bsz..(k + 1) * bsz]);
+                if b.flags & JBD2_FLAG_ESCAPE != 0 {
+                    out_buf[at..at + 4].copy_from_slice(&JBD2_MAGIC.to_be_bytes());
+                }
             }
-            dev.write_at(b.fs_block * bs as u64, &payload)?;
+            if let Some(first) = pending {
+                dev.write_at(first * bs as u64, &out_buf)?;
+            }
+            i = j;
         }
     }
 
@@ -1208,6 +1264,74 @@ mod revoke_tests {
             0xBB,
             "an uncommitted transaction's revoke must not suppress a committed write"
         );
+    }
+
+    /// Replay reads a descriptor's payload a contiguous run at a time
+    /// and merges writes to consecutive filesystem blocks — while still
+    /// applying every block in order and skipping a revoked one.
+    #[test]
+    fn replay_reads_and_writes_contiguous_runs() {
+        use crate::block::test_util::Counting;
+        const N: u64 = 32;
+        const BASE: u64 = 3000;
+        const REVOKED: u64 = BASE + 10;
+        let mut h = harness();
+        let bs = h.bs;
+        let uuid = h.jsb.uuid;
+        let first = h.jsb.first;
+        for k in 0..N {
+            h.set_fs_block(BASE + k, 0x55);
+        }
+
+        // Transaction 100: N consecutive target blocks, distinct payloads.
+        let blocks: Vec<JournalBlock> = (0..N)
+            .map(|k| JournalBlock {
+                fs_block: (BASE + k) as u32,
+                bytes: vec![k as u8 + 1; bs as usize],
+            })
+            .collect();
+        let mut idx = first;
+        h.put(
+            idx,
+            &encode_descriptor_block(bs, 100, &blocks, &uuid, true, true),
+        );
+        for b in &blocks {
+            idx = ring_next(idx, &h.jsb);
+            h.put(idx, &b.bytes);
+        }
+        idx = ring_next(idx, &h.jsb);
+        h.put(idx, &encode_commit_block(bs, 100, 0, 0));
+        idx = ring_next(idx, &h.jsb);
+        // Transaction 101: revoke one block in the middle of the run.
+        h.put(idx, &encode_revoke_block(bs, 101, &[REVOKED as u32]));
+        idx = ring_next(idx, &h.jsb);
+        h.put(idx, &encode_commit_block(bs, 101, 0, 0));
+
+        h.arm(first, 100);
+        let inner = std::mem::replace(&mut h.dev, MemoryBackend::new(0));
+        let mut dev = Counting::new(inner);
+        assert!(replay_journal(&h.ext, &mut dev).unwrap());
+        let (reads, writes) = (dev.reads, dev.writes);
+        h.dev = dev.inner;
+
+        for k in 0..N {
+            let want = if BASE + k == REVOKED {
+                0x55
+            } else {
+                k as u8 + 1
+            };
+            assert!(
+                h.fs_block(BASE + k).iter().all(|&b| b == want),
+                "fs block {} replayed wrong",
+                BASE + k
+            );
+        }
+        // Block-at-a-time replay: 32 payload reads + 31 writes. Now: the
+        // journal superblock, two descriptors / commits / revoke, and a
+        // handful of payload runs; two data writes (split by the revoked
+        // block) plus the journal superblock.
+        assert!(reads <= 12, "replay issued {reads} reads");
+        assert!(writes <= 4, "replay issued {writes} writes");
     }
 
     #[test]
