@@ -252,6 +252,9 @@ impl RepackSink for AnalysisSink {
         self.a.plan.add_file(0);
         Ok(true)
     }
+    fn reads_bodies(&self) -> bool {
+        false
+    }
     fn finish(&mut self) -> Result<()> {
         Ok(())
     }
@@ -345,6 +348,9 @@ impl RepackSink for SizingSink<'_> {
         // amount we absorb in rounding).
         self.plan.add_file(path, 0);
         Ok(true)
+    }
+    fn reads_bodies(&self) -> bool {
+        false
     }
     fn finish(&mut self) -> Result<()> {
         Ok(())

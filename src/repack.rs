@@ -740,6 +740,15 @@ pub trait RepackSink {
     fn remove_existing(&mut self, _path: &str) -> Result<()> {
         Ok(())
     }
+    /// Whether this sink reads the `body` handed to [`Self::put_file`].
+    /// A sink that only counts or sizes entries returns `false`, and the
+    /// image / filesystem / host-directory / merge walkers then skip
+    /// opening the source file at all (no path lookup, no open, and no
+    /// up-front decompression for backends that inflate on open) and
+    /// pass an empty body with the real `len`. Default `true`.
+    fn reads_bodies(&self) -> bool {
+        true
+    }
     /// Finalise the destination (flush / write the archive trailer).
     fn finish(&mut self) -> Result<()>;
 }
@@ -1166,9 +1175,16 @@ pub fn walk_anyfs(
     // report inode 0.
     let mut visited_dirs: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut entries_seen: u64 = 0;
-    let mut stack: Vec<(String, usize)> = vec![("/".to_string(), 0)];
-    while let Some((dir, depth)) = stack.pop() {
-        let Some(entries) = salvage(&dir, "list", "skipping it", src_fs.list(src_dev, &dir)) else {
+    let wants_bodies = sink.reads_bodies();
+    // (path, depth, inode — 0 when unknown; see `src_list`).
+    let mut stack: Vec<(String, usize, u32)> = vec![("/".to_string(), 0, 0)];
+    while let Some((dir, depth, dir_ino)) = stack.pop() {
+        let Some(entries) = salvage(
+            &dir,
+            "list",
+            "skipping it",
+            src_list(src_fs, src_dev, &dir, dir_ino),
+        ) else {
             continue;
         };
         for e in entries {
@@ -1184,12 +1200,12 @@ pub fn walk_anyfs(
             }
             let child = join_fs_path(&dir, &e.name);
             note(&child);
-            let child_path = Path::new(&child);
+            let ino = e.inode;
             let Some(attrs) = salvage(
                 &child,
                 "stat",
                 "skipping it",
-                src_fs.getattr(src_dev, child_path),
+                src_getattr(src_fs, src_dev, &child, ino),
             ) else {
                 continue;
             };
@@ -1197,7 +1213,7 @@ pub fn walk_anyfs(
                 &child,
                 "read the xattrs of",
                 "dropping them",
-                src_fs.list_xattrs(src_dev, child_path),
+                src_xattrs(src_fs, src_dev, &child, ino),
             )
             .unwrap_or_default();
             let meta = RepackMeta {
@@ -1236,8 +1252,7 @@ pub fn walk_anyfs(
                         // that holds something — what e2fsck recovered —
                         // is exactly what a salvage wants, and is merged
                         // into the destination's own when it has one.
-                        let empty = src_fs
-                            .list(src_dev, &child)
+                        let empty = src_list(src_fs, src_dev, &child, ino)
                             .is_ok_and(|l| l.iter().all(|e| e.name == "." || e.name == ".."));
                         if empty {
                             continue;
@@ -1248,7 +1263,7 @@ pub fn walk_anyfs(
                     } else {
                         sink.put_dir(&child, meta, &xattrs)?;
                     }
-                    stack.push((child, depth + 1));
+                    stack.push((child, depth + 1, ino));
                 }
                 EntryKind::Regular => {
                     let link_key =
@@ -1260,16 +1275,20 @@ pub fn walk_anyfs(
                     }
                     // else: first of its links, or the sink can't link —
                     // copy the body.
-                    let Some(mut body) = salvage(
-                        &child,
-                        "open",
-                        "skipping it",
-                        src_fs.open_body_reader(src_dev, &child),
-                    ) else {
-                        continue;
-                    };
-                    let mut body = SalvageReader::new(&mut *body, attrs.size, &child);
-                    sink.put_file(&child, &mut body, attrs.size, meta, &xattrs)?;
+                    if wants_bodies {
+                        let Some(mut body) = salvage(
+                            &child,
+                            "open",
+                            "skipping it",
+                            src_body(src_fs, src_dev, &child, ino),
+                        ) else {
+                            continue;
+                        };
+                        let mut body = SalvageReader::new(&mut *body, attrs.size, &child);
+                        sink.put_file(&child, &mut body, attrs.size, meta, &xattrs)?;
+                    } else {
+                        sink.put_file(&child, &mut std::io::empty(), attrs.size, meta, &xattrs)?;
+                    }
                     // Only a body that made it out can be linked to.
                     if let Some(k) = link_key {
                         link_map.entry(k).or_insert_with(|| child.clone());
@@ -1281,7 +1300,7 @@ pub fn walk_anyfs(
                         &child,
                         "read the target of",
                         "skipping it",
-                        src_fs.read_symlink(src_dev, &child),
+                        src_symlink(src_fs, src_dev, &child, ino),
                     ) else {
                         continue;
                     };
@@ -1307,6 +1326,163 @@ pub fn walk_anyfs(
     Ok(())
 }
 
+// Source access for `walk_anyfs`.
+//
+// The trait surface is path-addressed, so a walk that stats, lists the
+// xattrs of and opens every entry by path re-resolves that path from the
+// root three times per entry — and ext resolves each component with a
+// linear scan of the parent directory's blocks, which makes a directory
+// of N files cost O(N²) block reads. The listing already handed us every
+// child's inode number, so an ext source is addressed by inode instead
+// (`ino == 0` means "unknown": fall back to the path). Every other backend
+// goes through the path API unchanged.
+
+/// The ext backend behind `fs`, when `ino` is a usable inode number.
+#[cfg(feature = "ext")]
+fn ext_by_inode(fs: &mut crate::inspect::AnyFs, ino: u32) -> Option<&mut Ext> {
+    match fs {
+        crate::inspect::AnyFs::Ext(ext) if ino != 0 => Some(ext),
+        _ => None,
+    }
+}
+
+/// List `dir` (whose inode is `ino`, or 0 when unknown).
+fn src_list(
+    fs: &mut crate::inspect::AnyFs,
+    dev: &mut dyn BlockDevice,
+    dir: &str,
+    ino: u32,
+) -> Result<Vec<crate::fs::DirEntry>> {
+    #[cfg(feature = "ext")]
+    if let Some(ext) = ext_by_inode(fs, ino) {
+        return ext.list_inode(dev, ino);
+    }
+    #[cfg(not(feature = "ext"))]
+    let _ = ino;
+    fs.list(dev, dir)
+}
+
+/// `getattr` for `path`, whose inode is `ino` (0 when unknown).
+fn src_getattr(
+    fs: &mut crate::inspect::AnyFs,
+    dev: &mut dyn BlockDevice,
+    path: &str,
+    ino: u32,
+) -> Result<crate::fs::FileAttrs> {
+    #[cfg(feature = "ext")]
+    if let Some(ext) = ext_by_inode(fs, ino) {
+        return ext_attrs(ext, dev, ino);
+    }
+    #[cfg(not(feature = "ext"))]
+    let _ = ino;
+    fs.getattr(dev, Path::new(path))
+}
+
+/// `list_xattrs` for `path`, whose inode is `ino` (0 when unknown).
+fn src_xattrs(
+    fs: &mut crate::inspect::AnyFs,
+    dev: &mut dyn BlockDevice,
+    path: &str,
+    ino: u32,
+) -> Result<Vec<XattrPair>> {
+    #[cfg(feature = "ext")]
+    if let Some(ext) = ext_by_inode(fs, ino) {
+        return Ok(ext
+            .read_xattrs(dev, ino)?
+            .into_iter()
+            .map(|x| XattrPair {
+                name: x.name,
+                value: x.value,
+            })
+            .collect());
+    }
+    #[cfg(not(feature = "ext"))]
+    let _ = ino;
+    fs.list_xattrs(dev, Path::new(path))
+}
+
+/// A symlink's target for `path`, whose inode is `ino` (0 when unknown).
+fn src_symlink(
+    fs: &mut crate::inspect::AnyFs,
+    dev: &mut dyn BlockDevice,
+    path: &str,
+    ino: u32,
+) -> Result<String> {
+    #[cfg(feature = "ext")]
+    if let Some(ext) = ext_by_inode(fs, ino) {
+        return ext.read_symlink_target(dev, ino);
+    }
+    #[cfg(not(feature = "ext"))]
+    let _ = ino;
+    fs.read_symlink(dev, path)
+}
+
+/// A streaming reader over the regular file at `path`, whose inode is
+/// `ino` (0 when unknown).
+fn src_body<'a>(
+    fs: &'a mut crate::inspect::AnyFs,
+    dev: &'a mut dyn BlockDevice,
+    path: &str,
+    ino: u32,
+) -> Result<Box<dyn Read + 'a>> {
+    // Tested first and borrowed again inside, so the reader's `'a` borrow
+    // only exists on the branch that returns it.
+    #[cfg(feature = "ext")]
+    if ext_by_inode(fs, ino).is_some() {
+        let ext = ext_by_inode(fs, ino).expect("checked just above");
+        return Ok(Box::new(ext.open_file_reader(dev, ino)?));
+    }
+    #[cfg(not(feature = "ext"))]
+    let _ = ino;
+    fs.open_body_reader(dev, path)
+}
+
+/// [`crate::fs::FileAttrs`] for ext inode `ino` — exactly what ext's
+/// path-addressed `getattr` reports once it has resolved the path.
+#[cfg(feature = "ext")]
+fn ext_attrs(ext: &Ext, dev: &mut dyn BlockDevice, ino: u32) -> Result<crate::fs::FileAttrs> {
+    use crate::fs::EntryKind;
+    use crate::fs::ext::constants as c;
+    let inode = ext.read_inode(dev, ino)?;
+    let kind = match inode.mode & c::S_IFMT {
+        c::S_IFREG => EntryKind::Regular,
+        c::S_IFDIR => EntryKind::Dir,
+        c::S_IFLNK => EntryKind::Symlink,
+        c::S_IFCHR => EntryKind::Char,
+        c::S_IFBLK => EntryKind::Block,
+        c::S_IFIFO => EntryKind::Fifo,
+        c::S_IFSOCK => EntryKind::Socket,
+        _ => EntryKind::Unknown,
+    };
+    // Same derivations as ext's `getattr`: the device number lives in
+    // `i_block[0..2]`, and only a regular file's size has a high half.
+    let rdev = if matches!(kind, EntryKind::Char | EntryKind::Block) {
+        let (major, minor) = crate::fs::ext::inode::device_from_i_block(&inode.block);
+        crate::fs::devnum::encode_devnum(major, minor)
+    } else {
+        0
+    };
+    let size = if matches!(kind, EntryKind::Regular) {
+        inode.file_size()
+    } else {
+        inode.size as u64
+    };
+    Ok(crate::fs::FileAttrs {
+        kind,
+        mode: inode.mode & 0o7777,
+        uid: inode.uid,
+        gid: inode.gid,
+        size,
+        blocks: inode.blocks_512 as u64,
+        nlink: inode.links_count as u32,
+        atime: inode.atime,
+        mtime: inode.mtime,
+        ctime: inode.ctime,
+        rdev,
+        inode: ino,
+    })
+}
+
 /// DFS over any `&mut dyn Filesystem` source, emitting each entry into
 /// `sink` — the trait-driven twin of [`walk_anyfs`]. Used to repack an
 /// in-memory [`crate::fs::ramfs::Ramfs`] (or any other `Filesystem`) into a
@@ -1323,6 +1499,7 @@ pub fn walk_filesystem(
         std::collections::HashMap::new();
     let mut visited_dirs: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut entries_seen: u64 = 0;
+    let wants_bodies = sink.reads_bodies();
     let mut stack: Vec<(String, usize)> = vec![("/".to_string(), 0)];
     while let Some((dir, depth)) = stack.pop() {
         let Some(entries) = salvage(
@@ -1418,16 +1595,20 @@ pub fn walk_filesystem(
                     }
                     // else: first of its links, or the sink can't link —
                     // copy the body.
-                    let Some(mut body) = salvage(
-                        &child,
-                        "open",
-                        "skipping it",
-                        src_fs.read_file(src_dev, child_path),
-                    ) else {
-                        continue;
-                    };
-                    let mut body = SalvageReader::new(&mut *body, attrs.size, &child);
-                    sink.put_file(&child, &mut body, attrs.size, meta, &xattrs)?;
+                    if wants_bodies {
+                        let Some(mut body) = salvage(
+                            &child,
+                            "open",
+                            "skipping it",
+                            src_fs.read_file(src_dev, child_path),
+                        ) else {
+                            continue;
+                        };
+                        let mut body = SalvageReader::new(&mut *body, attrs.size, &child);
+                        sink.put_file(&child, &mut body, attrs.size, meta, &xattrs)?;
+                    } else {
+                        sink.put_file(&child, &mut std::io::empty(), attrs.size, meta, &xattrs)?;
+                    }
                     // Only a body that made it out can be linked to.
                     if let Some(k) = link_key {
                         link_map.entry(k).or_insert_with(|| child.clone());
@@ -1702,6 +1883,7 @@ fn walk_host_dir(root: &Path, sink: &mut dyn RepackSink) -> Result<()> {
     #[cfg(unix)]
     let mut link_map: std::collections::HashMap<(u64, u64), String> =
         std::collections::HashMap::new();
+    let wants_bodies = sink.reads_bodies();
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), "/".to_string())];
     while let Some((dir, fs_dir)) = stack.pop() {
         for entry in std::fs::read_dir(&dir)? {
@@ -1740,8 +1922,12 @@ fn walk_host_dir(root: &Path, sink: &mut dyn RepackSink) -> Result<()> {
                         }
                     }
                 }
-                let mut f = std::fs::File::open(entry.path())?;
-                sink.put_file(&dest, &mut f, meta.len(), rmeta, &[])?;
+                if wants_bodies {
+                    let mut f = std::fs::File::open(entry.path())?;
+                    sink.put_file(&dest, &mut f, meta.len(), rmeta, &[])?;
+                } else {
+                    sink.put_file(&dest, &mut std::io::empty(), meta.len(), rmeta, &[])?;
+                }
                 note_bytes(meta.len());
             } else {
                 #[cfg(unix)]
@@ -1995,6 +2181,9 @@ impl RepackSink for RebasedSink<'_> {
     }
     fn remove_existing(&mut self, path: &str) -> Result<()> {
         self.inner.remove_existing(&self.at(path))
+    }
+    fn reads_bodies(&self) -> bool {
+        self.inner.reads_bodies()
     }
     fn finish(&mut self) -> Result<()> {
         self.inner.finish()
@@ -2648,5 +2837,347 @@ mod cycle_guard_tests {
         let mut plan = BuildPlan::new(4096, FsKind::Ext4);
         scan_into_build_plan(&mut dev, &mut fs, &mut plan)
             .expect("finite acyclic tree must scan cleanly");
+    }
+
+    /// A sink that never reads bodies must not make the walk open any
+    /// file: `ListFs::read_file` panics if it is reached.
+    #[test]
+    fn walk_filesystem_skips_bodies_for_a_metadata_only_sink() {
+        use super::walk_filesystem;
+        use super::walk_test_support::RecordingSink;
+        let mut dev = MemoryBackend::new(1 << 20);
+        let mut fs = ListFs {
+            list_fn: |path: &Path| {
+                if path == Path::new("/") {
+                    vec![DirEntry {
+                        name: "f".to_string(),
+                        inode: 3,
+                        kind: EntryKind::Regular,
+                        size: 10,
+                    }]
+                } else {
+                    vec![]
+                }
+            },
+        };
+        let mut sink = RecordingSink::new(false);
+        walk_filesystem(&mut fs, &mut dev, &mut sink).unwrap();
+        assert_eq!(sink.log.len(), 1);
+        assert!(sink.log[0].starts_with("file /f 10 "), "{:?}", sink.log);
+    }
+}
+
+/// Shared fixtures for the walker tests here and in [`crate::merge`].
+/// (Which of them a build uses depends on the backends compiled in.)
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod walk_test_support {
+    use super::{RepackMeta, RepackSink};
+    use crate::Result;
+    use crate::block::{BlockDevice, MemoryBackend};
+    use crate::fs::{DeviceKind, XattrPair};
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    /// A [`MemoryBackend`] that counts every read reaching the device.
+    pub(crate) struct CountingDev {
+        pub(crate) inner: MemoryBackend,
+        pub(crate) reads: u64,
+    }
+
+    impl CountingDev {
+        pub(crate) fn new(inner: MemoryBackend) -> Self {
+            Self { inner, reads: 0 }
+        }
+    }
+
+    impl Read for CountingDev {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            self.inner.read(buf)
+        }
+    }
+
+    impl Write for CountingDev {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl Seek for CountingDev {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    impl BlockDevice for CountingDev {
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+        fn total_size(&self) -> u64 {
+            self.inner.total_size()
+        }
+        fn sync(&mut self) -> Result<()> {
+            self.inner.sync()
+        }
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            self.reads += 1;
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
+            self.inner.write_at(offset, buf)
+        }
+    }
+
+    /// A sink that records every call as one line — bodies included when
+    /// `bodies` is set (and only then does it ask for them).
+    pub(crate) struct RecordingSink {
+        pub(crate) bodies: bool,
+        pub(crate) log: Vec<String>,
+    }
+
+    impl RecordingSink {
+        pub(crate) fn new(bodies: bool) -> Self {
+            Self {
+                bodies,
+                log: Vec::new(),
+            }
+        }
+    }
+
+    fn fmt_meta(m: RepackMeta, x: &[XattrPair]) -> String {
+        let x: Vec<String> = x
+            .iter()
+            .map(|p| format!("{}={:?}", p.name, p.value))
+            .collect();
+        format!(
+            "{:o} {}:{} {}/{}/{} [{}]",
+            m.mode,
+            m.uid,
+            m.gid,
+            m.mtime,
+            m.atime,
+            m.ctime,
+            x.join(",")
+        )
+    }
+
+    impl RepackSink for RecordingSink {
+        fn put_dir(&mut self, path: &str, meta: RepackMeta, x: &[XattrPair]) -> Result<()> {
+            self.log.push(format!("dir {path} {}", fmt_meta(meta, x)));
+            Ok(())
+        }
+        fn put_file(
+            &mut self,
+            path: &str,
+            body: &mut dyn Read,
+            len: u64,
+            meta: RepackMeta,
+            x: &[XattrPair],
+        ) -> Result<()> {
+            let mut line = format!("file {path} {len} {}", fmt_meta(meta, x));
+            if self.bodies {
+                let mut b = Vec::new();
+                body.read_to_end(&mut b)?;
+                line.push_str(&format!(" body={b:?}"));
+            }
+            self.log.push(line);
+            Ok(())
+        }
+        fn put_symlink(
+            &mut self,
+            path: &str,
+            target: &str,
+            meta: RepackMeta,
+            x: &[XattrPair],
+        ) -> Result<()> {
+            self.log
+                .push(format!("symlink {path} -> {target} {}", fmt_meta(meta, x)));
+            Ok(())
+        }
+        fn put_device(
+            &mut self,
+            path: &str,
+            kind: DeviceKind,
+            major: u32,
+            minor: u32,
+            meta: RepackMeta,
+            x: &[XattrPair],
+        ) -> Result<()> {
+            self.log.push(format!(
+                "dev {path} {kind:?} {major}:{minor} {}",
+                fmt_meta(meta, x)
+            ));
+            Ok(())
+        }
+        fn put_hardlink(
+            &mut self,
+            path: &str,
+            target: &str,
+            meta: RepackMeta,
+            x: &[XattrPair],
+        ) -> Result<bool> {
+            self.log
+                .push(format!("link {path} => {target} {}", fmt_meta(meta, x)));
+            Ok(true)
+        }
+        fn reads_bodies(&self) -> bool {
+            self.bodies
+        }
+        fn finish(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `log` with the recorded body bytes cut off each `file` line — what
+    /// a metadata-only walk of the same source records.
+    pub(crate) fn without_bodies(log: &[String]) -> Vec<String> {
+        log.iter()
+            .map(|l| match l.find(" body=") {
+                Some(i) => l[..i].to_string(),
+                None => l.clone(),
+            })
+            .collect()
+    }
+}
+
+#[cfg(all(test, feature = "ext"))]
+mod ext_walk_tests {
+    use super::walk_test_support::{CountingDev, RecordingSink, without_bodies};
+    use super::{walk_anyfs, walk_filesystem};
+    use crate::block::MemoryBackend;
+    use crate::fs::ext::{Ext, FormatOpts};
+    use crate::fs::{FileMeta, Filesystem, XattrPair};
+    use crate::inspect::AnyFs;
+    use std::path::Path;
+
+    const FILES: usize = 400;
+
+    /// An ext2 volume with one wide directory (`/d`, `FILES` small
+    /// files, one of them carrying an xattr), a nested directory, a
+    /// symlink and a hard link — everything the walker branches on.
+    fn wide_ext_image() -> MemoryBackend {
+        let opts = FormatOpts {
+            block_size: 1024,
+            blocks_count: 8192,
+            inodes_count: 1024,
+            ..FormatOpts::default()
+        };
+        let mut dev = MemoryBackend::new(opts.blocks_count as u64 * opts.block_size as u64);
+        let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+        let meta = |mode: u16| FileMeta {
+            mode,
+            uid: 1000,
+            gid: 100,
+            mtime: 1_700_000_000,
+            atime: 1_700_000_001,
+            ctime: 1_700_000_002,
+        };
+        let d = ext.add_dir_to(&mut dev, 2, b"d", meta(0o750)).unwrap();
+        let mut first = 0;
+        for i in 0..FILES {
+            let body = format!("body of file {i}\n").into_bytes();
+            let ino = ext
+                .add_file_to_streaming(
+                    &mut dev,
+                    d,
+                    format!("file_{i:04}").as_bytes(),
+                    &mut body.as_slice(),
+                    body.len() as u64,
+                    meta(0o640),
+                )
+                .unwrap();
+            if i == 0 {
+                first = ino;
+            }
+        }
+        ext.add_link_to(&mut dev, d, b"zz_link", first).unwrap();
+        let sub = ext.add_dir_to(&mut dev, d, b"sub", meta(0o700)).unwrap();
+        ext.add_symlink_to(&mut dev, sub, b"sym", b"../file_0001", meta(0o777))
+            .unwrap();
+        Filesystem::set_xattrs(
+            &mut ext,
+            &mut dev,
+            Path::new("/d/file_0002"),
+            &[XattrPair {
+                name: "user.k".into(),
+                value: b"v".to_vec(),
+            }],
+        )
+        .unwrap();
+        ext.flush(&mut dev).unwrap();
+        dev
+    }
+
+    /// The image walk addresses an ext source by the inode numbers its
+    /// listing returned instead of re-resolving every path from the root
+    /// (three times per entry, each a linear scan of the parent
+    /// directory): the same entries, metadata, xattrs and bodies come out,
+    /// for a fraction of the device reads.
+    #[test]
+    fn ext_walk_by_inode_matches_path_walk_with_far_fewer_reads() {
+        let mem = wide_ext_image();
+
+        // Baseline: the trait-driven walk, path-addressed throughout.
+        let mut dev = CountingDev::new(mem.clone());
+        let mut ext = Ext::open(&mut dev).unwrap();
+        dev.reads = 0;
+        let mut by_path = RecordingSink::new(true);
+        walk_filesystem(&mut ext, &mut dev, &mut by_path).unwrap();
+        let path_reads = dev.reads;
+
+        let mut dev = CountingDev::new(mem);
+        let mut fs = AnyFs::open(&mut dev).unwrap();
+        assert!(matches!(fs, AnyFs::Ext(_)));
+        dev.reads = 0;
+        let mut by_inode = RecordingSink::new(true);
+        walk_anyfs(&mut fs, &mut dev, &mut by_inode).unwrap();
+        let inode_reads = dev.reads;
+
+        assert_eq!(by_inode.log, by_path.log);
+        // Sanity: the walk saw the whole tree.
+        assert!(by_inode.log.len() > FILES);
+        assert!(by_inode.log.iter().any(|l| l.contains("user.k")));
+        assert!(
+            by_inode
+                .log
+                .iter()
+                .any(|l| l.starts_with("link /d/zz_link"))
+        );
+        assert!(
+            by_inode
+                .log
+                .iter()
+                .any(|l| l.starts_with("symlink /d/sub/sym -> ../file_0001"))
+        );
+        assert!(
+            inode_reads * 3 < path_reads,
+            "inode walk read {inode_reads} times, path walk {path_reads}"
+        );
+    }
+
+    /// A sink that never reads bodies (sizing / analysis) makes the walk
+    /// skip opening each file: same entries and lengths, and at least one
+    /// read fewer per file than a body-reading walk.
+    #[test]
+    fn metadata_only_sink_skips_file_bodies() {
+        let mem = wide_ext_image();
+        let walk = |bodies: bool| {
+            let mut dev = CountingDev::new(mem.clone());
+            let mut fs = AnyFs::open(&mut dev).unwrap();
+            dev.reads = 0;
+            let mut sink = RecordingSink::new(bodies);
+            walk_anyfs(&mut fs, &mut dev, &mut sink).unwrap();
+            (sink.log, dev.reads)
+        };
+        let (with_bodies, body_reads) = walk(true);
+        let (meta_only, meta_reads) = walk(false);
+        assert_eq!(meta_only, without_bodies(&with_bodies));
+        assert!(
+            meta_reads + FILES as u64 <= body_reads,
+            "metadata-only walk read {meta_reads} times, body walk {body_reads}"
+        );
     }
 }
