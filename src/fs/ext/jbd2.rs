@@ -361,6 +361,55 @@ pub(crate) fn write_journal_block(
     Ok(())
 }
 
+/// Write `(journal block index, bytes)` pairs in order, merging runs of
+/// consecutive indices whose physical blocks are contiguous (one mapping
+/// walk per run, see [`crate::fs::ext::Ext::file_block_run`]) into a
+/// single device write. Errors on an unmapped index like
+/// [`write_journal_block`].
+fn write_journal_blocks(
+    ext: &super::Ext,
+    dev: &mut dyn BlockDevice,
+    journal_inode: &super::Inode,
+    items: &[(u32, &[u8])],
+) -> Result<()> {
+    /// Most journal blocks merged into one write.
+    const MAX_RUN: usize = 256;
+    let bs = ext.layout.block_size as usize;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < items.len() {
+        let idx0 = items[i].0;
+        let run = ext.file_block_run(dev, journal_inode, idx0)?;
+        if run.phys == 0 {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: journal block {idx0} unmapped"
+            )));
+        }
+        let mut j = i + 1;
+        while j < items.len()
+            && j - i < MAX_RUN
+            && ((j - i) as u32) < run.len
+            && idx0.checked_add((j - i) as u32) == Some(items[j].0)
+            && items[j - 1].1.len() == bs
+            && items[j].1.len() == bs
+        {
+            j += 1;
+        }
+        let off = run.phys as u64 * bs as u64;
+        if j == i + 1 {
+            dev.write_at(off, items[i].1)?;
+        } else {
+            buf.clear();
+            for (_, bytes) in &items[i..j] {
+                buf.extend_from_slice(bytes);
+            }
+            dev.write_at(off, &buf)?;
+        }
+        i = j;
+    }
+    Ok(())
+}
+
 /// `true` when transaction id `a` is at or after `b`, accounting for the
 /// 32-bit wrap. Mirrors the kernel's `tid_geq()`.
 fn tid_geq(a: u32, b: u32) -> bool {
@@ -684,7 +733,10 @@ pub(crate) fn write_transaction(
         )));
     }
 
-    let mut idx = start_idx;
+    // Lay the transaction out first — (descriptor, its data blocks) per
+    // chunk, then the commit — so it can be written a contiguous run of
+    // journal blocks at a time rather than one device write per block.
+    let mut chunks: Vec<(Vec<u8>, &[JournalBlock])> = Vec::with_capacity(n_descs);
     let mut chunk_start = 0usize;
     let mut is_first_desc = true;
     while chunk_start < blocks.len().max(1) {
@@ -698,14 +750,7 @@ pub(crate) fn write_transaction(
         let is_last_desc = chunk_end == blocks.len();
 
         let desc = encode_descriptor_block(bs, tid, chunk, &jsb.uuid, is_first_desc, is_last_desc);
-        write_journal_block(ext, dev, journal_inode, idx, &desc)?;
-        idx = ring_next(idx, jsb);
-
-        for jb in chunk {
-            debug_assert_eq!(jb.bytes.len(), bs as usize, "journal payload wrong size");
-            write_journal_block(ext, dev, journal_inode, idx, &jb.bytes)?;
-            idx = ring_next(idx, jsb);
-        }
+        chunks.push((desc, chunk));
 
         chunk_start = chunk_end;
         is_first_desc = false;
@@ -716,11 +761,22 @@ pub(crate) fn write_transaction(
             break;
         }
     }
-
-    // Commit.
     let commit = encode_commit_block(bs, tid, commit_sec, commit_nsec);
-    write_journal_block(ext, dev, journal_inode, idx, &commit)?;
+
+    let mut items: Vec<(u32, &[u8])> = Vec::with_capacity(need as usize);
+    let mut idx = start_idx;
+    for (desc, chunk) in &chunks {
+        items.push((idx, desc));
+        idx = ring_next(idx, jsb);
+        for jb in chunk.iter() {
+            debug_assert_eq!(jb.bytes.len(), bs as usize, "journal payload wrong size");
+            items.push((idx, &jb.bytes));
+            idx = ring_next(idx, jsb);
+        }
+    }
+    items.push((idx, &commit));
     let after = ring_next(idx, jsb);
+    write_journal_blocks(ext, dev, journal_inode, &items)?;
 
     // Bump the in-memory copy of the journal SB. Caller writes it back
     // at the right moment (after the commit block hits disk).

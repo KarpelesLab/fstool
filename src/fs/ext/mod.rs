@@ -2285,10 +2285,7 @@ impl Ext {
         if self.has_journal() && !self.bootstrap {
             self.commit_journal_and_checkpoint(dev, &images)?;
         } else {
-            for (blk, bytes) in &images {
-                let bs = self.layout.block_size as u64;
-                dev.write_at(*blk as u64 * bs, bytes)?;
-            }
+            write_block_images(dev, &images, self.layout.block_size)?;
         }
 
         // Backup SB copies and the primary SB. The primary SB is the very
@@ -2529,36 +2526,67 @@ impl Ext {
         // staged inodes in that range are laid over zeros instead of the
         // on-disk garbage.
         let mut zero_tail: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        // Each group's tail is registered once, not once per staged inode
+        // (which cost inodes x table blocks map inserts).
+        let mut tail_groups: std::collections::HashSet<u32> = std::collections::HashSet::new();
         for (ino, inode) in &self.inodes {
             let (group, idx_in_group) = self.inode_location(*ino);
             let table_block = self.layout.groups[group as usize].inode_table;
             let block_off = idx_in_group / inodes_per_block;
             let blk = table_block + block_off;
             by_block.entry(blk).or_default().push((*ino, inode));
-            if let Some(from) = self.groups[group as usize].zero_itable_from {
+            if let Some(from) = self.groups[group as usize].zero_itable_from
+                && tail_groups.insert(group)
+            {
                 for k in from..self.layout.inode_table_blocks {
                     zero_tail.insert(table_block + k, k);
                 }
             }
         }
-        for (blk, slots) in by_block {
-            // RMW: start from the current on-disk content — unless the
-            // block sits in a never-zeroed table tail, in which case it
-            // starts from zeros. We avoid touching staged data_blocks here
-            // because inode-table blocks are not staged in `data_blocks`
-            // (only dirs / extent leaves / indirects are).
-            let mut buf = vec![0u8; bs as usize];
-            if zero_tail.remove(&blk).is_none() {
-                dev.read_at(blk as u64 * bs, &mut buf)?;
+        // RMW: each block starts from its current on-disk content — unless
+        // it sits in a never-zeroed table tail, in which case it starts
+        // from zeros. We avoid touching staged data_blocks here because
+        // inode-table blocks are not staged in `data_blocks` (only dirs /
+        // extent leaves / indirects are). Runs of consecutive table blocks
+        // that need reading are fetched with one device read each.
+        let blocks: Vec<(u32, Vec<(u32, &Inode)>)> = by_block.into_iter().collect();
+        let needs_read: Vec<bool> = blocks
+            .iter()
+            .map(|(blk, _)| zero_tail.remove(blk).is_none())
+            .collect();
+        let bsz = bs as usize;
+        let mut run_buf: Vec<u8> = Vec::new();
+        let mut i = 0usize;
+        while i < blocks.len() {
+            let start = blocks[i].0;
+            let mut j = i + 1;
+            if needs_read[i] {
+                while j < blocks.len()
+                    && j - i < METADATA_IO_RUN_BLOCKS
+                    && needs_read[j]
+                    && start.checked_add((j - i) as u32) == Some(blocks[j].0)
+                {
+                    j += 1;
+                }
+                run_buf.resize((j - i) * bsz, 0);
+                dev.read_at(start as u64 * bs, &mut run_buf)?;
             }
-            for (ino, inode) in slots {
-                let (_, idx_in_group) = self.inode_location(ino);
-                let inblock_idx = idx_in_group % inodes_per_block;
-                let off = (inblock_idx as u64 * inode_size) as usize;
-                let slot = &mut buf[off..off + inode_size as usize];
-                self.encode_inode_into(ino, inode, slot);
+            for (k, (blk, slots)) in blocks[i..j].iter().enumerate() {
+                let mut buf = if needs_read[i] {
+                    run_buf[k * bsz..(k + 1) * bsz].to_vec()
+                } else {
+                    vec![0u8; bsz]
+                };
+                for &(ino, inode) in slots {
+                    let (_, idx_in_group) = self.inode_location(ino);
+                    let inblock_idx = idx_in_group % inodes_per_block;
+                    let off = (inblock_idx as u64 * inode_size) as usize;
+                    let slot = &mut buf[off..off + inode_size as usize];
+                    self.encode_inode_into(ino, inode, slot);
+                }
+                out.push((*blk, buf));
             }
-            out.push((blk, buf));
+            i = j;
         }
         // Remaining never-zeroed tail blocks with no staged inode of
         // their own still get zeroed.
@@ -2660,9 +2688,7 @@ impl Ext {
         };
         let need = n_descs + images.len() + 1;
         if need > avail {
-            for (blk, bytes) in images {
-                dev.write_at(*blk as u64 * bs as u64, bytes)?;
-            }
+            write_block_images(dev, images, bs)?;
             return Ok(());
         }
 
@@ -2703,10 +2729,7 @@ impl Ext {
         dev.sync()?;
 
         // Checkpoint: write each block image to its FS-home location.
-        let bs64 = bs as u64;
-        for (blk, bytes) in images {
-            dev.write_at(*blk as u64 * bs64, bytes)?;
-        }
+        write_block_images(dev, images, bs)?;
         dev.sync()?;
 
         // Mark the journal clean: s_start = 0, s_sequence = tid + 1. A
@@ -2899,27 +2922,55 @@ impl Ext {
         );
         inode.set_file_size(len);
 
-        // Stream one block at a time. Each block is read into a fixed
-        // buffer (the file is never fully resident in memory). In sparse
-        // mode an all-zero block becomes a hole: `data_blocks[i] == 0`
-        // means logical block i is unallocated and reads back as zero.
-        let mut buf = vec![0u8; bs as usize];
+        // Stream through a fixed buffer of up to STREAM_CHUNK_BLOCKS
+        // blocks (the file is never fully resident in memory). Blocks are
+        // allocated one by one in file order, exactly as a block-at-a-time
+        // loop would, and each run of physically consecutive blocks in a
+        // chunk lands with one device write. In sparse mode an all-zero
+        // block becomes a hole: `data_blocks[i] == 0` means logical block
+        // i is unallocated and reads back as zero. The final partial
+        // block writes only the file's bytes, as before.
+        let bsz = bs as usize;
+        let chunk_cap = (n_data_blocks as usize).clamp(1, STREAM_CHUNK_BLOCKS);
+        let mut buf = vec![0u8; bsz * chunk_cap];
         let mut data_blocks = Vec::with_capacity(n_data_blocks as usize);
         let mut remaining = len;
         let mut allocated_data = 0u32;
-        for _ in 0..n_data_blocks {
-            let to_read = remaining.min(bs as u64) as usize;
-            buf.fill(0);
-            reader.read_exact(&mut buf[..to_read])?;
-            if self.sparse && buf.iter().all(|&b| b == 0) {
-                data_blocks.push(0);
-            } else {
-                let blk = self.alloc_data_block()?;
-                dev.write_at(blk as u64 * bs as u64, &buf[..to_read])?;
-                data_blocks.push(blk);
-                allocated_data += 1;
+        let mut blocks_left = n_data_blocks as usize;
+        while blocks_left > 0 {
+            let nb = blocks_left.min(chunk_cap);
+            let chunk_bytes = remaining.min((nb * bsz) as u64) as usize;
+            let chunk = &mut buf[..nb * bsz];
+            chunk[chunk_bytes..].fill(0);
+            reader.read_exact(&mut chunk[..chunk_bytes])?;
+            // Pending run: (first physical block, first block index in chunk).
+            let mut run: Option<(u32, usize)> = None;
+            for k in 0..nb {
+                let block = &chunk[k * bsz..(k + 1) * bsz];
+                let phys = if self.sparse && block.iter().all(|&b| b == 0) {
+                    0
+                } else {
+                    allocated_data += 1;
+                    self.alloc_data_block()?
+                };
+                data_blocks.push(phys);
+                let extends = matches!(run, Some((p, from)) if phys != 0
+                    && p.checked_add((k - from) as u32) == Some(phys));
+                if !extends {
+                    if let Some((p, from)) = run.take() {
+                        let end = (k * bsz).min(chunk_bytes);
+                        dev.write_at(p as u64 * bs as u64, &chunk[from * bsz..end])?;
+                    }
+                    if phys != 0 {
+                        run = Some((phys, k));
+                    }
+                }
             }
-            remaining -= to_read as u64;
+            if let Some((p, from)) = run {
+                dev.write_at(p as u64 * bs as u64, &chunk[from * bsz..chunk_bytes])?;
+            }
+            remaining -= chunk_bytes as u64;
+            blocks_left -= nb;
         }
         debug_assert_eq!(remaining, 0);
 
@@ -5846,6 +5897,52 @@ fn dir_block_append_space(block: &[u8], with_filetype: bool, usable: usize) -> R
     } else {
         tail_room
     })
+}
+
+/// Blocks of file data buffered per device write by
+/// [`Ext::add_file_to_streaming`] (256 KiB at 4 KiB blocks).
+const STREAM_CHUNK_BLOCKS: usize = 64;
+
+/// Most blocks one coalesced metadata read or write covers.
+const METADATA_IO_RUN_BLOCKS: usize = 256;
+
+/// Write `(block, image)` pairs (sorted by block, as
+/// `collect_metadata_images` returns them) to their home locations,
+/// merging runs of consecutive whole-block images into one device write
+/// each. Same bytes, same order; far fewer calls (bitmaps, GDT copies
+/// and inode-table blocks sit next to each other).
+fn write_block_images(
+    dev: &mut dyn BlockDevice,
+    images: &[(u32, Vec<u8>)],
+    block_size: u32,
+) -> Result<()> {
+    let bs = block_size as usize;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < images.len() {
+        let start = images[i].0;
+        let mut j = i + 1;
+        while j < images.len()
+            && j - i < METADATA_IO_RUN_BLOCKS
+            && images[j - 1].1.len() == bs
+            && images[j].1.len() == bs
+            && start.checked_add((j - i) as u32) == Some(images[j].0)
+        {
+            j += 1;
+        }
+        let off = start as u64 * bs as u64;
+        if j == i + 1 {
+            dev.write_at(off, &images[i].1)?;
+        } else {
+            buf.clear();
+            for (_, bytes) in &images[i..j] {
+                buf.extend_from_slice(bytes);
+            }
+            dev.write_at(off, &buf)?;
+        }
+        i = j;
+    }
+    Ok(())
 }
 
 fn popcount_bits(bm: &[u8], start: u32, end: u32) -> u32 {

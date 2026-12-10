@@ -299,7 +299,7 @@ fn list_reads_each_inode_table_block_once() {
         assert!(matches!(e.kind, crate::fs::EntryKind::Regular));
     }
     assert_eq!(listed.len(), 400 + 3, "., .., lost+found and the files");
-    // 400 inodes at 256 bytes = 25 table blocks, plus the directory's
+    // 400 inodes at 128 bytes = 13 table blocks, plus the directory's
     // own inode and blocks. Per-entry reads would be > 400.
     assert!(
         dev.reads <= 40,
@@ -433,4 +433,80 @@ fn growing_a_directory_does_not_rescan_full_blocks() {
         let name = format!("f{i:05}");
         assert!(listed.iter().any(|e| e.name == name), "{name} missing");
     }
+}
+
+/// A journaled flush wrote every metadata block twice (journal copy,
+/// then home location) with one device write per block. Consecutive
+/// blocks — the journal ring, bitmaps, inode-table runs — now go out as
+/// one write each.
+#[test]
+fn journaled_flush_coalesces_writes() {
+    let (mut ext, mut dev) = format(FsKind::Ext4, 4096, 8192, 1024);
+    let mut inos = Vec::new();
+    for i in 0..300u32 {
+        inos.push(add_file(&mut ext, &mut dev, &format!("g{i:03}"), b"k"));
+    }
+    dev.reset();
+    ext.flush(&mut dev).unwrap();
+    let blocks_written = dev.write_bytes / 4096;
+    // ~10 inode-table blocks (128-byte inodes) + bitmaps + GDT + root
+    // dir blocks, each written to the journal and then home.
+    assert!(blocks_written >= 24, "only {blocks_written} blocks written");
+    assert!(
+        dev.writes <= 24,
+        "{} device writes for {blocks_written} blocks",
+        dev.writes
+    );
+
+    // Still a clean, readable image.
+    let re = Ext::open(&mut dev).unwrap();
+    for (i, ino) in inos.iter().enumerate() {
+        assert_eq!(
+            re.lookup_dir_entry(
+                &mut dev,
+                constants::INO_ROOT_DIR,
+                format!("g{i:03}").as_bytes()
+            )
+            .unwrap(),
+            Some(*ino)
+        );
+    }
+    assert_eq!(read_whole(&re, &mut dev, inos[299], 1), b"k");
+}
+
+/// Same for the unjournaled (ext2) path, and for inode-table RMW reads.
+#[test]
+fn ext2_flush_coalesces_reads_and_writes() {
+    let (mut ext, mut dev) = format(FsKind::Ext2, 1024, 8192, 2048);
+    for i in 0..400u32 {
+        add_file(&mut ext, &mut dev, &format!("h{i:03}"), b"k");
+    }
+    dev.reset();
+    ext.flush(&mut dev).unwrap();
+    // 400 inodes at 128 bytes on 1 KiB blocks = 50 table blocks.
+    assert!(dev.write_bytes / 1024 >= 50);
+    assert!(dev.writes <= 20, "{} device writes", dev.writes);
+    assert!(dev.reads <= 10, "{} device reads", dev.reads);
+    let re = Ext::open(&mut dev).unwrap();
+    let listed = re.list_inode(&mut dev, constants::INO_ROOT_DIR).unwrap();
+    assert_eq!(listed.len(), 400 + 3);
+}
+
+/// Regular-file data streamed into the image went out one device write
+/// per block; it now goes out a buffered chunk at a time.
+#[test]
+fn streaming_file_data_is_written_in_chunks() {
+    let (mut ext, mut dev) = format(FsKind::Ext4, 4096, 4096, 256);
+    let body = pattern(1024 * 1024 + 5, 9);
+    dev.reset();
+    let ino = add_file(&mut ext, &mut dev, "blob", &body);
+    // 257 blocks, 64 per chunk: 5 writes.
+    assert!(
+        dev.writes <= 8,
+        "{} device writes for 257 blocks",
+        dev.writes
+    );
+    ext.flush(&mut dev).unwrap();
+    let re = Ext::open(&mut dev).unwrap();
+    assert_eq!(read_whole(&re, &mut dev, ino, body.len()), body);
 }
