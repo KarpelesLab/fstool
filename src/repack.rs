@@ -770,18 +770,99 @@ fn xattrs_to_tar(xattrs: &[XattrPair]) -> Vec<Xattr> {
 /// the trait. `lossy` (set for FAT/exFAT) drops symlinks / devices /
 /// xattrs the destination can't represent instead of erroring.
 pub struct FsSink<'a> {
-    dst: &'a mut dyn Filesystem,
+    dst: SinkDst<'a>,
     dev: &'a mut dyn BlockDevice,
     lossy: bool,
+    /// Ext destinations only: the inode of each non-directory entry this
+    /// sink created, by the path it was created at, so a hard link to it
+    /// links that inode directly instead of resolving the target path
+    /// (a scan of its directory per link: O(N²) for N links into a wide
+    /// directory). Starts over when it reaches [`LINK_INODES_MAX`]
+    /// entries; a target not in it resolves through the trait as before.
+    #[cfg(feature = "ext")]
+    link_inodes: std::collections::HashMap<String, u32>,
+}
+
+/// Cap on [`FsSink`]'s remembered entry inodes (~100 bytes each).
+#[cfg(feature = "ext")]
+const LINK_INODES_MAX: usize = 256 * 1024;
+
+/// Where an [`FsSink`] writes: any filesystem through the trait, or an
+/// ext one it can also address by inode.
+enum SinkDst<'a> {
+    Dyn(&'a mut dyn Filesystem),
+    #[cfg(feature = "ext")]
+    Ext(&'a mut Ext),
+}
+
+impl SinkDst<'_> {
+    fn fs(&mut self) -> &mut dyn Filesystem {
+        match self {
+            Self::Dyn(fs) => &mut **fs,
+            #[cfg(feature = "ext")]
+            Self::Ext(ext) => &mut **ext,
+        }
+    }
 }
 
 impl<'a> FsSink<'a> {
     pub fn new(dst: &'a mut dyn Filesystem, dev: &'a mut dyn BlockDevice) -> Self {
+        Self::with_dst(SinkDst::Dyn(dst), dev)
+    }
+
+    /// A sink into an ext filesystem. Behaves exactly like [`Self::new`],
+    /// except that a hard link to an entry this sink created links the
+    /// remembered inode directly instead of resolving the target's path
+    /// (one directory scan per link).
+    #[cfg(feature = "ext")]
+    pub fn new_ext(dst: &'a mut Ext, dev: &'a mut dyn BlockDevice) -> Self {
+        Self::with_dst(SinkDst::Ext(dst), dev)
+    }
+
+    fn with_dst(dst: SinkDst<'a>, dev: &'a mut dyn BlockDevice) -> Self {
         Self {
             dst,
             dev,
             lossy: false,
+            #[cfg(feature = "ext")]
+            link_inodes: std::collections::HashMap::new(),
         }
+    }
+
+    /// Remember the inode of the entry just created at `path` (ext only:
+    /// the driver resolves its last-created entry without any I/O).
+    fn note_created(&mut self, path: &str) {
+        #[cfg(feature = "ext")]
+        if let SinkDst::Ext(ext) = &mut self.dst
+            && let Ok(ino) = ext.path_to_inode_cached(self.dev, path)
+        {
+            remember_inode(&mut self.link_inodes, path, ino);
+        }
+        #[cfg(not(feature = "ext"))]
+        let _ = path;
+    }
+
+    /// Link `path` to the remembered inode of `target` when there is
+    /// one. `Ok(false)` when not applicable (non-ext destination, target
+    /// not remembered, a path `Ext::hardlink` would refuse): the caller goes
+    /// through the trait.
+    fn link_remembered(&mut self, path: &str, target: &str) -> Result<bool> {
+        #[cfg(feature = "ext")]
+        if let SinkDst::Ext(ext) = &mut self.dst
+            && let Some(&ino) = self.link_inodes.get(target)
+            && let Ok((parent, name)) = crate::fs::ext::split_path(Path::new(path))
+            && let Some(parent) = parent.to_str()
+        {
+            // What `Ext::hardlink` does once it has the target's inode.
+            ext.check_writable()?;
+            let dir = ext.path_to_inode_cached(self.dev, parent)?;
+            ext.add_link_to(self.dev, dir, name.as_bytes(), ino)?;
+            remember_inode(&mut self.link_inodes, path, ino);
+            return Ok(true);
+        }
+        #[cfg(not(feature = "ext"))]
+        let _ = (path, target);
+        Ok(false)
     }
 
     /// Mark the destination as metadata-poor (FAT/exFAT): unrepresentable
@@ -798,7 +879,7 @@ impl<'a> FsSink<'a> {
         if xattrs.is_empty() {
             return Ok(());
         }
-        match self.dst.set_xattrs(self.dev, Path::new(path), xattrs) {
+        match self.dst.fs().set_xattrs(self.dev, Path::new(path), xattrs) {
             Ok(()) => Ok(()),
             Err(crate::Error::Unsupported(_)) => Ok(()),
             Err(e) if self.lossy => {
@@ -823,9 +904,20 @@ impl<'a> FsSink<'a> {
     }
 }
 
+/// Record `path` → `ino` in an [`FsSink`]'s link-target map, starting
+/// over once it is full.
+#[cfg(feature = "ext")]
+fn remember_inode(map: &mut std::collections::HashMap<String, u32>, path: &str, ino: u32) {
+    if map.len() >= LINK_INODES_MAX && !map.contains_key(path) {
+        map.clear();
+    }
+    map.insert(path.to_string(), ino);
+}
+
 impl RepackSink for FsSink<'_> {
     fn put_dir(&mut self, path: &str, meta: RepackMeta, xattrs: &[XattrPair]) -> Result<()> {
         self.dst
+            .fs()
             .create_dir(self.dev, Path::new(path), meta.to_file_meta())?;
         self.apply_xattrs(path, xattrs)
     }
@@ -839,7 +931,7 @@ impl RepackSink for FsSink<'_> {
             mtime: Some(meta.mtime),
             ctime: Some(meta.ctime),
         };
-        match self.dst.set_attrs(self.dev, Path::new(path), attrs) {
+        match self.dst.fs().set_attrs(self.dev, Path::new(path), attrs) {
             // A metadata-poor destination keeps whatever it stored at
             // creation; the directory itself is already there.
             Ok(()) | Err(crate::Error::Unsupported(_)) => {}
@@ -852,7 +944,10 @@ impl RepackSink for FsSink<'_> {
     }
 
     fn remove_existing(&mut self, path: &str) -> Result<()> {
-        match self.dst.remove(self.dev, Path::new(path)) {
+        // The path stops naming the remembered inode either way.
+        #[cfg(feature = "ext")]
+        self.link_inodes.remove(path);
+        match self.dst.fs().remove(self.dev, Path::new(path)) {
             Ok(()) => Ok(()),
             // Backends report a missing entry as `Io(NotFound)` or an
             // `InvalidArgument("no such entry")`; a lossy sink may also
@@ -872,13 +967,14 @@ impl RepackSink for FsSink<'_> {
         meta: RepackMeta,
         xattrs: &[XattrPair],
     ) -> Result<()> {
-        self.dst.create_file_streaming(
+        self.dst.fs().create_file_streaming(
             self.dev,
             Path::new(path),
             body,
             len,
             meta.to_file_meta(),
         )?;
+        self.note_created(path);
         self.apply_xattrs(path, xattrs)
     }
 
@@ -889,13 +985,17 @@ impl RepackSink for FsSink<'_> {
         meta: RepackMeta,
         xattrs: &[XattrPair],
     ) -> Result<()> {
-        let r = self.dst.create_symlink(
+        let r = self.dst.fs().create_symlink(
             self.dev,
             Path::new(path),
             Path::new(target),
             meta.to_file_meta(),
         );
+        let created = r.is_ok();
         self.lossy_ok(path, "symlink", r)?;
+        if created {
+            self.note_created(path);
+        }
         self.apply_xattrs(path, xattrs)
     }
 
@@ -908,7 +1008,7 @@ impl RepackSink for FsSink<'_> {
         meta: RepackMeta,
         xattrs: &[XattrPair],
     ) -> Result<()> {
-        let r = self.dst.create_device(
+        let r = self.dst.fs().create_device(
             self.dev,
             Path::new(path),
             kind,
@@ -916,7 +1016,11 @@ impl RepackSink for FsSink<'_> {
             minor,
             meta.to_file_meta(),
         );
+        let created = r.is_ok();
         self.lossy_ok(path, "device node", r)?;
+        if created {
+            self.note_created(path);
+        }
         self.apply_xattrs(path, xattrs)
     }
 
@@ -927,8 +1031,12 @@ impl RepackSink for FsSink<'_> {
         _meta: RepackMeta,
         _xattrs: &[XattrPair],
     ) -> Result<bool> {
+        if self.link_remembered(path, target)? {
+            return Ok(true);
+        }
         match self
             .dst
+            .fs()
             .hardlink(self.dev, Path::new(target), Path::new(path))
         {
             Ok(()) => Ok(true),
@@ -952,23 +1060,24 @@ impl RepackSink for FsSink<'_> {
         // (FAT/exFAT) path reaches here, where it's a clean fallback.
         let mut buf = Vec::new();
         {
-            let mut r = self.dst.read_file(self.dev, Path::new(target))?;
+            let mut r = self.dst.fs().read_file(self.dev, Path::new(target))?;
             r.read_to_end(&mut buf).map_err(crate::Error::from)?;
         }
         let len = buf.len() as u64;
         let mut cur = std::io::Cursor::new(buf);
-        self.dst.create_file_streaming(
+        self.dst.fs().create_file_streaming(
             self.dev,
             Path::new(path),
             &mut cur,
             len,
             meta.to_file_meta(),
         )?;
+        self.note_created(path);
         self.apply_xattrs(path, xattrs)
     }
 
     fn finish(&mut self) -> Result<()> {
-        self.dst.flush(self.dev)
+        self.dst.fs().flush(self.dev)
     }
 }
 
@@ -1979,7 +2088,7 @@ pub fn populate_ext_from_source(
     dst: &mut Ext,
     source: &Source,
 ) -> Result<()> {
-    let mut sink = FsSink::new(dst, dst_dev);
+    let mut sink = FsSink::new_ext(dst, dst_dev);
     walk_source_into_sink(source, &mut sink)
 }
 
@@ -3156,6 +3265,153 @@ mod ext_walk_tests {
             inode_reads * 3 < path_reads,
             "inode walk read {inode_reads} times, path walk {path_reads}"
         );
+    }
+
+    /// Device wrapper whose read-byte counter is shared, so a test can
+    /// sample it while a sink holds the device.
+    struct SharedReads {
+        inner: MemoryBackend,
+        read_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl std::io::Read for SharedReads {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read_bytes
+                .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    impl std::io::Write for SharedReads {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl std::io::Seek for SharedReads {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    impl crate::block::BlockDevice for SharedReads {
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+        fn total_size(&self) -> u64 {
+            self.inner.total_size()
+        }
+        fn zero_range(&mut self, offset: u64, len: u64) -> crate::Result<()> {
+            self.inner.zero_range(offset, len)
+        }
+        fn sync(&mut self) -> crate::Result<()> {
+            self.inner.sync()
+        }
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> crate::Result<()> {
+            self.read_bytes
+                .fetch_add(buf.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> crate::Result<()> {
+            self.inner.write_at(offset, buf)
+        }
+    }
+
+    /// Hard links through an ext [`super::FsSink`] to entries it created
+    /// link the remembered inode: no scan of the target's (wide)
+    /// directory per link, which made N links O(N × dir size) in reads
+    /// once the directory had landed on the device. A path removed via
+    /// `remove_existing` is forgotten.
+    #[test]
+    fn fs_sink_hardlinks_skip_target_lookups() {
+        use super::{FsSink, RepackMeta, RepackSink};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let opts = FormatOpts {
+            block_size: 1024,
+            blocks_count: 16384,
+            inodes_count: 8192,
+            ..FormatOpts::default()
+        };
+        let counter = Arc::new(AtomicU64::new(0));
+        let mut dev = SharedReads {
+            inner: MemoryBackend::new(opts.blocks_count as u64 * opts.block_size as u64),
+            read_bytes: counter.clone(),
+        };
+        let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+        let meta = RepackMeta {
+            mode: 0o644,
+            uid: 1,
+            gid: 2,
+            mtime: 1_700_000_000,
+            atime: 1_700_000_000,
+            ctime: 1_700_000_000,
+        };
+        let n = 4000usize;
+        let link_bytes;
+        {
+            let mut sink = FsSink::new_ext(&mut ext, &mut dev);
+            sink.put_dir(
+                "/w",
+                RepackMeta {
+                    mode: 0o755,
+                    ..meta
+                },
+                &[],
+            )
+            .unwrap();
+            for i in 0..n {
+                sink.put_file(&format!("/w/f{i:05}"), &mut std::io::empty(), 0, meta, &[])
+                    .unwrap();
+            }
+            // Land everything on the device: from here a scan of `/w`
+            // (~63 blocks) reads it back.
+            sink.finish().unwrap();
+            let before = counter.load(Ordering::Relaxed);
+            for i in 0..n {
+                let linked = sink
+                    .put_hardlink(&format!("/w/h{i:05}"), &format!("/w/f{i:05}"), meta, &[])
+                    .unwrap();
+                assert!(linked);
+            }
+            link_bytes = counter.load(Ordering::Relaxed) - before;
+
+            sink.put_file("/w/gone", &mut std::io::empty(), 0, meta, &[])
+                .unwrap();
+            sink.remove_existing("/w/gone").unwrap();
+            assert!(
+                sink.put_hardlink("/w/dangling", "/w/gone", meta, &[])
+                    .is_err()
+            );
+            sink.finish().unwrap();
+        }
+        // A scan per link averages ~30 blocks here (~120 MiB in all).
+        // Allow three cold 1 KiB blocks per link (inode table, bitmaps,
+        // block map) — still ~10x under the scans.
+        assert!(
+            link_bytes <= 3 * 1024 * n as u64,
+            "{link_bytes} bytes read making {n} hard links"
+        );
+
+        let mut dev = dev.inner;
+        let mut re = Ext::open(&mut dev).unwrap();
+        let w = re.path_to_inode(&mut dev, "/w").unwrap();
+        assert_eq!(re.list_inode(&mut dev, w).unwrap().len(), 2 * n + 2);
+        for i in [0, 1, n / 2, n - 1] {
+            let f = re
+                .getattr(&mut dev, Path::new(&format!("/w/f{i:05}")))
+                .unwrap();
+            let h = re
+                .getattr(&mut dev, Path::new(&format!("/w/h{i:05}")))
+                .unwrap();
+            assert_eq!(f.inode, h.inode);
+            assert_eq!((f.nlink, h.nlink), (2, 2));
+        }
     }
 
     /// Writing entries through [`super::FsSink`] into an ext destination
