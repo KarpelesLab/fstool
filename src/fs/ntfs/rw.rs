@@ -680,14 +680,18 @@ impl<'a> NtfsFileHandle<'a> {
                             });
                         }
                         // A foreign allocation whose block straddles two
-                        // extents: apply the patch directly, unjournaled.
-                        Some(_) => super::writer::write_alloc_bytes(
-                            self.dev,
-                            &runs,
-                            self.cluster_size,
-                            byte_off,
-                            &block,
-                        )?,
+                        // extents: apply the patch directly, unjournaled
+                        // (and behind the INDX cache's back, so drop it).
+                        Some(_) => {
+                            self.fs.indx_cache.clear();
+                            super::writer::write_alloc_bytes(
+                                self.dev,
+                                &runs,
+                                self.cluster_size,
+                                byte_off,
+                                &block,
+                            )?
+                        }
                         None => break,
                     }
                 }

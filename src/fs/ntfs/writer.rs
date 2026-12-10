@@ -1286,6 +1286,14 @@ impl super::Ntfs {
     /// Write INDX block `raw` (fixup installed) at `byte_off` of an
     /// `$INDEX_ALLOCATION` with run list `runs`, keeping the INDX block
     /// cache in step.
+    ///
+    /// The write is skipped when the cache shows the device already
+    /// holds this block: a rebuilt `$I30` tree mostly reproduces the
+    /// blocks it had (every leaf before the first changed entry), so a
+    /// large directory taking a few more entries rewrites only the blocks
+    /// that changed. Equal fixed-up bytes mean equal on-disk bytes: the
+    /// fixed-up form keeps the USN in the update sequence array, and the
+    /// on-disk form is that with the USN stamped over each sector tail.
     fn write_alloc_block(
         &mut self,
         dev: &mut dyn BlockDevice,
@@ -1294,6 +1302,15 @@ impl super::Ntfs {
         mut raw: Vec<u8>,
     ) -> Result<()> {
         let cs = self.writer.as_ref().expect("writer present").cluster_size;
+        if let Some((disk, left)) = alloc_byte_to_disk(runs, cs, byte_off)
+            && left >= raw.len() as u64
+            && let Some(held) = self.indx_cache.get(disk, raw.len())
+        {
+            let mut fixed = raw.clone();
+            if mft::apply_fixup(&mut fixed, mft::NTFS_BLOCK_SIZE).is_ok() && fixed == held {
+                return Ok(());
+            }
+        }
         write_alloc_bytes(dev, runs, cs, byte_off, &raw)?;
         match alloc_byte_to_disk(runs, cs, byte_off) {
             Some((disk, left)) if left >= raw.len() as u64 => {

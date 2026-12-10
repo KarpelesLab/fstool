@@ -3252,3 +3252,73 @@ fn flush_rewrites_only_changed_bitmap_bytes() {
         .collect();
     assert_eq!(names, vec!["small".to_string()]);
 }
+
+/// Re-serializing a large promoted directory writes only the INDX blocks
+/// whose bytes changed: dropping or appending entries at the end of a
+/// ~70-block `$I30` tree touches the last leaf (and the nodes above it),
+/// not the whole tree, which every rebuild used to rewrite. The tree on
+/// disk stays exactly what a full rewrite would leave.
+#[test]
+fn large_directory_rebuild_writes_only_changed_index_blocks() {
+    const N: usize = 3000;
+    let (dev, mut ntfs) = fresh_volume(64 * 1024 * 1024);
+    let mut dev = WriteLog {
+        inner: dev,
+        writes: Vec::new(),
+    };
+    ntfs.create_dir(&mut dev, "/big", FileMeta::default())
+        .unwrap();
+    for i in 0..N {
+        put_file(&mut ntfs, &mut dev, &format!("/big/f{i:05}"), b"x", 0);
+    }
+    ntfs.flush(&mut dev).unwrap();
+    // Free room at the end of the tree so the appends below fit the
+    // existing allocation (a tree that outgrows it is relocated and
+    // rewritten in full).
+    for i in N - 20..N {
+        ntfs.remove(&mut dev, &format!("/big/f{i:05}")).unwrap();
+    }
+    ntfs.flush(&mut dev).unwrap();
+    let written = |dev: &WriteLog| dev.writes.iter().map(|&(_, l)| l).sum::<u64>();
+
+    // One more remove: a rebuild of the whole (~300 KiB) tree.
+    dev.writes.clear();
+    ntfs.remove(&mut dev, &format!("/big/f{:05}", N - 21))
+        .unwrap();
+    let n = written(&dev);
+    assert!(n <= 64 * 1024, "removing one entry wrote {n} bytes");
+
+    // Ten appended entries, serialized by the flush.
+    for i in N..N + 10 {
+        put_file(&mut ntfs, &mut dev, &format!("/big/f{i:05}"), b"y", 0);
+    }
+    dev.writes.clear();
+    ntfs.flush(&mut dev).unwrap();
+    let n = written(&dev);
+    assert!(
+        n <= 96 * 1024,
+        "flushing ten appended entries wrote {n} bytes"
+    );
+
+    let mut expect: Vec<String> = (0..N - 21)
+        .chain(N..N + 10)
+        .map(|i| format!("f{i:05}"))
+        .collect();
+    expect.sort();
+    let mut ro = Ntfs::open(&mut dev).unwrap();
+    let mut names: Vec<String> = ro
+        .list_path(&mut dev, "/big")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, expect);
+    for name in &expect {
+        ro.lookup_path(&mut dev, &format!("/big/{name}"))
+            .unwrap_or_else(|e| panic!("/big/{name}: {e}"));
+    }
+    for i in N - 21..N {
+        assert!(ro.lookup_path(&mut dev, &format!("/big/f{i:05}")).is_err());
+    }
+}
