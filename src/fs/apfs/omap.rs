@@ -282,21 +282,24 @@ fn scan_leaf_for_best(
     Ok(best)
 }
 
+/// Load the block at `paddr` through `cache`: a hit shares the cached
+/// copy (no 4 KiB copy per visited node), a miss reads it once.
 fn fetch_block<F>(
     paddr: u64,
     block_size: usize,
     read_block: &mut F,
     cache: &mut NodeCache,
-) -> crate::Result<Vec<u8>>
+) -> crate::Result<std::sync::Arc<Vec<u8>>>
 where
     F: FnMut(u64, &mut [u8]) -> crate::Result<()>,
 {
-    if let Some(b) = cache.get(paddr) {
-        return Ok(b.to_vec());
+    if let Some(b) = cache.get_shared(paddr) {
+        return Ok(b);
     }
     let mut buf = vec![0u8; block_size];
     read_block(paddr, &mut buf)?;
-    cache.put(paddr, buf.clone());
+    let buf = std::sync::Arc::new(buf);
+    cache.put_shared(paddr, buf.clone());
     Ok(buf)
 }
 

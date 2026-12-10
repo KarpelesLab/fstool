@@ -29,6 +29,7 @@
 //!      name bytes; we sort lexicographically by name.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use super::btree::{BTreeNode, NodeCache};
 use super::jrec::{
@@ -257,18 +258,19 @@ impl FsTreeCtx {
         Ok(v.paddr)
     }
 
-    /// Load an fs-tree node (by physical address) into a fresh owned
-    /// `Vec`, going through the LRU cache.
-    fn fetch_fs_block<F>(&mut self, paddr: u64, read_block: &mut F) -> crate::Result<Vec<u8>>
+    /// Load an fs-tree node (by physical address) through the LRU
+    /// cache. A hit shares the cached block instead of copying it.
+    fn fetch_fs_block<F>(&mut self, paddr: u64, read_block: &mut F) -> crate::Result<Arc<Vec<u8>>>
     where
         F: FnMut(u64, &mut [u8]) -> crate::Result<()>,
     {
-        if let Some(b) = self.fs_cache.get(paddr) {
-            return Ok(b.to_vec());
+        if let Some(b) = self.fs_cache.get_shared(paddr) {
+            return Ok(b);
         }
         let mut buf = vec![0u8; self.block_size];
         read_block(paddr, &mut buf)?;
-        self.fs_cache.put(paddr, buf.clone());
+        let buf = Arc::new(buf);
+        self.fs_cache.put_shared(paddr, buf.clone());
         Ok(buf)
     }
 }
@@ -297,13 +299,16 @@ where
     F: FnMut(u64, &mut [u8]) -> crate::Result<()>,
 {
     let (fixed_klen, _fixed_kv) = read_root_kv_sizes(fsroot_block);
-    let mut cur: Vec<u8> = fsroot_block.to_vec();
+    // The root is borrowed, children are shared out of the node cache:
+    // no node is copied on the way down.
+    let mut child: Option<Arc<Vec<u8>>> = None;
     // APFS B-tree levels strictly decrease root→leaf. Bound the descent so a
     // malicious image with a cyclic/corrupted fs-tree errors out instead of
     // looping forever.
     let mut prev_level: Option<u16> = None;
     for _ in 0..=MAX_BTREE_DEPTH {
-        let node = BTreeNode::decode(&cur)?;
+        let cur: &[u8] = child.as_deref().map_or(fsroot_block, |b| b.as_slice());
+        let node = BTreeNode::decode(cur)?;
         if let Some(pl) = prev_level
             && node.level >= pl
         {
@@ -318,7 +323,7 @@ where
         let idx = find_child_idx(&node, fixed_klen, target)?;
         let (_, child_vid) = node.child_entry_at(idx, fixed_klen)?;
         let paddr = ctx.resolve_vid(child_vid, read_block)?;
-        cur = ctx.fetch_fs_block(paddr, read_block)?;
+        child = Some(ctx.fetch_fs_block(paddr, read_block)?);
     }
     Err(crate::Error::InvalidImage(
         "apfs: fs-tree btree descent exceeded maximum depth".into(),
@@ -342,7 +347,7 @@ pub struct RangeScan {
     /// (top of stack) the cursor is the next *entry index* to yield;
     /// for internal nodes it's the index of the child we descended
     /// into last (we bump and re-descend on pop).
-    stack: Vec<(Vec<u8>, u32)>,
+    stack: Vec<(Arc<Vec<u8>>, u32)>,
     fixed_klen: usize,
     /// Stop predicate: the `(oid, kind)` to keep matching.
     stop_oid: u64,
@@ -362,8 +367,8 @@ impl RangeScan {
         F: FnMut(u64, &mut [u8]) -> crate::Result<()>,
     {
         let (fixed_klen, _) = read_root_kv_sizes(fsroot_block);
-        let mut stack: Vec<(Vec<u8>, u32)> = Vec::new();
-        let mut cur = fsroot_block.to_vec();
+        let mut stack: Vec<(Arc<Vec<u8>>, u32)> = Vec::new();
+        let mut cur = Arc::new(fsroot_block.to_vec());
         // Bound the initial descent: levels must strictly decrease and the
         // depth is capped, so a malicious cyclic tree errors instead of
         // looping / growing the stack without bound.
@@ -475,9 +480,10 @@ impl RangeScan {
     {
         loop {
             let parent_idx = self.stack.len() - 1;
+            // A reference-count bump, not a copy of the node.
             let (parent_bytes, cursor) = {
                 let (pb, c) = &self.stack[parent_idx];
-                (pb.clone(), *c)
+                (Arc::clone(pb), *c)
             };
             let parent = BTreeNode::decode(&parent_bytes)?;
             // The cursor on the parent was the *previously* descended

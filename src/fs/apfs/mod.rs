@@ -1056,10 +1056,12 @@ impl Apfs {
         // size to the container byte count — no valid file can be larger
         // than the device that holds it.
         let size = size.min(dev.total_size());
+        let disjoint = extents_are_disjoint(&extents);
         Ok(ApfsFileReader {
             dev,
             block_size: self.block_size,
             extents,
+            disjoint,
             size,
             cursor: 0,
         })
@@ -2624,6 +2626,11 @@ pub struct ApfsFileReader<'a> {
     block_size: u32,
     /// `(logical_addr, extent)` pairs sorted by logical_addr.
     extents: Vec<(u64, FileExtentVal)>,
+    /// `extents` are sorted, non-overlapping and none ends past
+    /// `u64::MAX` — true for every sane image — so the extent covering
+    /// an offset is unique and a binary search finds it. Otherwise
+    /// reads fall back to the first-match linear scan.
+    disjoint: bool,
     /// Logical file size (from `j_dstream.size`).
     size: u64,
     /// Logical cursor in the file.
@@ -2661,10 +2668,22 @@ impl<'a> std::io::Read for ApfsFileReader<'a> {
         if self.cursor >= self.size || buf.is_empty() {
             return Ok(0);
         }
-        // Find the extent that covers `cursor`. We scan linearly; real
-        // files have a small number of extents.
+        // Find the extent that covers `cursor`: a binary search over
+        // disjoint extents (a heavily fragmented file has thousands, and a
+        // linear scan per read made reading it quadratic).
         let mut covering: Option<(u64, FileExtentVal)> = None;
-        for &(la, ev) in &self.extents {
+        let linear: &[(u64, FileExtentVal)] = if self.disjoint {
+            let first_after = self.extents.partition_point(|(la, _)| *la <= self.cursor);
+            if let Some(&(la, ev)) = first_after.checked_sub(1).map(|i| &self.extents[i])
+                && self.cursor - la < ev.length
+            {
+                covering = Some((la, ev));
+            }
+            &[]
+        } else {
+            &self.extents
+        };
+        for &(la, ev) in linear {
             // `la + ev.length` is attacker-controlled (both from the on-disk
             // extent record) and can overflow u64; use a checked add so a
             // malformed extent end is simply treated as not covering rather
@@ -2683,12 +2702,16 @@ impl<'a> std::io::Read for ApfsFileReader<'a> {
         let (la, ev) = match covering {
             Some(pair) => pair,
             None => {
-                let next = self
-                    .extents
-                    .iter()
-                    .map(|(la, _)| *la)
-                    .find(|&la| la > self.cursor)
-                    .unwrap_or(self.size);
+                let next = if self.disjoint {
+                    let i = self.extents.partition_point(|(la, _)| *la <= self.cursor);
+                    self.extents.get(i).map_or(self.size, |(la, _)| *la)
+                } else {
+                    self.extents
+                        .iter()
+                        .map(|(la, _)| *la)
+                        .find(|&la| la > self.cursor)
+                        .unwrap_or(self.size)
+                };
                 let want = (next.min(self.size) - self.cursor).min(buf.len() as u64) as usize;
                 buf[..want].fill(0);
                 self.cursor += want as u64;
@@ -2724,6 +2747,23 @@ impl<'a> std::io::Read for ApfsFileReader<'a> {
         self.cursor += want as u64;
         Ok(want)
     }
+}
+
+/// Whether `extents` (as collected for a file) are sorted by logical
+/// address, non-overlapping and free of `u64` overflow at their ends —
+/// the precondition for [`ApfsFileReader`]'s binary search.
+fn extents_are_disjoint(extents: &[(u64, FileExtentVal)]) -> bool {
+    let mut prev_end = 0u64;
+    for &(la, ev) in extents {
+        let Some(end) = la.checked_add(ev.length) else {
+            return false;
+        };
+        if la < prev_end {
+            return false;
+        }
+        prev_end = end;
+    }
+    true
 }
 
 /// Walk the dumped fs-tree record list, find the `INODE` record for
@@ -3998,5 +4038,112 @@ mod tests {
             .read_to_end(&mut buf)
             .unwrap();
         assert_eq!(buf, b"v2-final-payload-here");
+    }
+
+    /// The reader binary-searches disjoint extents; it must return
+    /// exactly what the first-match linear scan returns, for sequential
+    /// reads of any size, seeks, holes, sparse extents and the tail.
+    #[test]
+    fn file_reader_extent_search_matches_linear_scan() {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        const BS: u64 = 4096;
+        let mut dev = MemoryBackend::new(512 * BS);
+        let mut img = vec![0u8; (512 * BS) as usize];
+        for (o, b) in img.iter_mut().enumerate() {
+            *b = ((o as u64 / BS) * 31 + (o as u64 % 251)) as u8;
+        }
+        dev.write_at(0, &img).unwrap();
+
+        // 300 one-block extents mapped in reverse physical order, every
+        // 5th logical block a hole, every 7th a sparse extent, two-block
+        // extents at every 11th, and a hole after the last extent.
+        let mut extents = Vec::new();
+        let mut expect = Vec::new();
+        let mut la = 0u64;
+        for i in 0..300u64 {
+            let blocks = if i % 11 == 0 { 2 } else { 1 };
+            if i % 5 == 0 {
+                expect.resize(expect.len() + (BS * blocks) as usize, 0);
+            } else {
+                let phys = if i % 7 == 0 { 0 } else { 500 - i };
+                extents.push((
+                    la,
+                    FileExtentVal {
+                        length: BS * blocks,
+                        phys_block_num: phys,
+                    },
+                ));
+                if phys == 0 {
+                    expect.resize(expect.len() + (BS * blocks) as usize, 0);
+                } else {
+                    let s = (phys * BS) as usize;
+                    expect.extend_from_slice(&img[s..s + (BS * blocks) as usize]);
+                }
+            }
+            la += BS * blocks;
+        }
+        expect.resize(expect.len() + 1234, 0);
+        let size = expect.len() as u64;
+        assert!(extents_are_disjoint(&extents));
+
+        for disjoint in [true, false] {
+            for chunk in [1usize, 3000, 4096, 10_000, 1 << 20] {
+                let mut r = ApfsFileReader {
+                    dev: &mut dev,
+                    block_size: BS as u32,
+                    extents: extents.clone(),
+                    disjoint,
+                    size,
+                    cursor: 0,
+                };
+                // One-byte reads over the whole file are slow; sample it.
+                let limit = if chunk == 1 {
+                    3 * BS as usize
+                } else {
+                    usize::MAX
+                };
+                let mut got = Vec::new();
+                let mut buf = vec![0u8; chunk];
+                while got.len() < limit {
+                    let n = r.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                }
+                let n = got.len().min(expect.len());
+                assert!(got[..n] == expect[..n], "chunk {chunk} disjoint {disjoint}");
+                if chunk != 1 {
+                    assert_eq!(got.len(), expect.len());
+                }
+                for pos in [0u64, 5 * BS - 1, 77 * BS + 13, size - 1300, size - 1] {
+                    r.seek(SeekFrom::Start(pos)).unwrap();
+                    let mut b = [0u8; 300];
+                    let want = (size - pos).min(300) as usize;
+                    r.read_exact(&mut b[..want]).unwrap();
+                    assert!(b[..want] == expect[pos as usize..pos as usize + want]);
+                }
+            }
+        }
+
+        // Overlap, disorder and end overflow disable the binary search.
+        let e = |la: u64, length: u64| {
+            (
+                la,
+                FileExtentVal {
+                    length,
+                    phys_block_num: 1,
+                },
+            )
+        };
+        assert!(extents_are_disjoint(&[
+            e(0, 10),
+            e(10, 5),
+            e(20, 0),
+            e(20, 1)
+        ]));
+        assert!(!extents_are_disjoint(&[e(0, 10), e(9, 5)]));
+        assert!(!extents_are_disjoint(&[e(10, 1), e(0, 1)]));
+        assert!(!extents_are_disjoint(&[e(u64::MAX - 1, 5)]));
     }
 }

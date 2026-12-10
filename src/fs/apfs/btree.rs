@@ -44,6 +44,7 @@
 //! internal nodes pass `child_ptr_size = 8` for the value length.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::obj::{OBJECT_TYPE_BTREE_NODE, ObjPhys};
 
@@ -349,16 +350,17 @@ impl<'a> BTreeNode<'a> {
 /// walk while honouring the streaming invariant. Capacity is bounded so
 /// the cache never grows unbounded over long range scans.
 ///
-/// Implementation: a `HashMap<u64, (Vec<u8>, u64)>` where the second
-/// `u64` is a monotonic access counter; on insert past capacity we
-/// evict the entry with the smallest counter. This is O(n) on eviction
-/// but `n` is tiny (default 64) and evictions are rare relative to
-/// hits, so it's fine.
+/// Implementation: a `HashMap<u64, (Arc<Vec<u8>>, u64)>` where the
+/// second `u64` is a monotonic access counter; on insert past capacity
+/// we evict the entry with the smallest counter. This is O(n) on
+/// eviction but `n` is tiny (default 64) and evictions are rare relative
+/// to hits, so it's fine. Blocks are reference-counted so the walkers
+/// share a cached node instead of copying it on every hit.
 #[derive(Debug)]
 pub struct NodeCache {
     cap: usize,
     tick: u64,
-    map: HashMap<u64, (Vec<u8>, u64)>,
+    map: HashMap<u64, (Arc<Vec<u8>>, u64)>,
 }
 
 impl NodeCache {
@@ -378,6 +380,16 @@ impl NodeCache {
     /// Fetch a cached block by physical address. Bumps the recency
     /// counter on hit.
     pub fn get(&mut self, paddr: u64) -> Option<&[u8]> {
+        self.entry(paddr).map(|b| b.as_slice())
+    }
+
+    /// Like [`get`](Self::get), but hands out a shared handle on the
+    /// cached block (a reference-count bump, not a copy).
+    pub(crate) fn get_shared(&mut self, paddr: u64) -> Option<Arc<Vec<u8>>> {
+        self.entry(paddr).cloned()
+    }
+
+    fn entry(&mut self, paddr: u64) -> Option<&Arc<Vec<u8>>> {
         if self.cap == 0 {
             return None;
         }
@@ -390,6 +402,11 @@ impl NodeCache {
 
     /// Insert a block. Evicts the least-recently-used entry when full.
     pub fn put(&mut self, paddr: u64, block: Vec<u8>) {
+        self.put_shared(paddr, Arc::new(block));
+    }
+
+    /// Insert a shared block (see [`put`](Self::put)).
+    pub(crate) fn put_shared(&mut self, paddr: u64, block: Arc<Vec<u8>>) {
         if self.cap == 0 {
             return;
         }
@@ -479,6 +496,20 @@ mod tests {
         assert!(c.get(2).is_none());
         assert!(c.get(1).is_some());
         assert!(c.get(3).is_some());
+    }
+
+    /// A hit hands out the cached block itself (shared), not a copy.
+    #[test]
+    fn node_cache_hits_share_the_block() {
+        let mut c = NodeCache::new(4);
+        let block = Arc::new(vec![7u8; 4096]);
+        c.put_shared(9, Arc::clone(&block));
+        let a = c.get_shared(9).unwrap();
+        let b = c.get_shared(9).unwrap();
+        assert!(Arc::ptr_eq(&a, &block) && Arc::ptr_eq(&b, &block));
+        assert_eq!(c.get(9).unwrap().as_ptr(), block.as_ptr());
+        c.put(10, vec![1, 2]);
+        assert_eq!(&**c.get_shared(10).unwrap(), &[1, 2]);
     }
 
     /// A zero-cap cache is a no-op: get always misses, put doesn't store.
