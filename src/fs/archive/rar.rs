@@ -303,7 +303,7 @@ mod imp {
     use compcol::Status;
 
     use crate::block::BlockDevice;
-    use crate::fs::archive::reader::BoundedDevReader;
+    use crate::fs::archive::reader::{BoundedDevReader, ReadAhead};
     use crate::fs::archive::{ArchiveEntry, ArchiveIndex, Crypto, DataLocator, EntryKind, Method};
     use crate::{Error, Result};
 
@@ -463,10 +463,15 @@ mod imp {
         }
     }
 
-    fn read_at(dev: &mut dyn BlockDevice, off: u64, len: usize) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; len];
-        dev.read_at(off, &mut buf)?;
-        Ok(buf)
+    /// `len` bytes at `off`, through the scan's read-ahead window (block
+    /// headers of small members sit back to back).
+    fn read_at(
+        dev: &mut dyn BlockDevice,
+        win: &mut ReadAhead,
+        off: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        win.read_vec(dev, off, len)
     }
 
     /// One member collected during the scan, before groups are finalised.
@@ -489,6 +494,7 @@ mod imp {
     pub fn scan(dev: &mut dyn BlockDevice) -> Result<Parsed> {
         let dev_len = dev.total_size();
         let mut index = ArchiveIndex::new("rar");
+        let mut win = ReadAhead::new(dev);
         // Members collected per solid run, in archive order.
         let mut groups_b: Vec<Vec<MemberB>> = Vec::new();
 
@@ -496,7 +502,7 @@ mod imp {
         while pos + 5 <= dev_len {
             // CRC32 (4) + HeaderSize vint. Read a small preamble.
             let pre_len = 16.min((dev_len - pos) as usize);
-            let pre = read_at(dev, pos, pre_len)?;
+            let pre = read_at(dev, &mut win, pos, pre_len)?;
             let (head_size, hs_len) = match read_vint(&pre, 4) {
                 Some(v) => v,
                 None => break,
@@ -510,7 +516,7 @@ mod imp {
             else {
                 break;
             };
-            let hdr = read_at(dev, header_start, head_size as usize)?;
+            let hdr = read_at(dev, &mut win, header_start, head_size as usize)?;
             let mut c = Cur { b: &hdr, p: 0 };
             let htype = c.vint()?;
             let hflags = c.vint()?;
@@ -883,6 +889,36 @@ mod tests {
 
     use super::*;
     use crate::block::MemoryBackend;
+
+    /// The block scan reads through a read-ahead window: 300 small stored
+    /// members take a read or two rather than two per block.
+    #[test]
+    fn scan_reads_small_members_through_a_window() {
+        use crate::block::test_util::Counting;
+        let mut arc = b"Rar!\x1A\x07\x01\x00".to_vec();
+        for i in 0..300 {
+            let body = format!("member {i}\n");
+            let name = format!("f{i:03}");
+            // type 2 (file), flags HFLAG_DATA, data size, file flags 0,
+            // unpacked size, attributes 0, compression info 0 (store, not
+            // solid), host OS 0, name length, name. Every vint is < 128.
+            let n = body.len() as u8;
+            let mut hdr = vec![2u8, 0x02, n, 0, n, 0, 0, 0, name.len() as u8];
+            hdr.extend_from_slice(name.as_bytes());
+            arc.extend_from_slice(&[0u8; 4]); // header CRC (unchecked)
+            arc.push(hdr.len() as u8);
+            arc.extend_from_slice(&hdr);
+            arc.extend_from_slice(body.as_bytes());
+        }
+        arc.extend_from_slice(&[0u8; 4]);
+        arc.extend_from_slice(&[2, 5, 0]); // end-of-archive block
+        let mut dev = Counting::new(dev_from(&arc));
+        let p = imp::scan(&mut dev).unwrap();
+        assert_eq!(p.files.len(), 300);
+        assert!(dev.reads <= 4, "scan read {} times", dev.reads);
+        assert_eq!(read_file(&arc, "/f123").unwrap(), b"member 123\n");
+        assert_eq!(read_file(&arc, "/f299").unwrap(), b"member 299\n");
+    }
 
     // The fixtures were created with `rar a -ma5` over these exact files and
     // verified with `unrar t`.

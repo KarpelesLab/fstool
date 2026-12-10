@@ -207,7 +207,7 @@ mod imp {
 
     use crate::Result;
     use crate::block::BlockDevice;
-    use crate::fs::archive::reader::BoundedDevReader;
+    use crate::fs::archive::reader::{BoundedDevReader, ReadAhead};
     use crate::fs::archive::{ArchiveEntry, ArchiveIndex, Crypto, DataLocator, EntryKind, Method};
 
     /// ARC archive marker that prefixes every header.
@@ -244,15 +244,12 @@ mod imp {
         u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
     }
 
-    fn read_at(dev: &mut dyn BlockDevice, off: u64, len: usize) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; len];
-        dev.read_at(off, &mut buf)?;
-        Ok(buf)
-    }
-
     /// Parse the archive into the directory tree + per-path decode table.
+    /// Headers are read through a read-ahead window: small members sit
+    /// back to back, so one read covers many of them.
     pub fn scan(dev: &mut dyn BlockDevice) -> Result<Parsed> {
         let dev_len = dev.total_size();
+        let mut win = ReadAhead::new(dev);
         let mut index = ArchiveIndex::new("arc");
         let mut files: HashMap<String, Entry> = HashMap::new();
 
@@ -265,7 +262,7 @@ mod imp {
             if guard > 1 << 20 {
                 break;
             }
-            let h = read_at(dev, pos, 29.min((dev_len - pos) as usize))?;
+            let h = win.get(dev, pos, 29.min((dev_len - pos) as usize))?;
             if h[0] != MARK {
                 break; // not a valid header; stop cleanly
             }
@@ -285,7 +282,7 @@ mod imp {
                 .map(|&b| if b == b'\\' { '/' } else { b as char })
                 .collect();
 
-            let comp_size = le32(&h, 15) as u64;
+            let comp_size = le32(h, 15) as u64;
             // Method 1 (old) has no original-size field → header is 25 bytes
             // and the body is stored (size == comp_size). Methods >= 2 add a
             // 4-byte original size, making the header 29 bytes.
@@ -295,7 +292,7 @@ mod imp {
                 if h.len() < 29 {
                     break;
                 }
-                (29u64, le32(&h, 25) as u64)
+                (29u64, le32(h, 25) as u64)
             };
 
             let data_offset = pos + header_len;
@@ -445,5 +442,32 @@ mod tests {
             read_file(arc, "/old.txt").unwrap(),
             b"old-style ARC stored entry\n"
         );
+    }
+
+    /// The header scan reads through a read-ahead window: 300 small
+    /// members take a read or two rather than one per header.
+    #[test]
+    fn scan_reads_small_members_through_a_window() {
+        use crate::block::test_util::Counting;
+        let mut arc = Vec::new();
+        for i in 0..300 {
+            let body = format!("member {i}\n");
+            arc.extend_from_slice(&[0x1A, 2]); // marker, method 2 (stored)
+            let mut name = [0u8; 13];
+            let n = format!("F{i:03}.TXT");
+            name[..n.len()].copy_from_slice(n.as_bytes());
+            arc.extend_from_slice(&name);
+            arc.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            arc.extend_from_slice(&[0u8; 6]); // date, time, crc
+            arc.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            arc.extend_from_slice(body.as_bytes());
+        }
+        arc.extend_from_slice(&[0x1A, 0]);
+        let mut dev = Counting::new(dev_from(&arc));
+        let p = imp::scan(&mut dev).unwrap();
+        assert_eq!(p.files.len(), 300);
+        assert!(dev.reads <= 4, "scan read {} times", dev.reads);
+        assert_eq!(read_file(&arc, "/F123.TXT").unwrap(), b"member 123\n");
+        assert_eq!(read_file(&arc, "/F299.TXT").unwrap(), b"member 299\n");
     }
 }

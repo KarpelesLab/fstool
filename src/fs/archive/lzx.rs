@@ -224,7 +224,7 @@ mod imp {
     use compcol::Algorithm;
 
     use crate::block::BlockDevice;
-    use crate::fs::archive::reader::BoundedDevReader;
+    use crate::fs::archive::reader::{BoundedDevReader, ReadAhead};
     use crate::fs::archive::{ArchiveEntry, ArchiveIndex, Crypto, DataLocator, EntryKind, Method};
     use crate::{Error, Result};
 
@@ -263,17 +263,14 @@ mod imp {
         u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
     }
 
-    fn read_at(dev: &mut dyn BlockDevice, off: u64, len: usize) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; len];
-        dev.read_at(off, &mut buf)?;
-        Ok(buf)
-    }
-
     /// Parse the archive into the directory tree + group/file side tables.
+    /// Entry headers and names are read through a read-ahead window:
+    /// they sit back to back between small groups, so one read covers
+    /// many of them.
     pub fn scan(dev: &mut dyn BlockDevice) -> Result<Parsed> {
         let dev_len = dev.total_size();
-        let info = read_at(dev, 0, 10)?;
-        if &info[0..3] != b"LZX" {
+        let mut win = ReadAhead::new(dev);
+        if win.get(dev, 0, 10)?[0..3] != *b"LZX" {
             return Err(Error::InvalidImage(
                 "lzx: bad signature (expected LZX)".into(),
             ));
@@ -288,7 +285,8 @@ mod imp {
 
         let mut pos: u64 = 10;
         while pos + 31 <= dev_len {
-            let h = read_at(dev, pos, 31)?;
+            let mut h = [0u8; 31];
+            h.copy_from_slice(win.get(dev, pos, 31)?);
             pos += 31;
             let unpack = le32(&h, 2) as u64;
             let pack = le32(&h, 6) as u64;
@@ -296,7 +294,7 @@ mod imp {
             let comment_len = h[14] as u64;
             let name_len = h[30] as usize;
 
-            let name_bytes = read_at(dev, pos, name_len)?;
+            let name_bytes = win.read_vec(dev, pos, name_len)?;
             pos += name_len as u64;
             pos += comment_len; // skip the comment
 
@@ -546,5 +544,33 @@ mod tests {
         arc.extend_from_slice(bitstream);
 
         assert_eq!(read_file(&arc, "/data.bin").unwrap(), data);
+    }
+
+    /// The entry scan reads through a read-ahead window: 300 small
+    /// stored members take a read or two rather than two per entry.
+    #[test]
+    fn scan_reads_small_members_through_a_window() {
+        use crate::block::test_util::Counting;
+        let mut arc = b"LZX".to_vec();
+        arc.resize(10, 0);
+        for i in 0..300 {
+            let body = format!("member {i}\n");
+            let name = format!("f{i:03}");
+            let mut h = [0u8; 31];
+            h[2..6].copy_from_slice(&(body.len() as u32).to_le_bytes()); // unpacked
+            h[6..10].copy_from_slice(&(body.len() as u32).to_le_bytes()); // packed
+            h[11] = 0; // store
+            h[30] = name.len() as u8;
+            arc.extend_from_slice(&h);
+            arc.extend_from_slice(name.as_bytes());
+            arc.extend_from_slice(body.as_bytes());
+        }
+        let mut dev = Counting::new(dev_from(&arc));
+        let p = imp::scan(&mut dev).unwrap();
+        assert_eq!(p.files.len(), 300);
+        assert!(p.files.values().all(Option::is_some));
+        assert!(dev.reads <= 4, "scan read {} times", dev.reads);
+        assert_eq!(read_file(&arc, "/f123").unwrap(), b"member 123\n");
+        assert_eq!(read_file(&arc, "/f299").unwrap(), b"member 299\n");
     }
 }

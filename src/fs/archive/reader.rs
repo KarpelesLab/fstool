@@ -134,12 +134,13 @@ const READAHEAD_MIN: usize = 4 * 1024;
 const READAHEAD_MAX: usize = 64 * 1024;
 
 /// Read-ahead window for the header scanners (cpio, ar, zip local
-/// headers).
+/// headers, lha, arc, sit, lzx, rar).
 ///
 /// Records of small members sit back to back, so one larger read covers
 /// many headers, names and symlink targets instead of a device read for
-/// each. The read-ahead adapts: a miss right at the end of the window
-/// (the scan walked off it — small members) doubles it, a miss further
+/// each. The read-ahead adapts: a miss at the end of the window or
+/// straddling it (the scan walked off it — small members) doubles it, a
+/// miss further
 /// on (the scan jumped a large body) halves it, so archives of big
 /// members don't pay for bytes they skip.
 pub(crate) struct ReadAhead {
@@ -170,8 +171,13 @@ impl ReadAhead {
             let off = (pos - self.base) as usize;
             return Ok(&self.buf[off..off + n]);
         }
-        self.readahead = if pos == end {
+        // A miss starting inside the window or right at its end is the
+        // scan walking off it (a record straddling the end counts too);
+        // a miss elsewhere jumped a body.
+        self.readahead = if pos >= self.base && pos <= end {
             (self.readahead * 2).min(READAHEAD_MAX)
+        } else if self.len == 0 {
+            self.readahead
         } else {
             (self.readahead / 2).max(READAHEAD_MIN)
         };
@@ -186,6 +192,26 @@ impl ReadAhead {
         self.base = pos;
         self.len = want;
         Ok(&self.buf[..n])
+    }
+
+    /// `n` bytes at `pos` as an owned buffer: through the window when
+    /// they fit in it, else one direct read (callers still bound `n`).
+    #[cfg_attr(
+        not(any(feature = "lha", feature = "amiga-lzx", feature = "rar")),
+        allow(dead_code)
+    )]
+    pub(crate) fn read_vec(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        pos: u64,
+        n: usize,
+    ) -> Result<Vec<u8>> {
+        if n <= READAHEAD_MAX {
+            return Ok(self.get(dev, pos, n)?.to_vec());
+        }
+        let mut buf = vec![0u8; n];
+        dev.read_at(pos, &mut buf)?;
+        Ok(buf)
     }
 }
 

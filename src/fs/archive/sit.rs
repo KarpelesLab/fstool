@@ -221,7 +221,7 @@ mod imp {
 
     use crate::Result;
     use crate::block::BlockDevice;
-    use crate::fs::archive::reader::BoundedDevReader;
+    use crate::fs::archive::reader::{BoundedDevReader, ReadAhead};
     use crate::fs::archive::{ArchiveEntry, ArchiveIndex, Crypto, DataLocator, EntryKind, Method};
 
     /// Per-entry header length (bytes).
@@ -261,16 +261,13 @@ mod imp {
         u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
     }
 
-    fn read_at(dev: &mut dyn BlockDevice, off: u64, len: usize) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; len];
-        dev.read_at(off, &mut buf)?;
-        Ok(buf)
-    }
-
     /// Parse the classic `SIT!` archive into the directory tree + data-fork
-    /// decode table.
+    /// decode table. Entry headers are read through a read-ahead window:
+    /// small members and folder markers sit back to back, so one read
+    /// covers many of them.
     pub fn scan(dev: &mut dyn BlockDevice) -> Result<Parsed> {
         let dev_len = dev.total_size();
+        let mut win = ReadAhead::new(dev);
         let mut index = ArchiveIndex::new("sit");
         let mut files: HashMap<String, Entry> = HashMap::new();
 
@@ -284,7 +281,7 @@ mod imp {
             if guard > 1 << 20 {
                 break;
             }
-            let h = read_at(dev, pos, ENTRY_HEADER as usize)?;
+            let h = win.get(dev, pos, ENTRY_HEADER as usize)?;
             let rmethod = h[0];
             let dmethod = h[1];
             let name_len = (h[2] as usize).min(63);
@@ -316,9 +313,9 @@ mod imp {
                 continue;
             }
 
-            let rfork_clen = be32(&h, 92) as u64;
-            let dfork_ulen = be32(&h, 88) as u64;
-            let dfork_clen = be32(&h, 96) as u64;
+            let rfork_clen = be32(h, 92) as u64;
+            let dfork_ulen = be32(h, 88) as u64;
+            let dfork_clen = be32(h, 96) as u64;
 
             // Data fork follows the resource fork, which follows the header.
             let data_offset = pos + ENTRY_HEADER + rfork_clen;
@@ -472,5 +469,33 @@ mod tests {
             matches!(err, crate::Error::Unsupported(_)),
             "expected Unsupported, got {err:?}"
         );
+    }
+
+    /// The entry scan reads through a read-ahead window: 300 small
+    /// members take a few reads rather than one per 112-byte header.
+    #[test]
+    fn scan_reads_small_members_through_a_window() {
+        use crate::block::test_util::Counting;
+        let mut arc = b"SIT!".to_vec();
+        arc.resize(22, 0);
+        for i in 0..300 {
+            let body = format!("member {i}\n");
+            let mut h = [0u8; 112];
+            let n = format!("f{i:03}");
+            h[2] = n.len() as u8;
+            h[3..3 + n.len()].copy_from_slice(n.as_bytes());
+            let len = (body.len() as u32).to_be_bytes();
+            h[88..92].copy_from_slice(&len); // data fork, uncompressed
+            h[96..100].copy_from_slice(&len); // data fork, compressed
+            arc.extend_from_slice(&h);
+            arc.extend_from_slice(body.as_bytes());
+        }
+        let mut dev = Counting::new(dev_from(&arc));
+        let p = imp::scan(&mut dev).unwrap();
+        assert_eq!(p.files.len(), 300);
+        // ~37 KiB of records: 16, 32 then 64 KiB windows.
+        assert!(dev.reads <= 4, "scan read {} times", dev.reads);
+        assert_eq!(read_file(&arc, "/f123").unwrap(), b"member 123\n");
+        assert_eq!(read_file(&arc, "/f299").unwrap(), b"member 299\n");
     }
 }

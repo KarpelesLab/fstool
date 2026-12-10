@@ -206,7 +206,7 @@ mod imp {
     use std::io::{self, Read};
 
     use crate::block::BlockDevice;
-    use crate::fs::archive::reader::BoundedDevReader;
+    use crate::fs::archive::reader::{BoundedDevReader, ReadAhead};
     use crate::fs::archive::{ArchiveEntry, ArchiveIndex, Crypto, DataLocator, EntryKind, Method};
     use crate::{Error, Result};
 
@@ -246,10 +246,14 @@ mod imp {
         u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
     }
 
-    fn read_at(dev: &mut dyn BlockDevice, off: u64, len: usize) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; len];
-        dev.read_at(off, &mut buf)?;
-        Ok(buf)
+    /// `len` bytes at `off`, through the scan's read-ahead window.
+    fn read_at(
+        dev: &mut dyn BlockDevice,
+        win: &mut ReadAhead,
+        off: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        win.read_vec(dev, off, len)
     }
 
     /// Result of walking an extended-header chain.
@@ -267,6 +271,7 @@ mod imp {
     /// header is `size` bytes. Each header is `[type:1][data:size-3][next:2]`.
     fn walk_ext(
         dev: &mut dyn BlockDevice,
+        win: &mut ReadAhead,
         mut cur: u64,
         mut size: u64,
         dev_len: u64,
@@ -283,7 +288,7 @@ mod imp {
             if size < 3 || cur + size > dev_len {
                 return Err(Error::InvalidImage("lha: truncated extended header".into()));
             }
-            let h = read_at(dev, cur, size as usize)?;
+            let h = read_at(dev, win, cur, size as usize)?;
             let htype = h[0];
             let data = &h[1..size as usize - 2];
             match htype {
@@ -302,6 +307,7 @@ mod imp {
     /// Parse the archive into the directory tree + per-path decode table.
     pub fn scan(dev: &mut dyn BlockDevice) -> Result<Parsed> {
         let dev_len = dev.total_size();
+        let mut win = ReadAhead::new(dev);
         let mut index = ArchiveIndex::new("lha");
         let mut files: HashMap<String, Entry> = HashMap::new();
 
@@ -314,7 +320,7 @@ mod imp {
             }
             // A single 0 byte (level 0/1) or a zero size word (level 2)
             // terminates the archive.
-            let head = read_at(dev, pos, 26.min((dev_len - pos) as usize))?;
+            let head = read_at(dev, &mut win, pos, 26.min((dev_len - pos) as usize))?;
             if head[0] == 0 {
                 break;
             }
@@ -346,7 +352,7 @@ mod imp {
                     unpack_size = le32(&head, 11) as u64;
                     let size_field = le32(&head, 7) as u64;
                     let name_len = head[21] as usize;
-                    name_bytes = read_at(dev, pos + 22, name_len)?;
+                    name_bytes = read_at(dev, &mut win, pos + 22, name_len)?;
                     if level == 0 {
                         data_offset = base_end;
                         comp_size = size_field;
@@ -355,9 +361,9 @@ mod imp {
                         // Level 1: the 2 bytes before `base_end` are the first
                         // extended-header size; `size_field` is the *skip size*
                         // (packed data + all extended headers).
-                        let two = read_at(dev, base_end - 2, 2)?;
+                        let two = read_at(dev, &mut win, base_end - 2, 2)?;
                         let first_ext = le16(&two, 0) as u64;
-                        let ext = walk_ext(dev, base_end, first_ext, dev_len)?;
+                        let ext = walk_ext(dev, &mut win, base_end, first_ext, dev_len)?;
                         if let Some(n) = ext.name {
                             name_bytes = n;
                         }
@@ -380,7 +386,7 @@ mod imp {
                     comp_size = le32(&head, 7) as u64;
                     unpack_size = le32(&head, 11) as u64;
                     let first_ext = le16(&head, 24) as u64;
-                    let ext = walk_ext(dev, pos + 26, first_ext, dev_len)?;
+                    let ext = walk_ext(dev, &mut win, pos + 26, first_ext, dev_len)?;
                     name_bytes = ext.name.unwrap_or_default();
                     dir_bytes = ext.dir;
                     data_offset = pos + total_header_size;
@@ -610,5 +616,35 @@ mod tests {
             matches!(err, crate::Error::Unsupported(_)),
             "expected Unsupported, got {err:?}"
         );
+    }
+
+    /// The header scan reads through a read-ahead window: 300 small
+    /// level-0 members take a read or two rather than two per header.
+    #[test]
+    fn scan_reads_small_members_through_a_window() {
+        use crate::block::test_util::Counting;
+        let mut arc = Vec::new();
+        for i in 0..300 {
+            let body = format!("member {i}\n");
+            let name = format!("f{i:03}.txt");
+            let mut h = vec![0u8; 22];
+            h[0] = (22 + name.len()) as u8; // header size past these 2 bytes
+            h[2..7].copy_from_slice(b"-lh0-");
+            h[7..11].copy_from_slice(&(body.len() as u32).to_le_bytes());
+            h[11..15].copy_from_slice(&(body.len() as u32).to_le_bytes());
+            h[20] = 0; // level 0
+            h[21] = name.len() as u8;
+            h.extend_from_slice(name.as_bytes());
+            h.extend_from_slice(&[0, 0]); // CRC-16
+            arc.extend_from_slice(&h);
+            arc.extend_from_slice(body.as_bytes());
+        }
+        arc.push(0);
+        let mut dev = Counting::new(dev_from(&arc));
+        let p = imp::scan(&mut dev).unwrap();
+        assert_eq!(p.files.len(), 300);
+        assert!(dev.reads <= 4, "scan read {} times", dev.reads);
+        assert_eq!(read_file(&arc, "/f123.txt").unwrap(), b"member 123\n");
+        assert_eq!(read_file(&arc, "/f299.txt").unwrap(), b"member 299\n");
     }
 }
