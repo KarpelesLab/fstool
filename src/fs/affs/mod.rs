@@ -713,8 +713,23 @@ impl Read for AffsFileReader<'_> {
             return Ok(0);
         };
         let data_off = if self.ofs { 24 } else { 0 };
-        let avail_in_block = (payload - within).min(self.size - self.pos);
-        let want = (buf.len() as u64).min(avail_in_block) as usize;
+        let total = (buf.len() as u64).min(self.size - self.pos);
+        let mut avail = (payload - within).min(total);
+        if !self.ofs {
+            // FFS data blocks are raw payload, so blocks with consecutive
+            // numbers are one contiguous byte run: read it in one go.
+            let mut i = blk_idx;
+            while avail < total {
+                match self.blocks.get(i + 1) {
+                    Some(&next) if Some(next) == self.blocks[i].checked_add(1) => {
+                        avail = (avail + payload).min(total);
+                        i += 1;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let want = avail as usize;
         let off = blk as u64 * self.block_size as u64 + data_off + within;
         self.dev
             .read_at(off, &mut buf[..want])

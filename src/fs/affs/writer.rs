@@ -610,25 +610,45 @@ impl AffsWriter {
         }
 
         // Data blocks.
+        // Blocks are assembled into a run buffer while their numbers stay
+        // consecutive (the allocator hands them out in order), and each run
+        // goes to the device in one write.
+        const MAX_RUN: usize = 256 * 1024;
         let payload = self.payload();
+        let mut run: Vec<u8> = Vec::with_capacity(MAX_RUN.min(dblocks.len() * BSIZE));
+        let mut run_start = 0u32;
         for (i, &db) in dblocks.iter().enumerate() {
+            let run_blocks = (run.len() / BSIZE) as u32;
+            if !run.is_empty()
+                && (run.len() >= MAX_RUN || Some(db) != run_start.checked_add(run_blocks))
+            {
+                dev.write_at(run_start as u64 * BSIZE as u64, &run)?;
+                run.clear();
+            }
+            if run.is_empty() {
+                run_start = db;
+            }
             let start = i * payload;
             let end = (start + payload).min(e.data.len());
             let chunk = &e.data[start..end];
-            let mut blk = vec![0u8; BSIZE];
+            let at = run.len();
+            run.resize(at + BSIZE, 0);
+            let blk = &mut run[at..at + BSIZE];
             if self.variant.ffs {
                 blk[..chunk.len()].copy_from_slice(chunk);
             } else {
-                put_u32(&mut blk, 0x00, T_DATA as u32);
-                put_u32(&mut blk, 0x04, self_block); // headerKey = file header
-                put_u32(&mut blk, 0x08, i as u32 + 1); // seqNum (1-based)
-                put_u32(&mut blk, 0x0c, chunk.len() as u32); // dataSize
+                put_u32(blk, 0x00, T_DATA as u32);
+                put_u32(blk, 0x04, self_block); // headerKey = file header
+                put_u32(blk, 0x08, i as u32 + 1); // seqNum (1-based)
+                put_u32(blk, 0x0c, chunk.len() as u32); // dataSize
                 let next = dblocks.get(i + 1).copied().unwrap_or(0);
-                put_u32(&mut blk, 0x10, next); // nextData
+                put_u32(blk, 0x10, next); // nextData
                 blk[24..24 + chunk.len()].copy_from_slice(chunk);
-                fix_checksum(&mut blk, 0x14);
+                fix_checksum(blk, 0x14);
             }
-            dev.write_at(db as u64 * BSIZE as u64, &blk)?;
+        }
+        if !run.is_empty() {
+            dev.write_at(run_start as u64 * BSIZE as u64, &run)?;
         }
         Ok(())
     }

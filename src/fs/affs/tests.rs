@@ -1135,3 +1135,57 @@ fn hard_links_resolve_to_their_target() {
         .collect();
     assert_eq!(inner, vec!["inner.txt".to_string()]);
 }
+
+#[test]
+fn ffs_data_is_written_and_read_in_contiguous_runs() {
+    use crate::block::test_util::Counting;
+    use crate::fs::{FileMeta, FileSource, Filesystem};
+    use std::io::Read;
+    use std::path::Path;
+
+    let mut dev = Counting::new(MemoryBackend::new(880 * 1024));
+    let opts = super::AffsFormatOpts {
+        volume_name: "Runs".into(),
+        ffs: true,
+        intl: true,
+    };
+    // 200 data blocks, the last one partial.
+    let big: Vec<u8> = (0..(200 * BSIZE - 33) as u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    {
+        let mut fs = Affs::format(&mut dev, &opts).unwrap();
+        fs.create_file(
+            &mut dev,
+            Path::new("/big.bin"),
+            FileSource::Reader {
+                reader: Box::new(std::io::Cursor::new(big.clone())),
+                len: big.len() as u64,
+            },
+            FileMeta::default(),
+        )
+        .unwrap();
+        dev.reset();
+        fs.flush(&mut dev).unwrap();
+        // Headers, bitmap and boot block, plus the data in a few runs —
+        // not one write per 512-byte block.
+        assert!(dev.writes <= 40, "{} writes to flush", dev.writes);
+    }
+
+    let affs = Affs::open(&mut dev).unwrap();
+    dev.reset();
+    let mut got = Vec::new();
+    {
+        let mut r = affs.open_file_reader(&mut dev, "/big.bin").unwrap();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = r.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+    }
+    assert!(got == big, "contents differ");
+    assert!(dev.reads <= 24, "{} reads for 200 blocks", dev.reads);
+}
