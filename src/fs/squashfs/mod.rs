@@ -645,7 +645,7 @@ impl Squashfs {
         if let Some(r) = self.xattr_reader.get() {
             return Ok(r);
         }
-        let mut r = xattr::XattrReader::new();
+        let mut r = xattr::XattrReader::with_cache(Arc::clone(&self.meta_cache));
         r.ensure_loaded(dev, self.sb.xattr_id_table_start, self.sb.compression)?;
         Ok(self.xattr_reader.get_or_init(|| r))
     }

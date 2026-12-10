@@ -21,10 +21,12 @@
 //!
 //! When there are no xattrs, the superblock field is `u64::MAX`.
 
+use std::sync::Arc;
+
 use crate::Result;
 use crate::block::BlockDevice;
 use crate::fs::squashfs::Compression;
-use crate::fs::squashfs::metablock::{MetadataReader, encode_metablock, read_metablock};
+use crate::fs::squashfs::metablock::{MetaCache, MetadataReader, encode_metablock, read_metablock};
 
 /// Recognised key prefixes in the SquashFS xattr table.
 pub const XATTR_TYPE_USER: u16 = 0;
@@ -49,6 +51,9 @@ pub struct XattrReader {
     kv_start: u64,
     /// Decoded lookup entries: (xattr_ref, count, size).
     lookup: Vec<XattrId>,
+    /// Image-wide metadata cache the K/V metablocks are read through,
+    /// when present.
+    cache: Option<Arc<MetaCache>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -59,8 +64,27 @@ struct XattrId {
 }
 
 impl XattrReader {
+    /// A reader that goes to the device for every K/V metablock.
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Like [`XattrReader::new`], but K/V metablocks are looked up in (and
+    /// added to) the image-wide `cache`, so reading the xattrs of many
+    /// inodes decompresses each K/V block once.
+    pub fn with_cache(cache: Arc<MetaCache>) -> Self {
+        Self {
+            cache: Some(cache),
+            ..Self::default()
+        }
+    }
+
+    fn kv_reader(&self, compression: Compression) -> MetadataReader {
+        match &self.cache {
+            Some(c) => MetadataReader::with_cache(self.kv_start, compression, Arc::clone(c)),
+            None => MetadataReader::new(self.kv_start, compression),
+        }
     }
 
     /// Load the lookup table from disk. Idempotent.
@@ -172,8 +196,8 @@ impl XattrReader {
         // share a metablock, so this decompresses each block once instead of
         // once per record. A second reader serves out-of-line values so a
         // detour to another block doesn't evict the record cursor's block.
-        let mut mr = MetadataReader::new(self.kv_start, compression);
-        let mut ool = MetadataReader::new(self.kv_start, compression);
+        let mut mr = self.kv_reader(compression);
+        let mut ool = self.kv_reader(compression);
         for _ in 0..entry.count {
             let (kv, nb, no) = read_kv_record(dev, &mut mr, &mut ool, mb_rel, offset, entry._size)?;
             mb_rel = nb;

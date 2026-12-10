@@ -354,10 +354,23 @@ impl std::fmt::Display for DevFault {
 
 impl std::error::Error for DevFault {}
 
-/// A memory device whose positional reads fail inside `fail`.
+/// A memory device whose positional reads fail inside `fail`, and which
+/// counts the positional reads that reach it.
 struct FaultyDev {
     inner: MemoryBackend,
     fail: Option<Range<u64>>,
+    reads: u64,
+}
+
+impl FaultyDev {
+    /// A fault-free, counting copy of `dev`.
+    fn counting(dev: &MemoryBackend) -> Self {
+        Self {
+            inner: dev.clone(),
+            fail: None,
+            reads: 0,
+        }
+    }
 }
 
 impl Read for FaultyDev {
@@ -392,6 +405,7 @@ impl BlockDevice for FaultyDev {
         self.inner.sync()
     }
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> crate::Result<()> {
+        self.reads += 1;
         if let Some(r) = &self.fail
             && offset < r.end
             && offset + buf.len() as u64 > r.start
@@ -412,8 +426,8 @@ fn device_error_downcasts_out_of_owned_handle() {
     };
     // Fail reads of the file's first data block only.
     let faulty = FaultyDev {
-        inner: dev.clone(),
         fail: Some(f.blocks_start..f.blocks_start + 1),
+        ..FaultyDev::counting(&dev)
     };
     let mut h = s.open_file_read_handle_by_ref(faulty, big).unwrap();
     let mut buf = [0u8; 16];
@@ -437,4 +451,92 @@ fn device_error_downcasts_out_of_owned_handle() {
     faulty.fail = None;
     let h = s.open_file_read_handle_by_ref(faulty, big).unwrap();
     assert_eq!(read_all(h), big_body());
+}
+
+/// Small files, each stored entirely as a fragment tail, in `/tails`.
+const TAILS: usize = 50;
+
+fn tail_xattrs(i: usize) -> Vec<Xattr> {
+    vec![
+        Xattr {
+            key: "user.index".into(),
+            value: i.to_string().into_bytes(),
+        },
+        Xattr {
+            key: "user.common".into(),
+            value: b"shared".to_vec(),
+        },
+    ]
+}
+
+/// `TAILS` fragment-tail files under `/tails`, each with its own xattr set.
+fn build_tail_image() -> MemoryBackend {
+    let mut dev = MemoryBackend::new(1024 * 1024);
+    let mut s = Squashfs::format(
+        &mut dev,
+        &FormatOpts {
+            block_size: BLOCK,
+            ..FormatOpts::default()
+        },
+    )
+    .unwrap();
+    for i in 0..TAILS {
+        s.create_file(
+            &mut dev,
+            &format!("/tails/f-{i:02}"),
+            src(many_body(i)),
+            meta(0o644, 0, 0, 70),
+            tail_xattrs(i),
+        )
+        .unwrap();
+    }
+    s.flush(&mut dev).unwrap();
+    dev
+}
+
+fn tail_index(e: &SquashfsDirEntry) -> usize {
+    e.name["f-".len()..].parse().unwrap()
+}
+
+/// Read every entry's xattrs and check them.
+fn xattr_pass(s: &Squashfs, dev: &mut FaultyDev, entries: &[SquashfsDirEntry]) {
+    for e in entries {
+        let i = tail_index(e);
+        let x = s.read_xattrs_by_ref(dev, e.inode_ref).unwrap();
+        assert_eq!(x.len(), 2, "{}", e.name);
+        assert_eq!(x[0].key, "user.index");
+        assert_eq!(x[0].value, i.to_string().into_bytes());
+        assert_eq!(x[1].key, "user.common");
+        assert_eq!(x[1].value, b"shared");
+    }
+}
+
+#[test]
+fn xattr_reads_go_through_metadata_cache() {
+    let mut dev = FaultyDev::counting(&build_tail_image());
+    let s = Squashfs::open(&mut dev).unwrap();
+    let dir = s.resolve_ref(&mut dev, "/tails").unwrap();
+    let entries = s.list_by_ref(&mut dev, dir).unwrap();
+    assert_eq!(entries.len(), TAILS);
+
+    // First pass: the lookup table is loaded once, and the inode and K/V
+    // metablocks are each decoded once for all entries.
+    let (reads, misses) = (dev.reads, s.meta_cache.misses());
+    xattr_pass(&s, &mut dev, &entries);
+    let pass_reads = dev.reads - reads;
+    let pass_misses = s.meta_cache.misses() - misses;
+    assert!(
+        pass_misses <= 4,
+        "{pass_misses} metablock decodes for {TAILS} xattr reads"
+    );
+    assert!(
+        pass_reads <= 16,
+        "{pass_reads} device reads for {TAILS} xattr reads"
+    );
+
+    // Second pass: everything comes from the caches.
+    let (reads, misses) = (dev.reads, s.meta_cache.misses());
+    xattr_pass(&s, &mut dev, &entries);
+    assert_eq!(dev.reads, reads, "second xattr pass touched the device");
+    assert_eq!(s.meta_cache.misses(), misses);
 }
