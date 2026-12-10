@@ -3025,16 +3025,31 @@ pub(crate) fn get_attr(
     let Some(first) = writer.attrs.get(&(file_id, name.to_vec(), 0)) else {
         return Ok(None);
     };
+    let keys = attr_record_keys(writer, file_id, name);
+    let extents = keys
+        .iter()
+        .filter(|k| k.2 != 0)
+        .map(|k| writer.attrs[k].as_slice());
+    attr_value(dev, writer.block_size, first, extents).map(Some)
+}
+
+/// Value of one attribute from its record bodies: `first` is the
+/// `startBlock == 0` record (inline data or fork data), `extents` the
+/// bodies of its `HFSPlusAttrExtents` continuation records in key order.
+/// Shared by the in-memory view ([`get_attr`]) and the on-disk reader.
+pub(crate) fn attr_value<'b>(
+    dev: &mut dyn BlockDevice,
+    block_size: u32,
+    first: &[u8],
+    extents: impl Iterator<Item = &'b [u8]>,
+) -> Result<Vec<u8>> {
     match super::attributes::AttrRecord::decode(first)? {
-        super::attributes::AttrRecord::Inline { data } => Ok(Some(data)),
+        super::attributes::AttrRecord::Inline { data } => Ok(data),
         super::attributes::AttrRecord::Fork { fork } => {
             let mut extra: Vec<ExtentDescriptor> = Vec::new();
-            for k in attr_record_keys(writer, file_id, name) {
-                if k.2 == 0 {
-                    continue;
-                }
+            for body in extents {
                 extra.extend(
-                    super::attributes::decode_extents_body(&writer.attrs[&k])?
+                    super::attributes::decode_extents_body(body)?
                         .into_iter()
                         .filter(|e| e.block_count != 0),
                 );
@@ -3046,13 +3061,13 @@ pub(crate) fn get_attr(
                 )));
             }
             let reader = if extra.is_empty() {
-                ForkReader::from_inline(&fork, writer.block_size, "xattr")?
+                ForkReader::from_inline(&fork, block_size, "xattr")?
             } else {
-                ForkReader::from_inline_plus_overflow(&fork, &extra, writer.block_size, "xattr")?
+                ForkReader::from_inline_plus_overflow(&fork, &extra, block_size, "xattr")?
             };
             let mut buf = vec![0u8; fork.logical_size as usize];
             reader.read(dev, 0, &mut buf)?;
-            Ok(Some(buf))
+            Ok(buf)
         }
     }
 }

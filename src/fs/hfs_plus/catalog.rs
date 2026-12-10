@@ -648,8 +648,21 @@ impl Catalog {
         &self,
         dev: &mut dyn BlockDevice,
         wanted: &CatalogKey,
-        mut cache: Option<&mut NodeCache>,
+        cache: Option<&mut NodeCache>,
     ) -> Result<Option<CatalogRecord>> {
+        self.lookup_body_cached(dev, wanted, cache, CatalogRecord::decode)
+    }
+
+    /// Exact-key lookup handing the matching record's raw body (the
+    /// bytes after the key) to `f`, for callers that need fields the
+    /// decoded [`CatalogRecord`] leaves out (the full Finder info).
+    pub(crate) fn lookup_body_cached<R>(
+        &self,
+        dev: &mut dyn BlockDevice,
+        wanted: &CatalogKey,
+        mut cache: Option<&mut NodeCache>,
+        f: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
         let node_size = u32::from(self.header.node_size);
         let mut node_idx = self.header.root_node;
         if node_idx == 0 {
@@ -688,7 +701,7 @@ impl Catalog {
                                 ));
                             }
                             let body = &rec[body_start..];
-                            return Ok(Some(CatalogRecord::decode(body)?));
+                            return Ok(Some(f(body)?));
                         }
                         Ordering::Greater => return Ok(None),
                         Ordering::Less => continue,

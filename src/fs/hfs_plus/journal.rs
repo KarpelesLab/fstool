@@ -665,16 +665,18 @@ impl JournalLog {
 
 /// Walk `[start, end)` of the journal buffer and apply every block
 /// described by every transaction in that range, then on-disk advance
-/// `start := end`. Idempotent when `start == end` (no-op).
+/// `start := end`. Idempotent when `start == end` (no-op). Returns whether
+/// anything was replayed: when it was, blocks of the volume header and the
+/// B-trees may have changed under any handle that read them earlier.
 pub(crate) fn replay(
     dev: &mut dyn BlockDevice,
     vh: &super::volume_header::VolumeHeader,
-) -> Result<()> {
+) -> Result<bool> {
     let Some(mut log) = JournalLog::load(dev, vh)? else {
-        return Ok(());
+        return Ok(false);
     };
     if !log.is_dirty() {
-        return Ok(());
+        return Ok(false);
     }
     let e = log.endian;
     let sector = log.sector();
@@ -773,7 +775,7 @@ pub(crate) fn replay(
     log.start = end;
     log.write_header(dev)?;
     dev.sync()?;
-    Ok(())
+    Ok(true)
 }
 
 /// Encode a 512-byte journal header carrying the supplied fields in the
@@ -986,7 +988,8 @@ mod tests {
         let vh = stamp_jib(&mut dev, buf_off, buf_size);
         assert!(JournalLog::load(&mut dev, &vh).unwrap().unwrap().is_dirty());
 
-        replay(&mut dev, &vh).unwrap();
+        assert!(replay(&mut dev, &vh).unwrap(), "a dirty journal replays");
+        assert!(!replay(&mut dev, &vh).unwrap(), "a clean one is a no-op");
         let mut got = [0u8; 512];
         dev.read_at(32 * 1024, &mut got).unwrap();
         assert!(got.iter().all(|&b| b == 0xCD), "replay restored data");

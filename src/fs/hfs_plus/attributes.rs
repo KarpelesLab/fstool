@@ -279,6 +279,11 @@ impl AttrRecord {
     }
 }
 
+/// One attributes-B-tree leaf record, as
+/// [`Attributes::records_for_file`] returns it: `(name as UTF-16,
+/// startBlock, record body)`.
+pub(crate) type AttrLeafRecord = (Vec<u16>, u32, Vec<u8>);
+
 /// Opened, ready-to-query attributes B-tree.
 pub struct Attributes {
     pub fork: ForkReader,
@@ -404,6 +409,132 @@ impl Attributes {
         Err(crate::Error::InvalidImage(
             "hfs+: attributes B-tree descent exceeded tree depth (cycle?)".into(),
         ))
+    }
+
+    /// Every leaf record of `file_id`, in key order (name, then
+    /// `startBlock`), as `(name, start_block, body)`. Keys sort by file ID
+    /// first, so the records are contiguous: descend to the leaf that would
+    /// hold `(file_id, "", 0)` and walk the leaf chain until the file ID
+    /// changes — a handful of nodes, however big the tree.
+    pub(crate) fn records_for_file(
+        &self,
+        dev: &mut dyn BlockDevice,
+        file_id: u32,
+        mut cache: Option<&mut NodeCache>,
+    ) -> Result<Vec<AttrLeafRecord>> {
+        let mut out = Vec::new();
+        let start = AttrKey {
+            file_id,
+            start_block: 0,
+            name: UniStr::default(),
+            encoded_len: 0,
+        };
+        let node_size = u32::from(self.header.node_size);
+        let total = self.header.total_nodes;
+        let mut node_idx = self.header.root_node;
+        if node_idx == 0 {
+            return Ok(out);
+        }
+        // Descend (bounded by the depth, child pointers range-checked).
+        let max_descent = self.header.tree_depth.max(1) as usize + 1;
+        let mut descents = 0;
+        loop {
+            if descents == max_descent {
+                return Err(crate::Error::InvalidImage(
+                    "hfs+: attributes B-tree descent exceeded tree depth (cycle?)".into(),
+                ));
+            }
+            descents += 1;
+            if node_idx >= total {
+                return Err(crate::Error::InvalidImage(format!(
+                    "hfs+: attributes child node {node_idx} >= total_nodes {total}"
+                )));
+            }
+            let node =
+                read_node_cached(dev, &self.fork, node_idx, node_size, cache.as_deref_mut())?;
+            let desc = NodeDescriptor::decode(&node)?;
+            if desc.kind == KIND_LEAF {
+                break;
+            }
+            if desc.kind != KIND_INDEX {
+                return Err(crate::Error::InvalidImage(format!(
+                    "hfs+: unexpected B-tree node kind {} in attributes traversal",
+                    desc.kind
+                )));
+            }
+            let offs = record_offsets(&node, desc.num_records)?;
+            let mut child: Option<u32> = None;
+            for i in 0..desc.num_records as usize {
+                let rec = record_bytes(&node, &offs, i);
+                let key = AttrKey::decode(rec)?;
+                let pointer_off = align2(key.encoded_len);
+                if pointer_off + 4 > rec.len() {
+                    return Err(crate::Error::InvalidImage(
+                        "hfs+: attributes index record missing child pointer".into(),
+                    ));
+                }
+                let next =
+                    u32::from_be_bytes(rec[pointer_off..pointer_off + 4].try_into().unwrap());
+                match key.compare(&start, self.case_sensitive) {
+                    Ordering::Less | Ordering::Equal => child = Some(next),
+                    // `start` sorts before every key here: leftmost subtree.
+                    Ordering::Greater => {
+                        child.get_or_insert(next);
+                        break;
+                    }
+                }
+            }
+            node_idx = match child {
+                Some(c) => c,
+                None => return Ok(out),
+            };
+        }
+        // Walk the leaf chain (bounded by the node count against fLink cycles).
+        let mut steps_left = total as usize;
+        while node_idx != 0 {
+            if steps_left == 0 {
+                return Err(crate::Error::InvalidImage(
+                    "hfs+: attributes leaf chain exceeded node count (cycle?)".into(),
+                ));
+            }
+            steps_left -= 1;
+            if node_idx >= total {
+                return Err(crate::Error::InvalidImage(format!(
+                    "hfs+: attributes leaf node {node_idx} >= total_nodes {total}"
+                )));
+            }
+            let node =
+                read_node_cached(dev, &self.fork, node_idx, node_size, cache.as_deref_mut())?;
+            let desc = NodeDescriptor::decode(&node)?;
+            if desc.kind != KIND_LEAF {
+                return Err(crate::Error::InvalidImage(format!(
+                    "hfs+: attributes leaf chain node {node_idx} has kind {}",
+                    desc.kind
+                )));
+            }
+            let offs = record_offsets(&node, desc.num_records)?;
+            for i in 0..desc.num_records as usize {
+                let rec = record_bytes(&node, &offs, i);
+                let key = AttrKey::decode(rec)?;
+                match key.file_id.cmp(&file_id) {
+                    Ordering::Less => continue,
+                    Ordering::Greater => return Ok(out),
+                    Ordering::Equal => {}
+                }
+                if key.encoded_len > rec.len() {
+                    return Err(crate::Error::InvalidImage(
+                        "hfs+: attribute key overruns record".into(),
+                    ));
+                }
+                out.push((
+                    key.name.code_units,
+                    key.start_block,
+                    rec[key.encoded_len..].to_vec(),
+                ));
+            }
+            node_idx = desc.f_link;
+        }
+        Ok(out)
     }
 }
 

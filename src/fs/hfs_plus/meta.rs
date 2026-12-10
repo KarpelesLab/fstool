@@ -193,6 +193,148 @@ impl HfsPlus {
         Ok(u32::from_be_bytes(body[8..12].try_into().unwrap()))
     }
 
+    /// Metadata record body for `path` (hard links resolved, `"/"` the
+    /// root folder), for the readers that take a device: from the
+    /// in-memory catalog once the writer state is loaded (so unflushed
+    /// changes show), otherwise straight from the on-disk catalog through
+    /// the node cache — a few nodes, never the whole-catalog load.
+    fn meta_body_on(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<Vec<u8>> {
+        if self.writer.get().is_some() {
+            return self.meta_body(path).cloned();
+        }
+        self.disk_meta_body(dev, path)
+    }
+
+    /// [`Self::meta_body`] read from the on-disk catalog, with the same
+    /// checks and error kinds.
+    fn disk_meta_body(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<Vec<u8>> {
+        use super::catalog::{CatalogKey, CatalogRecord};
+        let no_such = || crate::Error::InvalidArgument(format!("hfs+: no such entry {path:?}"));
+        let parts = super::split_path(path);
+        let body = match parts.split_last() {
+            None => {
+                let thread_key = CatalogKey {
+                    parent_id: ROOT_FOLDER_ID,
+                    name: UniStr::default(),
+                    encoded_len: 0,
+                };
+                let thread = self.cat_lookup_body(dev, &thread_key)?.ok_or_else(|| {
+                    crate::Error::InvalidImage("hfs+: root folder has no thread record".into())
+                })?;
+                if thread.len() < 10 || rec_type(&thread) != REC_FOLDER_THREAD {
+                    return Err(crate::Error::InvalidImage(
+                        "hfs+: malformed root thread record".into(),
+                    ));
+                }
+                let (name, _) = UniStr::decode(&thread[8..])?;
+                let key = CatalogKey {
+                    parent_id: ROOT_PARENT_ID,
+                    name,
+                    encoded_len: 0,
+                };
+                self.cat_lookup_body(dev, &key)?.ok_or_else(no_such)?
+            }
+            Some((last, prefix)) => {
+                let mut cnid = ROOT_FOLDER_ID;
+                for part in prefix {
+                    match self.lookup_component(dev, cnid, part)? {
+                        CatalogRecord::Folder(f) => cnid = f.folder_id,
+                        _ => {
+                            return Err(crate::Error::InvalidArgument(format!(
+                                "hfs+: component {part:?} is not a directory"
+                            )));
+                        }
+                    }
+                }
+                self.lookup_component_with(dev, cnid, last, |b| Ok(b.to_vec()))?
+            }
+        };
+        let rt = rec_type(&body);
+        if rt != REC_FILE && rt != REC_FOLDER {
+            return Err(crate::Error::InvalidArgument(format!(
+                "hfs+: {path:?} is not a file or folder record"
+            )));
+        }
+        // The callers index into the record: reject short ones (the
+        // decoded-record readers enforce the same minimums).
+        let short = |b: &[u8]| {
+            let min = if rec_type(b) == REC_FILE { 248 } else { 88 };
+            b.len() < min
+        };
+        if short(&body) {
+            return Err(crate::Error::InvalidImage(format!(
+                "hfs+: short catalog record for {path:?}"
+            )));
+        }
+        if rt == REC_FILE && &body[48..56] == b"hlnkhfs+" {
+            let inode = u32::from_be_bytes(body[44..48].try_into().unwrap());
+            let private = self.private_data_dir(dev)?.ok_or_else(|| {
+                crate::Error::InvalidImage(
+                    "hfs+: hard-link record but no HFS+ Private Data directory".into(),
+                )
+            })?;
+            let key = CatalogKey {
+                parent_id: private,
+                name: UniStr::from_str_lossy(&format!("iNode{inode}")),
+                encoded_len: 0,
+            };
+            let target = self.cat_lookup_body(dev, &key)?.ok_or_else(|| {
+                crate::Error::InvalidImage(format!("hfs+: {path:?} links to missing iNode{inode}"))
+            })?;
+            if !matches!(rec_type(&target), REC_FILE | REC_FOLDER) || short(&target) {
+                return Err(crate::Error::InvalidImage(format!(
+                    "hfs+: iNode{inode} of {path:?} is not a usable file record"
+                )));
+            }
+            return Ok(target);
+        }
+        Ok(body)
+    }
+
+    /// Every attributes-B-tree record of `cnid` on disk, in key order.
+    fn disk_attr_records(
+        &self,
+        dev: &mut dyn BlockDevice,
+        cnid: u32,
+    ) -> Result<Vec<super::attributes::AttrLeafRecord>> {
+        let Some(attrs) = self.attributes.as_ref() else {
+            return Ok(Vec::new());
+        };
+        attrs.records_for_file(dev, cnid, Some(&mut self.caches.borrow_mut().attributes))
+    }
+
+    /// Names of `path`'s extended attributes, as
+    /// [`list_xattr_names`](Self::list_xattr_names) lists them, without
+    /// needing the writer state.
+    pub(crate) fn xattr_names_on(
+        &self,
+        dev: &mut dyn BlockDevice,
+        path: &str,
+    ) -> Result<Vec<String>> {
+        if self.writer.get().is_some() {
+            return self.list_xattr_names(path);
+        }
+        let body = self.disk_meta_body(dev, path)?;
+        let mut out = Vec::new();
+        if finder_xattr_from_body(&body).is_some() {
+            out.push(XATTR_FINDER_INFO.to_string());
+        }
+        if rsrc_fork_from_body(&body).is_some() {
+            out.push(XATTR_RESOURCE_FORK.to_string());
+        }
+        let cnid = u32::from_be_bytes(body[8..12].try_into().unwrap());
+        for (name, start_block, _) in self.disk_attr_records(dev, cnid)? {
+            if start_block != 0 {
+                continue;
+            }
+            let s = String::from_utf16_lossy(&name);
+            if s != XATTR_DECMPFS {
+                out.push(s);
+            }
+        }
+        Ok(out)
+    }
+
     // ------------------------------------------------------------------
     // Identity and dates
     // ------------------------------------------------------------------
@@ -330,18 +472,7 @@ impl HfsPlus {
     /// counter, and a symlink's type/creator) zeroed; `None` when the
     /// rest is all zero (the attribute "does not exist").
     fn finder_info_xattr(&self, path: &str) -> Result<Option<[u8; 32]>> {
-        let body = self.meta_body(path)?;
-        let mut b: [u8; 32] = body[48..80].try_into().unwrap();
-        b[16..24].fill(0);
-        b[28..32].fill(0);
-        if is_symlink_body(body) {
-            b[0..8].fill(0);
-        }
-        Ok(if b.iter().all(|&x| x == 0) {
-            None
-        } else {
-            Some(b)
-        })
+        Ok(finder_xattr_from_body(self.meta_body(path)?))
     }
 
     /// Store a `com.apple.FinderInfo` xattr value the way xnu does:
@@ -367,23 +498,33 @@ impl HfsPlus {
     /// entry is not a regular file, is HFS-compressed (its resource fork
     /// then holds `decmpfs` blocks), or has an empty resource fork.
     pub(crate) fn rsrc_fork_of(&self, path: &str) -> Result<Option<(u32, ForkData)>> {
-        let body = self.meta_body(path)?;
-        if rec_type(body) != REC_FILE || body.len() < RSRC_FORK_OFF + FORK_DATA_SIZE {
-            return Ok(None);
+        Ok(rsrc_fork_from_body(self.meta_body(path)?))
+    }
+
+    /// [`Self::rsrc_fork_of`] for the device-taking readers: works with
+    /// or without the writer state (see [`Self::meta_body_on`]).
+    pub(crate) fn rsrc_fork_on(
+        &self,
+        dev: &mut dyn BlockDevice,
+        path: &str,
+    ) -> Result<Option<(u32, ForkData)>> {
+        Ok(rsrc_fork_from_body(&self.meta_body_on(dev, path)?))
+    }
+
+    /// A reader over resource fork `fork` of `file_id`: spilled extents
+    /// come from the in-memory records when the writer state is loaded
+    /// (so it works before a flush), else from the on-disk
+    /// extents-overflow tree.
+    pub(crate) fn rsrc_reader(
+        &self,
+        dev: &mut dyn BlockDevice,
+        fork: &ForkData,
+        file_id: u32,
+    ) -> Result<ForkReader> {
+        if self.writer.get().is_some() {
+            return self.writer_fork_reader(fork, file_id, FORK_RESOURCE);
         }
-        if body[41] & super::decmpfs::UF_COMPRESSED != 0 {
-            return Ok(None);
-        }
-        let mut buf = [0u8; FORK_DATA_SIZE];
-        buf.copy_from_slice(&body[RSRC_FORK_OFF..RSRC_FORK_OFF + FORK_DATA_SIZE]);
-        let fork = ForkData::decode(&buf);
-        if fork.logical_size == 0 {
-            return Ok(None);
-        }
-        Ok(Some((
-            u32::from_be_bytes(body[8..12].try_into().unwrap()),
-            fork,
-        )))
+        self.open_fork(dev, fork, file_id, FORK_RESOURCE, "resource")
     }
 
     /// A reader over `fork` of `file_id`, taking spilled extents from the
@@ -494,23 +635,35 @@ impl HfsPlus {
         path: &str,
         name: &str,
     ) -> Result<Option<Vec<u8>>> {
-        self.writer_loaded(dev)?;
+        // Works without the writer state: the record comes from the on-disk
+        // catalog and the value from the attributes B-tree, through the
+        // node caches (see `meta_body_on`).
+        let body = self.meta_body_on(dev, path)?;
         match name {
-            XATTR_FINDER_INFO => Ok(self.finder_info_xattr(path)?.map(|b| b.to_vec())),
+            XATTR_FINDER_INFO => Ok(finder_xattr_from_body(&body).map(|b| b.to_vec())),
             XATTR_RESOURCE_FORK => {
-                let Some((file_id, fork)) = self.rsrc_fork_of(path)? else {
+                let Some((file_id, fork)) = rsrc_fork_from_body(&body) else {
                     return Ok(None);
                 };
                 let len = super::cap_alloc(dev, fork.logical_size, "resource fork")?;
-                let reader = self.writer_fork_reader(&fork, file_id, FORK_RESOURCE)?;
+                let reader = self.rsrc_reader(dev, &fork, file_id)?;
                 let mut buf = vec![0u8; len];
                 reader.read(dev, 0, &mut buf)?;
                 Ok(Some(buf))
             }
             _ => {
-                let cnid = self.meta_cnid(path)?;
+                let cnid = u32::from_be_bytes(body[8..12].try_into().unwrap());
                 let units: Vec<u16> = name.encode_utf16().collect();
-                writer::get_attr(self.meta_writer()?, dev, cnid, &units)
+                if let Some(w) = self.writer.get() {
+                    return writer::get_attr(w, dev, cnid, &units);
+                }
+                let records = self.disk_attr_records(dev, cnid)?;
+                let mut mine = records.iter().filter(|(n, _, _)| *n == units);
+                let Some((_, 0, first)) = mine.next() else {
+                    return Ok(None);
+                };
+                let extents = mine.map(|(_, _, body)| body.as_slice());
+                writer::attr_value(dev, self.volume_header.block_size, first, extents).map(Some)
             }
         }
     }
@@ -597,6 +750,41 @@ fn rec_type(body: &[u8]) -> i16 {
 
 fn is_symlink_body(body: &[u8]) -> bool {
     rec_type(body) == REC_FILE && body.len() >= 56 && &body[48..56] == b"slnkrhap"
+}
+
+/// Finder info as xnu exposes it through `com.apple.FinderInfo` (see
+/// `HfsPlus::finder_info_xattr`), from a file or folder record body.
+fn finder_xattr_from_body(body: &[u8]) -> Option<[u8; 32]> {
+    let mut b: [u8; 32] = body[48..80].try_into().unwrap();
+    b[16..24].fill(0);
+    b[28..32].fill(0);
+    if is_symlink_body(body) {
+        b[0..8].fill(0);
+    }
+    if b.iter().all(|&x| x == 0) {
+        None
+    } else {
+        Some(b)
+    }
+}
+
+/// `(file_id, resource fork)` of a record body, or `None` when it is not
+/// a regular-file record, is HFS-compressed, or has an empty resource
+/// fork (see `HfsPlus::rsrc_fork_of`).
+fn rsrc_fork_from_body(body: &[u8]) -> Option<(u32, ForkData)> {
+    if rec_type(body) != REC_FILE || body.len() < RSRC_FORK_OFF + FORK_DATA_SIZE {
+        return None;
+    }
+    if body[41] & super::decmpfs::UF_COMPRESSED != 0 {
+        return None;
+    }
+    let mut buf = [0u8; FORK_DATA_SIZE];
+    buf.copy_from_slice(&body[RSRC_FORK_OFF..RSRC_FORK_OFF + FORK_DATA_SIZE]);
+    let fork = ForkData::decode(&buf);
+    if fork.logical_size == 0 {
+        return None;
+    }
+    Some((u32::from_be_bytes(body[8..12].try_into().unwrap()), fork))
 }
 
 fn set_rsrc_fork(w: &mut Writer, key: &OwnedKey, fork: &ForkData) {
@@ -975,6 +1163,120 @@ mod tests {
             b"journaled"
         );
         assert_eq!(hfs.finder_info("/f").unwrap().to_bytes(), [3; 32]);
+    }
+
+    /// A lazily opened handle answers every xattr / resource-fork read
+    /// from the on-disk trees — Finder info, resource forks (one spilled
+    /// into extents-overflow records), inline and extent-based values,
+    /// the root, a symlink, a hard link — exactly as an eagerly opened
+    /// one does from its in-memory state, without loading that state.
+    #[test]
+    fn lazy_handle_reads_xattrs_and_forks_like_an_eager_one() {
+        use crate::fs::Filesystem;
+        let mut dev = MemoryBackend::new(8 * 1024 * 1024);
+        let opts = FormatOpts {
+            attributes_nodes: 4,
+            ..FormatOpts::default()
+        };
+        let mut hfs = HfsPlus::format(&mut dev, &opts).unwrap();
+        hfs.create_dir(&mut dev, "/d", 0o755, 0, 0, 0).unwrap();
+        file(&mut hfs, &mut dev, "/d/a.txt", b"hello");
+        hfs.create_hardlink(&mut dev, "/d/a.txt", "/d/b.txt")
+            .unwrap();
+        hfs.create_symlink(&mut dev, "/l", "d/a.txt", 0o755, 0, 0, 0)
+            .unwrap();
+        file(&mut hfs, &mut dev, "/plain", b"p");
+        let mut fi = FinderInfo::default();
+        fi.set_file_type(*b"TEXT");
+        fi.set_creator(*b"ttxt");
+        hfs.set_finder_info("/d/a.txt", &fi).unwrap();
+        hfs.set_xattr(&mut dev, "/d/a.txt", "user.small", b"hi")
+            .unwrap();
+        let big: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        hfs.set_xattr(&mut dev, "/d/a.txt", "com.example.big", &big)
+            .unwrap();
+        hfs.set_xattr(&mut dev, "/", "com.example.root", b"r")
+            .unwrap();
+        hfs.set_xattr(&mut dev, "/l", "user.x", b"2").unwrap();
+
+        // A resource fork that has to spill into extents-overflow records:
+        // fill the volume, punch one-block holes, then write it.
+        let one = [7u8; 4096];
+        for i in 0..21 {
+            file(&mut hfs, &mut dev, &format!("/s{i:02}"), &one);
+        }
+        let fill = hfs.free_bytes();
+        let mut z = std::io::repeat(0).take(fill);
+        hfs.create_file(&mut dev, "/filler", &mut z, fill, 0o644, 0, 0, 0)
+            .unwrap();
+        for i in (1..21).step_by(2) {
+            hfs.remove(&mut dev, &format!("/s{i:02}")).unwrap();
+        }
+        let rsrc: Vec<u8> = (0..9 * 4096u32).map(|i| (i % 253) as u8).collect();
+        hfs.write_resource_fork(&mut dev, "/plain", &mut &rsrc[..], rsrc.len() as u64)
+            .unwrap();
+        assert!(
+            !hfs.writer.get().unwrap().overflow_extents.is_empty(),
+            "the resource fork should spill into extents-overflow records"
+        );
+        hfs.flush(&mut dev).unwrap();
+
+        let mut eager = HfsPlus::open(&mut dev).unwrap();
+        let mut lazy = HfsPlus::open_lazy(&mut dev).unwrap();
+        let paths = ["/d/a.txt", "/d/b.txt", "/d", "/", "/l", "/plain", "/s00"];
+        for path in paths {
+            let names = eager.list_xattr_names(path).unwrap();
+            assert_eq!(
+                lazy.xattr_names_on(&mut dev, path).unwrap(),
+                names,
+                "{path}"
+            );
+            for name in names
+                .iter()
+                .map(String::as_str)
+                .chain(["user.none", "com.apple.decmpfs"])
+            {
+                assert_eq!(
+                    lazy.get_xattr(&mut dev, path, name).unwrap(),
+                    eager.get_xattr(&mut dev, path, name).unwrap(),
+                    "{path} {name}"
+                );
+            }
+            assert_eq!(
+                lazy.resource_fork_size(&mut dev, path).unwrap(),
+                eager.resource_fork_size(&mut dev, path).unwrap(),
+                "{path}"
+            );
+            let p = std::path::Path::new(path);
+            let l = Filesystem::list_xattrs(&mut lazy, &mut dev, p).unwrap();
+            let e = Filesystem::list_xattrs(&mut eager, &mut dev, p).unwrap();
+            assert_eq!(l.len(), e.len(), "{path}");
+            for (l, e) in l.iter().zip(&e) {
+                assert_eq!((&l.name, &l.value), (&e.name, &e.value), "{path}");
+            }
+        }
+        // Spot-check the values themselves, and the streaming readers.
+        assert_eq!(
+            lazy.get_xattr(&mut dev, "/d/b.txt", "com.example.big")
+                .unwrap()
+                .unwrap(),
+            big
+        );
+        assert_eq!(read_rsrc(&lazy, &mut dev, "/plain"), rsrc);
+        assert_eq!(
+            lazy.get_xattr(&mut dev, "/plain", "com.apple.ResourceFork")
+                .unwrap()
+                .unwrap(),
+            rsrc
+        );
+        assert!(lazy.open_resource_fork_reader(&mut dev, "/d").is_err());
+        assert!(lazy.get_xattr(&mut dev, "/nope", "user.x").is_err());
+        assert!(lazy.get_xattr(&mut dev, "/d/nope", "user.x").is_err());
+        assert!(lazy.get_xattr(&mut dev, "/plain/x", "user.x").is_err());
+        assert!(
+            lazy.writer.get().is_none(),
+            "reads must not load writer state"
+        );
     }
 
     #[test]

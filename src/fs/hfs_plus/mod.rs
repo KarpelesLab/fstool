@@ -158,9 +158,10 @@ pub struct HfsPlus {
     /// attribute records plus the allocation bitmap). [`Self::format`]
     /// and [`Self::open`] fill it up front; [`Self::open_lazy`] leaves it
     /// empty until the first call that needs it and has a device to
-    /// load it from (see [`Self::load_writer_state`]). It is a
-    /// `OnceCell` so the `&self` readers that consult it (resource forks,
-    /// xattrs) can load it too.
+    /// load it from (see [`Self::load_writer_state`]). The device-taking
+    /// readers of resource forks and xattrs consult it when it is there
+    /// (so they see unflushed changes) and read the on-disk trees when it
+    /// is not.
     writer: std::cell::OnceCell<writer::Writer>,
 }
 
@@ -194,9 +195,13 @@ impl HfsPlus {
     ///
     /// The handle is still writable: every mutating call that takes a
     /// device (`create_*`, `remove`, `set_attrs`, `set_xattr`,
-    /// `open_file_rw`, …) and the device-taking readers of xattrs and
-    /// resource forks load the state first, so they behave exactly as on
-    /// a handle from [`open`](Self::open). The accessors that take no
+    /// `open_file_rw`, …) loads the state first, so it behaves exactly as
+    /// on a handle from [`open`](Self::open). The device-taking readers of
+    /// xattrs and resource forks ([`get_xattr`](Self::get_xattr),
+    /// [`open_resource_fork_reader`](Self::open_resource_fork_reader),
+    /// [`list_xattrs`](crate::fs::Filesystem::list_xattrs), …) don't need
+    /// it: they read the catalog record and the attributes B-tree
+    /// directly, a few nodes per call. The accessors that take no
     /// device and read or edit that state ([`entry_info`](Self::entry_info),
     /// [`finder_info`](Self::finder_info), [`list_xattr_names`](Self::list_xattr_names),
     /// [`create_file_placed`](Self::create_file_placed), …) return an
@@ -692,21 +697,48 @@ impl HfsPlus {
         // from the old trees must not outlive this call (even a failed one).
         self.caches.get_mut().clear();
         writer::flush(w, &mut self.volume_header, dev)?;
-        let hfsx = self.volume_header.is_hfsx();
-        let cat_fork = ForkReader::from_inline(
-            &self.volume_header.catalog_file,
-            self.volume_header.block_size,
-            "catalog",
-        )?;
-        self.catalog = Catalog::open(dev, cat_fork, hfsx)?;
-        // The extents-overflow tree was rewritten too (its root and leaf
-        // range move as records come and go): drop the stale header, or a
-        // later lookup descends from a node that is no longer the root.
-        self.overflow = open_overflow(dev, &self.volume_header)?;
-        // The flush may have created or grown the attributes B-tree.
-        self.attributes = open_attributes(dev, &self.volume_header, hfsx)?;
         w.flushed = false;
+        // The catalog was rewritten; so was the extents-overflow tree (its
+        // root and leaf range move as records come and go), and the flush
+        // may have created or grown the attributes B-tree. Drop every
+        // stale header, or a later lookup descends from a node that is no
+        // longer the root.
+        self.reopen_trees(dev)
+    }
+
+    /// Re-read the catalog, extents-overflow and attributes B-tree headers
+    /// from the forks in `self.volume_header`.
+    fn reopen_trees(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
+        let vh = &self.volume_header;
+        let hfsx = vh.is_hfsx();
+        let cat_fork = ForkReader::from_inline(&vh.catalog_file, vh.block_size, "catalog")?;
+        self.catalog = Catalog::open(dev, cat_fork, hfsx)?;
+        self.overflow = open_overflow(dev, vh)?;
+        self.attributes = open_attributes(dev, vh, hfsx)?;
         Ok(())
+    }
+
+    /// Bring the handle back in line with the device after a journal
+    /// replay rewrote blocks under it (see `open_file_rw`). Cached nodes
+    /// go, and the B-tree headers are read again: a replayed transaction
+    /// can move a tree's root or grow it. A handle without writer state
+    /// has nothing newer than the disk, so it also re-reads the volume
+    /// header (the replay may have restored it: free and next-CNID
+    /// counts, fork extents) and everything derived from the catalog.
+    /// A handle with writer state keeps its in-memory header, which the
+    /// next flush writes out.
+    pub(crate) fn reload_after_replay(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
+        self.caches.get_mut().clear();
+        if self.writer.get().is_none() {
+            self.volume_header = read_volume_header(dev)?;
+            self.reopen_trees(dev)?;
+            self.private_dir_cnid.set(None);
+            self.private_dir_resolved.set(false);
+            self.volume_name = lookup_thread_name(dev, &self.catalog, ROOT_FOLDER_ID)?
+                .unwrap_or_else(|| "Untitled".to_string());
+            return Ok(());
+        }
+        self.reopen_trees(dev)
     }
 
     /// Split `path` into its parent CNID and final name component,
@@ -855,11 +887,10 @@ impl HfsPlus {
         dev: &'a mut dyn BlockDevice,
         path: &str,
     ) -> Result<HfsPlusFileReader<'a>> {
-        self.writer_loaded(dev)?;
-        let (file_id, fork) = self.rsrc_fork_of(path)?.ok_or_else(|| {
+        let (file_id, fork) = self.rsrc_fork_on(dev, path)?.ok_or_else(|| {
             crate::Error::InvalidArgument(format!("hfs+: {path:?} has no resource fork"))
         })?;
-        let reader = self.writer_fork_reader(&fork, file_id, extents::FORK_RESOURCE)?;
+        let reader = self.rsrc_reader(dev, &fork, file_id)?;
         Ok(HfsPlusFileReader::streaming(dev, reader, fork.logical_size))
     }
 
@@ -867,8 +898,7 @@ impl HfsPlus {
     /// usable resource fork (absent, not a regular file, or HFS-compressed).
     /// Like the reader above, this sees forks written since the last flush.
     pub fn resource_fork_size(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<Option<u64>> {
-        self.writer_loaded(dev)?;
-        Ok(self.rsrc_fork_of(path)?.map(|(_, f)| f.logical_size))
+        Ok(self.rsrc_fork_on(dev, path)?.map(|(_, f)| f.logical_size))
     }
 
     /// Read a symlink's target by absolute path. Returns the raw
@@ -982,6 +1012,18 @@ impl HfsPlus {
             .lookup_cached(dev, key, Some(&mut caches.catalog))
     }
 
+    /// Exact-key catalog lookup through the node cache, returning the
+    /// record's raw body.
+    fn cat_lookup_body(
+        &self,
+        dev: &mut dyn BlockDevice,
+        key: &CatalogKey,
+    ) -> Result<Option<Vec<u8>>> {
+        let mut caches = self.caches.borrow_mut();
+        self.catalog
+            .lookup_body_cached(dev, key, Some(&mut caches.catalog), |b| Ok(b.to_vec()))
+    }
+
     /// Look up the immediate child named `name` under directory `parent_id`.
     fn lookup_component(
         &self,
@@ -989,6 +1031,22 @@ impl HfsPlus {
         parent_id: u32,
         name: &str,
     ) -> Result<CatalogRecord> {
+        self.lookup_component_with(dev, parent_id, name, CatalogRecord::decode)
+    }
+
+    /// [`Self::lookup_component`], handing the record's raw body to `f`.
+    fn lookup_component_with<R>(
+        &self,
+        dev: &mut dyn BlockDevice,
+        parent_id: u32,
+        name: &str,
+        f: impl Fn(&[u8]) -> Result<R>,
+    ) -> Result<R> {
+        let mut lookup = |key: &CatalogKey| {
+            let mut caches = self.caches.borrow_mut();
+            self.catalog
+                .lookup_body_cached(dev, key, Some(&mut caches.catalog), &f)
+        };
         // HFS+-normalised form first (what macOS stores and looks up),
         // then the verbatim spelling for names some other writer left
         // un-normalised.
@@ -998,7 +1056,7 @@ impl HfsPlus {
                 name: normalized,
                 encoded_len: 0,
             };
-            if let Some(rec) = self.cat_lookup(dev, &key)? {
+            if let Some(rec) = lookup(&key)? {
                 return Ok(rec);
             }
         }
@@ -1007,7 +1065,7 @@ impl HfsPlus {
             name: UniStr::from_path_component(name),
             encoded_len: 0,
         };
-        self.cat_lookup(dev, &key)?.ok_or_else(|| {
+        lookup(&key)?.ok_or_else(|| {
             crate::Error::InvalidArgument(format!(
                 "hfs+: no such entry {name:?} under CNID {parent_id}"
             ))
@@ -2006,16 +2064,17 @@ impl crate::fs::Filesystem for HfsPlus {
         let s = path
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("hfs+: non-UTF-8 path".into()))?;
-        self.load_writer_state(dev)?;
+        // No writer state needed: a lazily opened handle reads the record
+        // and the attributes B-tree through the node caches.
         let mut out = Vec::new();
-        for name in self.list_xattr_names(s)? {
+        for name in self.xattr_names_on(dev, s)? {
             if name == meta::XATTR_RESOURCE_FORK {
                 const CAP: u64 = 16 * 1024 * 1024;
-                let Some((file_id, fork)) = self.rsrc_fork_of(s)? else {
+                let Some((file_id, fork)) = self.rsrc_fork_on(dev, s)? else {
                     continue;
                 };
                 let size = fork.logical_size.min(CAP) as usize;
-                let reader = self.writer_fork_reader(&fork, file_id, extents::FORK_RESOURCE)?;
+                let reader = self.rsrc_reader(dev, &fork, file_id)?;
                 let mut buf = vec![0u8; size];
                 reader.read(dev, 0, &mut buf)?;
                 out.push(crate::fs::XattrPair { name, value: buf });
@@ -2902,6 +2961,82 @@ mod tests {
         assert_eq!(hfs.file_size(&mut dev, "/d3/new.txt").unwrap(), 5);
     }
 
+    /// Reading xattrs and resource forks on a lazily opened handle (what
+    /// copying a tree out with its metadata does) reads the record and the
+    /// attributes B-tree through the node caches, not the whole catalog.
+    #[test]
+    fn lazy_xattr_and_fork_reads_skip_the_catalog_load() {
+        use crate::fs::Filesystem;
+        use btree::counting::CountingDev;
+        let mut mem = many_file_volume(16, 150);
+        let rsrc: Vec<u8> = (0..5000u32).map(|i| (i % 249) as u8).collect();
+        {
+            let mut hfs = HfsPlus::open(&mut mem).unwrap();
+            for d in 0..16 {
+                let v = format!("v{d}");
+                hfs.set_xattr(&mut mem, &format!("/d{d}/f007.txt"), "user.k", v.as_bytes())
+                    .unwrap();
+            }
+            hfs.write_resource_fork(&mut mem, "/d9/f001.txt", &mut &rsrc[..], 5000)
+                .unwrap();
+            hfs.flush(&mut mem).unwrap();
+        }
+        let mut dev = CountingDev::new(mem);
+        let node_size = {
+            let hfs = HfsPlus::open(&mut dev).unwrap();
+            assert!(catalog_leaf_nodes(&hfs, &mut dev) >= 100);
+            u64::from(hfs.catalog.header.node_size)
+        };
+        dev.reset();
+        let _eager = HfsPlus::open(&mut dev).unwrap();
+        let eager_bytes = dev.read_bytes;
+
+        dev.reset();
+        let mut hfs = HfsPlus::open_lazy(&mut dev).unwrap();
+        let p = std::path::Path::new("/d3/f007.txt");
+        let pairs = Filesystem::list_xattrs(&mut hfs, &mut dev, p).unwrap();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(
+            (pairs[0].name.as_str(), &pairs[0].value[..]),
+            ("user.k", &b"v3"[..])
+        );
+        assert_eq!(
+            hfs.get_xattr(&mut dev, "/d12/f007.txt", "user.k")
+                .unwrap()
+                .unwrap(),
+            b"v12"
+        );
+        assert_eq!(
+            hfs.get_xattr(&mut dev, "/d12/f008.txt", "user.k").unwrap(),
+            None
+        );
+        assert!(
+            Filesystem::list_xattrs(&mut hfs, &mut dev, std::path::Path::new("/d2/f100.txt"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            hfs.resource_fork_size(&mut dev, "/d9/f001.txt").unwrap(),
+            Some(5000)
+        );
+        let mut got = Vec::new();
+        hfs.open_resource_fork_reader(&mut dev, "/d9/f001.txt")
+            .unwrap()
+            .read_to_end(&mut got)
+            .unwrap();
+        assert!(got == rsrc);
+        assert!(
+            hfs.writer.get().is_none(),
+            "reads must not load writer state"
+        );
+        let (reads, bytes) = (dev.reads, dev.read_bytes);
+        assert!(
+            reads <= 80 && bytes <= 64 * node_size && bytes * 2 < eager_bytes,
+            "lazy xattr / fork reads: {reads} reads, {bytes} bytes \
+             (eager open alone: {eager_bytes} bytes)"
+        );
+    }
+
     #[test]
     fn reopen_writable_round_trip_add_file() {
         let mut dev = crate::block::MemoryBackend::new(8 * 1024 * 1024);
@@ -3455,6 +3590,155 @@ mod tests {
             got.iter().all(|&b| b == 0xBB),
             "replay must have restored the user data"
         );
+    }
+
+    /// A handle opened before a journal transaction it then replays (in
+    /// `open_file_rw`) must re-read the B-tree headers and the volume
+    /// header: the replay grows the catalog from one leaf to an indexed
+    /// tree and bumps the next-CNID counter, so the stale root lists only
+    /// part of the directory and a stale counter hands out taken CNIDs.
+    #[test]
+    fn open_file_rw_reloads_headers_after_a_journal_replay() {
+        use crate::fs::{Filesystem, OpenFlags};
+        let opts = writer::FormatOpts {
+            journaled: true,
+            node_size: 4096,
+            ..writer::FormatOpts::default()
+        };
+        let mut dev = MemoryBackend::new(16 * 1024 * 1024);
+        {
+            let mut hfs = HfsPlus::format(&mut dev, &opts).unwrap();
+            hfs.create_file(
+                &mut dev,
+                "/a.bin",
+                &mut std::io::Cursor::new(b"aaaa".to_vec()),
+                4,
+                0o644,
+                0,
+                0,
+                0,
+            )
+            .unwrap();
+            hfs.flush(&mut dev).unwrap();
+        }
+
+        // Handle A reads its headers now, before the transaction exists.
+        let mut a = HfsPlus::open_lazy(&mut dev).unwrap();
+        assert_eq!(
+            a.catalog.header.tree_depth, 1,
+            "start from a one-leaf catalog"
+        );
+        let n0 = a.list_path(&mut dev, "/").unwrap().len();
+
+        // The transaction's content: what another handle's flush of 40 new
+        // files leaves on disk (built on a copy of the device).
+        let mut later = dev.clone();
+        {
+            let mut b = HfsPlus::open(&mut later).unwrap();
+            for i in 0..40 {
+                b.create_file(
+                    &mut later,
+                    &format!("/n{i:02}"),
+                    &mut std::io::empty(),
+                    0,
+                    0o644,
+                    0,
+                    0,
+                    0,
+                )
+                .unwrap();
+            }
+            b.flush(&mut later).unwrap();
+            assert!(b.catalog.header.tree_depth >= 2, "need an indexed catalog");
+        }
+        let vh_later = read_volume_header(&mut later).unwrap();
+
+        // Journal every block that differs (outside the journal buffer)
+        // as one transaction, then keep only its ring copy on `dev`: the
+        // in-place blocks stay as they were, the journal is dirty.
+        let vh0 = read_volume_header(&mut dev).unwrap();
+        let mut log = journal::JournalLog::load(&mut dev, &vh0).unwrap().unwrap();
+        let (jlo, jhi) = (log.buf_off, log.buf_off + log.buf_size);
+        let start0 = log.start;
+        let mut journaled = 0u64;
+        {
+            let (old, new) = (dev.as_slice(), later.as_slice());
+            for off in (0..new.len()).step_by(4096) {
+                let o = off as u64;
+                if o + 4096 > jlo && o < jhi {
+                    continue;
+                }
+                if old[off..off + 4096] != new[off..off + 4096] {
+                    log.add(o, new[off..off + 4096].to_vec());
+                    journaled += 4096;
+                }
+            }
+        }
+        assert!(journaled > 0);
+        assert!(
+            journaled + u64::from(journal::BLHDR_SIZE)
+                < log.buf_size - u64::from(journal::JHDR_SIZE),
+            "the test transaction must fit the ring in one piece ({journaled} bytes)"
+        );
+        let mut scratch = dev.clone();
+        log.commit(&mut scratch).unwrap();
+        let ring = scratch.as_slice()[jlo as usize..jhi as usize].to_vec();
+        dev.write_at(jlo, &ring).unwrap();
+        journal::rewind_start_for_test(&mut dev, jlo, start0).unwrap();
+        assert!(
+            journal::JournalLog::load(&mut dev, &vh0)
+                .unwrap()
+                .unwrap()
+                .is_dirty()
+        );
+
+        // open_file_rw replays it under A.
+        {
+            let h = a
+                .open_file_rw(
+                    &mut dev,
+                    std::path::Path::new("/a.bin"),
+                    OpenFlags::default(),
+                    None,
+                )
+                .unwrap();
+            drop(h);
+        }
+        {
+            // The replay restored `later` everywhere but the journal.
+            let (d, l) = (dev.as_slice(), later.as_slice());
+            assert!(d[..jlo as usize] == l[..jlo as usize]);
+            assert!(d[jhi as usize..] == l[jhi as usize..]);
+        }
+        assert!(a.catalog.header.tree_depth >= 2, "stale catalog header");
+        assert_eq!(a.volume_header.next_catalog_id, vh_later.next_catalog_id);
+        let names: Vec<String> = a
+            .list_path(&mut dev, "/")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names.len(), n0 + 40, "{names:?}");
+        assert_eq!(a.file_size(&mut dev, "/n39").unwrap(), 0);
+
+        // A new entry gets a fresh CNID, and everything survives a reopen.
+        a.create_file(
+            &mut dev,
+            "/z",
+            &mut std::io::Cursor::new(b"z".to_vec()),
+            1,
+            0o644,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        a.flush(&mut dev).unwrap();
+        let hfs = HfsPlus::open(&mut dev).unwrap();
+        let entries = hfs.list_path(&mut dev, "/").unwrap();
+        assert_eq!(entries.len(), n0 + 41);
+        let cnids: std::collections::BTreeSet<u32> = entries.iter().map(|e| e.inode).collect();
+        assert_eq!(cnids.len(), entries.len(), "duplicate CNIDs");
     }
 
     /// Round-trip on a journaled image, then run `fsck.hfsplus` on the

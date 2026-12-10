@@ -631,9 +631,12 @@ pub(super) fn open_file_rw<'a>(
 
     // Drain any outstanding journal transactions so we open over a
     // clean volume. On an unjournaled image this is a no-op.
-    super::journal::replay(dev, &fs.volume_header)?;
-    // A replay may have rewritten B-tree nodes in place.
-    fs.caches.get_mut().clear();
+    // A replay rewrites blocks in place: B-tree nodes (so cached ones are
+    // stale), and possibly a tree's header node or the volume header
+    // itself (so the roots and counts read at open are stale too).
+    if super::journal::replay(dev, &fs.volume_header)? {
+        fs.reload_after_replay(dev)?;
+    }
     // A lazily opened volume loads its writer state now, over the
     // replayed image.
     fs.load_writer_state(dev)?;
