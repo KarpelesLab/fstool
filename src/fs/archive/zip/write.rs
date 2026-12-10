@@ -204,7 +204,7 @@ enum Body<'a> {
 impl ZipWriter {
     pub fn new(dev: &dyn BlockDevice, opts: ZipFormatOpts) -> Self {
         Self {
-            cursor: Cursor::new(dev),
+            cursor: Cursor::staged(dev),
             opts,
             central: Vec::new(),
             disk_starts: vec![0],
@@ -432,14 +432,20 @@ impl ZipWriter {
             }
             self.cursor.write(dev, &d)?;
         } else {
-            dev.write_at(local_offset + 14, &crc.to_le_bytes())?;
             if entry_zip64 {
+                self.cursor
+                    .patch(dev, local_offset + 14, &crc.to_le_bytes())?;
                 // comp lives in the zip64 extra (after id+size+uncomp = +8).
                 let extra_data = local_offset + 30 + name_bytes.len() as u64 + 4;
-                dev.write_at(extra_data + 8, &comp_size.to_le_bytes())?;
+                self.cursor
+                    .patch(dev, extra_data + 8, &comp_size.to_le_bytes())?;
             } else {
-                dev.write_at(local_offset + 18, &(comp_size as u32).to_le_bytes())?;
-                dev.write_at(local_offset + 22, &(uncomp as u32).to_le_bytes())?;
+                // crc, comp and uncomp sit back to back at +14.
+                let mut sizes = [0u8; 12];
+                sizes[..4].copy_from_slice(&crc.to_le_bytes());
+                sizes[4..8].copy_from_slice(&(comp_size as u32).to_le_bytes());
+                sizes[8..].copy_from_slice(&(uncomp as u32).to_le_bytes());
+                self.cursor.patch(dev, local_offset + 14, &sizes)?;
             }
         }
 
@@ -923,6 +929,7 @@ impl ArchiveBuilder for ZipWriter {
         self.cursor.write(dev, &eocd)?;
 
         self.end = Some(self.cursor.position());
+        self.cursor.flush(dev)?;
         dev.sync()?;
         Ok(())
     }
@@ -1474,5 +1481,47 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, Error::OutOfBounds { .. }), "{err:?}");
+    }
+
+    /// Small members, their back-patched sizes and the central directory
+    /// all go through the staged cursor: a couple of large device writes
+    /// instead of several per member, and the very same bytes as a
+    /// write-through cursor.
+    #[test]
+    fn small_members_reach_the_device_in_few_writes() {
+        use crate::block::test_util::Counting;
+        let build = |staged: bool| {
+            let mut dev = Counting::new(MemoryBackend::growable());
+            let opts = ZipFormatOpts {
+                method: Compression::Stored,
+                ..ZipFormatOpts::default()
+            };
+            let mut w = ZipWriter::new(&dev, opts);
+            if !staged {
+                w.cursor = Cursor::new(&dev);
+            }
+            for i in 0..300 {
+                let body = format!("member {i}\n");
+                w.add_file_streaming(
+                    &mut dev,
+                    &format!("/d/m{i:03}.txt"),
+                    &mut body.as_bytes(),
+                    body.len() as u64,
+                    meta(),
+                )
+                .unwrap();
+            }
+            w.finish(&mut dev).unwrap();
+            (dev.writes, dev.inner.into_bytes())
+        };
+        let (staged_writes, staged) = build(true);
+        let (direct_writes, direct) = build(false);
+        assert_eq!(staged, direct);
+        // header + body + size patch per member, a record each in the
+        // central directory.
+        assert!(direct_writes >= 300 * 4, "{direct_writes}");
+        assert!(staged_writes <= 3, "{staged_writes}");
+        let (got, _) = read_back(&staged, "/d/m123.txt");
+        assert_eq!(got, b"member 123\n");
     }
 }

@@ -21,7 +21,7 @@ pub struct CpioWriter {
 impl CpioWriter {
     pub fn new(dev: &dyn BlockDevice) -> Self {
         Self {
-            cursor: Cursor::new(dev),
+            cursor: Cursor::staged(dev),
             ino: 1,
         }
     }
@@ -245,6 +245,7 @@ impl ArchiveBuilder for CpioWriter {
         if np > 0 {
             self.cursor.write(dev, &[0u8; 4][..np])?;
         }
+        self.cursor.flush(dev)?;
         dev.sync()?;
         Ok(())
     }

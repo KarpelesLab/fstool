@@ -28,7 +28,7 @@ pub struct ArWriter {
 impl ArWriter {
     pub fn new(dev: &dyn BlockDevice) -> Self {
         Self {
-            cursor: Cursor::new(dev),
+            cursor: Cursor::staged(dev),
             began: false,
         }
     }
@@ -177,6 +177,7 @@ impl ArchiveBuilder for ArWriter {
         // Members are already on the device; just make sure an empty
         // archive still carries the global header, then sync.
         self.ensure_magic(dev)?;
+        self.cursor.flush(dev)?;
         dev.sync()?;
         Ok(())
     }
