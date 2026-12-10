@@ -22,6 +22,9 @@ struct RamCard {
     sector_size: u32,
     reads: u32,
     writes: u32,
+    /// `read_sectors` / `write_sectors` calls, however many sectors each.
+    read_calls: u32,
+    write_calls: u32,
 }
 
 impl RamCard {
@@ -31,6 +34,8 @@ impl RamCard {
             sector_size: 512,
             reads: 0,
             writes: 0,
+            read_calls: 0,
+            write_calls: 0,
         }
     }
 }
@@ -49,6 +54,7 @@ impl SectorDriver for RamCard {
     fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), Self::Error> {
         let at = lba as usize * self.sector_size as usize;
         self.reads += (buf.len() / self.sector_size as usize) as u32;
+        self.read_calls += 1;
         buf.copy_from_slice(&self.data[at..at + buf.len()]);
         Ok(())
     }
@@ -56,6 +62,7 @@ impl SectorDriver for RamCard {
     fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), Self::Error> {
         let at = lba as usize * self.sector_size as usize;
         self.writes += (buf.len() / self.sector_size as usize) as u32;
+        self.write_calls += 1;
         self.data[at..at + buf.len()].copy_from_slice(buf);
         Ok(())
     }
@@ -1209,6 +1216,104 @@ fn removing_by_short_name_takes_the_long_name_with_it() {
 /// One FAT entry must cost one cached sector per FAT copy. Walking the
 /// copies inside the bytes instead evicted the cache on every byte, which
 /// is eight sector writes per FAT32 entry and eight times the flash wear.
+#[test]
+fn contiguous_clusters_move_in_one_transfer() {
+    for (card, label) in [(fat16(), "fat16"), (fat32(), "fat32")] {
+        let mut vol = mount(card);
+        let cb = vol.cluster_bytes() as usize;
+        // 64 KiB: 64 or 128 clusters, plus a partial sector at the end.
+        let body: Vec<u8> = (0..64 * 1024 + 100).map(|i| (i * 7 % 253) as u8).collect();
+        let mut f = vol.create_file("/big.bin").unwrap();
+        vol.driver_mut().write_calls = 0;
+        f.write_all(&mut vol, &body).unwrap();
+        let data_calls = vol.driver().write_calls;
+        f.flush(&mut vol).unwrap();
+        // One call for the run of whole sectors; the rest is FAT and
+        // cache traffic. One call per cluster would be 64 / 128.
+        assert!(
+            data_calls <= 8,
+            "{label}: {data_calls} write calls for {} clusters",
+            body.len() / cb
+        );
+
+        let mut vol = remount(vol);
+        let mut f = vol.open_file("/big.bin").unwrap();
+        vol.driver_mut().read_calls = 0;
+        let mut back = vec![0u8; body.len()];
+        f.read_exact(&mut vol, &mut back).unwrap();
+        assert_eq!(back, body, "{label}");
+        let calls = vol.driver().read_calls;
+        assert!(calls <= 6, "{label}: {calls} read calls");
+
+        // Partial and unaligned reads across cluster seams still land.
+        for (at, len) in [(cb - 3, cb + 10), (5, 3 * cb), (body.len() - 150, 150)] {
+            f.seek(&mut vol, at as u32).unwrap();
+            let mut part = vec![0u8; len];
+            f.read_exact(&mut vol, &mut part).unwrap();
+            assert_eq!(part, body[at..at + len], "{label} @{at}+{len}");
+        }
+
+        // Overwriting in place coalesces too, and reads back.
+        let fresh: Vec<u8> = body.iter().map(|b| b ^ 0x5A).collect();
+        f.seek(&mut vol, 0).unwrap();
+        vol.driver_mut().write_calls = 0;
+        f.write_all(&mut vol, &fresh).unwrap();
+        let calls = vol.driver().write_calls;
+        assert!(calls <= 8, "{label}: {calls} write calls for an overwrite");
+        f.flush(&mut vol).unwrap();
+        let mut vol = remount(vol);
+        let mut f = vol.open_file("/big.bin").unwrap();
+        let mut back = vec![0u8; fresh.len()];
+        f.read_exact(&mut vol, &mut back).unwrap();
+        assert_eq!(back, fresh, "{label} overwrite");
+    }
+}
+
+/// Entries go to FAT copy 0 first and reach the mirror in bulk; after a
+/// flush every copy is identical — also when a long allocation run spans
+/// more FAT sectors than the mirror window, and after frees.
+#[test]
+fn fat_copies_match_after_flush() {
+    for (card, label) in [(fat12(), "fat12"), (fat16(), "fat16"), (fat32(), "fat32")] {
+        let mut vol = mount(card);
+        let cb = vol.cluster_bytes() as usize;
+        let g = *vol.geometry();
+        // Enough clusters to touch well over MIRROR_WINDOW FAT sectors on
+        // FAT16/32, bounded by what the small FAT12 card holds.
+        let clusters = if label == "fat12" { 600 } else { 3000 };
+        let body = vec![0x3Cu8; clusters * cb];
+        let mut f = vol.create_file("/a.bin").unwrap();
+        f.write_all(&mut vol, &body).unwrap();
+        f.flush(&mut vol).unwrap();
+        let mut g2 = vol.create_file("/b.bin").unwrap();
+        g2.write_all(&mut vol, &body[..cb * 3]).unwrap();
+        g2.flush(&mut vol).unwrap();
+        vol.remove_file("/a.bin").unwrap();
+        vol.flush().unwrap();
+
+        let card = vol.unmount().unwrap();
+        let bps = 512usize;
+        let fat_len = g.fat_sectors as usize * bps;
+        let copy = |n: usize| {
+            let at = (g.reserved_sectors as usize + n * g.fat_sectors as usize) * bps;
+            card.data[at..at + fat_len].to_vec()
+        };
+        assert!(g.num_fats >= 2, "{label}");
+        let first = copy(0);
+        for n in 1..g.num_fats as usize {
+            assert!(
+                copy(n) == first,
+                "{label}: FAT copy {n} differs from copy 0"
+            );
+        }
+        let mut vol = mount(card);
+        let mut f = vol.open_file("/b.bin").unwrap();
+        let mut back = vec![0u8; cb * 3];
+        f.read_exact(&mut vol, &mut back).unwrap();
+        assert_eq!(back, body[..cb * 3], "{label}");
+    }
+}
+
 #[test]
 fn allocation_does_not_amplify_writes() {
     for (card, label, budget) in [(fat16(), "fat16", 700u32), (fat32(), "fat32", 700)] {

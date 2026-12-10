@@ -229,9 +229,29 @@ impl File {
 
             if in_sector == 0 && left >= bps {
                 // Whole sectors: straight into the caller's buffer, as
-                // many as remain in this cluster.
+                // many as remain in this cluster — and on through the
+                // clusters after it while the chain runs physically
+                // consecutive, so a defragmented file is one transfer.
                 let max = (spc - sector_in_cluster) as usize;
-                let n = (left / bps).min(max);
+                let whole = left / bps;
+                let mut n = whole.min(max);
+                if n == max {
+                    let (mut last, mut at) = (cluster, index);
+                    while n < whole {
+                        match self.cluster_at(vol, at + 1)? {
+                            Some(next) if next == last.wrapping_add(1) => {
+                                let more = (whole - n).min(spc as usize);
+                                n += more;
+                                last = next;
+                                at += 1;
+                                if more < spc as usize {
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
                 let bytes = n * bps;
                 vol.read_sectors_direct(first_sector, &mut buf[done..done + bytes])?;
                 done += bytes;
@@ -299,7 +319,23 @@ impl File {
 
             if in_sector == 0 && left >= bps {
                 let max = (spc - sector_in_cluster) as usize;
-                let n = (left / bps).min(max);
+                let mut n = (left / bps).min(max);
+                if n == max {
+                    // On through every following cluster the write covers
+                    // end to end (so none needs zeroing), while the chain
+                    // — allocated as it goes — stays physically
+                    // consecutive: one transfer instead of one per cluster.
+                    let (mut last, mut at) = (cluster, index);
+                    while left - n * bps >= cb as usize {
+                        let next = self.cluster_at_or_alloc(vol, at + 1, false)?;
+                        if next != last.wrapping_add(1) {
+                            break;
+                        }
+                        n += spc as usize;
+                        last = next;
+                        at += 1;
+                    }
+                }
                 let bytes = n * bps;
                 vol.write_sectors_direct(first_sector, &buf[done..done + bytes])?;
                 done += bytes;

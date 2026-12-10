@@ -110,6 +110,11 @@ pub use crate::device::SectorDriver;
 
 use crate::device::{gpt, mbr};
 
+/// Most FAT sectors a mirrored volume lets copy 0 run ahead of its other
+/// copies before mirroring them (see `Volume::sync_mirrors`). Keeps the
+/// catch-up copy short when allocations are scattered.
+const MIRROR_WINDOW: u32 = 8;
+
 /// Everything that can go wrong, parameterised by the driver's own error.
 ///
 /// No variant owns a heap allocation; the ones that carry detail carry it
@@ -535,6 +540,13 @@ pub struct Volume<D: SectorDriver, const SECTOR: usize = 512> {
     fat_cache: FatCache,
     /// Whether `free_count` / `next_free` have moved since mount.
     fsinfo_dirty: bool,
+    /// FAT sectors (relative to a copy, inclusive) changed in copy 0 of a
+    /// mirrored volume and not yet copied to the other copies. Entries
+    /// are written to copy 0 only and mirrored in bulk — when this window
+    /// would grow past [`MIRROR_WINDOW`] sectors, and at every flush —
+    /// instead of bouncing the one-sector cache between copies on every
+    /// entry (two sector writes per copy per allocated cluster).
+    mirror_pending: Option<(u32, u32)>,
     /// What to stamp on entries this volume creates or modifies.
     now: Timestamp,
 }
@@ -641,6 +653,7 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
             fat_cache: FatCache::default(),
             next_free: 2,
             fsinfo_dirty: false,
+            mirror_pending: None,
             now: Timestamp::EPOCH,
         };
         vol.load_fsinfo()?;
@@ -754,6 +767,7 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
             #[cfg(feature = "alloc")]
                 fat_cache: _,
             fsinfo_dirty: _,
+            mirror_pending: _,
             now: _,
         } = &self;
 
@@ -883,8 +897,10 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
         Ok(())
     }
 
-    /// Write back everything: the cached sector, FSInfo, and the driver.
+    /// Write back everything: the FAT mirrors, the cached sector, FSInfo,
+    /// and the driver.
     pub fn flush(&mut self) -> Result<(), Error<D::Error>> {
+        self.sync_mirrors()?;
         self.flush_cache()?;
         self.store_fsinfo()?;
         self.flush_cache()?;
@@ -892,6 +908,48 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
     }
 
     // -- FAT entries -------------------------------------------------------
+
+    /// Copy the pending window of copy 0's FAT sectors to every other
+    /// copy, one sector at a time through the scratch buffer.
+    fn sync_mirrors(&mut self) -> Result<(), Error<D::Error>> {
+        let Some((lo, hi)) = self.mirror_pending.take() else {
+            return Ok(());
+        };
+        let bps = self.bps();
+        for rel in lo..=hi.min(self.geom.fat_sectors.saturating_sub(1)) {
+            let mut tmp = [0u8; SECTOR];
+            tmp[..bps].copy_from_slice(self.sector(self.fat_start(0) + rel)?);
+            for copy in 1..self.geom.num_fats {
+                let dst = self.fat_start(copy) + rel;
+                // Straight to the device: loading the stale mirror sector
+                // into the cache first would be a wasted read.
+                self.check_range(dst, 1)?;
+                self.invalidate(dst, 1)?;
+                let abs = self.abs(dst);
+                self.dev
+                    .write_sectors(abs, &tmp[..bps])
+                    .map_err(Error::Io)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Note that copy 0's FAT sector `rel` changed and must reach the
+    /// mirrors, syncing the window first if `rel` would stretch it past
+    /// [`MIRROR_WINDOW`] sectors.
+    fn note_mirror(&mut self, rel: u32) -> Result<(), Error<D::Error>> {
+        let (lo, hi) = match self.mirror_pending {
+            None => (rel, rel),
+            Some((lo, hi)) => (lo.min(rel), hi.max(rel)),
+        };
+        if hi - lo >= MIRROR_WINDOW {
+            self.sync_mirrors()?;
+            self.mirror_pending = Some((rel, rel));
+        } else {
+            self.mirror_pending = Some((lo, hi));
+        }
+        Ok(())
+    }
 
     /// Byte offset of `cluster`'s entry within a FAT copy.
     fn fat_offset(&self, cluster: u32) -> u64 {
@@ -979,11 +1037,13 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
     /// Set `cluster`'s FAT entry to `value`.
     ///
     /// The bytes of one entry share a sector (except at a FAT12 straddle),
-    /// and a mirrored volume keeps every FAT copy identical. Walking the
-    /// copies *outside* the bytes is what keeps that to one cached sector
-    /// per copy: the other way round, each byte alternates between copies,
-    /// evicting and reloading the single-sector cache every time — eight
-    /// sector writes per FAT32 entry instead of one.
+    /// and a mirrored volume keeps every FAT copy identical. Only copy 0
+    /// is written here; the sectors that changed are copied to the other
+    /// copies in bulk by `sync_mirrors` (at the latest on
+    /// [`flush`](Self::flush)). Writing every copy per entry instead
+    /// alternates the single-sector cache between copies, evicting and
+    /// reloading it — at least two sector writes per copy per allocated
+    /// cluster, where a run of allocations now costs one per FAT sector.
     fn set_fat_entry(&mut self, cluster: u32, value: u32) -> Result<(), Error<D::Error>> {
         if !self.geom.is_data_cluster(cluster) {
             return Err(Error::CorruptChain);
@@ -1022,17 +1082,22 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
         };
 
         let bps = self.bps() as u64;
-        let copies = if self.geom.mirrored {
-            0..self.geom.num_fats
+        // A mirrored volume's entries land in copy 0 here and reach the
+        // other copies through `sync_mirrors`; an unmirrored one has only
+        // its active copy to write.
+        let deferred = self.geom.mirrored && self.geom.num_fats > 1;
+        let copy = if self.geom.mirrored {
+            0
         } else {
-            self.geom.active_fat..self.geom.active_fat + 1
+            self.geom.active_fat
         };
-        for copy in copies {
-            for &(at_off, keep, set) in &edits[..n] {
-                let sector = self.fat_start(copy) + (at_off / bps) as u32;
-                let at = (at_off % bps) as usize;
-                let buf = self.sector_mut(sector)?;
-                buf[at] = (buf[at] & keep) | set;
+        for &(at_off, keep, set) in &edits[..n] {
+            let rel = (at_off / bps) as u32;
+            let at = (at_off % bps) as usize;
+            let buf = self.sector_mut(self.fat_start(copy) + rel)?;
+            buf[at] = (buf[at] & keep) | set;
+            if deferred {
+                self.note_mirror(rel)?;
             }
         }
         // Keep the in-memory copy in step rather than dropping it: an
