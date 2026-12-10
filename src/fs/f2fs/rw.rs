@@ -50,7 +50,7 @@ use crate::fs::{FileHandle, FileMeta, OpenFlags};
 
 use super::F2fs;
 use super::constants::{F2FS_BLKSIZE, F2FS_DATA_EXIST, F2FS_INLINE_DATA, NEW_ADDR, NULL_ADDR};
-use super::write::MAX_INLINE_DATA;
+use super::write::{MAX_INLINE_DATA, RunWriter};
 
 /// One full 4 KiB dirty block (logical block index → bytes).
 type DirtyMap = BTreeMap<u64, Vec<u8>>;
@@ -398,6 +398,9 @@ impl<'a> F2fsFileHandle<'a> {
             // Snapshot the keys to avoid borrowing self.dirty across
             // the writer mutation.
             let dirty_indices: Vec<u64> = self.dirty.keys().copied().collect();
+            // Fresh blocks come off the data allocator in sequence, so
+            // consecutive dirty blocks go out a contiguous run per call.
+            let mut runs = RunWriter::new();
             for idx in dirty_indices {
                 // Skip dirty blocks that lie wholly past the (possibly
                 // shrunk) end-of-file — there's nothing for the reader
@@ -421,11 +424,12 @@ impl<'a> F2fsFileHandle<'a> {
                     let w = self.fs.writer.as_mut().expect("writer live");
                     w.alloc_data_block()?
                 };
-                self.dev.write_at(phys as u64 * bs, &block)?;
+                runs.push(self.dev, phys as u64, &block)?;
                 // Repoint the inode's pointer tree at the new block.
                 let w = self.fs.writer.as_mut().expect("writer live");
                 w.place_data_block(self.nid, idx, phys)?;
             }
+            runs.finish(self.dev)?;
 
             // Recompute i_blocks for the inode: count of non-zero
             // i_addr slots (data blocks). The writer's `flush()`
@@ -635,6 +639,61 @@ mod tests {
         let mut expected = initial.clone();
         expected[7..12].copy_from_slice(b"WORLD");
         assert_eq!(got, expected);
+    }
+
+    /// `sync` writes the freshly allocated data blocks a contiguous run
+    /// per device call instead of one call per dirty block.
+    #[test]
+    fn sync_writes_dirty_blocks_in_runs() {
+        use crate::block::test_util::Counting;
+
+        let mut dev = Counting::new(MemoryBackend::new(32 * 1024 * 1024));
+        let opts = super::super::FormatOpts {
+            log_blocks_per_seg: 6,
+            ..super::super::FormatOpts::default()
+        };
+        let mut fs = super::F2fs::format(&mut dev, &opts).unwrap();
+        fs.create_file(
+            &mut dev,
+            Path::new("/big.bin"),
+            FileSource::Reader {
+                reader: Box::new(std::io::Cursor::new(b"seed".to_vec())),
+                len: 4,
+            },
+            FileMeta::default(),
+        )
+        .unwrap();
+        let n_blocks = 300usize;
+        let payload: Vec<u8> = (0..(n_blocks * F2FS_BLKSIZE - 7))
+            .map(|i| (i as u32).wrapping_mul(2_654_435_761).rotate_right(11) as u8)
+            .collect();
+
+        dev.reset();
+        {
+            let mut h = fs
+                .open_file_rw(&mut dev, Path::new("/big.bin"), OpenFlags::default(), None)
+                .unwrap();
+            h.write_all(&payload).unwrap();
+            h.sync().unwrap();
+        }
+        // Staging writes nothing; the sync costs the data runs (at most a
+        // 64-block segment / 256 KiB each) plus one checkpointing flush.
+        // One call per block was over 300.
+        assert!(
+            dev.writes <= 120,
+            "{} writes to sync {n_blocks} dirty blocks",
+            dev.writes
+        );
+        assert!(dev.written_bytes >= (n_blocks * F2FS_BLKSIZE) as u64);
+        fs.flush(&mut dev).unwrap();
+
+        let mut fs2 = super::F2fs::open(&mut dev).unwrap();
+        let mut out = Vec::new();
+        fs2.open_file_reader(&mut dev, "/big.bin")
+            .unwrap()
+            .read_to_end(&mut out)
+            .unwrap();
+        assert!(out == payload, "contents differ");
     }
 
     /// Writing past EOF must extend the file's logical size.

@@ -75,13 +75,13 @@ const WRITE_RUN: usize = 256 * 1024;
 /// Gathers 4 KiB blocks pushed in ascending address order and writes
 /// each physically contiguous run (up to [`WRITE_RUN`] bytes) with one
 /// device call.
-struct RunWriter {
+pub(super) struct RunWriter {
     start: u64,
     buf: Vec<u8>,
 }
 
 impl RunWriter {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             start: 0,
             buf: Vec::with_capacity(WRITE_RUN),
@@ -89,7 +89,7 @@ impl RunWriter {
     }
 
     /// Queue `data` (one or more whole blocks) for block address `blk`.
-    fn push(&mut self, dev: &mut dyn BlockDevice, blk: u64, data: &[u8]) -> Result<()> {
+    pub(super) fn push(&mut self, dev: &mut dyn BlockDevice, blk: u64, data: &[u8]) -> Result<()> {
         let queued = (self.buf.len() / F2FS_BLKSIZE) as u64;
         if !self.buf.is_empty()
             && (self.buf.len() + data.len() > WRITE_RUN || blk != self.start + queued)
@@ -104,7 +104,7 @@ impl RunWriter {
     }
 
     /// Write out whatever is queued.
-    fn finish(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
+    pub(super) fn finish(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
         if !self.buf.is_empty() {
             dev.write_at(self.start * F2FS_BLKSIZE as u64, &self.buf)?;
             self.buf.clear();
