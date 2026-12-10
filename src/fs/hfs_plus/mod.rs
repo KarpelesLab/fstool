@@ -3719,7 +3719,7 @@ mod tests {
             .map(|e| e.name)
             .collect();
         assert_eq!(names.len(), n0 + 20, "{names:?}");
-        assert_eq!(a.file_size(&mut dev, "/n39").unwrap(), 0);
+        assert_eq!(a.file_size(&mut dev, "/n19").unwrap(), 0);
 
         // A new entry gets a fresh CNID, and everything survives a reopen.
         a.create_file(
