@@ -3608,12 +3608,11 @@ impl Ext {
             .ok_or_else(|| crate::Error::InvalidArgument("ext: non-UTF-8 path".into()))?;
         let parent_ino = self.path_to_inode(dev, parent_str)?;
 
-        // Locate the target entry in the parent directory.
-        let entries = self.list_inode(dev, parent_ino)?;
-        let target_ino = entries
-            .iter()
-            .find(|e| e.name.as_bytes() == name.as_bytes())
-            .map(|e| e.inode)
+        // Locate the target entry in the parent directory: a names-only
+        // lookup (HTree-routed on an indexed directory), not a full
+        // listing that read every sibling's inode.
+        let target_ino = self
+            .lookup_dir_entry(dev, parent_ino, name.as_bytes())?
             .ok_or_else(|| crate::Error::InvalidArgument(format!("ext: no such entry {name:?}")))?;
         let target = self.read_inode(dev, target_ino)?;
         let is_dir = target.mode & constants::S_IFMT == constants::S_IFDIR;
@@ -3847,24 +3846,23 @@ impl Ext {
         new_parent_ino: u32,
         new_name: &[u8],
     ) -> Result<()> {
-        // Look up the source.
-        let entries = self.list_inode(dev, old_parent_ino)?;
-        let target = entries
-            .iter()
-            .find(|e| e.name.as_bytes() == old_name)
+        // Look up the source (names only: no per-sibling inode reads).
+        let target_ino = self
+            .lookup_dir_entry(dev, old_parent_ino, old_name)?
             .ok_or_else(|| {
                 crate::Error::InvalidArgument(format!(
                     "ext: rename source {:?} not found in dir {old_parent_ino}",
                     String::from_utf8_lossy(old_name)
                 ))
             })?;
-        let target_ino = target.inode;
         let target_inode = self.read_inode(dev, target_ino)?;
         let is_dir = target_inode.mode & constants::S_IFMT == constants::S_IFDIR;
 
         // Ensure new_name doesn't already exist in new_parent_ino.
-        let dest_entries = self.list_inode(dev, new_parent_ino)?;
-        if dest_entries.iter().any(|e| e.name.as_bytes() == new_name) {
+        if self
+            .lookup_dir_entry(dev, new_parent_ino, new_name)?
+            .is_some()
+        {
             return Err(crate::Error::InvalidArgument(format!(
                 "ext: rename target {:?} already exists in dir {new_parent_ino}",
                 String::from_utf8_lossy(new_name)
@@ -4228,8 +4226,15 @@ impl Ext {
         }
     }
 
-    /// Remove the named entry from a directory's first data block by
-    /// merging its `rec_len` into the preceding entry.
+    /// Remove the named entry from directory `dir_inode` by merging its
+    /// `rec_len` into the preceding entry of its block.
+    ///
+    /// An HTree-indexed directory is asked for the one leaf the name
+    /// hashes to first; only when the entry isn't there (a hash-collision
+    /// continuation leaf, an entry placed by an index-unaware writer, an
+    /// index that doesn't route) does it fall back to scanning every
+    /// block — so removing many names from a big indexed directory no
+    /// longer costs O(blocks) each.
     fn unlink_dir_entry(
         &mut self,
         dev: &mut dyn BlockDevice,
@@ -4241,8 +4246,6 @@ impl Ext {
         self.ensure_inode_staged(dev, dir_inode)?;
         let inode_copy = *self.staged_inode(dir_inode).unwrap();
         let bs = self.layout.block_size;
-        let with_filetype = self.has_filetype();
-        let usable = dir::usable_dir_len(bs, self.has_metadata_csum());
         // Scan EVERY directory block, not just the first. A directory with
         // more than ~one block of names keeps entries in later blocks
         // (`create_file` appends there), so the target can live in any block;
@@ -4251,53 +4254,78 @@ impl Ext {
         // forged `i_size` can't drive a huge scan (same guard as `list_inode`).
         let device_blocks = self.sb.blocks_count as u64;
         let n_blocks = (inode_copy.size.div_ceil(bs) as u64).min(device_blocks) as u32;
+        let mut hinted = None;
+        if inode_copy.flags & constants::EXT4_INDEX_FL != 0
+            && let Some((_, leaf)) = self.htree_leaf(dev, &inode_copy, n_blocks, name)?
+        {
+            if self.unlink_in_dir_block(dev, dir_inode, leaf, name)? {
+                return Ok(());
+            }
+            hinted = Some(leaf);
+        }
         for blk_idx in 0..n_blocks {
             let dir_block_num = self.file_block(dev, &inode_copy, blk_idx)?;
-            if dir_block_num == 0 {
-                continue; // sparse hole
+            if dir_block_num == 0 || Some(dir_block_num) == hinted {
+                continue; // sparse hole, or the leaf already searched
             }
-            self.ensure_block_staged(dev, dir_block_num)?;
-            self.track_dir_block(dir_block_num, dir_inode);
-            let pos = self
-                .data_block_pos(dir_block_num)
-                .expect("ensure_block_staged staged it");
-            let block = &mut self.data_blocks[pos].1;
-
-            let mut off = 0usize;
-            let mut prev_off: Option<usize> = None;
-            loop {
-                let entry = dir::decode_entry(&block[off..], with_filetype).ok_or_else(|| {
-                    crate::Error::InvalidImage("corrupt dir entry while unlinking".into())
-                })?;
-                let rec_len = entry.rec_len;
-                if entry.inode != 0 && entry.name == name {
-                    match prev_off {
-                        Some(p) => {
-                            // Absorb this entry's rec_len into the previous one.
-                            let prev = dir::decode_entry(&block[p..], with_filetype)
-                                .expect("prev entry decodes");
-                            let merged = (prev.rec_len + rec_len) as u16;
-                            block[p + 4..p + 6].copy_from_slice(&merged.to_le_bytes());
-                        }
-                        None => {
-                            // First entry of this block: just void the inode,
-                            // leaving a free slot spanning its rec_len.
-                            block[off..off + 4].fill(0);
-                        }
-                    }
-                    return Ok(());
-                }
-                let next = off + rec_len;
-                if next >= usable {
-                    break;
-                }
-                prev_off = Some(off);
-                off = next;
+            if self.unlink_in_dir_block(dev, dir_inode, dir_block_num, name)? {
+                return Ok(());
             }
         }
         Err(crate::Error::InvalidArgument(format!(
             "ext: entry {name:?} not found in directory"
         )))
+    }
+
+    /// Remove `name` from directory block `blk` of `dir_inode` if it is
+    /// there (staging the block); `Ok(false)` when it isn't.
+    fn unlink_in_dir_block(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        dir_inode: u32,
+        blk: u32,
+        name: &[u8],
+    ) -> Result<bool> {
+        let with_filetype = self.has_filetype();
+        let usable = dir::usable_dir_len(self.layout.block_size, self.has_metadata_csum());
+        self.ensure_block_staged(dev, blk)?;
+        self.track_dir_block(blk, dir_inode);
+        let pos = self
+            .data_block_pos(blk)
+            .expect("ensure_block_staged staged it");
+        let block = &mut self.data_blocks[pos].1;
+
+        let mut off = 0usize;
+        let mut prev_off: Option<usize> = None;
+        loop {
+            let entry = dir::decode_entry(&block[off..], with_filetype).ok_or_else(|| {
+                crate::Error::InvalidImage("corrupt dir entry while unlinking".into())
+            })?;
+            let rec_len = entry.rec_len;
+            if entry.inode != 0 && entry.name == name {
+                match prev_off {
+                    Some(p) => {
+                        // Absorb this entry's rec_len into the previous one.
+                        let prev = dir::decode_entry(&block[p..], with_filetype)
+                            .expect("prev entry decodes");
+                        let merged = (prev.rec_len + rec_len) as u16;
+                        block[p + 4..p + 6].copy_from_slice(&merged.to_le_bytes());
+                    }
+                    None => {
+                        // First entry of this block: just void the inode,
+                        // leaving a free slot spanning its rec_len.
+                        block[off..off + 4].fill(0);
+                    }
+                }
+                return Ok(true);
+            }
+            let next = off + rec_len;
+            if next >= usable {
+                return Ok(false);
+            }
+            prev_off = Some(off);
+            off = next;
+        }
     }
 
     /// Persist all staged metadata (bitmaps, inode table, dir blocks,

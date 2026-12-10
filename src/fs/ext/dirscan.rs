@@ -136,6 +136,31 @@ impl Ext {
         n_blocks: u32,
         name: &[u8],
     ) -> Result<Option<u32>> {
+        let Some((_, leaf)) = self.htree_leaf(dev, inode, n_blocks, name)? else {
+            return Ok(None);
+        };
+        let mut buf = vec![0u8; self.layout.block_size as usize];
+        self.read_block(dev, leaf, &mut buf)?;
+        let data = super::dirent_area(&buf, false, self.has_metadata_csum());
+        match self.find_name_in_dir_block(data, self.has_filetype(), name) {
+            Ok(found) => Ok(found),
+            // A damaged leaf: let the linear scan report (or skip) it.
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Route `name` through the HTree index of directory `inode` to the
+    /// leaf its hash selects: `Ok(Some((logical, physical)))`. `Ok(None)`
+    /// when the index can't route it (unsupported hash or depth, an
+    /// index that doesn't parse, a pointer outside the directory) — the
+    /// caller then falls back to scanning every block.
+    pub(crate) fn htree_leaf(
+        &self,
+        dev: &mut dyn BlockDevice,
+        inode: &Inode,
+        n_blocks: u32,
+        name: &[u8],
+    ) -> Result<Option<(u32, u32)>> {
         let bs = self.layout.block_size as usize;
         let mut buf = vec![0u8; bs];
         let root = self.file_block(dev, inode, 0)?;
@@ -180,12 +205,6 @@ impl Ext {
         if leaf == 0 {
             return Ok(None);
         }
-        self.read_block(dev, leaf, &mut buf)?;
-        let data = super::dirent_area(&buf, false, self.has_metadata_csum());
-        match self.find_name_in_dir_block(data, self.has_filetype(), name) {
-            Ok(found) => Ok(found),
-            // A damaged leaf: let the linear scan report (or skip) it.
-            Err(_) => Ok(None),
-        }
+        Ok(Some((logical, leaf)))
     }
 }

@@ -782,3 +782,58 @@ fn extent_leaf_tracking_is_keyed_by_block() {
     assert_eq!(ext.extent_leaf_blocks.get(&500), None);
     assert_eq!(ext.extent_leaf_blocks.get(&501), Some(&13));
 }
+
+/// Removing a name from an HTree-indexed directory used to list the
+/// parent (reading every sibling's inode) to find the target, then scan
+/// the directory block by block to unlink it. Both now go through the
+/// hash index: each removal on a cold handle reads the few blocks on the
+/// name's path, not the whole directory.
+#[test]
+fn indexed_remove_reads_one_leaf() {
+    use crate::fs::Filesystem as _;
+    let (mut ext, mut dev) = format(FsKind::Ext4, 4096, 8192, 2048);
+    let names: Vec<String> = (0..1200).map(|i| format!("entry-number-{i:05}")).collect();
+    let refs: Vec<&[u8]> = names.iter().map(|n| n.as_bytes()).collect();
+    let dir = ext
+        .add_dir_indexed(
+            &mut dev,
+            constants::INO_ROOT_DIR,
+            b"idx",
+            FileMeta::with_mode(0o755),
+            &refs,
+        )
+        .unwrap();
+    for n in &names {
+        add_file_in(&mut ext, &mut dev, dir, n, b"z");
+    }
+    ext.flush(&mut dev).unwrap();
+    let dir_blocks = ext.read_inode(&mut dev, dir).unwrap().file_size() / 4096;
+    assert!(dir_blocks >= 8, "want a multi-leaf index, got {dir_blocks}");
+
+    let removed: Vec<usize> = (0..names.len()).step_by(131).collect();
+    for &i in &removed {
+        // A fresh handle each time: nothing staged, every block it needs
+        // comes from the device.
+        let mut ext = Ext::open(&mut dev).unwrap();
+        dev.reset();
+        let path = format!("/idx/{}", names[i]);
+        ext.remove(&mut dev, std::path::Path::new(&path)).unwrap();
+        // Root dir + `idx` inode and dx_root / leaf (for the lookup, then
+        // staged for the unlink), the target's inode. The directory alone
+        // is >= 8 blocks and its children's inodes 75 more.
+        assert!(
+            dev.read_bytes <= 16 * 4096,
+            "{} bytes read to remove {}",
+            dev.read_bytes,
+            names[i]
+        );
+        ext.flush(&mut dev).unwrap();
+    }
+    let ext = Ext::open(&mut dev).unwrap();
+    for (i, n) in names.iter().enumerate() {
+        let got = ext.lookup_dir_entry(&mut dev, dir, n.as_bytes()).unwrap();
+        assert_eq!(got.is_some(), !removed.contains(&i), "{n}");
+    }
+    let listed = ext.list_inode(&mut dev, dir).unwrap();
+    assert_eq!(listed.len(), names.len() - removed.len() + 2);
+}
