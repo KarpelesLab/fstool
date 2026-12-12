@@ -154,16 +154,24 @@ impl FstoolFs {
         self
     }
 
-    /// Bytes of host storage the image could still grow into, or `None`
+    /// Bytes of host storage the image could still grow into, with the
+    /// most the volume can ever reach (`None`: no known bound), or `None`
     /// when it cannot grow or the host does not say.
-    fn host_room(&mut self) -> Option<u64> {
+    fn host_room(&mut self) -> Option<(u64, Option<u64>)> {
         let path = self.host_image.as_deref()?;
         if !self.fs.grows_on_demand() || !self.dev.can_grow() {
             return None;
         }
         // `available`, not `free`: room reserved for the superuser is not
         // room this process can grow the image into.
-        oscall::fs::space(path).ok().map(|s| s.available())
+        let room = oscall::fs::space(path).ok()?.available();
+        // The filesystem's format and the device's own limit both bound
+        // the growth; the tighter one wins.
+        let limit = match (self.fs.growth_limit(), self.dev.max_size()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        Some((room, limit))
     }
 
     /// Turn on the `allow_other` mount option so users other than the
@@ -899,7 +907,7 @@ impl FuseFilesystem for FstoolFs {
         match self.fs.statfs(self.dev.as_mut()) {
             Ok(s) => {
                 let s = match room {
-                    Some(bytes) => with_host_room(s, bytes),
+                    Some((bytes, limit)) => with_host_room(s, bytes, limit),
                     None => s,
                 };
                 reply.statfs(
@@ -1084,11 +1092,24 @@ impl FstoolFs {
 /// added as whole filesystem blocks to its total, free and available
 /// counts. The inode counts are left alone: growing adds blocks, and
 /// whether it adds inodes depends on the filesystem.
-fn with_host_room(mut s: crate::fs::StatFs, room_bytes: u64) -> crate::fs::StatFs {
+///
+/// `limit_bytes`, the most the volume can ever reach, caps what is added
+/// so the total never passes it — `df` on a nearly empty host-backed
+/// mount should not promise more than the format can address. It only
+/// trims the added room: a volume already past it keeps its real counts.
+fn with_host_room(
+    mut s: crate::fs::StatFs,
+    room_bytes: u64,
+    limit_bytes: Option<u64>,
+) -> crate::fs::StatFs {
     if s.block_size == 0 {
         return s;
     }
-    let room = room_bytes / u64::from(s.block_size);
+    let mut room = room_bytes / u64::from(s.block_size);
+    if let Some(limit) = limit_bytes {
+        let headroom = (limit / u64::from(s.block_size)).saturating_sub(s.blocks);
+        room = room.min(headroom);
+    }
     s.blocks = s.blocks.saturating_add(room);
     s.blocks_free = s.blocks_free.saturating_add(room);
     s.blocks_avail = s.blocks_avail.saturating_add(room);
@@ -1123,7 +1144,7 @@ mod tests {
     #[test]
     fn host_room_adds_whole_blocks() {
         // 10 blocks and a partial one: only whole blocks count.
-        let s = with_host_room(stat(4096), 10 * 4096 + 4095);
+        let s = with_host_room(stat(4096), 10 * 4096 + 4095, None);
         assert_eq!(s.blocks, 1010);
         assert_eq!(s.blocks_free, 310);
         assert_eq!(s.blocks_avail, 260);
@@ -1135,9 +1156,34 @@ mod tests {
     fn host_room_saturates_and_ignores_zero_block_size() {
         let mut big = stat(512);
         big.blocks = u64::MAX - 1;
-        let s = with_host_room(big, u64::MAX);
+        let s = with_host_room(big, u64::MAX, None);
         assert_eq!(s.blocks, u64::MAX);
-        assert_eq!(with_host_room(stat(0), 1 << 30), stat(0));
-        assert_eq!(with_host_room(stat(4096), 0), stat(4096));
+        assert_eq!(with_host_room(stat(0), 1 << 30, Some(1)), stat(0));
+        assert_eq!(with_host_room(stat(4096), 0, None), stat(4096));
+    }
+
+    #[test]
+    fn host_room_is_capped_at_the_growth_limit() {
+        // 1000 blocks now, a limit of 1200 blocks and a bit: at most 200
+        // more, however much the host has.
+        let s = with_host_room(stat(4096), 1 << 40, Some(1200 * 4096 + 100));
+        assert_eq!(s.blocks, 1200);
+        assert_eq!(s.blocks_free, 500);
+        assert_eq!(s.blocks_avail, 450);
+        // A host with less room than the limit leaves the room as is.
+        let s = with_host_room(stat(4096), 50 * 4096, Some(1200 * 4096));
+        assert_eq!((s.blocks, s.blocks_free, s.blocks_avail), (1050, 350, 300));
+        // Already at or past the limit: nothing added, nothing taken away.
+        assert_eq!(
+            with_host_room(stat(4096), 1 << 40, Some(1000 * 4096)),
+            stat(4096)
+        );
+        assert_eq!(
+            with_host_room(stat(4096), 1 << 40, Some(10 * 4096)),
+            stat(4096)
+        );
+        // The limit only matters with room to cap.
+        let s = with_host_room(stat(512), u64::MAX, Some(u64::MAX));
+        assert_eq!(s.blocks, u64::MAX / 512);
     }
 }
