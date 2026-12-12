@@ -120,6 +120,172 @@ impl Layout {
             1u32 << self.log_groups_per_flex
         }
     }
+
+    /// Blocks a group `g` appended by [`Self::push_group`] spends on
+    /// metadata: its superblock copy and descriptor block (when it has
+    /// them), both bitmaps and its inode table.
+    pub fn appended_group_meta_blocks(&self, g: u32, has_sb: bool) -> u32 {
+        base_meta_blocks(
+            g,
+            has_sb,
+            self.gdt_blocks,
+            self.reserved_gdt_blocks,
+            self.first_meta_bg,
+            self.descs_per_block(),
+        ) + 2
+            + self.inode_table_blocks
+    }
+
+    /// Append a group of `len` blocks right after the current last one,
+    /// which must be full (`blocks_per_group` long). The group keeps its
+    /// own metadata at its start, the classic non-flex_bg order:
+    /// superblock copy and descriptor block when it carries them, block
+    /// bitmap, inode bitmap, inode table, then data. Updates the block,
+    /// inode and descriptor-block counts.
+    ///
+    /// Only meaningful under `meta_bg` with `s_first_meta_bg == 0`: there
+    /// every descriptor block lives in its own meta group, so a new group
+    /// never needs room in an earlier group's table. The caller checks
+    /// that `len` covers [`Self::appended_group_meta_blocks`] and that
+    /// the counts stay within `u32`.
+    pub fn push_group(&mut self, has_sb: bool, len: u32) -> GroupLayout {
+        let g = self.num_groups();
+        debug_assert!(
+            self.groups
+                .last()
+                .is_none_or(|l| { l.end_block + 1 - l.start_block == self.blocks_per_group })
+        );
+        let start = self.first_data_block + g * self.blocks_per_group;
+        let base = base_meta_blocks(
+            g,
+            has_sb,
+            self.gdt_blocks,
+            self.reserved_gdt_blocks,
+            self.first_meta_bg,
+            self.descs_per_block(),
+        );
+        let block_bitmap = start + base;
+        let inode_bitmap = block_bitmap + 1;
+        let inode_table = block_bitmap + 2;
+        let data_start = inode_table + self.inode_table_blocks;
+        let gl = GroupLayout {
+            start_block: start,
+            end_block: start + len - 1,
+            has_superblock: has_sb,
+            block_bitmap,
+            inode_bitmap,
+            inode_table,
+            data_start,
+            meta_blocks: data_start - start,
+        };
+        self.groups.push(gl);
+        self.blocks_count = gl.end_block + 1;
+        self.inodes_count = self.inodes_per_group * self.num_groups();
+        self.gdt_blocks = (self.num_groups() as u64 * self.desc_size as u64)
+            .div_ceil(self.block_size as u64) as u32;
+        gl
+    }
+
+    /// Lengthen the last group to `new_len` blocks (at most
+    /// `blocks_per_group`), moving the end of the volume with it.
+    pub fn extend_last_group(&mut self, new_len: u32) {
+        let bpg = self.blocks_per_group;
+        if let Some(last) = self.groups.last_mut() {
+            let len = new_len.min(bpg);
+            last.end_block = last.start_block + len - 1;
+            self.blocks_count = last.end_block + 1;
+        }
+    }
+}
+
+/// Plan the initial layout of a volume that grows on demand: a single,
+/// partial group of `blocks_per_group` nominal blocks holding the
+/// superblock, its descriptor block, both bitmaps, an inode table of
+/// `inodes_per_group` inodes and `data_blocks` blocks of data.
+///
+/// The layout is `meta_bg` from the first descriptor block on
+/// (`s_first_meta_bg == 0`) with classic `sparse_super` backups and no
+/// reserved GDT: groups appended later (see [`Layout::push_group`])
+/// carry their descriptor block, when they need one, inside themselves,
+/// so the volume grows without moving anything already written.
+pub fn plan_autogrow(
+    block_size: u32,
+    blocks_per_group: u32,
+    inodes_per_group: u32,
+    inode_size: u16,
+    use_64bit: bool,
+    data_blocks: u32,
+) -> crate::Result<Layout> {
+    if !block_size.is_power_of_two() || !(1024..=65536).contains(&block_size) {
+        return Err(crate::Error::InvalidArgument(format!(
+            "ext: block_size must be a power of two in 1024..=65536, got {block_size}"
+        )));
+    }
+    if inode_size < INODE_SIZE_DYNAMIC
+        || inode_size as u32 > block_size
+        || !inode_size.is_power_of_two()
+    {
+        return Err(crate::Error::InvalidArgument(format!(
+            "ext: inode_size must be a power of two in 128..={block_size}, got {inode_size}"
+        )));
+    }
+    // mke2fs's bounds (`-g`): a multiple of 8, 256 ..= 8 * block_size.
+    if !blocks_per_group.is_multiple_of(8)
+        || blocks_per_group < 256
+        || blocks_per_group > 8 * block_size
+    {
+        return Err(crate::Error::InvalidArgument(format!(
+            "ext: blocks_per_group must be a multiple of 8 in 256..={}, got {blocks_per_group}",
+            8 * block_size
+        )));
+    }
+    let inodes_per_block = block_size / inode_size as u32;
+    if inodes_per_group < 16
+        || inodes_per_group > 8 * block_size
+        || !inodes_per_group.is_multiple_of(8)
+        || !inodes_per_group.is_multiple_of(inodes_per_block)
+    {
+        return Err(crate::Error::InvalidArgument(format!(
+            "ext: inodes_per_group {inodes_per_group} must be 16..={} and fill whole \
+             inode-table blocks ({inodes_per_block} inodes each)",
+            8 * block_size
+        )));
+    }
+    let inode_table_blocks = inodes_per_group / inodes_per_block;
+    let desc_size = if use_64bit {
+        GROUP_DESC_SIZE_64
+    } else {
+        GROUP_DESC_SIZE
+    };
+    let mut layout = Layout {
+        block_size,
+        blocks_count: 0,
+        inodes_count: 0,
+        first_data_block: if block_size == 1024 { 1 } else { 0 },
+        blocks_per_group,
+        inodes_per_group,
+        inode_size,
+        desc_size,
+        inode_table_blocks,
+        gdt_blocks: 0,
+        log_groups_per_flex: 0,
+        reserved_gdt_blocks: 0,
+        first_meta_bg: Some(0),
+        groups: Vec::new(),
+    };
+    // The densest group carries a superblock and a descriptor block;
+    // every group, the last one included, must hold that plus some data.
+    let meta = layout.appended_group_meta_blocks(1, true);
+    if meta + 16 > blocks_per_group {
+        return Err(crate::Error::InvalidArgument(format!(
+            "ext: blocks_per_group {blocks_per_group} leaves no room for data next to \
+             {meta} blocks of per-group metadata; lower inodes_per_group"
+        )));
+    }
+    let len =
+        (layout.appended_group_meta_blocks(0, true) + data_blocks.max(1)).min(blocks_per_group);
+    layout.push_group(true, len);
+    Ok(layout)
 }
 
 /// Per-group layout (absolute block numbers).
