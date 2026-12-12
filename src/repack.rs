@@ -1257,7 +1257,17 @@ fn split_rdev(rdev: u32) -> (u32, u32) {
 
 /// Open `target` as an image and walk its filesystem into `sink`.
 fn walk_image(target: &crate::inspect::Target, sink: &mut dyn RepackSink) -> Result<()> {
-    crate::inspect::with_target_device(target, |src_dev| {
+    // A crashed external-journal session is read through an in-memory
+    // replay of its sibling journal file; the source is left as is.
+    crate::inspect::with_target_device_recovered(target, |src_dev, replayed| {
+        if replayed {
+            eprintln!(
+                "repack: {}: replayed its external journal {} in memory to read the \
+                 recovered state; the image itself still needs recovery",
+                target.path.display(),
+                crate::inspect::ext_journal_path(target).display()
+            );
+        }
         let mut src_fs =
             crate::inspect::AnyFs::open_with_password(src_dev, target.password.as_deref())?;
         // Replay any pending ext journal so we read the post-recovery
@@ -2153,7 +2163,7 @@ pub fn ext_build_plan_for_source(
         #[cfg(not(feature = "tar"))]
         Source::TarArchive { .. } => return Err(tar_feature_missing()),
         Source::Image(target) => {
-            crate::inspect::with_target_device(target, |src_dev| {
+            crate::inspect::with_target_device_recovered(target, |src_dev, _| {
                 let mut src_fs =
                     crate::inspect::AnyFs::open_with_password(src_dev, target.password.as_deref())?;
                 build_ext_plan_inner(src_dev, &mut src_fs, &mut plan)
@@ -2402,7 +2412,7 @@ pub fn fat_min_bytes_for_source(source: &Source, fs_type: &str) -> Result<u64> {
         }
         Source::Image(target) => {
             let mut sum = 0u64;
-            crate::inspect::with_target_device(target, |src_dev| {
+            crate::inspect::with_target_device_recovered(target, |src_dev, _| {
                 let mut src_fs =
                     crate::inspect::AnyFs::open_with_password(src_dev, target.password.as_deref())?;
                 sum = sum_source_file_bytes(src_dev, &mut src_fs)?;

@@ -1933,6 +1933,298 @@ where
     }
 }
 
+/// [`with_target_device`] for callers that only read: an ext image a
+/// crashed write session left needing recovery from its external journal
+/// (see [`crate::fs::ext::extjournal`]) is shown in its recovered state,
+/// without modifying the image or the journal file. See
+/// [`with_recovered_view`]; `op`'s second argument says whether a
+/// journal was replayed into the view.
+pub fn with_target_device_recovered<F, R>(target: &Target, op: F) -> Result<R>
+where
+    F: FnOnce(&mut dyn BlockDevice, bool) -> Result<R>,
+{
+    with_target_device(target, |dev| {
+        with_recovered_view(dev, &ext_journal_path(target), op)
+    })
+}
+
+/// [`with_target_device_read_only`] with the recovered view of
+/// [`with_target_device_recovered`].
+pub fn with_target_device_read_only_recovered<F, R>(target: &Target, op: F) -> Result<R>
+where
+    F: FnOnce(&mut dyn BlockDevice, bool) -> Result<R>,
+{
+    with_target_device_read_only(target, |dev| {
+        with_recovered_view(dev, &ext_journal_path(target), op)
+    })
+}
+
+/// Run `op` on a read view of `dev` in which committed transactions of an
+/// external ext journal have been replayed.
+///
+/// An ext image whose superblock says `needs_recovery` and names an
+/// external journal (a write session that crashed inside a commit) is
+/// only consistent once its journal at `journal_path` is replayed. A
+/// read-only command must not settle the image for that — it may be
+/// read-only media, or another session's — so the replay goes into an
+/// in-memory copy-on-write overlay instead: the image and the journal
+/// file are only ever read, and the overlay (holding just the blocks the
+/// replay and the journal detach rewrote) is dropped when `op` returns.
+/// Inside the view the image is a plain, settled, journal-less ext, so
+/// any reader can open it. `op`'s second argument is `true` when such a
+/// replay happened, for a caller that wants to say the image still needs
+/// recovery on disk (any write command, `fstool fsck --repair`, or
+/// `e2fsck -fy -j <journal> <image>` settles it).
+///
+/// Every other image — not ext, no external journal, or one whose log was
+/// clean — is handed to `op` unchanged, with `false`. A missing journal
+/// file for an image that needs it is an error saying how to repair the
+/// image.
+pub fn with_recovered_view<F, R>(dev: &mut dyn BlockDevice, journal_path: &Path, op: F) -> Result<R>
+where
+    F: FnOnce(&mut dyn BlockDevice, bool) -> Result<R>,
+{
+    #[cfg(feature = "ext")]
+    if ext_needs_external_recovery(dev) {
+        let mut view = CowOverlay::new(OverlayBase::Borrowed(dev));
+        let mut ext = Ext::open(&mut view)?;
+        if !journal_path.exists() {
+            return Err(ext.missing_external_journal_error(&format!(
+                "the journal file {} does not exist",
+                journal_path.display()
+            )));
+        }
+        let jfile = crate::block::FileBackend::open_read_only(journal_path)?;
+        let jview = CowOverlay::new(OverlayBase::Owned(Box::new(jfile)));
+        ext.attach_external_journal(&mut view, Box::new(jview))?;
+        // Detaching flushes and drops the journal reference, so whatever
+        // `op` opens on the view sees a self-contained image.
+        drop(ext.detach_external_journal(&mut view)?);
+        drop(ext);
+        return op(&mut view, true);
+    }
+    #[cfg(not(feature = "ext"))]
+    let _ = journal_path;
+    op(dev, false)
+}
+
+/// Whether `dev` holds an ext superblock that names an external journal
+/// and says `needs_recovery`. Reads the primary superblock's raw fields
+/// rather than opening the filesystem, so the common case costs one
+/// small read.
+#[cfg(feature = "ext")]
+fn ext_needs_external_recovery(dev: &mut dyn BlockDevice) -> bool {
+    use crate::fs::ext::constants::feature;
+    let mut sb = [0u8; 1024];
+    if dev.total_size() < 2048 || dev.read_at(1024, &mut sb).is_err() {
+        return false;
+    }
+    let le32 = |o: usize| u32::from_le_bytes([sb[o], sb[o + 1], sb[o + 2], sb[o + 3]]);
+    let magic = u16::from_le_bytes([sb[0x38], sb[0x39]]);
+    let compat = le32(0x5C);
+    let incompat = le32(0x60);
+    let journal_inum = le32(0xE0);
+    magic == 0xEF53
+        && compat & feature::COMPAT_HAS_JOURNAL != 0
+        && incompat & feature::INCOMPAT_RECOVER != 0
+        && incompat & feature::INCOMPAT_JOURNAL_DEV == 0
+        && journal_inum == 0
+}
+
+/// What a [`CowOverlay`] reads through to.
+#[cfg(feature = "ext")]
+enum OverlayBase<'a> {
+    Borrowed(&'a mut dyn BlockDevice),
+    Owned(Box<dyn BlockDevice>),
+}
+
+#[cfg(feature = "ext")]
+impl OverlayBase<'_> {
+    fn dev(&mut self) -> &mut dyn BlockDevice {
+        match self {
+            Self::Borrowed(d) => &mut **d,
+            Self::Owned(d) => d.as_mut(),
+        }
+    }
+}
+
+/// Granularity of a [`CowOverlay`]'s private copies.
+#[cfg(feature = "ext")]
+const OVERLAY_CHUNK: u64 = 4096;
+
+/// A copy-on-write view of a device: reads come from the base until a
+/// range is written, writes land in private in-memory chunks and never
+/// reach the base. Backs [`with_recovered_view`].
+#[cfg(feature = "ext")]
+struct CowOverlay<'a> {
+    base: OverlayBase<'a>,
+    size: u64,
+    block_size: u32,
+    chunks: std::collections::HashMap<u64, Box<[u8]>>,
+    pos: u64,
+}
+
+#[cfg(feature = "ext")]
+impl<'a> CowOverlay<'a> {
+    fn new(mut base: OverlayBase<'a>) -> Self {
+        let size = base.dev().total_size();
+        let block_size = base.dev().block_size();
+        Self {
+            base,
+            size,
+            block_size,
+            chunks: std::collections::HashMap::new(),
+            pos: 0,
+        }
+    }
+
+    fn check(&self, offset: u64, len: u64) -> Result<()> {
+        if offset.checked_add(len).is_none_or(|end| end > self.size) {
+            return Err(crate::Error::OutOfBounds {
+                offset,
+                len,
+                size: self.size,
+            });
+        }
+        Ok(())
+    }
+
+    /// The private copy of chunk `idx`, loading it from the base first.
+    fn chunk_mut(&mut self, idx: u64) -> Result<&mut [u8]> {
+        if !self.chunks.contains_key(&idx) {
+            let start = idx * OVERLAY_CHUNK;
+            let len = OVERLAY_CHUNK.min(self.size - start) as usize;
+            let mut buf = vec![0u8; len].into_boxed_slice();
+            self.base.dev().read_at(start, &mut buf)?;
+            self.chunks.insert(idx, buf);
+        }
+        Ok(self.chunks.get_mut(&idx).expect("chunk just inserted"))
+    }
+}
+
+#[cfg(feature = "ext")]
+impl BlockDevice for CowOverlay<'_> {
+    fn block_size(&self) -> u32 {
+        self.block_size
+    }
+
+    fn total_size(&self) -> u64 {
+        self.size
+    }
+
+    fn zero_range(&mut self, offset: u64, len: u64) -> Result<()> {
+        self.check(offset, len)?;
+        let zero = [0u8; OVERLAY_CHUNK as usize];
+        let mut at = offset;
+        while at < offset + len {
+            let n = (offset + len - at).min(OVERLAY_CHUNK);
+            self.write_at(at, &zero[..n as usize])?;
+            at += n;
+        }
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.check(offset, buf.len() as u64)?;
+        // Untouched runs go to the base in one read each.
+        let end = offset + buf.len() as u64;
+        let mut at = offset;
+        let mut run_start = offset;
+        while at < end {
+            let idx = at / OVERLAY_CHUNK;
+            let chunk_end = ((idx + 1) * OVERLAY_CHUNK).min(end);
+            if let Some(chunk) = self.chunks.get(&idx) {
+                if run_start < at {
+                    let r = (run_start - offset) as usize..(at - offset) as usize;
+                    self.base.dev().read_at(run_start, &mut buf[r])?;
+                }
+                let from = (at - idx * OVERLAY_CHUNK) as usize;
+                let n = (chunk_end - at) as usize;
+                let o = (at - offset) as usize;
+                buf[o..o + n].copy_from_slice(&chunk[from..from + n]);
+                run_start = chunk_end;
+            }
+            at = chunk_end;
+        }
+        if run_start < end {
+            let r = (run_start - offset) as usize..buf.len();
+            self.base.dev().read_at(run_start, &mut buf[r])?;
+        }
+        Ok(())
+    }
+
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
+        self.check(offset, buf.len() as u64)?;
+        let end = offset + buf.len() as u64;
+        let mut at = offset;
+        while at < end {
+            let idx = at / OVERLAY_CHUNK;
+            let chunk_end = ((idx + 1) * OVERLAY_CHUNK).min(end);
+            let from = (at - idx * OVERLAY_CHUNK) as usize;
+            let n = (chunk_end - at) as usize;
+            let o = (at - offset) as usize;
+            self.chunk_mut(idx)?[from..from + n].copy_from_slice(&buf[o..o + n]);
+            at = chunk_end;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "ext")]
+impl std::io::Read for CowOverlay<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = (self.size.saturating_sub(self.pos)).min(buf.len() as u64) as usize;
+        self.read_at(self.pos, &mut buf[..n])
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+#[cfg(feature = "ext")]
+impl std::io::Write for CowOverlay<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = (self.size.saturating_sub(self.pos)).min(buf.len() as u64) as usize;
+        if n == 0 && !buf.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "write past end of overlay",
+            ));
+        }
+        self.write_at(self.pos, &buf[..n])
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "ext")]
+impl std::io::Seek for CowOverlay<'_> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        let new = match pos {
+            std::io::SeekFrom::Start(n) => n as i128,
+            std::io::SeekFrom::End(d) => self.size as i128 + d as i128,
+            std::io::SeekFrom::Current(d) => self.pos as i128 + d as i128,
+        };
+        if new < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seek before start of overlay",
+            ));
+        }
+        self.pos = new as u64;
+        Ok(self.pos)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2135,5 +2427,81 @@ mod tests {
             }
             other => panic!("expected Streaming, got {other:?}"),
         }
+    }
+
+    /// A crashed external-journal session: the superblock says
+    /// `needs_recovery`, the committed transaction is only in the journal
+    /// file. `with_recovered_view` shows the recovered tree without
+    /// touching either file.
+    #[cfg(feature = "ext")]
+    #[test]
+    fn recovered_view_replays_external_journal_without_writing() {
+        use crate::block::{CrashInject, FailAfter};
+        use crate::fs::ext::extjournal;
+        use crate::fs::{FileMeta, FileSource, Filesystem};
+
+        let dir = tempfile::tempdir().unwrap();
+        let jpath = dir.path().join("disk.ext4.journal");
+        let opts = FormatOpts {
+            kind: crate::fs::ext::FsKind::Ext4,
+            block_size: 1024,
+            blocks_count: 8192,
+            inodes_count: 256,
+            uuid: [0x6B; 16],
+            external_journal: true,
+            ..FormatOpts::default()
+        };
+        let mut dev = MemoryBackend::new(8192 * 1024);
+        let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+        extjournal::begin_session(&mut ext, &mut dev, &jpath).unwrap();
+        let body = b"only in the journal".to_vec();
+        ext.create_file(
+            &mut dev,
+            Path::new("/crash.txt"),
+            FileSource::Reader {
+                reader: Box::new(std::io::Cursor::new(body.clone())),
+                len: body.len() as u64,
+            },
+            FileMeta::default(),
+        )
+        .unwrap();
+        // Keep only the superblock carrying needs_recovery.
+        let mut cdev = CrashInject::new(dev, FailAfter::Writes(1));
+        ext.flush(&mut cdev).unwrap();
+        assert!(cdev.crashed());
+        drop(ext);
+        let mut dev = cdev.into_inner();
+
+        let image_before = dev.as_slice().to_vec();
+        let journal_before = std::fs::read(&jpath).unwrap();
+        let got = with_recovered_view(&mut dev, &jpath, |view, replayed| {
+            assert!(replayed);
+            let mut fs = AnyFs::open(view)?;
+            let mut out = Vec::new();
+            fs.copy_file_to(view, "/crash.txt", &mut out)?;
+            Ok(out)
+        })
+        .unwrap();
+        assert_eq!(got, body);
+        assert!(dev.as_slice() == image_before.as_slice(), "image was written");
+        assert_eq!(std::fs::read(&jpath).unwrap(), journal_before);
+
+        // Without its journal the view is refused with repair advice.
+        let err = with_recovered_view(&mut dev, &dir.path().join("gone"), |_, _| Ok(()))
+            .unwrap_err();
+        assert!(err.to_string().contains("e2fsck"), "{err}");
+    }
+
+    /// A settled image passes through untouched.
+    #[cfg(feature = "ext")]
+    #[test]
+    fn recovered_view_passes_clean_images_through() {
+        let opts = FormatOpts::default();
+        let mut dev = MemoryBackend::new(opts.blocks_count as u64 * opts.block_size as u64);
+        Ext::format_with(&mut dev, &opts).unwrap();
+        let replayed =
+            with_recovered_view(&mut dev, Path::new("/nonexistent.journal"), |_, r| Ok(r))
+                .unwrap();
+        assert!(!replayed);
     }
 }

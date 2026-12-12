@@ -2027,7 +2027,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
     // Open the source once and walk it; the source FS stays open across
     // the destination build so we stream each file straight through
     // without ever touching the host filesystem.
-    fstool::inspect::with_target_device(&src_target, |src_dev| {
+    with_target_view(&src_target, |src_dev| {
         let src_fs = &mut fstool::inspect::AnyFs::open_with_password(
             src_dev,
             src_target.password.as_deref(),
@@ -3663,7 +3663,10 @@ fn shell_cmd(
         // gate — compressed and streaming/immutable sources are all
         // legal browse targets. Shell::dispatch will refuse put /
         // rm / mkdir itself.
-        return fstool::inspect::with_target_device_read_only(&target, |dev| {
+        return fstool::inspect::with_target_device_read_only_recovered(&target, |dev, replayed| {
+            if replayed {
+                note_recovered_view(&target);
+            }
             let fs = fstool::inspect::AnyFs::open_with_password(dev, target.password.as_deref())?;
             let mut sh = shell::Shell::new_read_only(fs, style);
             if with_cache {
@@ -3733,6 +3736,48 @@ fn run_shell(
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     sh.run(dev, stdin.lock(), stdout.lock())
+}
+
+/// Tell the user a read-only command showed `target` through an
+/// in-memory replay of its external ext journal (a crashed write
+/// session), and how to settle the image on disk.
+fn note_recovered_view(target: &fstool::inspect::Target) {
+    let jpath = fstool::inspect::ext_journal_path(target);
+    eprintln!(
+        "note: {} needs recovery from its external journal {}; showing the recovered \
+         state, replayed in memory (nothing was written). Settle it with any fstool \
+         write command (e.g. `fstool shell {} </dev/null`) or with \
+         `e2fsck -fy -j {} {}`",
+        target.path.display(),
+        jpath.display(),
+        target_spec(target),
+        jpath.display(),
+        target.path.display(),
+    );
+}
+
+/// The `IMAGE[:N]` spelling of `target`.
+fn target_spec(target: &fstool::inspect::Target) -> String {
+    match target.partition {
+        Some(i) => format!("{}:{}", target.path.display(), i + 1),
+        None => target.path.display().to_string(),
+    }
+}
+
+/// [`fstool::inspect::with_target_device`] for read-only commands: an ext
+/// image a crashed external-journal session left behind is shown in its
+/// recovered state (see [`fstool::inspect::with_recovered_view`]), with
+/// a note saying so.
+fn with_target_view<R>(
+    target: &fstool::inspect::Target,
+    op: impl FnOnce(&mut dyn fstool::block::BlockDevice) -> fstool::Result<R>,
+) -> fstool::Result<R> {
+    fstool::inspect::with_target_device_recovered(target, |dev, replayed| {
+        if replayed {
+            note_recovered_view(target);
+        }
+        op(dev)
+    })
 }
 
 fn rm(image: &str, fs_path: &str, style: PathStyle, password: Option<&str>) -> fstool::Result<()> {
@@ -4757,7 +4802,7 @@ fn ls(
         return ls_tar_stream(image, path, Some(algo), recursive);
     }
     let target = fstool::inspect::Target::parse(image).with_password(password.map(str::to_owned));
-    fstool::inspect::with_target_device(&target, |dev| {
+    with_target_view(&target, |dev| {
         let mut fs = fstool::inspect::AnyFs::open_with_password(dev, target.password.as_deref())?;
         let kind = fs.kind();
         let cpath = path_style::to_canonical(path, kind, style);
@@ -4865,7 +4910,7 @@ fn cat(image: &str, path: &str, style: PathStyle, password: Option<&str>) -> fst
         return cat_tar_stream(image, path, Some(algo));
     }
     let target = fstool::inspect::Target::parse(image).with_password(password.map(str::to_owned));
-    fstool::inspect::with_target_device(&target, |dev| {
+    with_target_view(&target, |dev| {
         let mut fs = fstool::inspect::AnyFs::open_with_password(dev, target.password.as_deref())?;
         let cpath = path_style::to_canonical(path, fs.kind(), style);
         let mut out = std::io::stdout().lock();
@@ -4889,7 +4934,7 @@ fn cat_rsrc(
         ));
     }
     let target = fstool::inspect::Target::parse(image).with_password(password.map(str::to_owned));
-    fstool::inspect::with_target_device(&target, |dev| {
+    with_target_view(&target, |dev| {
         let mut fs = fstool::inspect::AnyFs::open_with_password(dev, target.password.as_deref())?;
         let cpath = path_style::to_canonical(path, fs.kind(), style);
         let mut out = std::io::stdout().lock();
@@ -4911,7 +4956,7 @@ fn resources_cmd(
 ) -> fstool::Result<()> {
     use fstool::resfork::ResourceFork;
     let target = fstool::inspect::Target::parse(image).with_password(password.map(str::to_owned));
-    fstool::inspect::with_target_device(&target, |dev| {
+    with_target_view(&target, |dev| {
         let mut fs = fstool::inspect::AnyFs::open_with_password(dev, target.password.as_deref())?;
         let cpath = path_style::to_canonical(path, fs.kind(), style);
         let raw = fs.read_resource_fork(dev, &cpath)?;
@@ -5063,12 +5108,17 @@ fn info(image: &str, password: Option<&str>) -> fstool::Result<()> {
         }
         // No table — fall through to the bare-FS info below using the
         // already-opened disk.
-        let mut fs =
-            fstool::inspect::AnyFs::open_with_password(disk.as_mut(), target.password.as_deref())?;
-        print_fs_info(disk.as_mut(), &mut fs);
-        return Ok(());
+        let jpath = fstool::inspect::ext_journal_path(&target);
+        return fstool::inspect::with_recovered_view(disk.as_mut(), &jpath, |dev, replayed| {
+            if replayed {
+                note_recovered_view(&target);
+            }
+            let mut fs = fstool::inspect::AnyFs::open_with_password(dev, target.password.as_deref())?;
+            print_fs_info(dev, &mut fs);
+            Ok(())
+        });
     }
-    fstool::inspect::with_target_device(&target, |dev| {
+    with_target_view(&target, |dev| {
         let mut fs = fstool::inspect::AnyFs::open_with_password(dev, target.password.as_deref())?;
         print_fs_info(dev, &mut fs);
         Ok(())
@@ -5391,6 +5441,22 @@ fn print_ext_info(ext: &Ext) {
         sb.feature_compat, sb.feature_incompat, sb.feature_ro_compat
     );
     println!("uuid:              {}", format_uuid(&sb.uuid));
+    if ext.is_autogrow() {
+        println!("grows on demand:   yes (extends the image as fstool adds data)");
+    }
+    if let Some(u) = ext.external_journal_uuid() {
+        // Only a session still open (or one that crashed) leaves the
+        // reference behind; a settled image carries none.
+        println!(
+            "external journal:  {} ({})",
+            format_uuid(&u),
+            if ext.needs_recovery() {
+                "needs recovery"
+            } else {
+                "write session open, log clean"
+            }
+        );
+    }
 }
 
 #[cfg(feature = "fat")]

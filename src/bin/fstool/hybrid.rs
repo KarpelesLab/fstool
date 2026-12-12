@@ -461,7 +461,7 @@ pub fn makehybrid_cmd(a: &MakehybridArgs) -> fstool::Result<()> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "CDROM".into());
         let mut o = options(a, &default_name)?;
-        fstool::inspect::with_target_device_read_only(&target, |sdev| {
+        fstool::inspect::with_target_device_read_only_recovered(&target, |sdev, _| {
             let mut fs = fstool::inspect::open(sdev)?;
             let tree = SourceTree::from_filesystem(fs.as_mut(), sdev)?;
             fix_floppy(&mut o, &tree);
