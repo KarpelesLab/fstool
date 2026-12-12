@@ -1041,6 +1041,16 @@ impl BlockDevice for SparseImageBackend {
         !self.read_only
     }
 
+    /// The smaller of the header's 2^55-byte cap and what the 32-bit band
+    /// table can index at this band size — the bounds `resize` enforces.
+    fn max_size(&self) -> Option<u64> {
+        if !self.can_grow() {
+            return None;
+        }
+        let by_bands = (u32::MAX as u64).saturating_mul(self.band_size);
+        Some((MAX_SECTORS * 512).min(by_bands))
+    }
+
     fn grow_to(&mut self, new_size: u64) -> Result<()> {
         if new_size <= self.size {
             return Ok(());
@@ -1618,6 +1628,8 @@ mod tests {
         let p = d.path().join("g.sparseimage");
         let mut img = SparseImageBackend::create(&p, 4 * 4096, 4096).unwrap();
         assert!(img.can_grow());
+        // 4 KiB bands: the band table, not the 2^55 cap, is the limit.
+        assert_eq!(img.max_size(), Some(u32::MAX as u64 * 4096));
         img.write_at(100, b"keep").unwrap();
         // Not a sector multiple: rounded up, never short.
         img.grow_to(8 * 4096 + 1).unwrap();
@@ -1634,5 +1646,6 @@ mod tests {
         let ro = SparseImageBackend::open_read_only(&p).unwrap();
         assert_eq!(ro.total_size(), 8 * 4096 + 512);
         assert!(!ro.can_grow());
+        assert_eq!(ro.max_size(), None);
     }
 }

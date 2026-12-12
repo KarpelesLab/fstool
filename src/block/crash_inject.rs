@@ -166,6 +166,10 @@ impl<B: BlockDevice> BlockDevice for CrashInject<B> {
         self.inner.can_grow()
     }
 
+    fn max_size(&self) -> Option<u64> {
+        self.inner.max_size()
+    }
+
     /// Forwarded even after the simulated crash: growth only adds a range
     /// that reads as zeros, so it lets no post-crash data through, while
     /// refusing it would turn the rest of the run into `OutOfBounds`
@@ -227,8 +231,10 @@ mod tests {
         assert!(dev.can_grow());
         dev.grow_to(4096).unwrap();
         assert_eq!(dev.total_size(), 4096);
+        assert_eq!(dev.max_size(), Some(isize::MAX as u64));
         let mut fixed = CrashInject::new(MemoryBackend::new(512), FailAfter::Never);
         assert!(!fixed.can_grow());
+        assert_eq!(fixed.max_size(), None);
         assert!(fixed.grow_to(1024).is_err());
     }
 }

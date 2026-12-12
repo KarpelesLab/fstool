@@ -255,6 +255,11 @@ impl BlockDevice for MemoryBackend {
         self.growable
     }
 
+    /// A `Vec<u8>` holds at most `isize::MAX` bytes.
+    fn max_size(&self) -> Option<u64> {
+        self.growable.then_some(isize::MAX as u64)
+    }
+
     fn grow_to(&mut self, new_size: u64) -> Result<()> {
         let size = self.total_size();
         if new_size <= size {
@@ -266,8 +271,9 @@ impl BlockDevice for MemoryBackend {
             ));
         }
         // On a 32-bit target (wasm) a size past the address space cannot
-        // be held; refuse rather than truncate the length.
-        if usize::try_from(new_size).is_err() {
+        // be held; refuse rather than truncate the length, or let the
+        // `Vec` panic past its `isize::MAX` capacity limit.
+        if new_size > isize::MAX as u64 {
             return Err(crate::Error::OutOfBounds {
                 offset: size,
                 len: new_size - size,
@@ -384,6 +390,19 @@ mod tests {
         // Never shrinks.
         dev.grow_to(10).unwrap();
         assert_eq!(dev.total_size(), 4096);
+    }
+
+    #[test]
+    fn growable_max_size_is_the_vec_limit() {
+        let mut dev = MemoryBackend::growable();
+        assert_eq!(dev.max_size(), Some(isize::MAX as u64));
+        // Refused up front, without trying to allocate.
+        assert!(matches!(
+            dev.grow_to(isize::MAX as u64 + 1),
+            Err(crate::Error::OutOfBounds { .. })
+        ));
+        assert_eq!(dev.total_size(), 0);
+        assert_eq!(MemoryBackend::new(64).max_size(), None);
     }
 
     #[test]

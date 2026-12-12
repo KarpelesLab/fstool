@@ -807,6 +807,12 @@ impl BlockDevice for SparseBundleBackend {
         !self.read_only
     }
 
+    /// Band files are numbered freely; only the 2^55-byte cap `resize`
+    /// enforces bounds a bundle.
+    fn max_size(&self) -> Option<u64> {
+        self.can_grow().then_some(MAX_SIZE)
+    }
+
     fn grow_to(&mut self, new_size: u64) -> Result<()> {
         if new_size <= self.size {
             return Ok(());
@@ -1083,6 +1089,7 @@ mod tests {
         let p = d.path().join("g.sparsebundle");
         let mut img = SparseBundleBackend::create(&p, 4 * 4096, 4096).unwrap();
         assert!(img.can_grow());
+        assert_eq!(img.max_size(), Some(1 << 55));
         img.write_at(100, b"keep").unwrap();
         // Not a sector multiple: rounded up, never short.
         img.grow_to(8 * 4096 + 1).unwrap();
@@ -1099,5 +1106,6 @@ mod tests {
         let ro = SparseBundleBackend::open_read_only(&p).unwrap();
         assert_eq!(ro.total_size(), 8 * 4096 + 512);
         assert!(!ro.can_grow());
+        assert_eq!(ro.max_size(), None);
     }
 }
