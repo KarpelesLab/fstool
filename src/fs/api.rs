@@ -1014,6 +1014,14 @@ pub trait Filesystem {
         false
     }
 
+    /// The largest size, in bytes, a volume that
+    /// [`grows_on_demand`](Self::grows_on_demand) can reach under its
+    /// own on-disk format (ext's 32- or 64-bit block numbers, say).
+    /// `None` — the default — means no format limit worth reporting.
+    fn growth_limit(&self) -> Option<u64> {
+        None
+    }
+
     /// Filesystem-level capacity stats. The FUSE adapter calls this
     /// to answer `statfs`; the CLI's `info` command could too.
     ///

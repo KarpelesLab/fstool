@@ -633,6 +633,14 @@ pub trait BlockDevice: Read + Write + Seek + Send {
         false
     }
 
+    /// The largest size [`grow_to`](Self::grow_to) can reach, when the
+    /// device knows one (a qcow2 image bounded by its L1 table, say).
+    /// `None` — the default — means no limit of its own beyond the
+    /// host's free space, or a device that cannot grow at all.
+    fn max_size(&self) -> Option<u64> {
+        None
+    }
+
     /// Make the device at least `new_size` bytes long. The added range
     /// reads as zeros. A `new_size` at or below the current size is a
     /// no-op; the device never shrinks here.
@@ -731,6 +739,10 @@ impl<B: BlockDevice + ?Sized> BlockDevice for Box<B> {
 
     fn can_grow(&self) -> bool {
         (**self).can_grow()
+    }
+
+    fn max_size(&self) -> Option<u64> {
+        (**self).max_size()
     }
 
     fn grow_to(&mut self, new_size: u64) -> Result<()> {
