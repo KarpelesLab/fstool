@@ -298,12 +298,14 @@ log = ["dep:log"]
 
 # Unix host integration: querying a real block device's capacity
 # (`BLKGETSIZE64` / `DKIOCGETBLOCK*`), opening one `O_EXCL` so the kernel
-# refuses a mounted disk, terminal width for the progress line, and the
-# CLI's Ctrl-C handler — all through `oscall`, which makes the system
+# refuses a mounted disk, terminal width for the progress line, the CLI's
+# Ctrl-C handler, and punching holes in image files when a range is zeroed
+# (Linux, macOS and Windows) — all through `oscall`, which makes the system
 # calls itself on Linux (no libc) and goes through libSystem on macOS.
 # Off, these degrade the way they already do on non-Unix: a block device
 # reports no size and is refused, the progress line assumes 80 columns,
-# and Ctrl-C is the default kill. Image *files* are untouched either way.
+# Ctrl-C is the default kill, and zeroed ranges of an image file are
+# written as zeros instead of released.
 unix-host = ["std", "dep:oscall"]
 
 # The `fstool` binary's argument parsing. On by default so `cargo install
@@ -536,7 +538,7 @@ fuser = { version = "0.16", optional = true, features = ["libfuse"] }
 # refuses a mounted device, the terminal size and Ctrl-C. Raw system calls
 # on Linux, so the CLI needs no libc there; libSystem on macOS, kernel32 on
 # Windows.
-oscall = { version = "0.1.6", optional = true }
+oscall = { version = "0.1.8", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

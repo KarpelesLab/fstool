@@ -136,8 +136,8 @@ pub struct FileBackend {
     /// regular file can be lengthened with `set_len` or have holes
     /// punched in it.
     regular: bool,
-    /// Cleared the first time punching a hole fails (a filesystem without
-    /// `FALLOC_FL_PUNCH_HOLE`), so later `zero_range` calls go straight to
+    /// Cleared the first time punching a hole fails (a host filesystem
+    /// without hole punching), so later `zero_range` calls go straight to
     /// writing zeros instead of retrying a call bound to fail.
     punch_holes: bool,
 }
@@ -396,49 +396,32 @@ pub(crate) fn pwrite_all(file: &File, mut buf: &[u8], mut offset: u64) -> io::Re
 }
 
 /// Release the storage behind `[offset, offset + len)` of a regular file,
-/// keeping its length: the range reads back as zeros. Linux
-/// `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`.
-///
-/// oscall exposes `fallocate`'s modes only through its io_uring layer, so
-/// this is the raw system call.
-#[cfg(all(target_os = "linux", feature = "unix-host"))]
+/// keeping its length: the range reads back as zeros. oscall's
+/// `punch_hole`: `fallocate(PUNCH_HOLE | KEEP_SIZE)` on Linux,
+/// `F_PUNCHHOLE` on macOS, `FSCTL_SET_ZERO_DATA` on Windows (which leaves
+/// the file marked sparse). A host filesystem that cannot punch holes
+/// fails with `Unsupported`, and the caller falls back to writing zeros.
+#[cfg(all(any(unix, windows), feature = "unix-host"))]
 fn punch_hole(file: &File, offset: u64, len: u64) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    const FALLOC_FL_KEEP_SIZE: usize = 0x01;
-    const FALLOC_FL_PUNCH_HOLE: usize = 0x02;
-    let fd = file.as_raw_fd();
-    let mode = FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE;
-    #[cfg(target_pointer_width = "64")]
-    // SAFETY: fallocate only reads its integer arguments and acts on a
-    // descriptor `file` keeps open for the duration of the call.
-    unsafe { oscall::raw::linux::syscall!(FALLOCATE, fd, mode, offset, len) }?;
-    // On 32-bit targets `offset` and `len` take two registers each, low
-    // half first (oscall only builds for little-endian Linux). After two
-    // one-register arguments the offset already starts on an even
-    // register, so arm's pair alignment adds no padding and the call is
-    // the same on x86, arm and riscv32 — the split oscall's own
-    // `allocate` uses for this very system call.
-    #[cfg(target_pointer_width = "32")]
-    // SAFETY: as above.
-    unsafe {
-        oscall::raw::linux::syscall!(
-            FALLOCATE,
-            fd,
-            mode,
-            offset as u32,
-            (offset >> 32) as u32,
-            len as u32,
-            (len >> 32) as u32
-        )
-    }?;
+    #[cfg(unix)]
+    let handle = {
+        use std::os::fd::AsFd;
+        oscall::BorrowedHandle::from(file.as_fd())
+    };
+    #[cfg(windows)]
+    let handle = {
+        use std::os::windows::io::AsHandle;
+        oscall::BorrowedHandle::from(file.as_handle())
+    };
+    oscall::fs::punch_hole(handle, offset, len)?;
     Ok(())
 }
 
-#[cfg(not(all(target_os = "linux", feature = "unix-host")))]
+#[cfg(not(all(any(unix, windows), feature = "unix-host")))]
 fn punch_hole(_file: &File, _offset: u64, _len: u64) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "fstool: hole punching is only implemented on Linux",
+        "fstool: hole punching needs the `unix-host` feature",
     ))
 }
 
