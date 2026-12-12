@@ -1003,6 +1003,17 @@ pub trait Filesystem {
         ))
     }
 
+    /// Whether this volume extends its device by itself when it runs
+    /// out of space (see [`crate::block::BlockDevice::grow_to`]). A
+    /// caller reporting capacity — the FUSE adapter's `statfs` — then
+    /// counts the room the device can still grow into (the host's free
+    /// space) on top of [`statfs`](Self::statfs)'s figures.
+    ///
+    /// Default: `false`.
+    fn grows_on_demand(&self) -> bool {
+        false
+    }
+
     /// Filesystem-level capacity stats. The FUSE adapter calls this
     /// to answer `statfs`; the CLI's `info` command could too.
     ///
