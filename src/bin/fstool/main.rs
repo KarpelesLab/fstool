@@ -3668,19 +3668,23 @@ fn shell_cmd(
         // gate — compressed and streaming/immutable sources are all
         // legal browse targets. Shell::dispatch will refuse put /
         // rm / mkdir itself.
-        return fstool::inspect::with_target_device_read_only_recovered(&target, |dev, replayed| {
-            if replayed {
-                note_recovered_view(&target);
-            }
-            let fs = fstool::inspect::AnyFs::open_with_password(dev, target.password.as_deref())?;
-            let mut sh = shell::Shell::new_read_only(fs, style);
-            if with_cache {
-                sh.enable_cache();
-            }
-            run_shell(&mut sh, dev)?;
-            // No dev.sync() — read-only.
-            Ok(())
-        });
+        return fstool::inspect::with_target_device_read_only_recovered(
+            &target,
+            |dev, replayed| {
+                if replayed {
+                    note_recovered_view(&target);
+                }
+                let fs =
+                    fstool::inspect::AnyFs::open_with_password(dev, target.password.as_deref())?;
+                let mut sh = shell::Shell::new_read_only(fs, style);
+                if with_cache {
+                    sh.enable_cache();
+                }
+                run_shell(&mut sh, dev)?;
+                // No dev.sync() — read-only.
+                Ok(())
+            },
+        );
     }
     // Mutating shell: refuse a compressed source up-front (with_target_device
     // would happily decompress to a tempfile and any put/rm against the
@@ -4331,7 +4335,11 @@ fn create_ext(
     format_opts.apply_options(&mut bag)?;
     bag.check_empty(fs_kind)?;
     if format_opts.log_groups_per_flex == FLEX_UNSET {
-        format_opts.log_groups_per_flex = if format_opts.autogrow { 0 } else { planned_flex };
+        format_opts.log_groups_per_flex = if format_opts.autogrow {
+            0
+        } else {
+            planned_flex
+        };
     }
 
     if format_opts.autogrow {
@@ -5202,7 +5210,8 @@ fn info(image: &str, password: Option<&str>) -> fstool::Result<()> {
             if replayed {
                 note_recovered_view(&target);
             }
-            let mut fs = fstool::inspect::AnyFs::open_with_password(dev, target.password.as_deref())?;
+            let mut fs =
+                fstool::inspect::AnyFs::open_with_password(dev, target.password.as_deref())?;
             print_fs_info(dev, &mut fs);
             Ok(())
         });

@@ -1,0 +1,523 @@
+//! ext images that grow on demand, and ext images journaling into an
+//! external `IMAGE.journal`, mounted by the Linux kernel.
+//!
+//! * An autogrow image made by `fstool create` loop-mounts; files the
+//!   kernel writes survive and the image stays e2fsck-clean; fstool then
+//!   grows it past many groups and a meta-group boundary, and the kernel
+//!   reads every file back.
+//! * An image whose fstool write session is still open (attached to its
+//!   journal file) mounts with `-o journal_path=` on a loop device of the
+//!   journal; after the unmount fstool settles it and a plain mount works.
+//! * A session that crashed inside a commit: `fstool cat` shows the
+//!   recovered file without writing anything, and the kernel replays the
+//!   journal file on mount.
+//!
+//! Needs passwordless `sudo` (GitHub's Linux runners have it), `mount`,
+//! `losetup` and e2fsprogs; each test skips cleanly when any is missing.
+//! Loop devices and mounts are released by guards, so a failing
+//! assertion does not leave them behind.
+
+#![cfg(all(target_os = "linux", feature = "cli", feature = "ext"))]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use fstool::block::{BlockDevice, CrashInject, FailAfter, FileBackend};
+use fstool::fs::ext::extjournal;
+use fstool::fs::ext::{Ext, FormatOpts, FsKind};
+use fstool::fs::{FileMeta, FileSource, Filesystem};
+
+const FSTOOL: &str = env!("CARGO_BIN_EXE_fstool");
+
+fn have(tools: &[&str]) -> bool {
+    for t in tools {
+        let found = Command::new("sh")
+            .arg("-c")
+            .arg(format!("command -v {t}"))
+            .stdout(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !found {
+            eprintln!("skipping: {t} not installed");
+            return false;
+        }
+    }
+    true
+}
+
+fn sudo_ok() -> bool {
+    let ok = Command::new("sudo")
+        .args(["-n", "true"])
+        .stdin(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        eprintln!("skipping: passwordless sudo is not available");
+    }
+    ok
+}
+
+/// Everything a kernel mount test needs, or `false` (after saying why).
+fn can_run() -> bool {
+    have(&["sudo", "mount", "umount", "losetup", "e2fsck", "dumpe2fs"]) && sudo_ok()
+}
+
+fn show(o: &Output) -> String {
+    format!(
+        "exit {:?}\nstdout:\n{}\nstderr:\n{}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+fn sudo(args: &[&std::ffi::OsStr]) -> Output {
+    Command::new("sudo")
+        .arg("-n")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn sudo_ok_run(args: &[&std::ffi::OsStr]) -> Output {
+    let o = sudo(args);
+    assert!(o.status.success(), "sudo {args:?}: {}", show(&o));
+    o
+}
+
+/// Run the fstool binary; it must succeed.
+fn fstool(args: &[&std::ffi::OsStr]) -> Output {
+    let o = Command::new(FSTOOL)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "fstool {args:?}: {}", show(&o));
+    o
+}
+
+fn e2fsck_clean(image: &Path, journal: Option<&Path>) {
+    let mut cmd = Command::new("e2fsck");
+    cmd.arg("-fn");
+    if let Some(j) = journal {
+        cmd.arg("-j").arg(j);
+    }
+    let o = cmd.arg(image).output().unwrap();
+    assert!(
+        o.status.success(),
+        "e2fsck -fn {}: {}",
+        image.display(),
+        show(&o)
+    );
+}
+
+fn features(image: &Path) -> String {
+    let o = Command::new("dumpe2fs")
+        .arg("-h")
+        .arg(image)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "dumpe2fs: {}", show(&o));
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .find(|l| l.starts_with("Filesystem features:"))
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// A loop device bound to a file; detached on drop.
+struct LoopDev(PathBuf);
+
+impl LoopDev {
+    fn attach(file: &Path) -> Self {
+        let o = sudo_ok_run(&[
+            "losetup".as_ref(),
+            "-f".as_ref(),
+            "--show".as_ref(),
+            file.as_os_str(),
+        ]);
+        let dev = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        assert!(dev.starts_with("/dev/loop"), "losetup printed {dev:?}");
+        Self(PathBuf::from(dev))
+    }
+}
+
+impl Drop for LoopDev {
+    fn drop(&mut self) {
+        for _ in 0..5 {
+            if sudo(&["losetup".as_ref(), "-d".as_ref(), self.0.as_os_str()])
+                .status
+                .success()
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+}
+
+/// A mounted filesystem; unmounted on drop. Declare it after the loop
+/// devices it uses so it is dropped first.
+struct Mounted(PathBuf);
+
+impl Mounted {
+    /// `mount -t ext4 -o OPTS SOURCE MP`.
+    fn new(source: &Path, mp: &Path, opts: &str) -> Self {
+        std::fs::create_dir_all(mp).unwrap();
+        sudo_ok_run(&[
+            "mount".as_ref(),
+            "-t".as_ref(),
+            "ext4".as_ref(),
+            "-o".as_ref(),
+            opts.as_ref(),
+            source.as_os_str(),
+            mp.as_os_str(),
+        ]);
+        Self(mp.to_path_buf())
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.0.join(rel.trim_start_matches('/'))
+    }
+
+    /// Read a file through the kernel (as root: whatever modes it has).
+    fn read(&self, rel: &str) -> Vec<u8> {
+        sudo_ok_run(&["cat".as_ref(), self.path(rel).as_os_str()]).stdout
+    }
+
+    /// Copy a host file in through the kernel.
+    fn put(&self, host: &Path, rel: &str) {
+        sudo_ok_run(&["cp".as_ref(), host.as_os_str(), self.path(rel).as_os_str()]);
+    }
+
+    fn mkdir(&self, rel: &str) {
+        sudo_ok_run(&["mkdir".as_ref(), self.path(rel).as_os_str()]);
+    }
+
+    fn unmount(self) {
+        // Drop does the work; a failure to unmount shows up in the next
+        // step (losetup -d, e2fsck) anyway.
+    }
+}
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        for _ in 0..5 {
+            if sudo(&["umount".as_ref(), self.0.as_os_str()])
+                .status
+                .success()
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+}
+
+fn pattern(len: usize, seed: u32) -> Vec<u8> {
+    (0..len as u32)
+        .map(|i| (i.wrapping_mul(31).wrapping_add(seed) % 251) as u8)
+        .collect()
+}
+
+fn write_host(dir: &Path, name: &str, body: &[u8]) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, body).unwrap();
+    p
+}
+
+/// Groups of the ext volume in `image`.
+fn num_groups(image: &Path) -> u32 {
+    let mut dev = FileBackend::open_read_only(image).unwrap();
+    let ext = Ext::open(&mut dev).unwrap();
+    ext.layout.num_groups()
+}
+
+/// (a) An autogrow image under the kernel and fstool in turn.
+#[test]
+fn autogrow_image_round_trips_through_the_kernel() {
+    if !can_run() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let host = tmp.path().join("host");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::create_dir_all(&src).unwrap();
+    let mut expect: Vec<(String, Vec<u8>)> = Vec::new();
+    for i in 0..3u32 {
+        let body = pattern(20_000 + i as usize * 7_000, i);
+        std::fs::write(src.join(format!("s{i}")), &body).unwrap();
+        expect.push((format!("/s{i}"), body));
+    }
+
+    // 1 KiB blocks, 256-block groups: a meta group is 32 groups (8 MiB).
+    let img = tmp.path().join("auto.ext4");
+    fstool(&[
+        "create".as_ref(),
+        "-t".as_ref(),
+        "ext4".as_ref(),
+        "-O".as_ref(),
+        "autogrow=true,blocks_per_group=256,inodes_per_group=16".as_ref(),
+        src.as_os_str(),
+        "-o".as_ref(),
+        img.as_os_str(),
+    ]);
+    let initial = std::fs::metadata(&img).unwrap().len();
+    assert!(
+        initial < 2 << 20,
+        "an autogrow image should start small: {initial} bytes"
+    );
+    e2fsck_clean(&img, None);
+    let feats = features(&img);
+    assert!(feats.contains("meta_bg"), "{feats}");
+    assert!(!feats.contains("resize_inode"), "{feats}");
+
+    // The kernel sees a fixed-size volume and can only use the free room
+    // it has: make some by growing with fstool and freeing the pad.
+    let pad = write_host(&host, "pad", &pattern(1 << 20, 99));
+    fstool(&[
+        "add".as_ref(),
+        img.as_os_str(),
+        pad.as_os_str(),
+        "/pad".as_ref(),
+    ]);
+    fstool(&["rm".as_ref(), img.as_os_str(), "/pad".as_ref()]);
+    assert!(std::fs::metadata(&img).unwrap().len() > initial);
+    e2fsck_clean(&img, None);
+
+    let mp = tmp.path().join("mnt");
+    {
+        let m = Mounted::new(&img, &mp, "loop,rw");
+        for (p, body) in &expect {
+            assert_eq!(&m.read(p), body, "{p} through the kernel");
+        }
+        m.mkdir("/kdir");
+        for i in 0..3u32 {
+            let body = pattern(40_000 + i as usize * 3_000, 50 + i);
+            let h = write_host(&host, &format!("k{i}"), &body);
+            m.put(&h, &format!("/kdir/k{i}"));
+            expect.push((format!("/kdir/k{i}"), body));
+        }
+        m.unmount();
+    }
+    e2fsck_clean(&img, None);
+
+    // fstool reads what the kernel wrote, then grows the volume well past
+    // a meta-group boundary: one large file and a directory of small ones
+    // (running out of inodes appends groups too).
+    let o = fstool(&["cat".as_ref(), img.as_os_str(), "/kdir/k2".as_ref()]);
+    assert_eq!(o.stdout, expect.last().unwrap().1);
+    let groups_before = num_groups(&img);
+    let big = pattern(9 << 20, 7);
+    let big_host = write_host(&host, "big", &big);
+    fstool(&[
+        "add".as_ref(),
+        img.as_os_str(),
+        big_host.as_os_str(),
+        "/big".as_ref(),
+    ]);
+    expect.push(("/big".into(), big));
+    let many = host.join("many");
+    std::fs::create_dir_all(&many).unwrap();
+    for i in 0..40u32 {
+        let body = pattern(1500 + i as usize * 10, 100 + i);
+        std::fs::write(many.join(format!("m{i}")), &body).unwrap();
+        expect.push((format!("/many/m{i}"), body));
+    }
+    fstool(&[
+        "add".as_ref(),
+        img.as_os_str(),
+        many.as_os_str(),
+        "/many".as_ref(),
+    ]);
+    let groups_after = num_groups(&img);
+    assert!(
+        groups_after > 33 && groups_after > groups_before,
+        "expected growth past one meta group: {groups_before} -> {groups_after}"
+    );
+    e2fsck_clean(&img, None);
+
+    // The kernel reads every file of the grown volume intact.
+    {
+        let m = Mounted::new(&img, &mp, "loop,ro");
+        for (p, body) in &expect {
+            assert_eq!(&m.read(p), body, "{p} through the kernel after growth");
+        }
+        m.unmount();
+    }
+    e2fsck_clean(&img, None);
+}
+
+fn format_external(image: &Path) -> (Ext, FileBackend) {
+    let mut dev = FileBackend::create(image, 16 << 20).unwrap();
+    let mut opts = FormatOpts::default();
+    opts.kind = FsKind::Ext4;
+    opts.block_size = 1024;
+    opts.blocks_count = 16 << 10;
+    opts.inodes_count = 1024;
+    opts.uuid = *b"fstool-kernel-jr";
+    opts.external_journal = true;
+    opts.prezeroed = true;
+    let ext = Ext::format_with(&mut dev, &opts).unwrap();
+    (ext, dev)
+}
+
+fn put(ext: &mut Ext, dev: &mut dyn BlockDevice, path: &str, body: &[u8]) {
+    ext.create_file(
+        dev,
+        Path::new(path),
+        FileSource::Reader {
+            reader: Box::new(std::io::Cursor::new(body.to_vec())),
+            len: body.len() as u64,
+        },
+        FileMeta::with_mode(0o644),
+    )
+    .unwrap();
+}
+
+/// After the kernel is done with an attached image: fstool settles it
+/// (replaying anything left, detaching and deleting the journal file),
+/// and a plain loop mount — no journal — reads every file.
+fn settle_and_check(tmp: &Path, img: &Path, journal: &Path, expect: &mut Vec<(String, Vec<u8>)>) {
+    let body = pattern(30_000, 77);
+    let h = write_host(tmp, "after", &body);
+    fstool(&[
+        "add".as_ref(),
+        img.as_os_str(),
+        h.as_os_str(),
+        "/after".as_ref(),
+    ]);
+    expect.push(("/after".into(), body));
+    assert!(
+        !journal.exists(),
+        "settling must delete {}",
+        journal.display()
+    );
+    let feats = features(img);
+    assert!(!feats.contains("has_journal"), "{feats}");
+    assert!(!feats.contains("needs_recovery"), "{feats}");
+    e2fsck_clean(img, None);
+
+    let m = Mounted::new(img, &tmp.join("mnt-plain"), "loop,ro");
+    for (p, b) in expect.iter() {
+        assert_eq!(&m.read(p), b, "{p} on the settled image");
+    }
+    m.unmount();
+}
+
+/// (b) An open write session: the kernel mounts the image with its
+/// journal file on a loop device.
+#[test]
+fn attached_image_mounts_with_journal_path() {
+    if !can_run() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let img = tmp.path().join("att.ext4");
+    let journal = extjournal::journal_path_for(&img);
+    let mut expect: Vec<(String, Vec<u8>)> = Vec::new();
+    {
+        let (mut ext, mut dev) = format_external(&img);
+        extjournal::begin_session(&mut ext, &mut dev, &journal).unwrap();
+        for i in 0..5u32 {
+            let body = pattern(10_000 + i as usize * 4_000, i);
+            put(&mut ext, &mut dev, &format!("/f{i}"), &body);
+            expect.push((format!("/f{i}"), body));
+        }
+        ext.flush(&mut dev).unwrap();
+        // No end_session: the image stays attached, as a running (or
+        // killed between two flushes) session leaves it.
+    }
+    assert!(journal.exists());
+    assert!(features(&img).contains("has_journal"));
+    e2fsck_clean(&img, Some(&journal));
+
+    {
+        let jloop = LoopDev::attach(&journal);
+        let iloop = LoopDev::attach(&img);
+        let opts = format!("rw,journal_path={}", jloop.0.display());
+        let m = Mounted::new(&iloop.0, &tmp.path().join("mnt"), &opts);
+        for (p, body) in &expect {
+            assert_eq!(&m.read(p), body, "{p} through the kernel");
+        }
+        // A write the kernel journals into the external journal.
+        let body = pattern(25_000, 42);
+        let h = write_host(tmp.path(), "kfile", &body);
+        m.put(&h, "/kfile");
+        expect.push(("/kfile".into(), body));
+        m.unmount();
+        drop(iloop);
+        drop(jloop);
+    }
+    e2fsck_clean(&img, Some(&journal));
+    settle_and_check(tmp.path(), &img, &journal, &mut expect);
+}
+
+/// (b') A session that crashed inside a commit: read-only fstool shows
+/// the recovered state without writing, and the kernel replays the
+/// journal file itself.
+#[test]
+fn crashed_session_replays_in_fstool_view_and_in_the_kernel() {
+    if !can_run() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let img = tmp.path().join("crash.ext4");
+    let journal = extjournal::journal_path_for(&img);
+    let kept = pattern(12_000, 1);
+    let lost = pattern(5_000, 2);
+    {
+        let (mut ext, mut dev) = format_external(&img);
+        extjournal::begin_session(&mut ext, &mut dev, &journal).unwrap();
+        put(&mut ext, &mut dev, "/kept", &kept);
+        ext.flush(&mut dev).unwrap();
+        put(&mut ext, &mut dev, "/crash", &lost);
+        // Keep only the superblock flagging needs_recovery; the
+        // checkpoint of the committed transaction never lands.
+        let mut cdev = CrashInject::new(dev, FailAfter::Writes(1));
+        ext.flush(&mut cdev).unwrap();
+        assert!(cdev.crashed());
+    }
+    assert!(features(&img).contains("needs_recovery"));
+
+    // Read-only commands replay into memory and leave both files alone.
+    let img_before = std::fs::read(&img).unwrap();
+    let journal_before = std::fs::read(&journal).unwrap();
+    let o = fstool(&["cat".as_ref(), img.as_os_str(), "/crash".as_ref()]);
+    assert_eq!(o.stdout, lost);
+    let note = String::from_utf8_lossy(&o.stderr);
+    assert!(note.contains("needs recovery"), "{note}");
+    let o = fstool(&["ls".as_ref(), img.as_os_str(), "/".as_ref()]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("crash"));
+    assert!(
+        std::fs::read(&img).unwrap() == img_before,
+        "cat wrote the image"
+    );
+    assert!(
+        std::fs::read(&journal).unwrap() == journal_before,
+        "cat wrote the journal"
+    );
+
+    let mut expect = vec![("/kept".to_string(), kept), ("/crash".to_string(), lost)];
+    {
+        let jloop = LoopDev::attach(&journal);
+        let iloop = LoopDev::attach(&img);
+        let opts = format!("ro,journal_path={}", jloop.0.display());
+        // A read-only mount still replays the log (the device is
+        // writable), as the kernel does for any unclean ext4.
+        let m = Mounted::new(&iloop.0, &tmp.path().join("mnt"), &opts);
+        for (p, body) in &expect {
+            assert_eq!(&m.read(p), body, "{p} after the kernel's replay");
+        }
+        m.unmount();
+        drop(iloop);
+        drop(jloop);
+    }
+    assert!(!features(&img).contains("needs_recovery"));
+    e2fsck_clean(&img, Some(&journal));
+    settle_and_check(tmp.path(), &img, &journal, &mut expect);
+}

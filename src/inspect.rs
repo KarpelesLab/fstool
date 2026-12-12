@@ -2520,12 +2520,15 @@ mod tests {
         })
         .unwrap();
         assert_eq!(got, body);
-        assert!(dev.as_slice() == image_before.as_slice(), "image was written");
+        assert!(
+            dev.as_slice() == image_before.as_slice(),
+            "image was written"
+        );
         assert_eq!(std::fs::read(&jpath).unwrap(), journal_before);
 
         // Without its journal the view is refused with repair advice.
-        let err = with_recovered_view(&mut dev, &dir.path().join("gone"), |_, _| Ok(()))
-            .unwrap_err();
+        let err =
+            with_recovered_view(&mut dev, &dir.path().join("gone"), |_, _| Ok(())).unwrap_err();
         assert!(err.to_string().contains("e2fsck"), "{err}");
 
         // The in-memory surfaces have no journal file: they refuse the
@@ -2545,8 +2548,7 @@ mod tests {
         let mut dev = MemoryBackend::new(opts.blocks_count as u64 * opts.block_size as u64);
         Ext::format_with(&mut dev, &opts).unwrap();
         let replayed =
-            with_recovered_view(&mut dev, Path::new("/nonexistent.journal"), |_, r| Ok(r))
-                .unwrap();
+            with_recovered_view(&mut dev, Path::new("/nonexistent.journal"), |_, r| Ok(r)).unwrap();
         assert!(!replayed);
     }
 }
