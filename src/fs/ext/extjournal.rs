@@ -311,14 +311,25 @@ impl Ext {
             )));
         }
         let bs = self.layout.block_size;
-        let (uuid, _) = read_journal_device(jdev.as_mut(), bs)?;
-        if let Some(want) = self.external_journal_uuid()
+        let (uuid, jsb) = read_journal_device(jdev.as_mut(), bs)?;
+        let referenced = self.external_journal_uuid();
+        if let Some(want) = referenced
             && want != uuid
         {
             return Err(crate::Error::InvalidImage(format!(
                 "ext: journal UUID mismatch: the image expects journal {}, the \
                  journal device is {}",
                 render_uuid(&want),
+                render_uuid(&uuid)
+            )));
+        }
+        // A log this image does not reference belongs to some other
+        // filesystem; replaying it would write that filesystem's blocks
+        // over this one.
+        if referenced.is_none() && jsb.start != 0 {
+            return Err(crate::Error::InvalidArgument(format!(
+                "ext: journal device {} holds unreplayed transactions of another \
+                 filesystem",
                 render_uuid(&uuid)
             )));
         }
