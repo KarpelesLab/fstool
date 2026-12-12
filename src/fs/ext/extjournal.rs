@@ -633,3 +633,334 @@ pub fn settle_image(dev: &mut dyn BlockDevice, journal_path: &Path) -> Result<bo
     let mut ext = Ext::open(dev)?;
     recover(&mut ext, dev, journal_path)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::{CrashInject, FailAfter, MemoryBackend};
+    use crate::fs::ext::{FormatOpts, FsKind};
+    use crate::fs::{FileMeta, FileSource, Filesystem};
+
+    const BS: u32 = 1024;
+
+    /// A freshly formatted external-journal-mode ext4 on a memory device.
+    fn fresh_fs() -> (Ext, MemoryBackend) {
+        let opts = FormatOpts {
+            kind: FsKind::Ext4,
+            block_size: BS,
+            blocks_count: 8192,
+            inodes_count: 256,
+            uuid: [0x5A; 16],
+            external_journal: true,
+            ..FormatOpts::default()
+        };
+        let mut dev = MemoryBackend::new(opts.blocks_count as u64 * BS as u64);
+        let ext = Ext::format_with(&mut dev, &opts).unwrap();
+        (ext, dev)
+    }
+
+    fn journal_dev(uuid: u8) -> MemoryBackend {
+        let mut j = MemoryBackend::new(2048 * BS as u64);
+        format_journal_device(&mut j, BS, [uuid; 16]).unwrap();
+        j
+    }
+
+    fn put_file(ext: &mut Ext, dev: &mut dyn BlockDevice, name: &str, body: &[u8]) {
+        ext.create_file(
+            dev,
+            Path::new(name),
+            FileSource::Reader {
+                reader: Box::new(std::io::Cursor::new(body.to_vec())),
+                len: body.len() as u64,
+            },
+            FileMeta::default(),
+        )
+        .unwrap();
+    }
+
+    fn get_file(ext: &mut Ext, dev: &mut dyn BlockDevice, name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut ext.read_file(dev, Path::new(name)).unwrap(), &mut out)
+            .unwrap();
+        out
+    }
+
+    fn jsb_of(jdev: &mut dyn BlockDevice) -> jbd2::JournalSuperblock {
+        let mut buf = vec![0u8; BS as usize];
+        jdev.read_at(jbd2::journal_dev_sb_block(BS) as u64 * BS as u64, &mut buf)
+            .unwrap();
+        jbd2::JournalSuperblock::decode(&buf).unwrap()
+    }
+
+    fn on_disk_sb(dev: &mut dyn BlockDevice) -> crate::fs::ext::superblock::Superblock {
+        let mut buf = [0u8; constants::SUPERBLOCK_SIZE];
+        dev.read_at(constants::SUPERBLOCK_OFFSET, &mut buf).unwrap();
+        crate::fs::ext::superblock::Superblock::decode(&buf).unwrap()
+    }
+
+    #[test]
+    fn external_mode_format_has_no_journal() {
+        let (ext, mut dev) = fresh_fs();
+        assert_eq!(ext.sb.journal_inum, 0);
+        let sb = on_disk_sb(&mut dev);
+        assert_eq!(sb.feature_compat & feature::COMPAT_HAS_JOURNAL, 0);
+        assert_eq!(sb.journal_inum, 0);
+    }
+
+    #[test]
+    fn journal_device_layout_matches_mke2fs() {
+        let mut j = journal_dev(0x11);
+        let mut sb = [0u8; constants::SUPERBLOCK_SIZE];
+        j.read_at(constants::SUPERBLOCK_OFFSET, &mut sb).unwrap();
+        assert_eq!(u16::from_le_bytes([sb[56], sb[57]]), constants::EXT2_MAGIC);
+        assert_ne!(
+            u32::from_le_bytes(sb[96..100].try_into().unwrap()) & feature::INCOMPAT_JOURNAL_DEV,
+            0
+        );
+        assert_eq!(&sb[104..120], &[0x11; 16]);
+        let jsb = jsb_of(&mut j);
+        assert_eq!(jsb.blocksize, BS);
+        assert_eq!(jsb.maxlen, 2048);
+        // 1 KiB blocks: ext superblock in block 1, JBD2 superblock in
+        // block 2, log from block 3.
+        assert_eq!(jsb.first, 3);
+        assert_eq!(jsb.start, 0);
+        assert_eq!(jsb.uuid, [0x11; 16]);
+    }
+
+    #[test]
+    fn attach_references_the_journal_and_commits_through_it() {
+        let (mut ext, mut dev) = fresh_fs();
+        ext.attach_external_journal(&mut dev, Box::new(journal_dev(0x22)))
+            .unwrap();
+        let sb = on_disk_sb(&mut dev);
+        assert_ne!(sb.feature_compat & feature::COMPAT_HAS_JOURNAL, 0);
+        assert_eq!(sb.journal_inum, 0);
+        assert_eq!(
+            &sb.raw[SB_OFF_JOURNAL_UUID..SB_OFF_JOURNAL_UUID + 16],
+            &[0x22; 16]
+        );
+        assert_eq!(ext.external_journal_uuid(), Some([0x22; 16]));
+
+        put_file(&mut ext, &mut dev, "/a.txt", b"hello journal");
+        ext.flush(&mut dev).unwrap();
+
+        // The flush went through the journal: the log advanced one
+        // transaction and was left clean, and needs_recovery is clear.
+        let att = ext.ext_journal.as_mut().unwrap();
+        let jsb = jsb_of(att.dev.as_mut());
+        assert_eq!(jsb.start, 0);
+        assert_eq!(jsb.sequence, 2);
+        let mut desc = vec![0u8; BS as usize];
+        att.dev
+            .read_at(jsb.first as u64 * BS as u64, &mut desc)
+            .unwrap();
+        assert_eq!(
+            u32::from_be_bytes(desc[0..4].try_into().unwrap()),
+            jbd2::JBD2_MAGIC
+        );
+        assert_eq!(
+            u32::from_be_bytes(desc[4..8].try_into().unwrap()),
+            jbd2::JBD2_DESCRIPTOR_BLOCK
+        );
+        // Claimed by exactly this filesystem.
+        let mut jsb_buf = vec![0u8; BS as usize];
+        att.dev.read_at(2 * BS as u64, &mut jsb_buf).unwrap();
+        assert_eq!(
+            u32::from_be_bytes(jsb_buf[0x40..0x44].try_into().unwrap()),
+            1
+        );
+        assert_eq!(&jsb_buf[0x100..0x110], &[0x5A; 16]);
+        let sb = on_disk_sb(&mut dev);
+        assert_eq!(sb.feature_incompat & feature::INCOMPAT_RECOVER, 0);
+
+        let mut re = Ext::open(&mut dev).unwrap();
+        assert_eq!(get_file(&mut re, &mut dev, "/a.txt"), b"hello journal");
+    }
+
+    /// Crash after the transaction is in the journal and `needs_recovery`
+    /// is on disk, before any home block is checkpointed: replaying the
+    /// external journal on attach brings the file back.
+    fn crashed_image() -> (MemoryBackend, Box<dyn BlockDevice>) {
+        let (mut ext, mut dev) = fresh_fs();
+        ext.attach_external_journal(&mut dev, Box::new(journal_dev(0x33)))
+            .unwrap();
+        put_file(&mut ext, &mut dev, "/crash.txt", b"survives the crash");
+        // The first main-device write of the flush is the superblock
+        // carrying needs_recovery; drop everything after it.
+        let mut cdev = CrashInject::new(dev, FailAfter::Writes(1));
+        ext.flush(&mut cdev).unwrap();
+        assert!(cdev.crashed());
+        let jdev = ext.ext_journal.take().unwrap().dev;
+        (cdev.into_inner(), jdev)
+    }
+
+    #[test]
+    fn replay_from_external_journal_after_crash() {
+        let (mut dev, mut jdev) = crashed_image();
+        let sb = on_disk_sb(&mut dev);
+        assert_ne!(sb.feature_incompat & feature::INCOMPAT_RECOVER, 0);
+        assert_ne!(jsb_of(jdev.as_mut()).start, 0);
+
+        let mut ext = Ext::open(&mut dev).unwrap();
+        assert!(ext.needs_recovery());
+        // Without the journal, a write must not go around it.
+        assert!(ext.replay_pending_journal(&mut dev).is_err());
+        assert!(ext.flush(&mut dev).is_err());
+
+        let replayed = ext.attach_external_journal(&mut dev, jdev).unwrap();
+        assert!(replayed);
+        assert!(!ext.needs_recovery());
+        assert_eq!(
+            get_file(&mut ext, &mut dev, "/crash.txt"),
+            b"survives the crash"
+        );
+        let jdev = ext.detach_external_journal(&mut dev).unwrap().unwrap();
+        drop(jdev);
+        let mut re = Ext::open(&mut dev).unwrap();
+        assert_eq!(
+            get_file(&mut re, &mut dev, "/crash.txt"),
+            b"survives the crash"
+        );
+    }
+
+    #[test]
+    fn attach_refuses_a_journal_with_another_uuid() {
+        let (mut dev, _jdev) = crashed_image();
+        let mut ext = Ext::open(&mut dev).unwrap();
+        let err = ext
+            .attach_external_journal(&mut dev, Box::new(journal_dev(0x44)))
+            .unwrap_err();
+        assert!(err.to_string().contains("UUID mismatch"), "{err}");
+        assert!(!ext.has_external_journal());
+        // Nothing was changed: still waiting for its own journal.
+        assert_ne!(
+            on_disk_sb(&mut dev).feature_incompat & feature::INCOMPAT_RECOVER,
+            0
+        );
+    }
+
+    #[test]
+    fn missing_journal_file_is_refused_when_recovery_is_needed() {
+        let (mut dev, _jdev) = crashed_image();
+        let dir = tempfile::tempdir().unwrap();
+        let jpath = dir.path().join("disk.ext4.journal");
+        let mut ext = Ext::open(&mut dev).unwrap();
+        let err = recover(&mut ext, &mut dev, &jpath).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("does not exist"), "{msg}");
+        assert!(msg.contains("e2fsck"), "{msg}");
+        let err = begin_session(&mut ext, &mut dev, &jpath).unwrap_err();
+        assert!(err.to_string().contains("e2fsck"));
+        assert!(!jpath.exists(), "no fresh journal may replace the lost one");
+    }
+
+    #[test]
+    fn missing_clean_journal_just_drops_the_reference() {
+        let (mut ext, mut dev) = fresh_fs();
+        ext.attach_external_journal(&mut dev, Box::new(journal_dev(0x55)))
+            .unwrap();
+        put_file(&mut ext, &mut dev, "/b.txt", b"clean");
+        ext.flush(&mut dev).unwrap();
+        drop(ext); // "crash" between two flushes: the log is clean
+
+        let dir = tempfile::tempdir().unwrap();
+        let jpath = dir.path().join("gone.journal");
+        let mut ext = Ext::open(&mut dev).unwrap();
+        assert!(!ext.needs_recovery());
+        assert!(!recover(&mut ext, &mut dev, &jpath).unwrap());
+        let sb = on_disk_sb(&mut dev);
+        assert_eq!(sb.feature_compat & feature::COMPAT_HAS_JOURNAL, 0);
+        assert_eq!(get_file(&mut ext, &mut dev, "/b.txt"), b"clean");
+    }
+
+    #[test]
+    fn detach_leaves_a_journal_less_superblock() {
+        let (mut ext, mut dev) = fresh_fs();
+        ext.attach_external_journal(&mut dev, Box::new(journal_dev(0x66)))
+            .unwrap();
+        put_file(&mut ext, &mut dev, "/c.txt", b"settled");
+        // Detach flushes the pending file through the journal first.
+        let mut jdev = ext.detach_external_journal(&mut dev).unwrap().unwrap();
+        assert_eq!(jsb_of(jdev.as_mut()).sequence, 2);
+        assert!(!ext.has_external_journal());
+        assert!(ext.detach_external_journal(&mut dev).unwrap().is_none());
+
+        let sb = on_disk_sb(&mut dev);
+        assert_eq!(sb.feature_compat & feature::COMPAT_HAS_JOURNAL, 0);
+        assert_eq!(sb.feature_incompat & feature::INCOMPAT_RECOVER, 0);
+        assert_eq!(sb.journal_inum, 0);
+        assert!(
+            sb.raw[SB_OFF_JOURNAL_UUID..SB_OFF_JOURNAL_UUID + 16]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        assert!(
+            sb.raw[SB_OFF_JOURNAL_DEV..SB_OFF_JOURNAL_DEV + 4]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        let mut re = Ext::open(&mut dev).unwrap();
+        assert_eq!(re.external_journal_uuid(), None);
+        assert_eq!(get_file(&mut re, &mut dev, "/c.txt"), b"settled");
+        // A plain image flushes without any journal.
+        put_file(&mut re, &mut dev, "/d.txt", b"plain");
+        re.flush(&mut dev).unwrap();
+    }
+
+    #[test]
+    fn session_creates_and_deletes_the_sibling_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("disk.ext4");
+        let jpath = journal_path_for(&image);
+        assert_eq!(jpath, dir.path().join("disk.ext4.journal"));
+
+        let (mut ext, mut dev) = fresh_fs();
+        assert!(!begin_session(&mut ext, &mut dev, &jpath).unwrap());
+        assert!(jpath.exists());
+        assert!(ext.has_external_journal());
+        put_file(&mut ext, &mut dev, "/e.txt", b"session");
+        ext.flush(&mut dev).unwrap();
+        end_session(&mut ext, &mut dev, &jpath).unwrap();
+        assert!(!jpath.exists());
+        assert_eq!(
+            on_disk_sb(&mut dev).feature_compat & feature::COMPAT_HAS_JOURNAL,
+            0
+        );
+
+        // A second session after a crash-free close starts a new journal.
+        let mut ext = Ext::open(&mut dev).unwrap();
+        begin_session(&mut ext, &mut dev, &jpath).unwrap();
+        assert!(jpath.exists());
+        drop(ext); // closed without settling
+        assert!(settle_image(&mut dev, &jpath).is_ok());
+        assert!(!jpath.exists());
+        let mut re = Ext::open(&mut dev).unwrap();
+        assert_eq!(re.external_journal_uuid(), None);
+        assert_eq!(get_file(&mut re, &mut dev, "/e.txt"), b"session");
+    }
+
+    #[test]
+    fn attach_refuses_an_internal_journal_image() {
+        let opts = FormatOpts {
+            kind: FsKind::Ext4,
+            block_size: BS,
+            blocks_count: 8192,
+            inodes_count: 256,
+            ..FormatOpts::default()
+        };
+        let mut dev = MemoryBackend::new(opts.blocks_count as u64 * BS as u64);
+        let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+        assert!(
+            ext.attach_external_journal(&mut dev, Box::new(journal_dev(0x77)))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn default_journal_size_is_generous_and_bounded() {
+        assert_eq!(default_journal_blocks(10), MIN_JOURNAL_BLOCKS);
+        assert!(default_journal_blocks(100_000) > 100_000);
+        assert_eq!(default_journal_blocks(u32::MAX as u64), 1 << 24);
+    }
+}
