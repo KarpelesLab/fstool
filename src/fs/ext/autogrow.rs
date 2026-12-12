@@ -35,6 +35,21 @@
 //! fixed-size device the volume grows inside, or a file left longer by
 //! an earlier session), the table is zeroed explicitly first.
 //!
+//! ## Journaling
+//!
+//! An autogrow volume has no internal journal (a fixed-size inode near
+//! the start would be outgrown), but it can journal its write sessions
+//! into an external one ([`super::extjournal`], `external_journal`;
+//! ext3 or ext4). A grow is then part of the transaction of the flush
+//! that follows the allocation that caused it: the superblock (block and
+//! inode counts), the descriptor blocks (a new meta group's included),
+//! the new groups' bitmaps and their superblock backups are all
+//! journaled, and the on-disk superblock keeps the old size until the
+//! checkpoint has written everything else. The device is extended, and
+//! that made durable, before the commit; should a crash still leave it
+//! shorter than the replayed blocks, replay extends it again (or, on a
+//! device that cannot grow, fails saying so).
+//!
 //! ## Recognising an autogrow volume on reopen
 //!
 //! No marker is stored. Any free superblock byte the kernel ignores
@@ -82,6 +97,10 @@ pub(crate) struct AutoGrow {
     /// Inode tables `(first block, blocks)` of groups appended since the
     /// last device sync, which must read as zeros before the next flush.
     unzeroed_itables: Vec<(u32, u32)>,
+    /// Groups whose superblock backup is on disk: the group count of the
+    /// last flush. A journaled commit carries the backups of groups past
+    /// it, so a replayed grow leaves no group without its backup.
+    flushed_groups: u32,
 }
 
 impl AutoGrow {
@@ -90,17 +109,20 @@ impl AutoGrow {
         let bs = sb.block_size() as u64;
         let dev_bytes = dev.total_size();
         let can_grow = dev.can_grow();
-        let limit_blocks = if can_grow {
-            u32::MAX as u64
+        let dev_blocks = if can_grow {
+            dev.max_size().map_or(u64::MAX, |m| m / bs)
         } else {
-            (dev_bytes / bs).min(u32::MAX as u64)
+            dev_bytes / bs
         };
+        let bpg = sb.blocks_per_group.max(1) as u64;
+        let groups = (sb.blocks_count.saturating_sub(sb.first_data_block) as u64).div_ceil(bpg);
         Self {
             dev_bytes,
             can_grow,
-            limit_blocks,
+            limit_blocks: format_limit_blocks(sb).min(dev_blocks),
             reserved: (sb.r_blocks_count as u64, (sb.blocks_count as u64).max(1)),
             unzeroed_itables: Vec::new(),
+            flushed_groups: groups as u32,
         }
     }
 
@@ -126,6 +148,30 @@ impl AutoGrow {
     pub(crate) fn device_can_grow(&self) -> bool {
         self.can_grow
     }
+
+    /// Largest `s_blocks_count` the volume may reach.
+    pub(crate) fn limit_blocks(&self) -> u64 {
+        self.limit_blocks
+    }
+}
+
+/// The most blocks a volume of `sb`'s geometry can have, whatever the
+/// device: the format allows 2^32 blocks without `64bit` and 2^48 with
+/// it, but this writer keeps block numbers (and `s_blocks_count`) in 32
+/// bits, so 2^32 - 1 is the bound that bites first. Inode numbers are
+/// 32-bit too, which caps the group count at `2^32 / inodes_per_group`.
+/// `meta_bg` adds no limit of its own: its descriptor blocks are placed
+/// by group number, which stays 32-bit.
+fn format_limit_blocks(sb: &super::superblock::Superblock) -> u64 {
+    let format = if sb.feature_incompat & constants::feature::INCOMPAT_64BIT != 0 {
+        1u64 << 48
+    } else {
+        1u64 << 32
+    };
+    let ours = u32::MAX as u64;
+    let max_groups = u32::MAX as u64 / sb.inodes_per_group.max(1) as u64;
+    let by_inodes = max_groups * sb.blocks_per_group as u64 + sb.first_data_block as u64;
+    format.min(ours).min(by_inodes)
 }
 
 /// Whether `sb` describes a layout groups can be appended to in place:
@@ -143,9 +189,14 @@ fn layout_can_grow(sb: &super::superblock::Superblock) -> bool {
 
 /// Reject option combinations an autogrow volume cannot honour.
 pub(crate) fn check_opts(opts: &FormatOpts) -> Result<()> {
-    if opts.kind == FsKind::Ext3 {
+    // An internal journal is a fixed-size inode near the start that a
+    // growing volume would outgrow; an external journal lives in its own
+    // file and is sized per session, so ext3 is fine with one.
+    if opts.kind == FsKind::Ext3 && !opts.external_journal {
         return Err(crate::Error::InvalidArgument(
-            "ext: an autogrow volume carries no internal journal; use ext2 or ext4".into(),
+            "ext: an autogrow volume carries no internal journal; use ext2 or ext4, \
+             or ext3 with external_journal"
+                .into(),
         ));
     }
     if opts.log_groups_per_flex != 0 {
@@ -220,6 +271,46 @@ impl Ext {
             self.autogrow = Some(AutoGrow::new(dev, &self.sb));
         }
         Ok(())
+    }
+
+    /// The largest size, in bytes, this volume can grow to: the format
+    /// and implementation limits of [`format_limit_blocks`], and the
+    /// device's own (its [`BlockDevice::max_size`], or its current size
+    /// when it cannot grow). `None` when the volume does not grow on
+    /// demand.
+    pub(crate) fn autogrow_limit_bytes(&self) -> Option<u64> {
+        let ag = self.autogrow.as_ref()?;
+        Some(ag.limit_blocks() * self.layout.block_size as u64)
+    }
+
+    /// Groups appended since the last flush, whose superblock backups
+    /// are not on disk yet (empty for a volume that does not grow).
+    pub(crate) fn autogrow_unflushed_groups(&self) -> core::ops::Range<usize> {
+        let n = self.layout.groups.len();
+        match &self.autogrow {
+            Some(ag) => (ag.flushed_groups as usize).min(n)..n,
+            None => n..n,
+        }
+    }
+
+    /// Record that a flush wrote every group's superblock backup.
+    pub(crate) fn autogrow_mark_flushed(&mut self) {
+        let n = self.layout.groups.len() as u32;
+        if let Some(ag) = self.autogrow.as_mut() {
+            ag.flushed_groups = n;
+        }
+    }
+
+    /// After a journal replay rewrote the superblock: take the device's
+    /// size as it is now (the replay may have grown it) and forget the
+    /// pending inode-table zeroing of groups the replay has superseded.
+    pub(crate) fn autogrow_after_replay(&mut self, dev: &dyn BlockDevice) {
+        let n = self.layout.groups.len() as u32;
+        if let Some(ag) = self.autogrow.as_mut() {
+            ag.dev_bytes = dev.total_size();
+            ag.unzeroed_itables.clear();
+            ag.flushed_groups = n;
+        }
     }
 
     /// Make the device cover the volume's current geometry, and zero

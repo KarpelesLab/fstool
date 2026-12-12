@@ -252,6 +252,11 @@ pub fn set_start(buf: &mut [u8], start: u32) {
     buf[JSB_OFF_START..JSB_OFF_START + 4].copy_from_slice(&start.to_be_bytes());
 }
 
+/// Set `s_maxlen` (journal length in blocks) in an encoded JBD2 superblock.
+pub(crate) fn set_maxlen(buf: &mut [u8], maxlen: u32) {
+    buf[JSB_OFF_MAXLEN..JSB_OFF_MAXLEN + 4].copy_from_slice(&maxlen.to_be_bytes());
+}
+
 /// Size of one descriptor tag (excluding a trailing UUID) for the journal's
 /// feature set — the kernel's `journal_tag_bytes()`. Four layouts: classic
 /// 8-byte, checksum-v2 10-byte, 64-bit 12-byte, 64-bit + checksum-v2
@@ -666,6 +671,54 @@ pub(crate) fn replay_journal_from(
     }
 
     let replayed = !staged.is_empty();
+
+    // A committed grow of an autogrow volume journals blocks past the
+    // old end of the volume. Their device range was added before the
+    // commit, but a crash can lose a length change that was not yet
+    // durable, leaving the device shorter than the blocks to replay.
+    // Extend it again rather than fail (or, worse, have some backends
+    // drop the write); where it cannot grow, say so plainly.
+    let mut need_end = 0u64;
+    for txn in &staged {
+        for b in &txn.blocks {
+            if let Some(&revoked_at) = revoke_table.get(&b.fs_block)
+                && tid_geq(revoked_at, txn.tid)
+            {
+                continue;
+            }
+            let end = b
+                .fs_block
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(bs as u64))
+                .ok_or_else(|| {
+                    crate::Error::InvalidImage(format!(
+                        "ext: journal replays block {} beyond any device size",
+                        b.fs_block
+                    ))
+                })?;
+            need_end = need_end.max(end);
+        }
+    }
+    let have = dev.total_size();
+    if need_end > have {
+        let limit = ext
+            .autogrow
+            .as_ref()
+            .filter(|a| a.device_can_grow())
+            .map(|a| a.limit_blocks() * bs as u64);
+        match limit {
+            Some(limit) if need_end <= limit => dev.grow_to(need_end)?,
+            _ => {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ext: the journal replays blocks up to byte {need_end}, past the end of \
+                     the device ({have} bytes), and the device cannot grow to cover them. \
+                     The image was probably truncated after a crash while it was growing: \
+                     restore its length (e.g. `truncate -s {need_end} <image>`) and open \
+                     it again"
+                )));
+            }
+        }
+    }
 
     // -- pass 2: replay --------------------------------------------------
     //

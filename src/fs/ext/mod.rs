@@ -201,9 +201,12 @@ pub struct FormatOpts {
     /// The result is a standard ext2/ext4 the kernel and e2fsck accept:
     /// `meta_bg` from the first descriptor block on, classic
     /// `sparse_super` backups and no `resize_inode`, which is what lets
-    /// a group be appended without moving anything. ext3 is refused
-    /// (an autogrow volume carries no internal journal), and an ext4
-    /// one is written without a journal. Off by default.
+    /// a group be appended without moving anything. An autogrow volume
+    /// carries no internal journal: ext4 is written without one, and
+    /// ext3 is refused unless `external_journal` is set too, in which
+    /// case write sessions journal into a sibling file (see
+    /// [`extjournal`]) and a grow commits in the same transaction as
+    /// the allocation that caused it. Off by default.
     pub autogrow: bool,
     /// Blocks per group of an `autogrow` volume: a multiple of 8 in
     /// `256..=8 * block_size`; 0 (the default) means `8 * block_size`,
@@ -1004,7 +1007,14 @@ impl Ext {
                 &mut jbd2::JournalTarget::Device(att.dev.as_mut()),
             );
             self.ext_journal = Some(att);
-            r?
+            if r? {
+                // External commits carry the superblock, so the replay
+                // may have changed the geometry (a grow).
+                self.reload_after_external_replay(dev)?;
+                self.sb.feature_incompat &= !constants::feature::INCOMPAT_RECOVER;
+                return Ok(true);
+            }
+            false
         } else if self.external_journal_uuid().is_some() {
             // The log lives in a journal device that is not attached. With
             // `needs_recovery` the image is not consistent without it.
@@ -2502,6 +2512,8 @@ impl Ext {
 
         // Subsequent flushes (e.g. from open_file_rw) ride the journal.
         self.bootstrap = false;
+        // Every group's superblock backup is on disk now.
+        self.autogrow_mark_flushed();
 
         // Inode-table tails zeroed in this flush are zeroed for good, and
         // every group's bitmaps / descriptor now match the disk.
@@ -6158,6 +6170,10 @@ impl crate::fs::Filesystem for Ext {
 
     fn grows_on_demand(&self) -> bool {
         self.autogrow.as_ref().is_some_and(|a| a.device_can_grow())
+    }
+
+    fn growth_limit(&self) -> Option<u64> {
+        self.autogrow_limit_bytes()
     }
 
     fn statfs(&mut self, _dev: &mut dyn BlockDevice) -> Result<crate::fs::StatFs> {
