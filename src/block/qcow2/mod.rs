@@ -742,6 +742,89 @@ impl Qcow2Backend {
         &self.header
     }
 
+    /// The largest virtual size this image's cluster size allows: what an
+    /// L1 table of qemu's maximum (`QCOW_MAX_L1_SIZE`) maps, capped at
+    /// qemu's limit for any disk (`BDRV_MAX_LENGTH`, `i64::MAX` rounded
+    /// down to a GiB) so qemu still opens the result.
+    fn format_limit(&self) -> u64 {
+        let cs = self.cluster_size;
+        let by_l1 = (header::MAX_L1_BYTES / 8)
+            .saturating_mul(cs / 8)
+            .saturating_mul(cs);
+        let bdrv_max = (i64::MAX as u64) & !((1u64 << 30) - 1);
+        by_l1.min(bdrv_max)
+    }
+
+    /// Move the L1 table to a new one of `new_l1_size` entries at the end
+    /// of the image — what qemu's `qcow2_grow_l1_table` does.
+    ///
+    /// Crash-safe in the same order: the new table (and any refcount
+    /// blocks or table it needed) is written and synced before the header
+    /// names it, and the old table is freed only after. A crash in between
+    /// leaks the clusters of whichever table the header does not name —
+    /// `qemu-img check -r leaks` material, never a dangling mapping.
+    fn grow_l1_table(&mut self, new_l1_size: u32) -> Result<()> {
+        let cs = self.cluster_size;
+        // The new table is a copy of the in-memory one, so every L2 it
+        // points at has to be on disk before the header can switch to it.
+        self.l1l2.flush(&mut self.file)?;
+        self.refcount.flush(&mut self.file)?;
+
+        let table_bytes = u64::from(new_l1_size) * 8;
+        let clusters = table_bytes.div_ceil(cs);
+        let (first, moved) =
+            self.refcount
+                .alloc_contiguous(&mut self.file, &mut self.file_len, clusters)?;
+        self.file.set_len(self.file_len)?;
+        let new_offset = first * cs;
+        let mut raw = vec![0u8; (clusters * cs) as usize];
+        for (slot, &e) in raw.as_chunks_mut::<8>().0.iter_mut().zip(&self.l1l2.l1) {
+            *slot = e.to_be_bytes();
+        }
+        crate::block::file::pwrite_all(&self.file, &raw, new_offset)?;
+        self.refcount.flush(&mut self.file)?;
+        self.file.sync_data()?;
+
+        // A refcount table that had to move for the new blocks is switched
+        // first, `refcount_table_offset` and `refcount_table_clusters` in
+        // one write (header offsets 48 and 56), as qemu does.
+        if let Some(old) = moved {
+            let mut fields = [0u8; 12];
+            fields[..8].copy_from_slice(&self.refcount.table_offset.to_be_bytes());
+            fields[8..].copy_from_slice(&self.refcount.table_clusters.to_be_bytes());
+            crate::block::file::pwrite_all(&self.file, &fields, 48)?;
+            self.file.sync_data()?;
+            self.header.refcount_table_offset = self.refcount.table_offset;
+            self.header.refcount_table_clusters = self.refcount.table_clusters;
+            self.refcount.release_range(
+                &mut self.file,
+                old.old_offset,
+                u64::from(old.old_clusters) * cs,
+            )?;
+        }
+
+        // Then `l1_size` and `l1_table_offset`, adjacent at offsets 36 and
+        // 40, in one write.
+        let mut fields = [0u8; 12];
+        fields[..4].copy_from_slice(&new_l1_size.to_be_bytes());
+        fields[4..].copy_from_slice(&new_offset.to_be_bytes());
+        crate::block::file::pwrite_all(&self.file, &fields, 36)?;
+        self.file.sync_data()?;
+
+        let old_offset = self.l1l2.l1_table_offset;
+        let old_size = self.header.l1_size;
+        self.header.l1_size = new_l1_size;
+        self.header.l1_table_offset = new_offset;
+        self.l1l2.l1.resize(new_l1_size as usize, 0);
+        self.l1l2.l1_table_offset = new_offset;
+        if old_size != 0 && old_offset != 0 {
+            self.refcount
+                .release_range(&mut self.file, old_offset, u64::from(old_size) * 8)?;
+        }
+        self.refcount.flush(&mut self.file)?;
+        Ok(())
+    }
+
     /// Write `buf` to virtual offset `offset`, allocating physical
     /// clusters and L2 tables on demand.
     fn write_virtual(&mut self, mut offset: u64, mut buf: &[u8]) -> Result<()> {
@@ -1070,7 +1153,9 @@ impl Qcow2Backend {
         #[cfg(feature = "qcow2-crypto")]
         if self.crypt.is_some() {
             return Err(crate::Error::Unsupported(
-                "qcow2: this image has a compressed cluster and is encrypted;                  the two are not supported together".into(),
+                "qcow2: this image has a compressed cluster and is encrypted; \
+                 the two are not supported together"
+                    .into(),
             ));
         }
         let mut comp = vec![0u8; byte_len as usize];
@@ -1373,10 +1458,15 @@ impl BlockDevice for Qcow2Backend {
         !self.read_only && self.backing.is_none()
     }
 
-    /// Grow the virtual size within what the existing L1 table can map.
-    /// Images fstool creates round the L1 table up to whole clusters (4
-    /// TiB of headroom at the default 64 KiB clusters); moving the L1 table
-    /// to make room beyond that is not done.
+    /// The format's limit, for a growable image: the most a maximal L1
+    /// table maps at this cluster size, or qemu's own cap on any disk,
+    /// whichever is smaller.
+    fn max_size(&self) -> Option<u64> {
+        self.can_grow().then(|| self.format_limit())
+    }
+
+    /// Grow the virtual size. When the L1 table cannot map the new size it
+    /// is moved to a larger one first, as `qemu-img resize` does.
     fn grow_to(&mut self, new_size: u64) -> Result<()> {
         let old = self.header.size;
         if new_size <= old {
@@ -1388,14 +1478,23 @@ impl BlockDevice for Qcow2Backend {
             ));
         }
         let cs = self.cluster_size;
-        let capacity = u64::from(self.header.l1_size)
-            .saturating_mul(cs / 8)
-            .saturating_mul(cs);
-        if new_size > capacity {
+        let limit = self.format_limit();
+        if new_size > limit {
             return Err(crate::Error::Unsupported(format!(
-                "qcow2: growing to {new_size} bytes needs a larger L1 table than the                  image's {} entries (maps {capacity} bytes)",
-                self.header.l1_size
+                "qcow2: {new_size} bytes is past the {limit} bytes a qcow2 image can \
+                 reach at cluster size {cs}"
             )));
+        }
+        let needed = new_size.div_ceil((cs / 8) * cs);
+        if needed > self.l1l2.l1.len() as u64 {
+            // Whole clusters, as `create` sizes it: the rounding is free
+            // headroom for the next growth. The limit check above keeps it
+            // within the format's maximum, a whole number of clusters.
+            let per_cluster = cs / 8;
+            let entries = needed.div_ceil(per_cluster) * per_cluster;
+            let entries = u32::try_from(entries.min(header::MAX_L1_BYTES / 8))
+                .expect("the L1 maximum fits the header's u32");
+            self.grow_l1_table(entries)?;
         }
         // A cluster straddling the old end may hold bytes past it (another
         // tool's shrink, or a stale cluster); the contract is that the
@@ -1727,18 +1826,170 @@ mod tests {
         assert!(!ro.can_grow());
     }
 
+    /// A small `qemu-img check` over the raw file: every cluster the
+    /// header, refcount structures, L1 and L2 tables reference has
+    /// refcount exactly 1, and every other cluster of the file 0. Plain
+    /// (uncompressed) images only, which is what these tests make.
+    fn assert_refcounts_consistent(path: &Path) {
+        let raw = std::fs::read(path).unwrap();
+        let cluster_bits = u32::from_be_bytes(raw[20..24].try_into().unwrap());
+        let cs = 1u64 << cluster_bits;
+        let h = Header::decode(&raw[..cs as usize]).unwrap();
+        let be64 = |o: u64| u64::from_be_bytes(raw[o as usize..o as usize + 8].try_into().unwrap());
+        let clusters = (raw.len() as u64).div_ceil(cs);
+        let mut want = vec![0u16; clusters as usize];
+        let mut mark = |off: u64, bytes: u64| {
+            for c in off / cs..(off + bytes).div_ceil(cs) {
+                *want
+                    .get_mut(c as usize)
+                    .unwrap_or_else(|| panic!("cluster {c} is referenced but past EOF")) += 1;
+            }
+        };
+        mark(0, cs);
+        let rt = h.refcount_table_offset;
+        let rt_bytes = u64::from(h.refcount_table_clusters) * cs;
+        mark(rt, rt_bytes);
+        for i in 0..rt_bytes / 8 {
+            let block = be64(rt + 8 * i);
+            if block != 0 {
+                mark(block, cs);
+            }
+        }
+        mark(h.l1_table_offset, u64::from(h.l1_size) * 8);
+        for i in 0..u64::from(h.l1_size) {
+            let l2 = be64(h.l1_table_offset + 8 * i) & l1l2::OFFSET_MASK;
+            if l2 == 0 {
+                continue;
+            }
+            mark(l2, cs);
+            for j in 0..cs / 8 {
+                let e = be64(l2 + 8 * j);
+                assert_eq!(
+                    e & l1l2::COMPRESSED,
+                    0,
+                    "compressed cluster in a test image"
+                );
+                let data = e & l1l2::OFFSET_MASK;
+                if data != 0 {
+                    mark(data, cs);
+                }
+            }
+        }
+        let per_block = cs / 2;
+        for (c, &w) in want.iter().enumerate() {
+            let c = c as u64;
+            let block = be64(rt + 8 * (c / per_block));
+            let got = if block == 0 {
+                0
+            } else {
+                let at = (block + 2 * (c % per_block)) as usize;
+                u16::from_be_bytes([raw[at], raw[at + 1]])
+            };
+            assert_eq!(got, w, "refcount of cluster {c}");
+        }
+    }
+
+    /// Past what its L1 table maps, the image moves the table to a larger
+    /// one; data written before and after survives a reopen, and the
+    /// refcounts stay exact (the old table's clusters are freed).
     #[test]
-    fn grow_to_refuses_past_the_l1_table() {
+    fn grow_to_moves_the_l1_table() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
-        // One L1 entry at 64 KiB clusters maps 512 MiB.
-        write_minimal_image(tmp.path(), 64 << 20, 1, 0);
+        // 512-byte clusters: an L1 entry maps 32 KiB, a one-cluster L1
+        // table (64 entries) 2 MiB.
+        let mut q = Qcow2Backend::create(tmp.path(), 1 << 20, 512).unwrap();
+        assert_eq!(q.header.l1_size, 64);
+        let old_l1 = q.header.l1_table_offset;
+        let pattern: Vec<u8> = (0..100 * 1024).map(|i| (i % 251) as u8).collect();
+        q.write_at(64 * 1024, &pattern).unwrap();
+        q.write_at((1 << 20) - 3, b"end").unwrap();
+        // 63 MiB needs 2016 entries; whole clusters make that 2048.
+        q.grow_to(63 << 20).unwrap();
+        assert_eq!(q.total_size(), 63 << 20);
+        assert_eq!(q.header.l1_size, 2048);
+        assert_ne!(q.header.l1_table_offset, old_l1);
+        q.write_at((63 << 20) - 5, b"after").unwrap();
+        q.sync().unwrap();
+        drop(q);
+        assert_refcounts_consistent(tmp.path());
+
         let mut q = Qcow2Backend::open(tmp.path()).unwrap();
-        q.grow_to(512 << 20).unwrap();
-        assert_eq!(q.total_size(), 512 << 20);
+        assert_eq!(q.total_size(), 63 << 20);
+        assert_eq!(q.header.l1_size, 2048);
+        let mut back = vec![0u8; pattern.len()];
+        q.read_at(64 * 1024, &mut back).unwrap();
+        assert_eq!(back, pattern);
+        let mut buf = vec![0xffu8; 8192];
+        q.read_at((1 << 20) - 3, &mut buf).unwrap();
+        assert_eq!(&buf[..3], b"end");
+        assert!(buf[3..].iter().all(|&b| b == 0));
+        let mut last = [0u8; 5];
+        q.read_at((63 << 20) - 5, &mut last).unwrap();
+        assert_eq!(&last, b"after");
+        // Growing again within the rounded-up table needs no move.
+        let l1 = q.header.l1_table_offset;
+        q.grow_to(64 << 20).unwrap();
+        assert_eq!(q.header.l1_table_offset, l1);
+        q.sync().unwrap();
+        drop(q);
+        assert_refcounts_consistent(tmp.path());
+    }
+
+    /// A new L1 table needing more refcount blocks than a one-cluster
+    /// refcount table can point at moves the refcount table too.
+    #[test]
+    fn grow_to_moves_the_refcount_table() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        // 512-byte clusters: the one-cluster refcount table points at 64
+        // blocks of 256 clusters, 8 MiB of file. A 32 GiB disk needs an
+        // 8 MiB L1 table, so its blocks cannot all fit.
+        let mut q = Qcow2Backend::create(tmp.path(), 1 << 20, 512).unwrap();
+        let old_rt = q.header.refcount_table_offset;
+        q.write_at(0, b"start").unwrap();
+        q.grow_to(32 << 30).unwrap();
+        assert_eq!(q.total_size(), 32 << 30);
+        assert_eq!(q.header.l1_size, 1 << 20);
+        assert_ne!(q.header.refcount_table_offset, old_rt);
+        assert!(q.header.refcount_table_clusters > 1);
+        q.write_at((32 << 30) - 4, b"last").unwrap();
+        q.sync().unwrap();
+        drop(q);
+        assert_refcounts_consistent(tmp.path());
+
+        let mut q = Qcow2Backend::open(tmp.path()).unwrap();
+        assert_eq!(q.total_size(), 32 << 30);
+        let mut b = [0u8; 5];
+        q.read_at(0, &mut b).unwrap();
+        assert_eq!(&b, b"start");
+        let mut b = [0u8; 4];
+        q.read_at((32 << 30) - 4, &mut b).unwrap();
+        assert_eq!(&b, b"last");
+        // Later allocations go through the moved table.
+        q.write_at(16 << 30, b"middle").unwrap();
+        q.sync().unwrap();
+        drop(q);
+        assert_refcounts_consistent(tmp.path());
+    }
+
+    #[test]
+    fn grow_to_refuses_past_the_format_limit() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let mut q = Qcow2Backend::create(tmp.path(), 1 << 20, 512).unwrap();
+        // 4 Mi L1 entries (qemu's 32 MiB maximum) of 32 KiB each.
+        let limit = 128u64 << 30;
+        assert_eq!(q.max_size(), Some(limit));
         assert!(matches!(
-            q.grow_to((512 << 20) + 1),
+            q.grow_to(limit + 1),
             Err(crate::Error::Unsupported(_))
         ));
-        assert_eq!(q.total_size(), 512 << 20);
+        assert_eq!(q.total_size(), 1 << 20);
+        drop(q);
+        let ro = Qcow2Backend::open_read_only(tmp.path()).unwrap();
+        assert_eq!(ro.max_size(), None);
+
+        // At the default 64 KiB clusters the L1 maximum maps 2 PiB.
+        let big = tempfile::NamedTempFile::new().unwrap();
+        let q = Qcow2Backend::create(big.path(), 1 << 20, 65536).unwrap();
+        assert_eq!(q.max_size(), Some(1 << 51));
     }
 }

@@ -634,7 +634,8 @@ pub trait BlockDevice: Read + Write + Seek + Send {
     }
 
     /// The largest size [`grow_to`](Self::grow_to) can reach, when the
-    /// device knows one (a qcow2 image bounded by its L1 table, say).
+    /// device knows one (a qcow2 image bounded by the largest L1 table
+    /// its format allows, say).
     /// `None` — the default — means no limit of its own beyond the
     /// host's free space, or a device that cannot grow at all.
     fn max_size(&self) -> Option<u64> {

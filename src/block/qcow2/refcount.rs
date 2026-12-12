@@ -15,10 +15,13 @@
 //!    would track the new cluster doesn't exist yet, allocate THE
 //!    refcount block at that same range (it tracks itself).
 //!
-//! The strategy assumes the refcount table itself never needs to grow.
-//! That holds for any realistic image size: 64 KiB clusters give
+//! Single-cluster allocation assumes the refcount table itself never needs
+//! to grow. That holds for any realistic image size: 64 KiB clusters give
 //! 8192 table entries × 32768 cluster-refcounts per block = 256 M
-//! clusters = 16 PiB of addressable storage.
+//! clusters = 16 PiB of addressable storage. Only the contiguous runs of
+//! [`Refcount::alloc_contiguous`] (a relocated L1 table, which at small
+//! cluster sizes can outgrow a one-cluster table) move the table to a
+//! larger one.
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -29,6 +32,25 @@ use super::header::Header;
 
 /// Bytes per refcount entry (we only support `refcount_order=4` → u16).
 pub const REFCOUNT_ENTRY_BYTES: u64 = 2;
+
+/// Largest refcount table qemu accepts, in bytes (`QCOW_MAX_REFTABLE_SIZE`):
+/// 8 MiB. Growing the table past it would make an image qemu refuses.
+pub const MAX_REFTABLE_BYTES: u64 = 8 << 20;
+
+/// Where the refcount table sat before [`Refcount::alloc_contiguous`]
+/// moved it to make room for more refcount blocks.
+///
+/// The new table is only in memory until [`Refcount::flush`]; the header
+/// still names the old one. The caller writes the table out, syncs, points
+/// the header at [`Refcount::table_offset`], syncs again, and only then
+/// releases these clusters — so a crash at any point leaves a header naming
+/// a complete table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TableMove {
+    pub old_offset: u64,
+    pub old_clusters: u32,
+}
 
 /// In-memory refcount management state.
 pub struct Refcount {
@@ -310,6 +332,143 @@ impl Refcount {
         }
     }
 
+    /// Allocate `n` contiguous clusters past the end of the file, set
+    /// their refcounts to 1, and return the first one's index — for
+    /// metadata that has to be one run, like a relocated L1 table.
+    ///
+    /// Unlike [`alloc_cluster`](Self::alloc_cluster) this also pays for
+    /// tracking the run: refcount blocks for the parts of it no block
+    /// covers yet go right after it (each counting itself), and when the
+    /// table has no slot for them, a larger table goes after those — the
+    /// layout qemu's own refcount growth produces. A moved table is
+    /// reported as a [`TableMove`], which the caller has to commit to the
+    /// header (see there).
+    ///
+    /// Updates `file_len` to the end of everything allocated; the caller
+    /// extends the file.
+    pub fn alloc_contiguous<F: Read + Write + Seek>(
+        &mut self,
+        file: &mut F,
+        file_len: &mut u64,
+        n: u64,
+    ) -> Result<(u64, Option<TableMove>)> {
+        let too_large = || {
+            crate::Error::Unsupported(format!(
+                "qcow2: no room to allocate {n} contiguous clusters in the image"
+            ))
+        };
+        if n == 0 {
+            return Err(crate::Error::InvalidArgument(
+                "qcow2: allocating zero clusters".into(),
+            ));
+        }
+        let cs = self.cluster_size;
+        let epb = self.entries_per_block();
+        let per_table_cluster = cs / 8;
+        let mut start = file_len.div_ceil(cs);
+        let (data_end, new_blocks, table_clusters, end) = 'place: loop {
+            let data_end = start.checked_add(n).ok_or_else(too_large)?;
+            // How many refcount blocks and table clusters the run plus that
+            // metadata needs. Each round can only raise the counts, and
+            // they rise far slower than the range they cover, so this
+            // settles in a round or two.
+            let mut new_blocks = 0u64;
+            let mut table_clusters = 0u64;
+            let end = loop {
+                let end = data_end + new_blocks + table_clusters;
+                let first = start / epb;
+                let last = (end - 1) / epb;
+                let missing = (first..=last)
+                    .filter(|&b| self.table.get(b as usize).is_none_or(|&off| off == 0))
+                    .count() as u64;
+                let tc = if last >= self.table.len() as u64 {
+                    // Leave the new table room to spare, so the next
+                    // growth rarely has to move it again.
+                    let entries = (last + 1).max(self.table.len() as u64 * 2);
+                    entries.div_ceil(per_table_cluster)
+                } else {
+                    0
+                };
+                if missing == new_blocks && tc == table_clusters {
+                    break end;
+                }
+                new_blocks = missing;
+                table_clusters = tc;
+            };
+            if table_clusters.saturating_mul(cs) > MAX_REFTABLE_BYTES {
+                return Err(too_large());
+            }
+            // An image may reference clusters past its end (a truncated
+            // preallocation, say); never hand one of those out.
+            let mut c = start;
+            while c < end {
+                let b = c / epb;
+                let block_end = ((b + 1) * epb).min(end);
+                if let Some(&off) = self.table.get(b as usize)
+                    && off != 0
+                {
+                    let block = self.load_block(file, off)?;
+                    let lo = (c % epb) as usize;
+                    let hi = lo + (block_end - c) as usize;
+                    if let Some(i) = block.entries[lo..hi].iter().rposition(|&r| r != 0) {
+                        start = c + i as u64 + 1;
+                        continue 'place;
+                    }
+                }
+                c = block_end;
+            }
+            break (data_end, new_blocks, table_clusters, end);
+        };
+
+        let moved = if table_clusters > 0 {
+            let old = TableMove {
+                old_offset: self.table_offset,
+                old_clusters: self.table_clusters,
+            };
+            self.table_clusters = u32::try_from(table_clusters).map_err(|_| too_large())?;
+            self.table
+                .resize((table_clusters * per_table_cluster) as usize, 0);
+            self.table_offset = (data_end + new_blocks) * cs;
+            Some(old)
+        } else {
+            None
+        };
+        let mut next_block = data_end;
+        for b in start / epb..=(end - 1) / epb {
+            if self.table[b as usize] == 0 {
+                let off = next_block * cs;
+                next_block += 1;
+                self.block_cache.insert(
+                    off,
+                    RefcountBlock {
+                        entries: vec![0u16; epb as usize],
+                        dirty: true,
+                    },
+                );
+                self.table[b as usize] = off;
+                self.table_dirty = true;
+            }
+        }
+        debug_assert_eq!(next_block, data_end + new_blocks);
+        if moved.is_some() {
+            self.table_dirty = true;
+        }
+        // The run, the new blocks and the new table are all in use now.
+        let mut c = start;
+        while c < end {
+            let b = c / epb;
+            let block_end = ((b + 1) * epb).min(end);
+            let off = self.table[b as usize];
+            let block = self.load_block(file, off)?;
+            let lo = (c % epb) as usize;
+            block.entries[lo..lo + (block_end - c) as usize].fill(1);
+            block.dirty = true;
+            c = block_end;
+        }
+        *file_len = (*file_len).max(end * cs);
+        Ok((start, moved))
+    }
+
     /// Decrement the refcount of every host cluster overlapping the byte
     /// range `[start_byte, start_byte + len)` by one, freeing (refcount → 0)
     /// any that reach zero. Used when copying a compressed cluster out: each
@@ -435,6 +594,76 @@ mod tests {
         assert_eq!(block.entries[0], 1);
         assert_eq!(block.entries[1], 1);
         assert_eq!(block.entries[2], 0);
+    }
+
+    /// A run inside the existing block is just marked, past the end of
+    /// the file, skipping a cluster something already references there.
+    #[test]
+    fn contiguous_run_in_an_existing_block() {
+        let mut r = Refcount::new_fresh(512, 512, 1024, &[0, 1, 2, 3]).unwrap();
+        r.block_cache.get_mut(&1024).unwrap().entries[6] = 1;
+        let mut file_len = 4 * 512;
+        let mut cur = Cursor::new(Vec::new());
+        let (first, moved) = r.alloc_contiguous(&mut cur, &mut file_len, 10).unwrap();
+        assert_eq!((first, moved), (7, None));
+        assert_eq!(file_len, 17 * 512);
+        let block = &r.block_cache[&1024].entries;
+        assert_eq!(&block[4..18], &[0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0]);
+    }
+
+    /// A run past what the blocks cover gets new blocks right after it,
+    /// each counting itself and the tail of the run.
+    #[test]
+    fn contiguous_run_adds_refcount_blocks() {
+        // cluster_size 512 → 256 clusters per block, 64 table entries.
+        let mut r = Refcount::new_fresh(512, 512, 1024, &[0, 1, 2, 3]).unwrap();
+        let mut file_len = 4 * 512;
+        let mut cur = Cursor::new(Vec::new());
+        let (first, moved) = r.alloc_contiguous(&mut cur, &mut file_len, 600).unwrap();
+        assert_eq!((first, moved), (4, None));
+        assert_eq!(r.table[1], 604 * 512);
+        assert_eq!(r.table[2], 605 * 512);
+        assert_eq!(file_len, 606 * 512);
+        assert!(r.block_cache[&(604 * 512)].entries.iter().all(|&e| e == 1));
+        let last = &r.block_cache[&(605 * 512)].entries;
+        assert!(last[..606 - 512].iter().all(|&e| e == 1));
+        assert!(last[606 - 512..].iter().all(|&e| e == 0));
+        assert!(r.table_dirty);
+    }
+
+    /// A run needing more blocks than the table has slots for moves the
+    /// table after them, larger, and reports where the old one was.
+    #[test]
+    fn contiguous_run_moves_the_table() {
+        let mut r = Refcount::new_fresh(512, 512, 1024, &[0, 1, 2, 3]).unwrap();
+        let mut file_len = 4 * 512;
+        let mut cur = Cursor::new(Vec::new());
+        let n = 64 * 256;
+        let (first, moved) = r.alloc_contiguous(&mut cur, &mut file_len, n).unwrap();
+        assert_eq!(first, 4);
+        assert_eq!(
+            moved,
+            Some(TableMove {
+                old_offset: 512,
+                old_clusters: 1
+            })
+        );
+        // 64 new blocks (indices 1..=64) after the run, then a two-cluster
+        // table of 128 entries.
+        let data_end = 4 + n;
+        assert_eq!(r.table_offset, (data_end + 64) * 512);
+        assert_eq!(r.table_clusters, 2);
+        assert_eq!(r.table.len(), 128);
+        assert_eq!(r.table[0], 1024);
+        for b in 1..=64u64 {
+            assert_eq!(r.table[b as usize], (data_end + b - 1) * 512);
+        }
+        assert_eq!(file_len, (data_end + 66) * 512);
+        // The table's own clusters are counted.
+        let last = &r.block_cache[&r.table[64]].entries;
+        let end_in_block = (data_end + 66 - 64 * 256) as usize;
+        assert!(last[..end_in_block].iter().all(|&e| e == 1));
+        assert!(last[end_in_block..].iter().all(|&e| e == 0));
     }
 
     /// A layout reaching past the single seeded refcount block must be a
