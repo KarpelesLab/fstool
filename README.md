@@ -639,9 +639,10 @@ and keeps growing it when the device can grow. Caveats:
   small files wants a larger `inodes_per_group`.
 - `repack` does not write an image that grows on demand (`-O autogrow=true`
   is refused): make one with `create` and copy files in with `add`.
-- Freed space is returned to the host as holes (`fallocate` punch) on
-  64-bit Linux only; elsewhere the file keeps its size and the freed blocks
-  are reused by later writes.
+- Blocks freed by deleting or truncating files are given back to the
+  host as holes after the flush that freed them (Linux, macOS and
+  Windows, where the host filesystem supports it: not on HFS+ or FAT).
+  The file keeps its length; only its storage shrinks.
 - A FUSE mount's `df` counts the host's free space on top of the volume's,
   capped at what the format and the container can reach.
 
