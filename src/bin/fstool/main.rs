@@ -1611,7 +1611,11 @@ fn mount_cmd(image: Option<&str>, mountpoint: Option<&std::path::Path>) -> fstoo
     // when the operator has enabled `user_allow_other` in
     // `/etc/fuse.conf`; the integration tests leave it off so they
     // pass on stock setups.
-    let adapter = fstool::fuse_adapter::FstoolFs::new(fs, dev, fs_name).allow_other(true);
+    // `host_image` lets `statfs` count the host's free space for a
+    // filesystem that grows its image on demand.
+    let adapter = fstool::fuse_adapter::FstoolFs::new(fs, dev, fs_name)
+        .allow_other(true)
+        .host_image(path);
     eprintln!(
         "fstool: mounted {image} as {fs_name}{ro_suffix} at {} (umount to detach)",
         mountpoint.display()

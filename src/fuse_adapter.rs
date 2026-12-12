@@ -104,6 +104,10 @@ pub struct FstoolFs {
     /// have `user_allow_other` in `/etc/fuse.conf`; we leave it off
     /// by default so the integration tests work on stock setups.
     allow_other: bool,
+    /// Where the image lives on the host, set by [`Self::host_image`].
+    /// For a backend that grows its image on demand, the free space of
+    /// the host filesystem holding it is room the mount can still use.
+    host_image: Option<PathBuf>,
 }
 
 impl FstoolFs {
@@ -134,7 +138,32 @@ impl FstoolFs {
             writable,
             partial_writable,
             allow_other: false,
+            host_image: None,
         }
+    }
+
+    /// Name the host path of the image (a file, or a sparse bundle's
+    /// directory). When the filesystem grows its image on demand
+    /// ([`Filesystem::grows_on_demand`]) and the device can grow
+    /// ([`BlockDevice::can_grow`]), `statfs` counts the free space of the
+    /// host filesystem holding it as free space of the mount, so `df` and
+    /// writers that check room first see what they can really still
+    /// write. Without it, `statfs` reports the image's current size only.
+    pub fn host_image(mut self, path: impl Into<PathBuf>) -> Self {
+        self.host_image = Some(path.into());
+        self
+    }
+
+    /// Bytes of host storage the image could still grow into, or `None`
+    /// when it cannot grow or the host does not say.
+    fn host_room(&mut self) -> Option<u64> {
+        let path = self.host_image.as_deref()?;
+        if !self.fs.grows_on_demand() || !self.dev.can_grow() {
+            return None;
+        }
+        // `available`, not `free`: room reserved for the superuser is not
+        // room this process can grow the image into.
+        oscall::fs::space(path).ok().map(|s| s.available())
     }
 
     /// Turn on the `allow_other` mount option so users other than the
@@ -866,17 +895,24 @@ impl FuseFilesystem for FstoolFs {
     }
 
     fn statfs(&mut self, _req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {
+        let room = self.host_room();
         match self.fs.statfs(self.dev.as_mut()) {
-            Ok(s) => reply.statfs(
-                s.blocks,
-                s.blocks_free,
-                s.blocks_avail,
-                s.inodes,
-                s.inodes_free,
-                s.block_size,
-                s.name_max,
-                s.block_size,
-            ),
+            Ok(s) => {
+                let s = match room {
+                    Some(bytes) => with_host_room(s, bytes),
+                    None => s,
+                };
+                reply.statfs(
+                    s.blocks,
+                    s.blocks_free,
+                    s.blocks_avail,
+                    s.inodes,
+                    s.inodes_free,
+                    s.block_size,
+                    s.name_max,
+                    s.block_size,
+                )
+            }
             Err(e) => reply.error(fs_err_to_errno(&e)),
         }
     }
@@ -1044,10 +1080,64 @@ impl FstoolFs {
     }
 }
 
+/// `s` with `room_bytes` of host storage the image can still grow into
+/// added as whole filesystem blocks to its total, free and available
+/// counts. The inode counts are left alone: growing adds blocks, and
+/// whether it adds inodes depends on the filesystem.
+fn with_host_room(mut s: crate::fs::StatFs, room_bytes: u64) -> crate::fs::StatFs {
+    if s.block_size == 0 {
+        return s;
+    }
+    let room = room_bytes / u64::from(s.block_size);
+    s.blocks = s.blocks.saturating_add(room);
+    s.blocks_free = s.blocks_free.saturating_add(room);
+    s.blocks_avail = s.blocks_avail.saturating_add(room);
+    s
+}
+
 /// Make sure `MutationCapability` is referenced even when only the
 /// `EROFS` paths are exercised, so unused-import warnings don't fire
 /// in --no-default-features-without-fuse builds. No-op at runtime.
 #[allow(dead_code)]
 fn _mutation_cap_touch(m: MutationCapability) -> bool {
     m.supports_add_remove()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::StatFs;
+
+    fn stat(block_size: u32) -> StatFs {
+        StatFs {
+            block_size,
+            blocks: 1000,
+            blocks_free: 300,
+            blocks_avail: 250,
+            inodes: 64,
+            inodes_free: 10,
+            name_max: 255,
+        }
+    }
+
+    #[test]
+    fn host_room_adds_whole_blocks() {
+        // 10 blocks and a partial one: only whole blocks count.
+        let s = with_host_room(stat(4096), 10 * 4096 + 4095);
+        assert_eq!(s.blocks, 1010);
+        assert_eq!(s.blocks_free, 310);
+        assert_eq!(s.blocks_avail, 260);
+        assert_eq!((s.inodes, s.inodes_free), (64, 10));
+        assert_eq!(s.block_size, 4096);
+    }
+
+    #[test]
+    fn host_room_saturates_and_ignores_zero_block_size() {
+        let mut big = stat(512);
+        big.blocks = u64::MAX - 1;
+        let s = with_host_room(big, u64::MAX);
+        assert_eq!(s.blocks, u64::MAX);
+        assert_eq!(with_host_room(stat(0), 1 << 30), stat(0));
+        assert_eq!(with_host_room(stat(4096), 0), stat(4096));
+    }
 }
