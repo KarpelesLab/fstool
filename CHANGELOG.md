@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.9](https://github.com/KarpelesLab/fstool/compare/v0.5.8...v0.5.9) - 2026-12-12
+
+### Added
+
+- *(ext)* verify JBD2 checksums on journal replay
+- *(cli)* journal ext4 write sessions by default, add fstool settle, repack -O
+- *(ext)* discard freed blocks after the flush that freed them
+- *(block)* punch holes through oscall 0.1.8 on Linux, macOS and Windows
+- *(ext)* autogrow volumes journal their grows in an external journal
+- *(cli,spec)* autogrow ext images start minimal and grow as they are populated
+- *(memconv,memedit)* refuse an ext image still waiting on its external journal
+- *(cli)* read-only commands replay a crashed external ext journal in memory
+- *(inspect)* forward Filesystem::growth_limit through AnyFs
+- *(block)* punch holes on 32-bit Linux too
+- *(fuse)* cap statfs growth room at the volume's growth limit
+- *(block)* max_size for memory, sparse image and sparse bundle; forward through CrashInject
+- *(qcow2)* grow past the L1 table by relocating it
+- BlockDevice::max_size and Filesystem::growth_limit hooks (default None)
+- *(cli)* wire ext external journal into mount and in-place writers
+- *(ext)* external JBD2 journal device support
+- *(ext)* autogrow volumes that extend themselves on demand
+- *(ext)* layout planner for volumes that grow in place
+- *(fuse)* count host free space in statfs for images that grow on demand
+- *(inspect)* forward Filesystem::grows_on_demand through AnyFs
+- *(block)* grow sparse images, sparse bundles and qcow2; forward through CrashInject
+- *(block)* FileBackend/MemoryBackend grow_to; punch holes in zero_range
+- *(fs)* Filesystem::grows_on_demand hook (default false)
+- *(block)* BlockDevice::can_grow / grow_to hooks
+
+### Fixed
+
+- *(cli)* refuse an autogrow repack before merging layers; unix-gate a test
+- *(ext)* keep Ext Sync and unwind-safe, FileReader Send
+- *(ext)* size journal transactions for the log's real tag format
+- *(ext)* replay and attach kernel-mounted external journals; deterministic crash tests
+- *(ext)* never replay a foreign log when attaching an external journal
+
+### Other
+
+- *(ext)* replay a kernel-written checksum-v3 log with verification
+- freed ext blocks go back to the host on Linux, macOS and Windows
+- *(cli)* journal sessions, settle, repack refusal; resize2fs and ENOSPC kernel cases
+- automatic ext journal file, fstool settle, repack -O
+- crash the kernel test's journal with its image; read qemu's top-level virtual-size
+- *(inspect)* crash the image and its journal file together
+- *(ext)* autogrow + external journal against e2fsprogs; linked crash in journal tests
+- *(ext)* autogrow with an external journal, stale journal files, journal growth
+- growing ext images and the external journal file
+- *(ext)* kernel loop-mount checks for autogrow and external-journal images
+- *(qcow2)* qemu-img checks for images grown past their L1 table
+- *(ext)* e2fsprogs checks for the external journal
+- *(ext)* unit tests for the external journal
+- *(ext)* e2fsprogs checks for autogrow volumes
+
 ## [0.5.8](https://github.com/KarpelesLab/fstool/compare/v0.5.7...v0.5.8) - 2026-12-10
 
 ### Fixed
