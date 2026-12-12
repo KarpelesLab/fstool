@@ -2927,8 +2927,12 @@ impl Ext {
         // mke2fs / genext2fs produce exactly this (empty journal) for a
         // freshly-populated image.
         let avail = jsb.maxlen.saturating_sub(jsb.first) as usize;
-        let first_cap = jbd2::descriptor_tag_capacity(bs, true);
-        let next_cap = jbd2::descriptor_tag_capacity(bs, false);
+        // Tags per descriptor in the format the log actually has: a
+        // journal the kernel switched to 64-bit / checksum-v3 fits fewer
+        // than the classic 8-byte tags.
+        let incompat = jbd2::LogFormat::from_jsb(&jsb_buf).incompat;
+        let first_cap = jbd2::tag_capacity_for(incompat, bs, true);
+        let next_cap = jbd2::tag_capacity_for(incompat, bs, false);
         let n_descs = if images.len() <= first_cap {
             1
         } else {

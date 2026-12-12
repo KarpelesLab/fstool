@@ -585,8 +585,10 @@ impl Ext {
         let bs = self.layout.block_size;
         let sb_images = self.journaled_superblocks(dev)?;
         let total = images.len() + sb_images.len();
-        let first_cap = jbd2::descriptor_tag_capacity(bs, true);
-        let next_cap = jbd2::descriptor_tag_capacity(bs, false);
+        // The log's format is only read below; size for the format with
+        // the fewest tags per descriptor so the room made always suffices.
+        let first_cap = jbd2::min_tag_capacity(bs, true);
+        let next_cap = jbd2::min_tag_capacity(bs, false);
         let n_descs = if total <= first_cap {
             1
         } else {

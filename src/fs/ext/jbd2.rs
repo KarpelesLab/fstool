@@ -1397,9 +1397,25 @@ pub(crate) fn parse_revoke_records(
 /// transaction loses 16 bytes to the UUID after its first tag, and v2/v3
 /// lose 4 more to the block tail.
 pub(crate) fn tag_capacity(fmt: &LogFormat, block_size: u32, is_first_descriptor: bool) -> usize {
+    tag_capacity_for(fmt.incompat, block_size, is_first_descriptor)
+}
+
+/// [`tag_capacity`] from the journal superblock's incompat features.
+pub(crate) fn tag_capacity_for(incompat: u32, block_size: u32, is_first_descriptor: bool) -> usize {
     let uuid_overhead = if is_first_descriptor { 16 } else { 0 };
-    (descriptor_payload_len(block_size, fmt.incompat) - 12 - uuid_overhead)
-        / journal_tag_bytes(fmt.incompat)
+    (descriptor_payload_len(block_size, incompat) - 12 - uuid_overhead)
+        / journal_tag_bytes(incompat)
+}
+
+/// The fewest tags a descriptor holds in any log format this writer
+/// emits (checksum-v3: 16-byte tags and a block tail), for sizing a
+/// transaction before the journal superblock has been read.
+pub(crate) fn min_tag_capacity(block_size: u32, is_first_descriptor: bool) -> usize {
+    tag_capacity_for(
+        JBD2_FEATURE_INCOMPAT_64BIT | JBD2_FEATURE_INCOMPAT_CSUM_V3,
+        block_size,
+        is_first_descriptor,
+    )
 }
 
 /// One tag to encode: target block, flags (`ESCAPE` only; the encoder adds
@@ -1608,6 +1624,34 @@ pub(crate) fn write_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Transaction sizing follows the log format: a kernel-upgraded v3
+    /// journal fits half as many tags per descriptor as a classic one,
+    /// and `min_tag_capacity` is never above any format's capacity.
+    #[test]
+    fn tag_capacity_follows_the_log_format() {
+        assert_eq!(tag_capacity_for(0, 4096, true), (4096 - 12 - 16) / 8);
+        assert_eq!(
+            tag_capacity_for(0, 4096, true),
+            descriptor_tag_capacity(4096, true)
+        );
+        let v3 = JBD2_FEATURE_INCOMPAT_64BIT | JBD2_FEATURE_INCOMPAT_CSUM_V3;
+        assert_eq!(tag_capacity_for(v3, 4096, true), (4096 - 4 - 12 - 16) / 16);
+        assert_eq!(tag_capacity_for(v3, 4096, false), (4096 - 4 - 12) / 16);
+        for incompat in [
+            0,
+            JBD2_FEATURE_INCOMPAT_64BIT,
+            JBD2_FEATURE_INCOMPAT_CSUM_V2,
+            JBD2_FEATURE_INCOMPAT_CSUM_V2 | JBD2_FEATURE_INCOMPAT_64BIT,
+            v3,
+        ] {
+            for first in [true, false] {
+                for bs in [1024, 4096] {
+                    assert!(min_tag_capacity(bs, first) <= tag_capacity_for(incompat, bs, first));
+                }
+            }
+        }
+    }
 
     #[test]
     fn header_round_trip() {
