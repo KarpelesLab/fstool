@@ -47,7 +47,6 @@ use super::constants::{
     S_IFMT, S_IFREG,
 };
 use super::extent::{self, ExtentRun, MAX_LEN_PER_EXTENT};
-use super::jbd2;
 use crate::Result;
 use crate::block::BlockDevice;
 use crate::fs::FileHandle;
@@ -1429,15 +1428,11 @@ pub(crate) fn open_file_rw_ext<'a>(
     // start mutating in-place. A clean journal (s_start == 0) is a
     // no-op replay; an interrupted commit leaves data blocks in the log
     // ring that we apply here.
-    if ext.sb.feature_compat & constants::feature::COMPAT_HAS_JOURNAL != 0 {
-        let replayed = jbd2::replay_journal(ext, dev)?;
-        if replayed {
-            // Reload bitmaps and the in-memory group descriptors from
-            // disk: replay rewrote them on the device but our in-memory
-            // copy may have been stamped by an earlier flush.
-            ext.reload_groups_from_disk(dev)?;
-        }
-    }
+    // `replay_pending_journal` reads an attached external journal as
+    // well as the internal one, and reloads the bitmaps and group
+    // descriptors from disk after a replay (our in-memory copy may have
+    // been stamped by an earlier flush).
+    ext.replay_pending_journal(dev)?;
 
     let path_str = path
         .to_str()
@@ -1506,12 +1501,7 @@ pub fn open_file_rw_ext_by_inode<'a>(
             "ext: image is an external journal device — partial writes not applicable".into(),
         ));
     }
-    if ext.sb.feature_compat & constants::feature::COMPAT_HAS_JOURNAL != 0 {
-        let replayed = jbd2::replay_journal(ext, dev)?;
-        if replayed {
-            ext.reload_groups_from_disk(dev)?;
-        }
-    }
+    ext.replay_pending_journal(dev)?;
     let inode = ext.read_inode(dev, ino)?;
     if inode.mode & S_IFMT != S_IFREG {
         return Err(crate::Error::InvalidArgument(format!(

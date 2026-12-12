@@ -1,0 +1,635 @@
+//! External JBD2 journal: the journal lives on a separate device (in
+//! practice a sparse file next to the image) instead of in inode 8.
+//!
+//! The device is laid out exactly like `mke2fs -O journal_dev` makes one:
+//! an ext superblock at byte 1024 carrying `INCOMPAT_JOURNAL_DEV` and the
+//! journal's UUID, then a JBD2 v2 superblock in the following block. Journal
+//! block numbers are absolute device blocks. The filesystem references it
+//! the way `mke2fs -J device=` / `tune2fs -J device=` do:
+//! `COMPAT_HAS_JOURNAL`, `s_journal_inum = 0`, `s_journal_uuid` = the
+//! device's UUID, and `s_journal_dev = 0` (no device number: the kernel is
+//! pointed at the file with `mount -o journal_path=`, e2fsck with `-j`).
+//!
+//! The intended life cycle is a *write session*:
+//!
+//! 1. [`begin_session`] on open: recover a journal left by a crash (see
+//!    below), then create a fresh journal file and attach it. While it is
+//!    attached every flush commits its metadata as a JBD2 transaction into
+//!    the external file, checkpoints it, and marks the log clean.
+//! 2. [`end_session`] on a clean close ("settle"): a last flush, then the
+//!    journal is detached. `COMPAT_HAS_JOURNAL`, `INCOMPAT_RECOVER` and the
+//!    journal UUID are cleared from the superblock and the file is
+//!    deleted, so the closed image is a plain, self-contained, journal-less
+//!    ext filesystem.
+//!
+//! A crash inside a commit leaves the image with `has_journal` +
+//! `needs_recovery` and the journal's UUID. [`recover`] (and
+//! [`begin_session`]) look for the journal file, check that its UUID is the
+//! one the superblock names, and replay it. A missing file is refused with
+//! an error that says how to repair the image without it.
+//!
+//! `INCOMPAT_RECOVER` is set only while a commit is between its journal
+//! write and its checkpoint: between flushes the attached image is exactly
+//! what a cleanly unmounted ext4 with an external journal looks like, so
+//! `e2fsck -fn -j <journal> <image>` accepts it as is.
+
+use std::path::{Path, PathBuf};
+
+use super::constants::{self, feature};
+use super::jbd2::{self, JournalTarget};
+use super::{Ext, write_block_images};
+use crate::Result;
+use crate::block::BlockDevice;
+
+/// Suffix appended to the image path to name its journal file.
+pub const JOURNAL_FILE_SUFFIX: &str = ".journal";
+
+/// JBD2 refuses journals shorter than this many blocks
+/// (`JBD2_MIN_JOURNAL_BLOCKS`).
+pub const MIN_JOURNAL_BLOCKS: u32 = 1024;
+
+/// Largest journal [`default_journal_blocks`] picks: 2^24 blocks (64 GiB
+/// at 4 KiB). The file is sparse; only the blocks a transaction touches
+/// take space.
+const MAX_DEFAULT_JOURNAL_BLOCKS: u64 = 1 << 24;
+
+/// The only JBD2 incompat feature an attached journal may carry. The
+/// writer emits classic 8-byte tags with no checksums, so a log declaring
+/// 64-bit or checksummed tags would be misread by the kernel; `revoke` only
+/// says revoke records may be present, which replay handles.
+const ATTACHABLE_JBD2_INCOMPAT: u32 = 0x1;
+
+// Superblock offsets of the journal-reference fields (`s_journal_uuid`,
+// `s_journal_dev`), which the typed superblock carries in `raw`.
+const SB_OFF_JOURNAL_UUID: usize = 0xD0;
+const SB_OFF_JOURNAL_DEV: usize = 0xE4;
+
+// JBD2 superblock offsets not covered by `jbd2::JSB_OFF_*`.
+const JSB_OFF_NR_USERS: usize = 0x40;
+const JSB_OFF_USERS: usize = 0x100;
+
+/// An external journal device attached to an [`Ext`].
+pub(crate) struct AttachedJournal {
+    pub(crate) dev: Box<dyn BlockDevice>,
+    pub(crate) uuid: [u8; 16],
+}
+
+impl core::fmt::Debug for AttachedJournal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AttachedJournal")
+            .field("uuid", &self.uuid)
+            .field("size", &self.dev.total_size())
+            .finish()
+    }
+}
+
+/// The journal file for the image at `image`: the same path with
+/// [`JOURNAL_FILE_SUFFIX`] appended (`disk.ext4` → `disk.ext4.journal`).
+pub fn journal_path_for(image: &Path) -> PathBuf {
+    let mut s = image.as_os_str().to_owned();
+    s.push(JOURNAL_FILE_SUFFIX);
+    PathBuf::from(s)
+}
+
+/// A generous journal size, in blocks, for a filesystem of
+/// `fs_blocks` blocks: enough for a transaction rewriting every block of
+/// the filesystem (plus its descriptors), so a flush never has to fall
+/// back to unjournaled writes; at least [`MIN_JOURNAL_BLOCKS`], at most
+/// 2^24.
+pub fn default_journal_blocks(fs_blocks: u64) -> u32 {
+    let want = fs_blocks + fs_blocks / 64 + 64;
+    want.clamp(MIN_JOURNAL_BLOCKS as u64, MAX_DEFAULT_JOURNAL_BLOCKS) as u32
+}
+
+fn render_uuid(u: &[u8; 16]) -> String {
+    uuid::Uuid::from_bytes(*u).hyphenated().to_string()
+}
+
+/// Format `dev` as an external journal device with `block_size`-byte
+/// blocks and journal UUID `uuid`, covering the whole device (the same
+/// layout as `mke2fs -O journal_dev -b <block_size> -U <uuid>`). The
+/// device is zeroed first, so no stale log block can be mistaken for a
+/// transaction.
+pub fn format_journal_device(
+    dev: &mut dyn BlockDevice,
+    block_size: u32,
+    uuid: [u8; 16],
+) -> Result<()> {
+    if !(1024..=65536).contains(&block_size) || !block_size.is_power_of_two() {
+        return Err(crate::Error::InvalidArgument(format!(
+            "ext: journal block size {block_size} is not a power of two in 1024..=65536"
+        )));
+    }
+    let bs = block_size as u64;
+    let blocks = dev.total_size() / bs;
+    let sb_block = jbd2::journal_dev_sb_block(block_size);
+    let first = sb_block + 1;
+    if blocks < first as u64 + MIN_JOURNAL_BLOCKS as u64 || blocks > u32::MAX as u64 {
+        return Err(crate::Error::InvalidArgument(format!(
+            "ext: external journal device of {blocks} blocks is out of range \
+             (needs {} ..= {})",
+            first as u64 + MIN_JOURNAL_BLOCKS as u64,
+            u32::MAX
+        )));
+    }
+    dev.zero_range(0, blocks * bs)?;
+
+    // The ext superblock: just enough of one for the kernel, e2fsck and
+    // dumpe2fs to recognise a journal device and read its geometry, as
+    // mke2fs writes it (no groups, no inodes).
+    let mut sb = [0u8; constants::SUPERBLOCK_SIZE];
+    let put32 =
+        |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    let put16 =
+        |b: &mut [u8], off: usize, v: u16| b[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    put32(&mut sb, 4, blocks as u32); // s_blocks_count
+    put32(&mut sb, 20, u32::from(block_size == 1024)); // s_first_data_block
+    put32(&mut sb, 24, block_size.trailing_zeros() - 10); // s_log_block_size
+    put32(&mut sb, 28, block_size.trailing_zeros() - 10); // s_log_cluster_size
+    put32(&mut sb, 32, block_size * 8); // s_blocks_per_group
+    put32(&mut sb, 36, block_size * 8); // s_clusters_per_group
+    put16(&mut sb, 56, constants::EXT2_MAGIC);
+    put16(&mut sb, 58, constants::FS_VALID); // s_state
+    put16(&mut sb, 60, 1); // s_errors = continue
+    put32(&mut sb, 76, constants::REV_DYNAMIC); // s_rev_level
+    put32(&mut sb, 84, constants::FIRST_INO_DYNAMIC); // s_first_ino
+    put16(&mut sb, 88, 128); // s_inode_size
+    put32(&mut sb, 96, feature::INCOMPAT_JOURNAL_DEV);
+    sb[104..120].copy_from_slice(&uuid);
+    dev.write_at(constants::SUPERBLOCK_OFFSET, &sb)?;
+
+    // The JBD2 superblock: the log runs from the block after it to the
+    // end of the device; no users until a filesystem attaches.
+    let mut jsb = vec![0u8; block_size as usize];
+    jsb[..12].copy_from_slice(&jbd2::encode_header(jbd2::JBD2_SUPERBLOCK_V2, 0));
+    let put_be =
+        |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_be_bytes());
+    put_be(&mut jsb, jbd2::JSB_OFF_BLOCKSIZE, block_size);
+    put_be(&mut jsb, jbd2::JSB_OFF_MAXLEN, blocks as u32);
+    put_be(&mut jsb, jbd2::JSB_OFF_FIRST, first);
+    put_be(&mut jsb, jbd2::JSB_OFF_SEQUENCE, 1);
+    jsb[jbd2::JSB_OFF_UUID..jbd2::JSB_OFF_UUID + 16].copy_from_slice(&uuid);
+    dev.write_at(sb_block as u64 * bs, &jsb)?;
+    dev.sync()
+}
+
+/// Create a sparse journal file at `path` of `blocks` blocks (header
+/// included), formatted by [`format_journal_device`] with a fresh random
+/// UUID. An existing file is replaced.
+pub fn create_journal_file(
+    path: &Path,
+    block_size: u32,
+    blocks: u32,
+) -> Result<crate::block::FileBackend> {
+    let total = (blocks as u64 + jbd2::journal_dev_sb_block(block_size) as u64 + 1)
+        .checked_mul(block_size as u64)
+        .ok_or_else(|| crate::Error::InvalidArgument("ext: journal size overflows".into()))?;
+    let mut dev = crate::block::FileBackend::create(path, total)?;
+    format_journal_device(&mut dev, block_size, *crate::guid::new_v4().as_bytes())?;
+    Ok(dev)
+}
+
+/// Validate `jdev` as an external journal device for a filesystem with
+/// `block_size`-byte blocks. Returns its UUID and journal superblock.
+fn read_journal_device(
+    jdev: &mut dyn BlockDevice,
+    block_size: u32,
+) -> Result<([u8; 16], jbd2::JournalSuperblock)> {
+    let bs = block_size as u64;
+    let sb_block = jbd2::journal_dev_sb_block(block_size) as u64;
+    if jdev.total_size() < (sb_block + 1) * bs {
+        return Err(crate::Error::InvalidImage(
+            "ext: external journal device is too small to hold its superblocks".into(),
+        ));
+    }
+    let mut sb = [0u8; constants::SUPERBLOCK_SIZE];
+    jdev.read_at(constants::SUPERBLOCK_OFFSET, &mut sb)?;
+    let magic = u16::from_le_bytes([sb[56], sb[57]]);
+    let incompat = u32::from_le_bytes(sb[96..100].try_into().unwrap());
+    if magic != constants::EXT2_MAGIC || incompat & feature::INCOMPAT_JOURNAL_DEV == 0 {
+        return Err(crate::Error::InvalidImage(
+            "ext: not an external journal device (no ext superblock with journal_dev)".into(),
+        ));
+    }
+    let log = u32::from_le_bytes(sb[24..28].try_into().unwrap());
+    if log > 6 || 1024u32 << log != block_size {
+        return Err(crate::Error::InvalidImage(format!(
+            "ext: external journal block size (log {log}) does not match the \
+             filesystem's {block_size}"
+        )));
+    }
+    let mut uuid = [0u8; 16];
+    uuid.copy_from_slice(&sb[104..120]);
+
+    let mut buf = vec![0u8; block_size as usize];
+    jdev.read_at(sb_block * bs, &mut buf)?;
+    let jsb = jbd2::JournalSuperblock::decode(&buf)?;
+    if jsb.blocksize != block_size {
+        return Err(crate::Error::InvalidImage(format!(
+            "ext: journal blocksize {} != FS blocksize {block_size}",
+            jsb.blocksize
+        )));
+    }
+    if (jsb.first as u64) <= sb_block
+        || jsb.first >= jsb.maxlen
+        || jsb.maxlen as u64 * bs > jdev.total_size()
+    {
+        return Err(crate::Error::InvalidImage(format!(
+            "ext: external journal geometry is inconsistent (first {}, maxlen {}, \
+             device {} bytes)",
+            jsb.first,
+            jsb.maxlen,
+            jdev.total_size()
+        )));
+    }
+    Ok((uuid, jsb))
+}
+
+impl Ext {
+    /// The UUID of the external journal this filesystem's superblock
+    /// references (`has_journal` with `s_journal_inum == 0`), or `None`
+    /// when it has no journal or an internal one.
+    pub fn external_journal_uuid(&self) -> Option<[u8; 16]> {
+        if self.sb.feature_compat & feature::COMPAT_HAS_JOURNAL == 0
+            || self.sb.feature_incompat & feature::INCOMPAT_JOURNAL_DEV != 0
+            || self.sb.journal_inum != 0
+        {
+            return None;
+        }
+        let mut u = [0u8; 16];
+        u.copy_from_slice(&self.sb.raw[SB_OFF_JOURNAL_UUID..SB_OFF_JOURNAL_UUID + 16]);
+        Some(u)
+    }
+
+    /// Whether an external journal device is attached (see
+    /// [`Self::attach_external_journal`]).
+    pub fn has_external_journal(&self) -> bool {
+        self.ext_journal.is_some()
+    }
+
+    /// Whether the superblock says a journal must be replayed before the
+    /// filesystem is consistent (`INCOMPAT_RECOVER`, "needs_recovery").
+    pub fn needs_recovery(&self) -> bool {
+        self.sb.feature_incompat & feature::INCOMPAT_RECOVER != 0
+    }
+
+    /// Attach `jdev`, an external journal device (see
+    /// [`format_journal_device`]), and journal every later flush into it.
+    ///
+    /// If the superblock already references an external journal (the
+    /// image was left attached, e.g. by a crash), `jdev` must carry that
+    /// journal's UUID, and any committed transactions in it are replayed
+    /// first; the return value says whether anything was replayed.
+    /// Otherwise the superblock is pointed at `jdev`: `has_journal`,
+    /// `s_journal_inum = 0`, `s_journal_uuid` = its UUID. Either way the
+    /// superblocks are written before this returns, so a crash from here
+    /// on leaves an image that names its journal.
+    ///
+    /// Refused when a journal is already attached, the image has an
+    /// internal journal, or `jdev` is not a journal device for this
+    /// filesystem's block size.
+    pub fn attach_external_journal(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        mut jdev: Box<dyn BlockDevice>,
+    ) -> Result<bool> {
+        if self.ext_journal.is_some() {
+            return Err(crate::Error::InvalidArgument(
+                "ext: an external journal is already attached".into(),
+            ));
+        }
+        if self.sb.feature_incompat & feature::INCOMPAT_JOURNAL_DEV != 0 {
+            return Err(crate::Error::Unsupported(
+                "ext: image is itself an external journal device".into(),
+            ));
+        }
+        if self.sb.feature_compat & feature::COMPAT_HAS_JOURNAL != 0 && self.sb.journal_inum != 0 {
+            return Err(crate::Error::Unsupported(format!(
+                "ext: image has an internal journal (inode {}); an external journal \
+                 can only be attached to a journal-less image",
+                self.sb.journal_inum
+            )));
+        }
+        let bs = self.layout.block_size;
+        let (uuid, _) = read_journal_device(jdev.as_mut(), bs)?;
+        if let Some(want) = self.external_journal_uuid()
+            && want != uuid
+        {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: journal UUID mismatch: the image expects journal {}, the \
+                 journal device is {}",
+                render_uuid(&want),
+                render_uuid(&uuid)
+            )));
+        }
+
+        // Replay whatever a crash left committed. A clean log is a no-op.
+        let replayed =
+            jbd2::replay_journal_from(self, dev, &mut JournalTarget::Device(jdev.as_mut()))?;
+        if replayed {
+            self.reload_groups_from_disk(dev)?;
+        }
+
+        // Re-read the (possibly just reset) journal superblock and claim it:
+        // the kernel accepts an external journal with exactly one user, and
+        // e2fsprogs records that user's filesystem UUID.
+        let sb_idx = jbd2::journal_dev_sb_block(bs) as u64;
+        let mut jsb_buf = vec![0u8; bs as usize];
+        jdev.read_at(sb_idx * bs as u64, &mut jsb_buf)?;
+        let jsb = jbd2::JournalSuperblock::decode(&jsb_buf)?;
+        if jsb.feature_incompat & !ATTACHABLE_JBD2_INCOMPAT != 0 {
+            return Err(crate::Error::Unsupported(format!(
+                "ext: external journal uses JBD2 incompat features {:#x} \
+                 (64-bit or checksummed tags) that this writer does not emit",
+                jsb.feature_incompat
+            )));
+        }
+        jsb_buf[JSB_OFF_NR_USERS..JSB_OFF_NR_USERS + 4].copy_from_slice(&1u32.to_be_bytes());
+        jsb_buf[JSB_OFF_USERS..JSB_OFF_USERS + 16].copy_from_slice(&self.sb.uuid);
+        jdev.write_at(sb_idx * bs as u64, &jsb_buf)?;
+        jdev.sync()?;
+
+        self.sb.feature_compat |= feature::COMPAT_HAS_JOURNAL;
+        self.sb.feature_incompat &= !feature::INCOMPAT_RECOVER;
+        self.sb.journal_inum = 0;
+        self.sb.raw[SB_OFF_JOURNAL_UUID..SB_OFF_JOURNAL_UUID + 16].copy_from_slice(&uuid);
+        self.sb.raw[SB_OFF_JOURNAL_DEV..SB_OFF_JOURNAL_DEV + 4].fill(0);
+        self.write_superblocks(dev)?;
+        dev.sync()?;
+        self.ext_journal = Some(AttachedJournal { dev: jdev, uuid });
+        Ok(replayed)
+    }
+
+    /// Settle and detach the external journal: flush (committing and
+    /// checkpointing through the journal), then clear `has_journal`,
+    /// `needs_recovery` and the journal UUID from the superblock, leaving
+    /// a self-contained journal-less image. Returns the journal device
+    /// (now unreferenced; the caller deletes it), or `None` when no
+    /// journal was attached.
+    pub fn detach_external_journal(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+    ) -> Result<Option<Box<dyn BlockDevice>>> {
+        if self.ext_journal.is_none() {
+            return Ok(None);
+        }
+        self.flush(dev)?;
+        self.clear_journal_reference(dev)?;
+        Ok(self.ext_journal.take().map(|j| j.dev))
+    }
+
+    /// Drop the superblock's reference to an external journal and write
+    /// the superblocks. Only sound when the log holds nothing to replay.
+    fn clear_journal_reference(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
+        self.sb.feature_compat &= !feature::COMPAT_HAS_JOURNAL;
+        self.sb.feature_incompat &= !feature::INCOMPAT_RECOVER;
+        self.sb.raw[SB_OFF_JOURNAL_UUID..SB_OFF_JOURNAL_UUID + 16].fill(0);
+        self.sb.raw[SB_OFF_JOURNAL_DEV..SB_OFF_JOURNAL_DEV + 4].fill(0);
+        self.write_superblocks(dev)?;
+        dev.sync()
+    }
+
+    /// The error for an image that references an external journal which
+    /// is not available.
+    pub(crate) fn missing_external_journal_error(&self, what: &str) -> crate::Error {
+        let uuid = self
+            .external_journal_uuid()
+            .map(|u| render_uuid(&u))
+            .unwrap_or_default();
+        crate::Error::InvalidImage(format!(
+            "ext: the filesystem needs recovery from its external journal (UUID {uuid}), \
+             but {what}. Restore the journal file next to the image (`<image>{JOURNAL_FILE_SUFFIX}`) \
+             and open it again, or repair the image without it with \
+             `e2fsck -fy <image>` (answer yes to clearing the journal), which loses the \
+             interrupted transaction"
+        ))
+    }
+
+    /// The error for flushing an image that references an external
+    /// journal without having it attached: writing around the journal
+    /// would leave the superblock naming a log that no longer matches.
+    pub(crate) fn unattached_external_journal_error(&self) -> crate::Error {
+        let uuid = self
+            .external_journal_uuid()
+            .map(|u| render_uuid(&u))
+            .unwrap_or_default();
+        crate::Error::InvalidImage(format!(
+            "ext: the image references an external journal (UUID {uuid}) that is not \
+             attached; attach it with Ext::attach_external_journal (or \
+             extjournal::begin_session), or settle the image with extjournal::recover, \
+             before writing"
+        ))
+    }
+
+    /// Commit `images` as one transaction into the attached external
+    /// journal, then checkpoint them to their home blocks and mark the
+    /// log clean. The counterpart of the internal-journal commit in
+    /// `flush_metadata`; the caller writes the superblocks afterwards.
+    pub(crate) fn commit_external_journal(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        images: &[(u32, Vec<u8>)],
+    ) -> Result<()> {
+        if images.is_empty() {
+            return Ok(());
+        }
+        // Take the journal out of `self` for the duration, so it can be
+        // borrowed mutably alongside `&self`.
+        let mut att = self
+            .ext_journal
+            .take()
+            .ok_or_else(|| self.missing_external_journal_error("no journal is attached"))?;
+        let r = self.commit_external_inner(dev, att.dev.as_mut(), images);
+        self.ext_journal = Some(att);
+        r
+    }
+
+    fn commit_external_inner(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        jdev: &mut dyn BlockDevice,
+        images: &[(u32, Vec<u8>)],
+    ) -> Result<()> {
+        let bs = self.layout.block_size;
+        let mut jt = JournalTarget::Device(jdev);
+        let sb_idx = jt.sb_index(bs);
+        let mut jsb_buf = jt.read_block(self, dev, sb_idx)?;
+        let jsb = jbd2::JournalSuperblock::decode(&jsb_buf)?;
+        if jsb.blocksize != bs {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: journal blocksize {} != FS blocksize {bs}",
+                jsb.blocksize
+            )));
+        }
+        // Attaching replays and resets the log, and every commit below
+        // ends by marking it clean; a dirty log here means someone else
+        // wrote to it.
+        if jsb.start != 0 {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: external journal has unreplayed transactions (s_start = {})",
+                jsb.start
+            )));
+        }
+
+        // The journal file is sized for the whole filesystem, so this only
+        // triggers on a hand-made, small journal device: write directly,
+        // as the internal-journal path does for an oversized set.
+        let avail = jsb.maxlen.saturating_sub(jsb.first) as usize;
+        let first_cap = jbd2::descriptor_tag_capacity(bs, true);
+        let next_cap = jbd2::descriptor_tag_capacity(bs, false);
+        let n_descs = if images.len() <= first_cap {
+            1
+        } else {
+            1 + (images.len() - first_cap).div_ceil(next_cap)
+        };
+        if n_descs + images.len() + 1 > avail {
+            return write_block_images(dev, images, bs);
+        }
+
+        let blocks: Vec<jbd2::JournalBlock> = images
+            .iter()
+            .map(|(blk, bytes)| jbd2::JournalBlock {
+                fs_block: *blk,
+                bytes: bytes.clone(),
+            })
+            .collect();
+        let tid = jsb.sequence;
+        let start_idx = jsb.first;
+        jbd2::write_transaction(
+            self,
+            dev,
+            &mut jt,
+            &mut jsb_buf,
+            &jsb,
+            start_idx,
+            tid,
+            &blocks,
+            self.sb.wtime as u64,
+            0,
+        )?;
+        jt.sync(dev)?;
+        // The transaction is durable; point the log at it.
+        jbd2::set_start(&mut jsb_buf, start_idx);
+        jbd2::set_sequence(&mut jsb_buf, tid);
+        jt.write_block(self, dev, sb_idx, &jsb_buf)?;
+        jt.sync(dev)?;
+
+        // Before touching any home block, flag the image as needing
+        // recovery: the kernel only replays (rather than wipes) a journal
+        // when `needs_recovery` is set, and it is what tells fstool and
+        // e2fsck that the image is not consistent without the journal.
+        self.sb.feature_incompat |= feature::INCOMPAT_RECOVER;
+        dev.write_at(constants::SUPERBLOCK_OFFSET, &self.encode_sb(&self.sb))?;
+        dev.sync()?;
+
+        // Checkpoint.
+        write_block_images(dev, images, bs)?;
+        dev.sync()?;
+
+        // Mark the log clean; the caller's superblock write clears
+        // `needs_recovery`.
+        jbd2::set_start(&mut jsb_buf, 0);
+        jbd2::set_sequence(&mut jsb_buf, tid.wrapping_add(1));
+        jt.write_block(self, dev, sb_idx, &jsb_buf)?;
+        jt.sync(dev)?;
+        self.sb.feature_incompat &= !feature::INCOMPAT_RECOVER;
+        Ok(())
+    }
+}
+
+/// Recover an image whose superblock references an external journal (as
+/// a crash leaves it) and settle it back to a plain journal-less image,
+/// using the journal file at `journal_path`. Returns whether a transaction
+/// was replayed.
+///
+/// A no-op for an image with no external journal. When the journal file
+/// is missing, an image that `needs_recovery` is refused with an error
+/// explaining how to repair it; one that does not (the crash fell between
+/// two commits, so the log was clean) just has the reference dropped.
+pub fn recover(ext: &mut Ext, dev: &mut dyn BlockDevice, journal_path: &Path) -> Result<bool> {
+    if ext.has_external_journal() {
+        // Already attached: settle it.
+        end_session(ext, dev, journal_path)?;
+        return Ok(false);
+    }
+    let Some(_) = ext.external_journal_uuid() else {
+        return Ok(false);
+    };
+    let replayed = attach_existing(ext, dev, journal_path)?;
+    if ext.has_external_journal() {
+        end_session(ext, dev, journal_path)?;
+    }
+    Ok(replayed)
+}
+
+/// Attach the journal file at `journal_path` that the superblock already
+/// references, replaying it. A missing file is handled as [`recover`]
+/// describes (in which case nothing is attached).
+fn attach_existing(ext: &mut Ext, dev: &mut dyn BlockDevice, journal_path: &Path) -> Result<bool> {
+    if !journal_path.exists() {
+        if ext.needs_recovery() {
+            return Err(ext.missing_external_journal_error(&format!(
+                "the journal file {} does not exist",
+                journal_path.display()
+            )));
+        }
+        // Clean log: nothing in it the image depends on.
+        ext.clear_journal_reference(dev)?;
+        return Ok(false);
+    }
+    let j = crate::block::FileBackend::open(journal_path)?;
+    ext.attach_external_journal(dev, Box::new(j))
+}
+
+/// Start a write session journaled into the file at `journal_path`.
+///
+/// First recovers a journal a crash left behind (as [`recover`] does,
+/// keeping the recovered journal attached), then, if nothing is attached
+/// yet, creates a fresh sparse journal file sized by
+/// [`default_journal_blocks`] (replacing any stale file) and attaches it.
+/// Returns whether a transaction was replayed. Close the session with
+/// [`end_session`].
+pub fn begin_session(
+    ext: &mut Ext,
+    dev: &mut dyn BlockDevice,
+    journal_path: &Path,
+) -> Result<bool> {
+    if ext.has_external_journal() {
+        return Ok(false);
+    }
+    let mut replayed = false;
+    if ext.external_journal_uuid().is_some() {
+        replayed = attach_existing(ext, dev, journal_path)?;
+    }
+    if !ext.has_external_journal() {
+        let bs = ext.layout.block_size;
+        let blocks = default_journal_blocks(ext.sb.blocks_count as u64);
+        let j = create_journal_file(journal_path, bs, blocks)?;
+        ext.attach_external_journal(dev, Box::new(j))?;
+    }
+    Ok(replayed)
+}
+
+/// End a write session: flush, detach the journal (leaving a journal-less
+/// image) and delete the journal file at `journal_path`.
+pub fn end_session(ext: &mut Ext, dev: &mut dyn BlockDevice, journal_path: &Path) -> Result<()> {
+    if let Some(j) = ext.detach_external_journal(dev)? {
+        drop(j);
+        match std::fs::remove_file(journal_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Open the ext image on `dev` and settle it: recover and detach any
+/// external journal it references (see [`recover`]). For a caller that
+/// has already closed its session's handle — e.g. after a FUSE unmount —
+/// and wants the image left self-contained. Returns whether a
+/// transaction was replayed.
+pub fn settle_image(dev: &mut dyn BlockDevice, journal_path: &Path) -> Result<bool> {
+    let mut ext = Ext::open(dev)?;
+    recover(&mut ext, dev, journal_path)
+}

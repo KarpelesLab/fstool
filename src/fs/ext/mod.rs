@@ -25,6 +25,7 @@ pub mod constants;
 pub mod csum;
 pub mod dir;
 pub mod extent;
+pub mod extjournal;
 pub mod group;
 pub mod htree;
 pub mod inode;
@@ -212,6 +213,13 @@ pub struct FormatOpts {
     /// inode-table blocks; 0 (the default) gives one inode per 16 KiB of
     /// group, mke2fs's default ratio. Ignored otherwise.
     pub inodes_per_group: u32,
+    /// External-journal mode (ext3 / ext4): allocate no journal inode.
+    /// Write sessions journal into a sparse file next to the image
+    /// instead (see [`extjournal`]), which is detached and deleted when
+    /// the session settles, so the formatted image — like every cleanly
+    /// closed one — is a journal-less, self-contained filesystem. Off by
+    /// default.
+    pub external_journal: bool,
 }
 
 impl Default for FormatOpts {
@@ -239,6 +247,7 @@ impl Default for FormatOpts {
             autogrow: false,
             blocks_per_group: 0,
             inodes_per_group: 0,
+            external_journal: false,
         }
     }
 }
@@ -275,6 +284,8 @@ impl FormatOpts {
     /// - `autogrow` (bool)
     /// - `blocks_per_group` (u32, autogrow only)
     /// - `inodes_per_group` (u32, autogrow only)
+    /// - `external_journal` (bool, ext3 / ext4: no journal inode; write
+    ///   sessions journal into a sibling file, see [`extjournal`])
     ///
     /// Leaves `kind` and `uuid` alone — those are set by the caller
     /// (the CLI's `--type` flag drives `kind`; the spec doesn't
@@ -337,6 +348,9 @@ impl FormatOpts {
         }
         if let Some(v) = map.take_u32("inodes_per_group")? {
             self.inodes_per_group = v;
+        }
+        if let Some(v) = map.take_bool("external_journal")? {
+            self.external_journal = v;
         }
         if let Some(label) = map.take_label::<16>("volume_label", 0)? {
             self.volume_label = label;
@@ -509,6 +523,9 @@ pub struct Ext {
     /// Grow-on-demand state, `Some` when this volume extends itself (and
     /// its device) as allocations run out of room. See [`autogrow`].
     autogrow: Option<autogrow::AutoGrow>,
+    /// External journal device every flush commits into, when attached
+    /// (see [`extjournal`]).
+    ext_journal: Option<extjournal::AttachedJournal>,
 }
 
 /// Most directory paths [`Ext::path_cache`] holds before it starts over.
@@ -739,6 +756,7 @@ impl Ext {
             path_cache: std::collections::HashMap::new(),
             last_created: None,
             autogrow: None,
+            ext_journal: None,
         };
 
         // Set feature flags up front — before create_root / create_lost_found
@@ -775,7 +793,7 @@ impl Ext {
         if opts.sparse_super || opts.autogrow {
             ext.sb.feature_ro_compat |= constants::feature::RO_COMPAT_SPARSE_SUPER;
         }
-        if opts.kind.has_journal() && !opts.autogrow {
+        if opts.kind.has_journal() && !opts.autogrow && !opts.external_journal {
             ext.sb.feature_compat |= constants::feature::COMPAT_HAS_JOURNAL;
         }
         if opts.autogrow {
@@ -865,7 +883,7 @@ impl Ext {
 
         // Optional journal (ext3 / ext4). JBD2 requires a minimum of 1024
         // blocks; smaller journals are rejected by the kernel + e2fsck.
-        if opts.kind.has_journal() && !opts.autogrow {
+        if opts.kind.has_journal() && !opts.autogrow && !opts.external_journal {
             let blocks = if opts.journal_blocks == 0 {
                 1024
             } else {
@@ -979,7 +997,24 @@ impl Ext {
         if self.sb.feature_compat & constants::feature::COMPAT_HAS_JOURNAL == 0 {
             return Ok(false);
         }
-        let replayed = jbd2::replay_journal(self, dev)?;
+        let replayed = if let Some(mut att) = self.ext_journal.take() {
+            let r = jbd2::replay_journal_from(
+                self,
+                dev,
+                &mut jbd2::JournalTarget::Device(att.dev.as_mut()),
+            );
+            self.ext_journal = Some(att);
+            r?
+        } else if self.external_journal_uuid().is_some() {
+            // The log lives in a journal device that is not attached. With
+            // `needs_recovery` the image is not consistent without it.
+            if self.needs_recovery() {
+                return Err(self.missing_external_journal_error("it is not attached"));
+            }
+            false
+        } else {
+            jbd2::replay_journal(self, dev)?
+        };
         if replayed {
             self.reload_groups_from_disk(dev)?;
             self.sb.feature_incompat &= !constants::feature::INCOMPAT_RECOVER;
@@ -2451,7 +2486,9 @@ impl Ext {
         // that carries a journal go through the JBD2 commit/checkpoint
         // path so a crash mid-flush leaves a replayable transaction in
         // the log instead of a torn metadata block.
-        if self.has_journal() && !self.bootstrap {
+        if self.ext_journal.is_some() && !self.bootstrap {
+            self.commit_external_journal(dev, &images)?;
+        } else if self.has_journal() && !self.bootstrap {
             self.commit_journal_and_checkpoint(dev, &images)?;
         } else {
             write_block_images(dev, &images, self.layout.block_size)?;
@@ -2819,9 +2856,7 @@ impl Ext {
     ) -> Result<()> {
         let jino = self.sb.journal_inum;
         if jino == 0 {
-            return Err(crate::Error::InvalidImage(
-                "ext: HAS_JOURNAL set but s_journal_inum is 0".into(),
-            ));
+            return Err(self.unattached_external_journal_error());
         }
         let bs = self.layout.block_size;
 
@@ -2905,7 +2940,7 @@ impl Ext {
         let _next_idx = jbd2::write_transaction(
             self,
             dev,
-            &journal_inode,
+            &mut jbd2::JournalTarget::Inode(journal_inode),
             &mut jsb_buf,
             &jsb,
             start_idx,
@@ -4703,6 +4738,7 @@ impl Ext {
             path_cache: std::collections::HashMap::new(),
             last_created: None,
             autogrow,
+            ext_journal: None,
         })
     }
 

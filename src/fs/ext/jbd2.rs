@@ -324,6 +324,7 @@ pub fn decode_tag(buf: &[u8], feature_incompat: u32) -> Result<(u64, u16, usize)
 
 /// Read journal-relative block `idx` and return its bytes. Maps through
 /// the journal inode's block tree via [`crate::fs::ext::Ext::file_block`].
+#[cfg(test)]
 pub(crate) fn read_journal_block(
     ext: &super::Ext,
     dev: &mut dyn BlockDevice,
@@ -343,6 +344,7 @@ pub(crate) fn read_journal_block(
 }
 
 /// Write journal-relative block `idx` from `bytes`.
+#[cfg(test)]
 pub(crate) fn write_journal_block(
     ext: &super::Ext,
     dev: &mut dyn BlockDevice,
@@ -361,15 +363,110 @@ pub(crate) fn write_journal_block(
     Ok(())
 }
 
+/// Block number of the JBD2 superblock on an external journal device: the
+/// block right after the one holding the ext superblock at byte 1024
+/// (e2fsprogs' `ext2fs_journal_sb_start`, the kernel's `sb_block + 1`).
+pub(crate) fn journal_dev_sb_block(block_size: u32) -> u32 {
+    if block_size == 1024 { 2 } else { 1 }
+}
+
+/// Where a JBD2 journal's blocks live.
+pub(crate) enum JournalTarget<'j> {
+    /// Internal journal: the journal inode on the filesystem device.
+    /// Journal block `i` is the inode's logical block `i`; the journal
+    /// superblock is block 0.
+    Inode(super::Inode),
+    /// External journal device (`mke2fs -O journal_dev`). Journal block
+    /// numbers are absolute device blocks (the kernel's and e2fsck's
+    /// `bmap` is the identity for a device journal), and the journal
+    /// superblock sits at [`journal_dev_sb_block`].
+    Device(&'j mut dyn BlockDevice),
+}
+
+impl JournalTarget<'_> {
+    /// Journal block index of the JBD2 superblock.
+    pub(crate) fn sb_index(&self, block_size: u32) -> u32 {
+        match self {
+            Self::Inode(_) => 0,
+            Self::Device(_) => journal_dev_sb_block(block_size),
+        }
+    }
+
+    /// Physical run backing journal block `idx`: `(first block, length)`.
+    /// A device journal is one unbroken run.
+    fn run(&self, ext: &super::Ext, dev: &mut dyn BlockDevice, idx: u32) -> Result<(u64, u32)> {
+        match self {
+            Self::Inode(inode) => {
+                let run = ext.file_block_run(dev, inode, idx)?;
+                if run.phys == 0 {
+                    return Err(crate::Error::InvalidImage(format!(
+                        "ext: journal block {idx} unmapped"
+                    )));
+                }
+                Ok((run.phys as u64, run.len))
+            }
+            Self::Device(_) => Ok((idx as u64, u32::MAX - idx)),
+        }
+    }
+
+    fn read_phys(&mut self, dev: &mut dyn BlockDevice, off: u64, buf: &mut [u8]) -> Result<()> {
+        match self {
+            Self::Inode(_) => dev.read_at(off, buf),
+            Self::Device(j) => j.read_at(off, buf),
+        }
+    }
+
+    fn write_phys(&mut self, dev: &mut dyn BlockDevice, off: u64, buf: &[u8]) -> Result<()> {
+        match self {
+            Self::Inode(_) => dev.write_at(off, buf),
+            Self::Device(j) => j.write_at(off, buf),
+        }
+    }
+
+    /// Read journal block `idx`.
+    pub(crate) fn read_block(
+        &mut self,
+        ext: &super::Ext,
+        dev: &mut dyn BlockDevice,
+        idx: u32,
+    ) -> Result<Vec<u8>> {
+        let bs = ext.layout.block_size as u64;
+        let (phys, _) = self.run(ext, dev, idx)?;
+        let mut buf = vec![0u8; bs as usize];
+        self.read_phys(dev, phys * bs, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// Write journal block `idx`.
+    pub(crate) fn write_block(
+        &mut self,
+        ext: &super::Ext,
+        dev: &mut dyn BlockDevice,
+        idx: u32,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let bs = ext.layout.block_size as u64;
+        let (phys, _) = self.run(ext, dev, idx)?;
+        self.write_phys(dev, phys * bs, bytes)
+    }
+
+    /// Flush the device the journal lives on.
+    pub(crate) fn sync(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
+        match self {
+            Self::Inode(_) => dev.sync(),
+            Self::Device(j) => j.sync(),
+        }
+    }
+}
+
 /// Write `(journal block index, bytes)` pairs in order, merging runs of
 /// consecutive indices whose physical blocks are contiguous (one mapping
 /// walk per run, see [`crate::fs::ext::Ext::file_block_run`]) into a
-/// single device write. Errors on an unmapped index like
-/// [`write_journal_block`].
+/// single device write. Errors on an unmapped journal-inode block.
 fn write_journal_blocks(
     ext: &super::Ext,
     dev: &mut dyn BlockDevice,
-    journal_inode: &super::Inode,
+    jt: &mut JournalTarget<'_>,
     items: &[(u32, &[u8])],
 ) -> Result<()> {
     /// Most journal blocks merged into one write.
@@ -379,31 +476,26 @@ fn write_journal_blocks(
     let mut i = 0usize;
     while i < items.len() {
         let idx0 = items[i].0;
-        let run = ext.file_block_run(dev, journal_inode, idx0)?;
-        if run.phys == 0 {
-            return Err(crate::Error::InvalidImage(format!(
-                "ext: journal block {idx0} unmapped"
-            )));
-        }
+        let (phys, run_len) = jt.run(ext, dev, idx0)?;
         let mut j = i + 1;
         while j < items.len()
             && j - i < MAX_RUN
-            && ((j - i) as u32) < run.len
+            && ((j - i) as u32) < run_len
             && idx0.checked_add((j - i) as u32) == Some(items[j].0)
             && items[j - 1].1.len() == bs
             && items[j].1.len() == bs
         {
             j += 1;
         }
-        let off = run.phys as u64 * bs as u64;
+        let off = phys * bs as u64;
         if j == i + 1 {
-            dev.write_at(off, items[i].1)?;
+            jt.write_phys(dev, off, items[i].1)?;
         } else {
             buf.clear();
             for (_, bytes) in &items[i..j] {
                 buf.extend_from_slice(bytes);
             }
-            dev.write_at(off, &buf)?;
+            jt.write_phys(dev, off, &buf)?;
         }
         i = j;
     }
@@ -461,8 +553,19 @@ pub(crate) fn replay_journal(ext: &super::Ext, dev: &mut dyn BlockDevice) -> Res
         return Ok(false);
     }
     let journal_inode = ext.read_inode(dev, jino)?;
+    replay_journal_from(ext, dev, &mut JournalTarget::Inode(journal_inode))
+}
+
+/// [`replay_journal`] for a journal at `jt` — the internal journal inode or
+/// an attached external journal device.
+pub(crate) fn replay_journal_from(
+    ext: &super::Ext,
+    dev: &mut dyn BlockDevice,
+    jt: &mut JournalTarget<'_>,
+) -> Result<bool> {
     let bs = ext.layout.block_size;
-    let jsb_buf = read_journal_block(ext, dev, &journal_inode, 0)?;
+    let sb_idx = jt.sb_index(bs);
+    let jsb_buf = jt.read_block(ext, dev, sb_idx)?;
     let jsb = JournalSuperblock::decode(&jsb_buf)?;
     if jsb.start == 0 {
         return Ok(false);
@@ -501,7 +604,7 @@ pub(crate) fn replay_journal(ext: &super::Ext, dev: &mut dyn BlockDevice) -> Res
                     "ext4: journal replay exceeded ring size".into(),
                 ));
             }
-            let block = read_journal_block(ext, dev, &journal_inode, idx)?;
+            let block = jt.read_block(ext, dev, idx)?;
             let magic = u32::from_be_bytes(block[0..4].try_into().unwrap());
             if magic != JBD2_MAGIC {
                 break 'transactions;
@@ -585,22 +688,17 @@ pub(crate) fn replay_journal(ext: &super::Ext, dev: &mut dyn BlockDevice) -> Res
             // consecutive ring indices backed by contiguous physical
             // blocks (a ring wrap or a fragmented journal ends it).
             let idx0 = blocks[i].journal_idx;
-            let run = ext.file_block_run(dev, &journal_inode, idx0)?;
-            if run.phys == 0 {
-                return Err(crate::Error::InvalidImage(format!(
-                    "ext: journal block {idx0} unmapped"
-                )));
-            }
+            let (run_phys, run_len) = jt.run(ext, dev, idx0)?;
             let mut j = i + 1;
             while j < blocks.len()
                 && j - i < REPLAY_MAX_RUN
-                && ((j - i) as u32) < run.len
+                && ((j - i) as u32) < run_len
                 && idx0.checked_add((j - i) as u32) == Some(blocks[j].journal_idx)
             {
                 j += 1;
             }
             run_buf.resize((j - i) * bsz, 0);
-            dev.read_at(run.phys as u64 * bs as u64, &mut run_buf)?;
+            jt.read_phys(dev, run_phys * bs as u64, &mut run_buf)?;
 
             // Apply the run's blocks in order, merging writes to
             // consecutive filesystem blocks.
@@ -645,7 +743,7 @@ pub(crate) fn replay_journal(ext: &super::Ext, dev: &mut dyn BlockDevice) -> Res
         let mut jsb_new = jsb_buf.clone();
         set_start(&mut jsb_new, 0);
         set_sequence(&mut jsb_new, expected_tid);
-        write_journal_block(ext, dev, &journal_inode, 0, &jsb_new)?;
+        jt.write_block(ext, dev, sb_idx, &jsb_new)?;
     }
     Ok(replayed)
 }
@@ -755,7 +853,7 @@ pub(crate) fn parse_revoke_records(
 pub(crate) fn write_transaction(
     ext: &super::Ext,
     dev: &mut dyn BlockDevice,
-    journal_inode: &super::Inode,
+    jt: &mut JournalTarget<'_>,
     jsb_buf: &mut [u8],
     jsb: &JournalSuperblock,
     start_idx: u32,
@@ -832,7 +930,7 @@ pub(crate) fn write_transaction(
     }
     items.push((idx, &commit));
     let after = ring_next(idx, jsb);
-    write_journal_blocks(ext, dev, journal_inode, &items)?;
+    write_journal_blocks(ext, dev, jt, &items)?;
 
     // Bump the in-memory copy of the journal SB. Caller writes it back
     // at the right moment (after the commit block hits disk).
