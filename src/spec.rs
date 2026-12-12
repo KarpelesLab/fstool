@@ -751,9 +751,20 @@ fn xfs_format_opts(fs: &FilesystemSpec) -> Result<crate::fs::xfs::format::Format
 #[cfg(all(feature = "spec", feature = "ext"))]
 fn build_bare_ext(fs: &FilesystemSpec, output: &Path) -> Result<()> {
     let kind = parse_fs_kind(&fs.fs_type)?;
-    let block_size = fs.block_size.unwrap_or(1024);
+    let block_size = ext_block_size(fs)?;
     let opts = ext_format_opts(fs, kind, block_size, None)?;
-    let size = opts.blocks_count as u64 * opts.block_size as u64;
+    let size = if opts.autogrow {
+        // A volume that grows on demand ignores the planned size: the
+        // image starts as small as the formatter's layout (it grows the
+        // fresh file to that itself) and grows as the source is copied
+        // in. An explicit `size` is room to start with.
+        match fs.size.as_deref() {
+            Some(s) => parse_size(s)?,
+            None => opts.block_size as u64,
+        }
+    } else {
+        opts.blocks_count as u64 * opts.block_size as u64
+    };
     let mut dev = crate::block::create_image(output, size, &crate::block::CreateOpts::default())?;
     format_ext_into(dev.as_mut(), fs, &opts)?;
     dev.sync()?;
@@ -920,7 +931,32 @@ fn ext_format_opts(
         let n = bytes.len().min(16);
         opts.volume_label[..n].copy_from_slice(&bytes[..n]);
     }
-    if let Some(bc) = blocks_count_override {
+    // `[filesystem.options]`: every knob `FormatOpts::apply_options`
+    // knows (autogrow, external_journal, inode_size, …), applied after
+    // the flat fields so the table wins. `block_size` was already
+    // settled by `ext_block_size`, a flat `volume_label` above.
+    if let Some(table) = &fs.options {
+        let mut bag = crate::format_opts::OptionMap::new();
+        bag.merge_toml(table)?;
+        let _ = bag.take_u32("block_size")?;
+        if fs.volume_label.is_some() {
+            let _ = bag.take_str("volume_label");
+        }
+        // The plan turns flex_bg on for a large ext4 tree, which an
+        // autogrow volume cannot have; an explicit `log_groups_per_flex`
+        // still reaches the formatter. (`u8::MAX` is out of range, so
+        // it only ever means "not given".)
+        let planned_flex = std::mem::replace(&mut opts.log_groups_per_flex, u8::MAX);
+        opts.apply_options(&mut bag)?;
+        bag.check_empty(&fs.fs_type.to_ascii_lowercase())?;
+        if opts.log_groups_per_flex == u8::MAX {
+            opts.log_groups_per_flex = if opts.autogrow { 0 } else { planned_flex };
+        }
+    }
+    // A volume that grows on demand starts minimal wherever it is put
+    // (and grows inside a partition up to the partition's end), so
+    // neither the planned nor a partition-filling size applies.
+    if let Some(bc) = blocks_count_override.filter(|_| !opts.autogrow) {
         if bc < opts.blocks_count {
             return Err(crate::Error::InvalidArgument(format!(
                 "spec: partition holds {bc} blocks but its contents need at least {}",
@@ -936,6 +972,20 @@ fn ext_format_opts(
         opts.inodes_count = opts.inodes_count.max(by_density);
     }
     Ok(opts)
+}
+
+/// The ext block size of `fs`: `[filesystem.options] block_size`, else
+/// the flat `block_size` field, else 1024.
+#[cfg(all(feature = "spec", feature = "ext"))]
+fn ext_block_size(fs: &FilesystemSpec) -> Result<u32> {
+    if let Some(table) = &fs.options {
+        let mut bag = crate::format_opts::OptionMap::new();
+        bag.merge_toml(table)?;
+        if let Some(bs) = bag.take_u32("block_size")? {
+            return Ok(bs);
+        }
+    }
+    Ok(fs.block_size.unwrap_or(1024))
 }
 
 /// Format + populate an ext filesystem into `dev` from `fs`.
@@ -1125,7 +1175,7 @@ fn build_partitioned(image: &ImageSpec, partitions: &[PartitionSpec], output: &P
             #[cfg(feature = "ext")]
             "ext2" | "ext3" | "ext4" => {
                 let kind = parse_fs_kind(&fs.fs_type)?;
-                let block_size = fs.block_size.unwrap_or(1024);
+                let block_size = ext_block_size(fs)?;
                 // Fill the partition: blocks_count = partition_bytes / fs_block_size,
                 // rounded DOWN to a multiple of 8 (the byte-aligned-group invariant).
                 let blocks =
@@ -1542,6 +1592,72 @@ mod tests {
         drop(dev);
         let _ = std::fs::remove_file(&tar_path);
         let _ = std::fs::remove_file(&img);
+    }
+
+    /// `[filesystem.options]` reaches ext's `apply_options`: an autogrow
+    /// build starts minimal and grows with its source tree instead of
+    /// taking the planned size, and the result reopens as autogrow.
+    #[cfg(feature = "ext")]
+    #[test]
+    fn build_bare_ext4_autogrow_from_options_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        // ~3 MiB of incompressible-ish data across several files.
+        for i in 0..6u32 {
+            let body: Vec<u8> = (0..512 * 1024u32)
+                .map(|j| (j.wrapping_mul(2_654_435_761).wrapping_add(i) >> 13) as u8)
+                .collect();
+            std::fs::write(src.join(format!("f{i}.bin")), body).unwrap();
+        }
+        let img = dir.path().join("grow.ext4");
+        let toml = format!(
+            r#"
+                [filesystem]
+                type = "ext4"
+                source = {src:?}
+
+                [filesystem.options]
+                autogrow = true
+                block_size = 4096
+            "#,
+            src = src.to_string_lossy(),
+        );
+        let spec = Spec::parse(&toml).unwrap();
+        build(&spec, &img).unwrap();
+
+        let len = std::fs::metadata(&img).unwrap().len();
+        assert!(len >= 3 << 20, "image too small to hold its data: {len}");
+        assert!(len < 16 << 20, "image did not start minimal: {len}");
+        let mut dev = crate::block::FileBackend::open(&img).unwrap();
+        let ext = crate::fs::ext::Ext::open(&mut dev).unwrap();
+        assert!(ext.is_autogrow());
+        assert_eq!(ext.sb.block_size(), 4096);
+        let names: Vec<String> = ext
+            .list_inode(&mut dev, 2)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert!(names.iter().any(|n| n == "f5.bin"), "{names:?}");
+    }
+
+    /// Unknown ext keys in `[filesystem.options]` are rejected rather
+    /// than silently ignored.
+    #[cfg(feature = "ext")]
+    #[test]
+    fn ext_options_table_rejects_unknown_keys() {
+        let toml = r#"
+            [filesystem]
+            type = "ext4"
+
+            [filesystem.options]
+            widgetsize = 42
+        "#;
+        let spec = Spec::parse(toml).unwrap();
+        let fs = spec.filesystem.as_ref().unwrap();
+        let err = ext_format_opts(fs, FsKind::Ext4, 1024, None).unwrap_err();
+        assert!(err.to_string().contains("widgetsize"), "{err}");
     }
 
     /// Same idea, but the source is an *existing ext4 image* instead

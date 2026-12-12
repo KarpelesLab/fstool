@@ -206,7 +206,9 @@ enum Command {
         #[arg(short = 'o', long = "output", value_name = "IMAGE")]
         output: PathBuf,
         /// Image size, e.g. "64MiB" or "1GiB". Ignored when OUTPUT is a
-        /// block device (the device's capacity wins).
+        /// block device (the device's capacity wins). With ext's
+        /// `-O autogrow=true` it is the room the image starts with, not a
+        /// limit: the volume starts minimal and grows into it, then past it.
         #[arg(long, value_name = "SIZE")]
         size: Option<String>,
         /// Shortcut for `-O volume_label=…`. Per-FS truncation /
@@ -226,6 +228,9 @@ enum Command {
         cluster_size: String,
         /// FS-specific options as `key=val[,key=val]…`. Repeatable.
         /// Examples: `-O block_size=4096,sparse=true` (ext),
+        /// `-O autogrow=true` (ext2/ext4 that starts minimal and grows the
+        /// image as data is added), `-O external_journal=true` (ext3/ext4
+        /// journaling into a sibling `IMAGE.journal` while fstool writes),
         /// `-O volume_id=0xCAFEBABE,root_entries=512` (fat),
         /// `-O compression=zstd,block_size=128KiB` (squashfs),
         /// `-O name=rootfs,endian=big,boot_pad=true` (cramfs).
@@ -4318,8 +4323,28 @@ fn create_ext(
         }
     }
     let mut format_opts = plan.to_format_opts();
+    // The plan turns flex_bg on for a large ext4 tree, which an autogrow
+    // volume cannot have: keep it only when autogrow is off, while an
+    // explicit `-O log_groups_per_flex=` still reaches the formatter
+    // (and its error, combined with autogrow).
+    let planned_flex = std::mem::replace(&mut format_opts.log_groups_per_flex, FLEX_UNSET);
     format_opts.apply_options(&mut bag)?;
     bag.check_empty(fs_kind)?;
+    if format_opts.log_groups_per_flex == FLEX_UNSET {
+        format_opts.log_groups_per_flex = if format_opts.autogrow { 0 } else { planned_flex };
+    }
+
+    if format_opts.autogrow {
+        return create_ext_autogrow(
+            fs_kind,
+            source,
+            output,
+            size_arg,
+            format_opts,
+            is_device,
+            create_opts,
+        );
+    }
 
     // Sizing: explicit --size beats the plan; on a block device the
     // device's capacity wins.
@@ -4365,6 +4390,70 @@ fn create_ext(
         if is_device { ", block device" } else { "" },
         format_opts.inodes_count,
         format_opts.blocks_count
+    );
+    Ok(())
+}
+
+/// Placeholder for "`-O log_groups_per_flex` not given" (out of the
+/// valid 0..=5 range, so never a real setting).
+#[cfg(feature = "ext")]
+const FLEX_UNSET: u8 = u8::MAX;
+
+/// `create` of an ext volume that grows on demand (`-O autogrow=true`).
+///
+/// The source plan's size is not used: the image starts at the minimal
+/// size the formatter lays out (it grows a fresh raw / qcow2 / sparse
+/// image to that itself) and grows as the source is copied in, so the
+/// result is about as large as its contents. `--size` instead creates
+/// the image with that much room up front, which the volume grows into
+/// before extending the file; a block device, or an encrypted container
+/// (which cannot grow), is grown into up to its capacity.
+#[cfg(feature = "ext")]
+fn create_ext_autogrow(
+    fs_kind: &str,
+    source: Option<&fstool::repack::Source>,
+    output: &std::path::Path,
+    size_arg: Option<&str>,
+    mut format_opts: fstool::fs::ext::FormatOpts,
+    is_device: bool,
+    create_opts: &fstool::block::CreateOpts,
+) -> fstool::Result<()> {
+    use fstool::fs::Filesystem;
+
+    let want_size = match size_arg {
+        // A device is as large as it is; `create_image` checks the
+        // request against it, and 0 always passes.
+        _ if is_device => 0,
+        Some(s) => fstool::spec::parse_size(s)?,
+        None if create_opts.encrypt.is_some() => {
+            return Err(fstool::Error::InvalidArgument(
+                "create: an encrypted image cannot grow; give autogrow room to grow \
+                 into with --size"
+                    .into(),
+            ));
+        }
+        // Smaller than any volume: the formatter grows the image to the
+        // size it needs.
+        None => format_opts.block_size as u64,
+    };
+    let mut dev = fstool::block::create_image(output, want_size, create_opts)?;
+    // Freshly created, so it reads as zeros (see `create_ext`).
+    format_opts.prezeroed = true;
+    let mut ext = Ext::format_with(dev.as_mut(), &format_opts)?;
+    if let Some(src) = source {
+        fstool::repack::populate_ext_from_source(dev.as_mut(), &mut ext, src)?;
+    }
+    ext.flush(dev.as_mut())?;
+    dev.sync()?;
+    let st = ext.statfs(dev.as_mut())?;
+    eprintln!(
+        "wrote {} ({} bytes, {fs_kind}, grows on demand{}{}, {} inodes, {} blocks)",
+        output.display(),
+        dev.total_size(),
+        if format_opts.sparse { ", sparse" } else { "" },
+        if is_device { ", block device" } else { "" },
+        st.inodes,
+        st.blocks
     );
     Ok(())
 }
