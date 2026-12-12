@@ -458,9 +458,25 @@ impl Ext {
         let mut buf = [0u8; constants::SUPERBLOCK_SIZE];
         dev.read_at(constants::SUPERBLOCK_OFFSET, &mut buf)?;
         let sb = super::superblock::Superblock::decode(&buf)?;
+        let old_blocks = self.sb.blocks_count;
         self.layout = super::layout::from_superblock(&sb)?;
         self.sb = sb;
+        // The replay extended the device as far as the journaled blocks
+        // go; the volume's last blocks (data, inode tables) may lie
+        // further, and must be there before anything reads them.
         self.autogrow_after_replay(dev);
+        if self.autogrow.as_ref().is_some_and(|a| a.device_can_grow()) {
+            self.autogrow_sync_dev(dev)?;
+        }
+        let need = self.layout.blocks_count as u64 * self.layout.block_size as u64;
+        if self.sb.blocks_count > old_blocks && need > dev.total_size() {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: after journal replay the filesystem spans {need} bytes, past the end \
+                 of the device ({} bytes), which cannot grow; restore the image's length \
+                 (e.g. `truncate -s {need} <image>`) and open it again",
+                dev.total_size()
+            )));
+        }
         self.reload_groups_from_disk(dev)
     }
 
@@ -1236,5 +1252,187 @@ mod tests {
         assert_eq!(default_journal_blocks(10), MIN_JOURNAL_BLOCKS);
         assert!(default_journal_blocks(100_000) > 100_000);
         assert_eq!(default_journal_blocks(u32::MAX as u64), 1 << 24);
+    }
+
+    /// `n` block images in the free tail of `fresh_fs`'s volume.
+    fn scratch_images(n: u32) -> Vec<(u32, Vec<u8>)> {
+        (0..n)
+            .map(|i| (4000 + i, vec![(i % 200) as u8 + 1; BS as usize]))
+            .collect()
+    }
+
+    #[test]
+    fn journal_grows_for_a_transaction_that_does_not_fit() {
+        let (mut ext, mut dev) = fresh_fs();
+        let mut j = MemoryBackend::growable();
+        j.grow_to(1100 * BS as u64).unwrap();
+        format_journal_device(&mut j, BS, [0x88; 16]).unwrap();
+        ext.attach_external_journal(&mut dev, Box::new(j)).unwrap();
+
+        let images = scratch_images(1500);
+        ext.commit_external_journal(&mut dev, &images).unwrap();
+        // Journaled, not written around the log: the journal grew to hold
+        // the transaction, its two headers agree on the new size, and
+        // the log advanced one transaction and is clean.
+        let att = ext.ext_journal.as_mut().unwrap();
+        let jsb = jsb_of(att.dev.as_mut());
+        assert!(
+            jsb.maxlen as u64 >= jsb.first as u64 + 1500 + 2,
+            "{}",
+            jsb.maxlen
+        );
+        assert_eq!(att.dev.total_size(), jsb.maxlen as u64 * BS as u64);
+        let mut sb = [0u8; constants::SUPERBLOCK_SIZE];
+        att.dev
+            .read_at(constants::SUPERBLOCK_OFFSET, &mut sb)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(sb[4..8].try_into().unwrap()), jsb.maxlen);
+        assert_eq!(jsb.start, 0);
+        assert_eq!(jsb.sequence, 2);
+        let (_, jsb_again) = read_journal_device(att.dev.as_mut(), BS).unwrap();
+        assert_eq!(jsb_again.maxlen, jsb.maxlen);
+        for (blk, bytes) in [&images[0], &images[1499]] {
+            let mut got = vec![0u8; BS as usize];
+            dev.read_at(*blk as u64 * BS as u64, &mut got).unwrap();
+            assert_eq!(&got, bytes);
+        }
+    }
+
+    #[test]
+    fn transaction_too_big_for_a_fixed_journal_is_refused() {
+        let (mut ext, mut dev) = fresh_fs();
+        ext.attach_external_journal(&mut dev, Box::new(journal_dev(0x89)))
+            .unwrap();
+        let images = scratch_images(3000);
+        let err = ext.commit_external_journal(&mut dev, &images).unwrap_err();
+        assert!(err.to_string().contains("cannot grow"), "{err}");
+        // Nothing went around the log.
+        let mut got = vec![0xFFu8; BS as usize];
+        dev.read_at(4000 * BS as u64, &mut got).unwrap();
+        assert!(got.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn commit_journals_the_superblock() {
+        let (mut ext, mut dev) = fresh_fs();
+        ext.attach_external_journal(&mut dev, Box::new(journal_dev(0x8A)))
+            .unwrap();
+        put_file(&mut ext, &mut dev, "/s.txt", b"sb");
+        ext.flush(&mut dev).unwrap();
+        // The transaction's last tag is the primary superblock (block 1
+        // with 1 KiB blocks), flagged needs_recovery like the kernel's.
+        let att = ext.ext_journal.as_mut().unwrap();
+        let jsb = jsb_of(att.dev.as_mut());
+        let mut desc = vec![0u8; BS as usize];
+        att.dev
+            .read_at(jsb.first as u64 * BS as u64, &mut desc)
+            .unwrap();
+        let (tags, _) = jbd2::parse_descriptor_tags(&desc, BS, jsb.feature_incompat).unwrap();
+        let last = tags.last().unwrap();
+        assert_eq!(last.fs_block, 1);
+        let mut payload = vec![0u8; BS as usize];
+        let at = jsb.first as u64 + tags.len() as u64;
+        att.dev.read_at(at * BS as u64, &mut payload).unwrap();
+        let sb = crate::fs::ext::superblock::Superblock::decode(
+            payload[..constants::SUPERBLOCK_SIZE].try_into().unwrap(),
+        )
+        .unwrap();
+        assert_ne!(sb.feature_incompat & feature::INCOMPAT_RECOVER, 0);
+        assert_eq!(sb.free_inodes_count, ext.sb.free_inodes_count);
+    }
+
+    /// A session that crashed while settling: the superblock no longer
+    /// names the journal, but the file is still there.
+    fn crashed_while_settling(jpath: &Path) -> (Ext, MemoryBackend) {
+        let (mut ext, mut dev) = fresh_fs();
+        begin_session(&mut ext, &mut dev, jpath).unwrap();
+        put_file(&mut ext, &mut dev, "/kept.txt", b"kept");
+        drop(ext.detach_external_journal(&mut dev).unwrap());
+        assert!(jpath.exists());
+        let ext = Ext::open(&mut dev).unwrap();
+        assert_eq!(ext.external_journal_uuid(), None);
+        (ext, dev)
+    }
+
+    fn file_uuid(path: &Path) -> [u8; 16] {
+        let mut j = crate::block::FileBackend::open_read_only(path).unwrap();
+        read_journal_device(&mut j, BS).unwrap().0
+    }
+
+    #[test]
+    fn recover_deletes_a_stale_journal_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let jpath = dir.path().join("disk.ext4.journal");
+        let (mut ext, mut dev) = crashed_while_settling(&jpath);
+        assert!(!recover(&mut ext, &mut dev, &jpath).unwrap());
+        assert!(!jpath.exists());
+        assert_eq!(get_file(&mut ext, &mut dev, "/kept.txt"), b"kept");
+    }
+
+    #[test]
+    fn begin_session_replaces_a_stale_journal_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let jpath = dir.path().join("disk.ext4.journal");
+        let (mut ext, mut dev) = crashed_while_settling(&jpath);
+        let stale = file_uuid(&jpath);
+        begin_session(&mut ext, &mut dev, &jpath).unwrap();
+        let fresh = file_uuid(&jpath);
+        assert_ne!(stale, fresh);
+        assert_eq!(ext.external_journal_uuid(), Some(fresh));
+        end_session(&mut ext, &mut dev, &jpath).unwrap();
+        assert!(!jpath.exists());
+    }
+
+    #[test]
+    fn stale_journal_with_a_log_claimed_by_this_fs_is_deleted() {
+        // The image dropped its reference (say, `e2fsck -fy` cleared the
+        // journal) while the log still held our transactions: obsolete.
+        let dir = tempfile::tempdir().unwrap();
+        let jpath = dir.path().join("disk.ext4.journal");
+        let (mut ext, mut dev) = crashed_while_settling(&jpath);
+        dirty_log(&jpath, [0x5A; 16]);
+        assert!(!recover(&mut ext, &mut dev, &jpath).unwrap());
+        assert!(!jpath.exists());
+    }
+
+    /// Mark the journal file's log dirty and claimed by `user`.
+    fn dirty_log(path: &Path, user: [u8; 16]) {
+        let mut j = crate::block::FileBackend::open(path).unwrap();
+        let off = jbd2::journal_dev_sb_block(BS) as u64 * BS as u64;
+        let mut buf = vec![0u8; BS as usize];
+        j.read_at(off, &mut buf).unwrap();
+        let first = jbd2::JournalSuperblock::decode(&buf).unwrap().first;
+        jbd2::set_start(&mut buf, first);
+        buf[JSB_OFF_NR_USERS..JSB_OFF_NR_USERS + 4].copy_from_slice(&1u32.to_be_bytes());
+        buf[JSB_OFF_USERS..JSB_OFF_USERS + 16].copy_from_slice(&user);
+        j.write_at(off, &buf).unwrap();
+        j.sync().unwrap();
+    }
+
+    #[test]
+    fn foreign_journal_file_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let jpath = dir.path().join("disk.ext4.journal");
+        let (mut ext, mut dev) = fresh_fs();
+        drop(create_journal_file(&jpath, BS, 1024).unwrap());
+        dirty_log(&jpath, [0x99; 16]);
+        // Recovery has nothing to do with it and leaves it.
+        assert!(!recover(&mut ext, &mut dev, &jpath).unwrap());
+        assert!(jpath.exists());
+        // A session would overwrite it: refused.
+        let err = begin_session(&mut ext, &mut dev, &jpath).unwrap_err();
+        assert!(err.to_string().contains("another filesystem"), "{err}");
+        assert!(!ext.has_external_journal());
+        assert!(jpath.exists());
+
+        // Not a journal at all: also refused; an all-zero leftover of an
+        // interrupted creation is not.
+        std::fs::write(&jpath, b"some unrelated file").unwrap();
+        let err = begin_session(&mut ext, &mut dev, &jpath).unwrap_err();
+        assert!(err.to_string().contains("not an external journal"), "{err}");
+        std::fs::write(&jpath, vec![0u8; 8192]).unwrap();
+        begin_session(&mut ext, &mut dev, &jpath).unwrap();
+        end_session(&mut ext, &mut dev, &jpath).unwrap();
+        assert!(!jpath.exists());
     }
 }

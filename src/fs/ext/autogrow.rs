@@ -521,11 +521,13 @@ mod tests {
     /// In-memory device that grows only through `grow_to`, like a file
     /// would through `set_len`: writes and reads past the end fail, so
     /// a missed device sync shows up as an error.
-    #[derive(Debug, Default)]
+    #[derive(Debug, Default, Clone)]
     struct GrowDev {
         buf: Vec<u8>,
         pos: u64,
         grows: u32,
+        /// `max_size`, when set: growth past it fails.
+        max: Option<u64>,
     }
 
     impl Read for GrowDev {
@@ -577,7 +579,13 @@ mod tests {
         fn can_grow(&self) -> bool {
             true
         }
+        fn max_size(&self) -> Option<u64> {
+            self.max
+        }
         fn grow_to(&mut self, new_size: u64) -> Result<()> {
+            if self.max.is_some_and(|m| new_size > m) {
+                return Err(crate::Error::Unsupported("past max_size".into()));
+            }
             if new_size > self.buf.len() as u64 {
                 self.buf.resize(new_size as usize, 0);
                 self.grows += 1;
@@ -672,6 +680,19 @@ mod tests {
     fn rejects_ext3_and_flex_bg() {
         let mut dev = GrowDev::default();
         assert!(Ext::format_with(&mut dev, &small_opts(FsKind::Ext3)).is_err());
+        // ext3 is fine with its journal in a sibling file.
+        let opts = FormatOpts {
+            external_journal: true,
+            ..small_opts(FsKind::Ext3)
+        };
+        let mut dev = GrowDev::default();
+        let ext = Ext::format_with(&mut dev, &opts).unwrap();
+        assert!(ext.is_autogrow());
+        assert_eq!(
+            ext.sb.feature_compat & constants::feature::COMPAT_HAS_JOURNAL,
+            0
+        );
+        let mut dev = GrowDev::default();
         let opts = FormatOpts {
             log_groups_per_flex: 2,
             ..small_opts(FsKind::Ext4)
@@ -845,5 +866,269 @@ mod tests {
         }
         let ext = Ext::open(&mut dev).unwrap();
         assert_eq!(read_all(&ext, &mut dev, "/f0"), vec![7u8; 4096]);
+    }
+
+    #[test]
+    fn growth_limit_reports_the_format_and_device_limits() {
+        use crate::fs::Filesystem;
+        // A device without a limit of its own: 32-bit block numbers.
+        let mut dev = GrowDev::default();
+        let ext = Ext::format_with(&mut dev, &small_opts(FsKind::Ext4)).unwrap();
+        assert_eq!(ext.growth_limit(), Some(u32::MAX as u64 * 1024));
+        // 64bit changes nothing: this writer keeps 32-bit block numbers.
+        let opts = FormatOpts {
+            use_64bit: true,
+            ..small_opts(FsKind::Ext4)
+        };
+        let mut dev = GrowDev::default();
+        let ext = Ext::format_with(&mut dev, &opts).unwrap();
+        assert_eq!(ext.growth_limit(), Some(u32::MAX as u64 * 1024));
+
+        // Inode numbers bite first with many inodes per group: 2^16
+        // inodes per 2^16-block group allows 2^16 - 1 groups.
+        let sb = {
+            let mut sb = ext.sb.clone();
+            sb.inodes_per_group = 1 << 16;
+            sb.blocks_per_group = 1 << 16;
+            sb.first_data_block = 0;
+            sb
+        };
+        assert_eq!(format_limit_blocks(&sb), ((1u64 << 16) - 1) << 16);
+
+        // A device with a size cap: growth stops there, and says so.
+        let mut dev = GrowDev {
+            max: Some(3 << 20),
+            ..GrowDev::default()
+        };
+        let mut ext = Ext::format_with(&mut dev, &small_opts(FsKind::Ext4)).unwrap();
+        assert_eq!(ext.growth_limit(), Some(3 << 20));
+        let body = vec![3u8; 4 << 20];
+        let r = ext.add_file_to_streaming(
+            &mut dev,
+            constants::INO_ROOT_DIR,
+            b"too-big",
+            &mut body.as_slice(),
+            body.len() as u64,
+            meta(),
+        );
+        assert!(r.is_err());
+        assert!(ext.sb.blocks_count as u64 * 1024 <= 3 << 20);
+
+        // A fixed-size device: its own size; not autogrow: no limit.
+        let mut grow = GrowDev::default();
+        Ext::format_with(&mut grow, &small_opts(FsKind::Ext2)).unwrap();
+        let mut bytes = grow.buf.clone();
+        bytes.resize(2 << 20, 0);
+        let mut fixed = crate::block::MemoryBackend::from_bytes(bytes);
+        let mut ext = Ext::open(&mut fixed).unwrap();
+        assert_eq!(ext.growth_limit(), None);
+        ext.set_autogrow(&mut fixed, true).unwrap();
+        assert_eq!(ext.growth_limit(), Some(2 << 20));
+    }
+
+    // ---- autogrow + external journal --------------------------------
+
+    use crate::block::{CrashInject, FailAfter, MemoryBackend};
+    use crate::fs::ext::extjournal;
+
+    fn journaled_opts(kind: FsKind) -> FormatOpts {
+        FormatOpts {
+            external_journal: true,
+            uuid: [0x3C; 16],
+            ..small_opts(kind)
+        }
+    }
+
+    /// A journal device of `blocks` 1 KiB blocks.
+    fn jdev(blocks: u64, uuid: u8) -> Box<dyn BlockDevice> {
+        let mut j = MemoryBackend::new(blocks * 1024);
+        extjournal::format_journal_device(&mut j, 1024, [uuid; 16]).unwrap();
+        Box::new(j)
+    }
+
+    fn on_disk_sb(dev: &mut dyn BlockDevice) -> super::super::superblock::Superblock {
+        let mut buf = [0u8; constants::SUPERBLOCK_SIZE];
+        dev.read_at(constants::SUPERBLOCK_OFFSET, &mut buf).unwrap();
+        super::super::superblock::Superblock::decode(&buf).unwrap()
+    }
+
+    fn put(ext: &mut Ext, dev: &mut dyn BlockDevice, name: &str, body: &[u8]) {
+        ext.add_file_to_streaming(
+            dev,
+            constants::INO_ROOT_DIR,
+            name.as_bytes(),
+            &mut &body[..],
+            body.len() as u64,
+            meta(),
+        )
+        .unwrap();
+    }
+
+    fn big_body() -> Vec<u8> {
+        (0..9u32 << 20).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn grows_across_meta_group_with_external_journal() {
+        for kind in [FsKind::Ext3, FsKind::Ext4] {
+            let mut dev = GrowDev::default();
+            let mut ext = Ext::format_with(&mut dev, &journaled_opts(kind)).unwrap();
+            ext.attach_external_journal(&mut dev, jdev(4096, 0x41))
+                .unwrap();
+            for i in 0..40u32 {
+                put(&mut ext, &mut dev, &format!("f{i}"), &[i as u8; 700]);
+            }
+            let big = big_body();
+            put(&mut ext, &mut dev, "big", &big);
+            ext.flush(&mut dev).unwrap();
+            assert!(ext.layout.num_groups() > 33, "{kind:?}");
+            assert!(ext.layout.gdt_blocks >= 2);
+            // The grow went through the journal, which is clean again.
+            assert_eq!(on_disk_sb(&mut dev).feature_incompat & feature_recover(), 0);
+            check_consistent(&mut ext, &dev);
+
+            let j = ext.detach_external_journal(&mut dev).unwrap().unwrap();
+            drop(j);
+            let ext = Ext::open(&mut dev).unwrap();
+            assert!(ext.is_autogrow());
+            assert_eq!(read_all(&ext, &mut dev, "/big"), big);
+            assert_eq!(read_all(&ext, &mut dev, "/f39"), vec![39u8; 700]);
+        }
+    }
+
+    fn feature_recover() -> u32 {
+        constants::feature::INCOMPAT_RECOVER
+    }
+
+    /// Everything of a journal device, as a memory device.
+    fn copy_out(j: &mut dyn BlockDevice) -> MemoryBackend {
+        let mut bytes = vec![0u8; j.total_size() as usize];
+        j.read_at(0, &mut bytes).unwrap();
+        MemoryBackend::from_bytes(bytes)
+    }
+
+    /// An attached autogrow volume that crashed between committing a
+    /// grow across a meta-group boundary and checkpointing it. Returns
+    /// the image, its journal, and the block and group counts before
+    /// and after the grow.
+    fn crashed_grow() -> (GrowDev, MemoryBackend, (u32, u32), (u32, u32)) {
+        let mut dev = GrowDev::default();
+        let mut ext = Ext::format_with(&mut dev, &journaled_opts(FsKind::Ext4)).unwrap();
+        ext.attach_external_journal(&mut dev, jdev(4096, 0x42))
+            .unwrap();
+        put(&mut ext, &mut dev, "small", b"before the grow");
+        ext.flush(&mut dev).unwrap();
+        let before = (ext.sb.blocks_count, ext.layout.num_groups());
+
+        put(&mut ext, &mut dev, "big", &big_body());
+        let mut cdev = CrashInject::new(dev, FailAfter::Writes(1));
+        ext.flush(&mut cdev).unwrap();
+        assert!(cdev.crashed());
+        let after = (ext.sb.blocks_count, ext.layout.num_groups());
+        // Group 25 (a superblock backup) is among the new ones.
+        assert!(after.1 > 33 && before.1 < 25, "{before:?} {after:?}");
+        let mut j = ext.ext_journal.take().unwrap().dev;
+        (cdev.into_inner(), copy_out(j.as_mut()), before, after)
+    }
+
+    #[test]
+    fn crashed_grow_is_replayed_whole() {
+        let (mut dev, j, before, after) = crashed_grow();
+        // On disk, the volume still has its old size: only the
+        // needs_recovery flag landed.
+        let sb = on_disk_sb(&mut dev);
+        assert_eq!(sb.blocks_count, before.0);
+        assert_ne!(sb.feature_incompat & feature_recover(), 0);
+        // A new group's backup superblock is not on disk yet.
+        let g25: usize = 1 + 25 * 256;
+        assert!(
+            dev.buf[g25 * 1024..g25 * 1024 + 1024]
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        let mut ext = Ext::open(&mut dev).unwrap();
+        assert_eq!(ext.layout.num_groups(), before.1);
+        assert!(ext.attach_external_journal(&mut dev, Box::new(j)).unwrap());
+        // The replay brought the whole grow: geometry, descriptors of the
+        // new meta group, bitmaps and the new groups' backups.
+        assert_eq!(ext.sb.blocks_count, after.0);
+        assert_eq!(ext.layout.num_groups(), after.1);
+        assert!(!ext.needs_recovery());
+        let backup = super::super::superblock::Superblock::decode(
+            dev.buf[g25 * 1024..g25 * 1024 + 1024].try_into().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(backup.blocks_count, after.0);
+        assert_eq!(read_all(&ext, &mut dev, "/big"), big_body());
+        assert_eq!(read_all(&ext, &mut dev, "/small"), b"before the grow");
+        check_consistent(&mut ext, &dev);
+
+        // It keeps growing, journaled, and settles cleanly.
+        put(&mut ext, &mut dev, "later", &vec![9u8; 600_000]);
+        ext.flush(&mut dev).unwrap();
+        assert!(ext.sb.blocks_count > after.0);
+        drop(ext.detach_external_journal(&mut dev).unwrap());
+        check_consistent(&mut ext, &dev);
+        let ext = Ext::open(&mut dev).unwrap();
+        assert_eq!(read_all(&ext, &mut dev, "/later"), vec![9u8; 600_000]);
+        assert_eq!(read_all(&ext, &mut dev, "/big"), big_body());
+    }
+
+    #[test]
+    fn replay_grows_a_device_that_lost_its_length() {
+        let (mut dev, j, before, after) = crashed_grow();
+        // The crash also lost the device's length change.
+        let grows = dev.grows;
+        dev.buf.truncate(before.0 as usize * 1024);
+
+        let mut ext = Ext::open(&mut dev).unwrap();
+        assert!(ext.attach_external_journal(&mut dev, Box::new(j)).unwrap());
+        assert!(dev.grows > grows);
+        assert!(dev.total_size() >= after.0 as u64 * 1024);
+        assert_eq!(ext.layout.num_groups(), after.1);
+        // The file's data went with the lost length; its metadata and the
+        // volume's are whole.
+        let ino = ext.path_to_inode(&mut dev, "/big").unwrap();
+        assert_eq!(ext.read_inode(&mut dev, ino).unwrap().size, 9 << 20);
+        check_consistent(&mut ext, &dev);
+    }
+
+    #[test]
+    fn replay_past_the_end_of_a_fixed_device_fails_clearly() {
+        let (dev, j, before, _) = crashed_grow();
+        let mut bytes = dev.buf;
+        bytes.truncate(before.0 as usize * 1024);
+        let mut fixed = MemoryBackend::from_bytes(bytes);
+        let mut ext = Ext::open(&mut fixed).unwrap();
+        let err = ext
+            .attach_external_journal(&mut fixed, Box::new(j))
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("cannot grow"), "{msg}");
+        assert!(msg.contains("truncate"), "{msg}");
+        // Nothing was half-applied: still waiting for recovery.
+        assert_eq!(fixed.total_size(), before.0 as u64 * 1024);
+        assert_ne!(
+            on_disk_sb(&mut fixed).feature_incompat & feature_recover(),
+            0
+        );
+    }
+
+    #[test]
+    fn autogrow_session_gets_a_generous_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let jpath = dir.path().join("img.journal");
+        let mut dev = GrowDev::default();
+        let mut ext = Ext::format_with(&mut dev, &journaled_opts(FsKind::Ext4)).unwrap();
+        assert!(ext.sb.blocks_count < 1024);
+        extjournal::begin_session(&mut ext, &mut dev, &jpath).unwrap();
+        let len = std::fs::metadata(&jpath).unwrap().len();
+        assert!(len >= (1 << 16) * 1024, "{len}");
+        put(&mut ext, &mut dev, "big", &big_body());
+        extjournal::end_session(&mut ext, &mut dev, &jpath).unwrap();
+        assert!(!jpath.exists());
+        let ext = Ext::open(&mut dev).unwrap();
+        assert_eq!(read_all(&ext, &mut dev, "/big"), big_body());
     }
 }
