@@ -627,6 +627,27 @@ pub trait BlockDevice: Read + Write + Seek + Send {
         None
     }
 
+    /// Whether [`grow_to`](Self::grow_to) can make this device larger.
+    /// `false` — the default — for fixed-capacity devices.
+    fn can_grow(&self) -> bool {
+        false
+    }
+
+    /// Make the device at least `new_size` bytes long. The added range
+    /// reads as zeros. A `new_size` at or below the current size is a
+    /// no-op; the device never shrinks here.
+    ///
+    /// Default: [`crate::Error::Unsupported`] when asked to grow, for
+    /// devices whose capacity is fixed.
+    fn grow_to(&mut self, new_size: u64) -> Result<()> {
+        if new_size <= self.total_size() {
+            return Ok(());
+        }
+        Err(crate::Error::Unsupported(
+            "this block device cannot grow".into(),
+        ))
+    }
+
     /// Positional read — fills `buf` from `offset` without moving the
     /// implicit stream cursor across calls (the cursor IS seeked, but callers
     /// should not rely on its position after this method returns).
@@ -702,6 +723,18 @@ impl<B: BlockDevice + ?Sized> BlockDevice for Box<B> {
 
     fn sync(&mut self) -> Result<()> {
         (**self).sync()
+    }
+
+    fn segments(&self) -> Option<&[u64]> {
+        (**self).segments()
+    }
+
+    fn can_grow(&self) -> bool {
+        (**self).can_grow()
+    }
+
+    fn grow_to(&mut self, new_size: u64) -> Result<()> {
+        (**self).grow_to(new_size)
     }
 
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
