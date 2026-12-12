@@ -856,6 +856,16 @@ impl AnyFs {
         self.as_filesystem_mut().grows_on_demand()
     }
 
+    /// The largest size, in bytes, the inner backend's volume can grow
+    /// to under its own on-disk format — delegates to
+    /// [`crate::fs::Filesystem::growth_limit`]. `None` means no format
+    /// limit worth reporting. A capacity report for a growing volume
+    /// caps the room it adds at the smaller of this and the device's
+    /// [`crate::block::BlockDevice::max_size`].
+    pub fn growth_limit(&mut self) -> Option<u64> {
+        self.as_filesystem_mut().growth_limit()
+    }
+
     /// Full attributes for `path` — delegates to the inner backend's
     /// [`crate::fs::Filesystem::getattr`]. Used by the repack walker to
     /// read source metadata uniformly.
