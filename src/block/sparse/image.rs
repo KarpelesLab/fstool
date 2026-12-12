@@ -1036,6 +1036,24 @@ impl BlockDevice for SparseImageBackend {
     fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
         self.write_virtual(offset, buf)
     }
+
+    fn can_grow(&self) -> bool {
+        !self.read_only
+    }
+
+    fn grow_to(&mut self, new_size: u64) -> Result<()> {
+        if new_size <= self.size {
+            return Ok(());
+        }
+        // The format counts 512-byte sectors; growing past the request is
+        // within the contract ("at least `new_size`").
+        let rounded = new_size.checked_next_multiple_of(512).ok_or_else(|| {
+            crate::Error::InvalidArgument(format!("{new_size} bytes is too large to grow to"))
+        })?;
+        // Growing only extends the virtual size; nothing past the old end
+        // is ever stored, so the new range reads as zeros.
+        self.resize(rounded, ShrinkPolicy::RequireZero)
+    }
 }
 
 impl Drop for SparseImageBackend {
@@ -1592,5 +1610,29 @@ mod tests {
         let slot = NODE_SIZE as usize + 4096;
         assert_eq!(&raw[slot..slot + 3], b"new");
         assert!(raw[slot + 3..slot + 4096].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn grow_to_extends_virtual_size() {
+        let d = tmpdir();
+        let p = d.path().join("g.sparseimage");
+        let mut img = SparseImageBackend::create(&p, 4 * 4096, 4096).unwrap();
+        assert!(img.can_grow());
+        img.write_at(100, b"keep").unwrap();
+        // Not a sector multiple: rounded up, never short.
+        img.grow_to(8 * 4096 + 1).unwrap();
+        assert_eq!(img.total_size(), 8 * 4096 + 512);
+        img.grow_to(4096).unwrap();
+        assert_eq!(img.total_size(), 8 * 4096 + 512);
+        let mut b = vec![0xffu8; 8 * 4096 + 512];
+        img.read_at(0, &mut b).unwrap();
+        assert_eq!(&b[100..104], b"keep");
+        b[100..104].fill(0);
+        assert!(b.iter().all(|&x| x == 0));
+        img.write_at(8 * 4096 + 508, b"last").unwrap();
+        drop(img);
+        let ro = SparseImageBackend::open_read_only(&p).unwrap();
+        assert_eq!(ro.total_size(), 8 * 4096 + 512);
+        assert!(!ro.can_grow());
     }
 }

@@ -1366,6 +1366,61 @@ impl BlockDevice for Qcow2Backend {
         self.write_virtual(offset, buf)
     }
 
+    /// Growable when writable, free of internal snapshots (those already
+    /// refuse a writable open) and without a backing file: over one, the
+    /// added range would read through to the base instead of as zeros.
+    fn can_grow(&self) -> bool {
+        !self.read_only && self.backing.is_none()
+    }
+
+    /// Grow the virtual size within what the existing L1 table can map.
+    /// Images fstool creates round the L1 table up to whole clusters (4
+    /// TiB of headroom at the default 64 KiB clusters); moving the L1 table
+    /// to make room beyond that is not done.
+    fn grow_to(&mut self, new_size: u64) -> Result<()> {
+        let old = self.header.size;
+        if new_size <= old {
+            return Ok(());
+        }
+        if !self.can_grow() {
+            return Err(crate::Error::Unsupported(
+                "qcow2: only a writable image without a backing file can grow".into(),
+            ));
+        }
+        let cs = self.cluster_size;
+        let capacity = u64::from(self.header.l1_size)
+            .saturating_mul(cs / 8)
+            .saturating_mul(cs);
+        if new_size > capacity {
+            return Err(crate::Error::Unsupported(format!(
+                "qcow2: growing to {new_size} bytes needs a larger L1 table than the                  image's {} entries (maps {capacity} bytes)",
+                self.header.l1_size
+            )));
+        }
+        // A cluster straddling the old end may hold bytes past it (another
+        // tool's shrink, or a stale cluster); the contract is that the
+        // added range reads as zeros, so clear that tail first.
+        self.header.size = new_size;
+        let tail = old & (cs - 1);
+        if tail != 0 {
+            let len = (cs - tail).min(new_size - old);
+            if let Err(e) = self.zero_range(old, len) {
+                self.header.size = old;
+                return Err(e);
+            }
+        }
+        // Only the size field changes; offset 24 per the header layout.
+        let write = self
+            .file
+            .seek(SeekFrom::Start(24))
+            .and_then(|_| self.file.write_all(&new_size.to_be_bytes()));
+        if let Err(e) = write {
+            self.header.size = old;
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
     fn zero_range(&mut self, offset: u64, len: u64) -> Result<()> {
         if len == 0 {
             return Ok(());
@@ -1644,5 +1699,46 @@ mod tests {
         assert_eq!(&span[at..at + 10], &[0xee; 10]);
         assert!(span[at + 10..].iter().all(|&b| b == 0));
         assert_eq!(back.data_reads, 2);
+    }
+
+    #[test]
+    fn grow_to_within_the_l1_table() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let old = 3 * 65536 + 4096;
+        let mut q = Qcow2Backend::create(tmp.path(), old, 65536).unwrap();
+        assert!(q.can_grow());
+        q.write_at(old - 4, b"tail").unwrap();
+        q.grow_to(64 << 20).unwrap();
+        assert_eq!(q.total_size(), 64 << 20);
+        let mut buf = vec![0xffu8; 65536];
+        q.read_at(old - 4, &mut buf).unwrap();
+        assert_eq!(&buf[..4], b"tail");
+        assert!(buf[4..].iter().all(|&b| b == 0));
+        q.write_at((64 << 20) - 3, b"end").unwrap();
+        q.sync().unwrap();
+        drop(q);
+        let mut q = Qcow2Backend::open(tmp.path()).unwrap();
+        assert_eq!(q.total_size(), 64 << 20);
+        let mut end = [0u8; 3];
+        q.read_at((64 << 20) - 3, &mut end).unwrap();
+        assert_eq!(&end, b"end");
+        drop(q);
+        let ro = Qcow2Backend::open_read_only(tmp.path()).unwrap();
+        assert!(!ro.can_grow());
+    }
+
+    #[test]
+    fn grow_to_refuses_past_the_l1_table() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        // One L1 entry at 64 KiB clusters maps 512 MiB.
+        write_minimal_image(tmp.path(), 64 << 20, 1, 0);
+        let mut q = Qcow2Backend::open(tmp.path()).unwrap();
+        q.grow_to(512 << 20).unwrap();
+        assert_eq!(q.total_size(), 512 << 20);
+        assert!(matches!(
+            q.grow_to((512 << 20) + 1),
+            Err(crate::Error::Unsupported(_))
+        ));
+        assert_eq!(q.total_size(), 512 << 20);
     }
 }

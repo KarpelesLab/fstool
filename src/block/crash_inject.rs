@@ -161,6 +161,18 @@ impl<B: BlockDevice> BlockDevice for CrashInject<B> {
         }
         self.inner.zero_range(offset, len)
     }
+
+    fn can_grow(&self) -> bool {
+        self.inner.can_grow()
+    }
+
+    /// Forwarded even after the simulated crash: growth only adds a range
+    /// that reads as zeros, so it lets no post-crash data through, while
+    /// refusing it would turn the rest of the run into `OutOfBounds`
+    /// errors instead of the silent loss a crash test expects.
+    fn grow_to(&mut self, new_size: u64) -> Result<()> {
+        self.inner.grow_to(new_size)
+    }
 }
 
 #[cfg(test)]
@@ -207,5 +219,16 @@ mod tests {
         let mut buf = [0u8; 16];
         dev.read_at(31 * 16, &mut buf).unwrap();
         assert_eq!(buf, [31u8; 16]);
+    }
+
+    #[test]
+    fn grow_is_forwarded() {
+        let mut dev = CrashInject::new(MemoryBackend::growable(), FailAfter::Never);
+        assert!(dev.can_grow());
+        dev.grow_to(4096).unwrap();
+        assert_eq!(dev.total_size(), 4096);
+        let mut fixed = CrashInject::new(MemoryBackend::new(512), FailAfter::Never);
+        assert!(!fixed.can_grow());
+        assert!(fixed.grow_to(1024).is_err());
     }
 }
