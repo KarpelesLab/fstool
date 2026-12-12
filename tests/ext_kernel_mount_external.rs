@@ -20,9 +20,13 @@
 #![cfg(all(target_os = "linux", feature = "cli", feature = "ext"))]
 
 use std::path::{Path, PathBuf};
+
+#[path = "ext_common/linked_crash.rs"]
+mod linked_crash;
+use linked_crash::Linked;
 use std::process::{Command, Output, Stdio};
 
-use fstool::block::{BlockDevice, CrashInject, FailAfter, FileBackend};
+use fstool::block::{BlockDevice, FileBackend};
 use fstool::fs::ext::extjournal;
 use fstool::fs::ext::{Ext, FormatOpts, FsKind};
 use fstool::fs::{FileMeta, FileSource, Filesystem};
@@ -472,15 +476,23 @@ fn crashed_session_replays_in_fstool_view_and_in_the_kernel() {
     let lost = pattern(5_000, 2);
     {
         let (mut ext, mut dev) = format_external(&img);
-        extjournal::begin_session(&mut ext, &mut dev, &journal).unwrap();
+        // Start the session like `begin_session`, but with the journal
+        // file behind a follower of the crash below: a commit that went
+        // on to mark the log clean after the image stopped would leave a
+        // pair no real crash produces.
+        let flag = linked_crash::flag();
+        let blocks = extjournal::default_journal_blocks(ext.layout.blocks_count as u64);
+        let j = extjournal::create_journal_file(&journal, ext.layout.block_size, blocks).unwrap();
+        ext.attach_external_journal(&mut dev, Box::new(Linked::follower(j, flag.clone())))
+            .unwrap();
         put(&mut ext, &mut dev, "/kept", &kept);
         ext.flush(&mut dev).unwrap();
         put(&mut ext, &mut dev, "/crash", &lost);
         // Keep only the superblock flagging needs_recovery; the
         // checkpoint of the committed transaction never lands.
-        let mut cdev = CrashInject::new(dev, FailAfter::Writes(1));
+        let mut cdev = Linked::leader(dev, 1, flag.clone());
         ext.flush(&mut cdev).unwrap();
-        assert!(cdev.crashed());
+        assert!(linked_crash::crashed(&flag));
     }
     assert!(features(&img).contains("needs_recovery"));
 

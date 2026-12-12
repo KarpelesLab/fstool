@@ -49,15 +49,42 @@ fn qemu_virtual_size(path: &Path) -> u64 {
         "qemu-img info failed:\n{}",
         String::from_utf8_lossy(&info.stderr)
     );
+    // The image's own size is the top-level key at the outermost
+    // nesting depth. Newer qemu-img (11.x) also lists child nodes — the
+    // protocol file, whose "virtual-size" is the host file's length —
+    // and may print them first, so the first match is not enough.
     let s = String::from_utf8_lossy(&info.stdout);
-    let at = s.find("\"virtual-size\":").expect("virtual-size in info") + 15;
-    s[at..]
-        .trim_start()
-        .split(|c: char| !c.is_ascii_digit())
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap()
+    let key = "\"virtual-size\":";
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if in_str {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth -= 1,
+            '"' if depth == 1 && s[i..].starts_with(key) => {
+                return s[i + key.len()..]
+                    .trim_start()
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+            }
+            '"' => in_str = true,
+            _ => {}
+        }
+    }
+    panic!("no top-level virtual-size in qemu-img info:\n{s}");
 }
 
 /// Read `len` bytes at `offset` through `qemu-io` and compare them with
