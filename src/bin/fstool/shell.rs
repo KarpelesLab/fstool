@@ -123,6 +123,12 @@ impl Shell {
         }
     }
 
+    /// The filesystem the shell works on, for the caller to close the
+    /// write session once the shell is done.
+    pub fn fs_mut(&mut self) -> &mut AnyFs {
+        &mut self.fs
+    }
+
     /// Turn on the opt-in in-memory metadata cache (`--with-cache`). Reads
     /// (`list` / `getattr`) are served from / filled into the cache; call
     /// [`Shell::preload`] to populate it eagerly before the first prompt.

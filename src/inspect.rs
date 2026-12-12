@@ -1973,7 +1973,7 @@ where
 /// Inside the view the image is a plain, settled, journal-less ext, so
 /// any reader can open it. `op`'s second argument is `true` when such a
 /// replay happened, for a caller that wants to say the image still needs
-/// recovery on disk (any write command, `fstool fsck --repair`, or
+/// recovery on disk (`fstool settle`, any write command, or
 /// `e2fsck -fy -j <journal> <image>` settles it).
 ///
 /// Every other image — not ext, no external journal, or one whose log was
@@ -2030,7 +2030,7 @@ pub(crate) fn require_settled_ext(
         if ext.needs_recovery() {
             return Err(ext.missing_external_journal_error(
                 "an in-memory image has no journal file to replay. Settle it where its \
-                 `<image>.journal` sits (any fstool write command, or \
+                 `<image>.journal` sits (`fstool settle <image>`, or \
                  `e2fsck -fy -j <image>.journal <image>`) before loading it",
             ));
         }

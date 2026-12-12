@@ -152,8 +152,50 @@ struct Cli {
     )]
     backing_format: Option<String>,
 
+    /// ext: journal every write session into a sibling `IMAGE.journal`
+    /// file, even on an ext2 image. ext4 images without a journal of
+    /// their own already get one by default; this is kept for that, and
+    /// for compatibility with `mount --ext-journal`.
+    #[arg(long = "ext-journal", global = true, conflicts_with = "no_journal")]
+    ext_journal: bool,
+
+    /// ext: write without the protective journal file. By default, while
+    /// fstool writes to an ext4 image that has no journal of its own
+    /// (`add`, `rm`, `shell`, `mount`), it logs each change to
+    /// `IMAGE.journal` next to the image first, so an interrupted write
+    /// cannot leave the image corrupted, and deletes that file when done.
+    /// Use this when the image's directory is read-only (the file cannot
+    /// be created there) or you accept the risk: a crash mid-write may
+    /// then need `e2fsck` to repair the image.
+    #[arg(long = "no-journal", global = true)]
+    no_journal: bool,
+
     #[command(subcommand)]
     command: Command,
+}
+
+/// When a write session on an ext image journals into an external
+/// journal file next to the image (see [`open_for_write`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JournalMode {
+    /// ext4 without an internal journal, in a regular image file.
+    Auto,
+    /// Every ext image without an internal journal (`--ext-journal`).
+    Always,
+    /// Never (`--no-journal`).
+    Never,
+}
+
+impl JournalMode {
+    fn from_flags(ext_journal: bool, no_journal: bool) -> Self {
+        if no_journal {
+            Self::Never
+        } else if ext_journal {
+            Self::Always
+        } else {
+            Self::Auto
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -367,6 +409,28 @@ enum Command {
         /// Absolute path inside the image to remove.
         #[arg(value_name = "FS_PATH")]
         fs_path: String,
+    },
+
+    /// Make an ext image standalone again after an interrupted write.
+    ///
+    /// While fstool writes to an ext4 image that has no journal of its
+    /// own, it first logs each change to a journal file next to the image
+    /// (`IMAGE.journal`; `IMAGE.pN.journal` for partition N), so a crash
+    /// cannot leave the image half-updated, and deletes that file when it
+    /// is done. If fstool was killed, crashed or lost power mid-write, the
+    /// file stays behind and the image still depends on it. `settle`
+    /// finishes the job: it applies the changes logged in the file,
+    /// removes the image's reference to it and deletes the file, so the
+    /// image stands on its own (and can be copied or mounted anywhere).
+    /// It also applies a pending internal journal, and removes a leftover
+    /// journal file the image no longer uses. It prints what it did; on an
+    /// image that needs nothing it changes nothing. Any fstool write
+    /// command settles an image first too.
+    #[cfg(feature = "ext")]
+    Settle {
+        /// Image path, optionally with `:N` to select partition N.
+        #[arg(value_name = "IMAGE[:N]")]
+        image: String,
     },
 
     /// Open an interactive shell over an image. Maintains a virtual cwd
@@ -654,6 +718,12 @@ enum Command {
         /// ext block size (1024/2048/4096); ignored for FAT32 output.
         #[arg(long, default_value_t = 1024)]
         block_size: u32,
+        /// Destination filesystem options as `key=val[,key=val]…`, the
+        /// keys `create -O` takes (ext destinations only). Repeatable.
+        /// `-O block_size=` overrides `--block-size`. An image that grows on
+        /// demand (`-O autogrow=true`) is refused: make it with `create`.
+        #[arg(short = 'O', long = "options", value_name = "KEY=VAL", action = clap::ArgAction::Append)]
+        options: Vec<String>,
         /// Required when the destination is a block device — refuses to
         /// format a real device without an explicit opt-in.
         #[arg(long)]
@@ -741,13 +811,6 @@ enum Command {
         #[cfg(feature = "ramfs")]
         #[arg(long, value_name = "SOURCE")]
         from: Option<String>,
-        /// ext: journal metadata into a sparse `IMAGE.journal` file while
-        /// mounted, and settle on unmount (detach the journal, delete the
-        /// file), leaving a plain journal-less image. An image a crashed
-        /// session left attached is recovered and mounted this way even
-        /// without the flag.
-        #[arg(long)]
-        ext_journal: bool,
     },
 }
 
@@ -993,6 +1056,7 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> fstool::Result<()> {
     let password = resolve_password(cli.password.as_deref(), cli.password_file.as_deref())?;
+    let journal = JournalMode::from_flags(cli.ext_journal, cli.no_journal);
     let container = ContainerFlags {
         #[cfg(feature = "luks")]
         encrypt: resolve_encrypt(&cli, password.as_deref())?,
@@ -1128,8 +1192,17 @@ fn run(cli: Cli) -> fstool::Result<()> {
             &fs_dest,
             cli.path_style,
             password.as_deref(),
+            journal,
         ),
-        Command::Rm { image, fs_path } => rm(&image, &fs_path, cli.path_style, password.as_deref()),
+        Command::Rm { image, fs_path } => rm(
+            &image,
+            &fs_path,
+            cli.path_style,
+            password.as_deref(),
+            journal,
+        ),
+        #[cfg(feature = "ext")]
+        Command::Settle { image } => settle(&image, password.as_deref()),
         Command::Shell {
             image,
             ro,
@@ -1149,6 +1222,7 @@ fn run(cli: Cli) -> fstool::Result<()> {
                 with_cache,
                 cli.path_style,
                 password.as_deref(),
+                journal,
             )
         }
         Command::Convert {
@@ -1283,6 +1357,7 @@ fn run(cli: Cli) -> fstool::Result<()> {
             shrink,
             fs_type,
             block_size,
+            options,
             force,
             #[cfg(feature = "qcow2")]
             cluster_size,
@@ -1309,6 +1384,7 @@ fn run(cli: Cli) -> fstool::Result<()> {
                 shrink,
                 fs_type_override: fs_type.as_deref(),
                 block_size,
+                options: &options,
                 password: password.as_deref(),
                 force,
                 create_opts: &create_opts,
@@ -1401,13 +1477,12 @@ fn run(cli: Cli) -> fstool::Result<()> {
             new_ramfs,
             #[cfg(feature = "ramfs")]
             from,
-            ext_journal,
         } => {
             #[cfg(feature = "ramfs")]
             if new_ramfs {
                 return mount_ramfs_cmd(image.as_deref(), mountpoint.as_deref(), from.as_deref());
             }
-            mount_cmd(image.as_deref(), mountpoint.as_deref(), ext_journal)
+            mount_cmd(image.as_deref(), mountpoint.as_deref(), journal)
         }
     }
 }
@@ -1456,7 +1531,7 @@ fn mount_ramfs_cmd(
 fn mount_cmd(
     image: Option<&str>,
     mountpoint: Option<&std::path::Path>,
-    ext_journal: bool,
+    journal: JournalMode,
 ) -> fstool::Result<()> {
     use fstool::fs::Filesystem;
 
@@ -1489,17 +1564,21 @@ fn mount_cmd(
     #[allow(unused_mut)]
     let mut settle_ext_journal: Option<std::path::PathBuf> = None;
     #[cfg(not(feature = "ext"))]
-    let _ = (ext_journal, &settle_ext_journal);
+    let _ = (journal, &settle_ext_journal);
     let (fs, fs_name): (Box<dyn Filesystem + Send>, &'static str) = match kind {
         #[cfg(feature = "ext")]
         fstool::inspect::FsKind::Ext => {
             use fstool::fs::ext::extjournal;
             let mut ext = fstool::fs::ext::Ext::open(dev.as_mut())?;
-            if ext_journal || ext.external_journal_uuid().is_some() {
-                // Recovers a journal a crashed session left (refusing if
-                // it is missing), then journals into a fresh sibling file.
-                let jpath = extjournal::journal_path_for(path);
-                extjournal::begin_session(&mut ext, dev.as_mut(), &jpath)?;
+            let jpath = extjournal::journal_path_for(path);
+            // Recover a journal a crashed session left (refusing if it is
+            // missing), as every write command does.
+            extjournal::recover(&mut ext, dev.as_mut(), &jpath)?;
+            if wants_ext_journal(&ext, path, journal) {
+                // Journal into a fresh sibling file while mounted (see
+                // `open_for_write`).
+                extjournal::begin_session(&mut ext, dev.as_mut(), &jpath)
+                    .map_err(|e| journal_start_error(&jpath, e))?;
                 settle_ext_journal = Some(jpath);
             } else {
                 // Replay any pending journal so the mounted view matches
@@ -1877,6 +1956,8 @@ struct RepackArgs<'a> {
     shrink: bool,
     fs_type_override: Option<&'a str>,
     block_size: u32,
+    /// `-O` destination filesystem options.
+    options: &'a [String],
     /// Passphrase for encrypted *sources*.
     password: Option<&'a str>,
     /// Allow a block-device destination.
@@ -1894,10 +1975,19 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
         shrink,
         fs_type_override,
         block_size,
+        options,
         password,
         force,
         create_opts,
     } = args;
+    let mut bag = fstool::format_opts::OptionMap::new();
+    for o in options {
+        bag.merge_cli(o)?;
+    }
+    // The ext plan needs the block size before it can run, as in
+    // `create`; `-O block_size=` is the same knob as `--block-size`.
+    let block_size = bag.take_u32("block_size")?.unwrap_or(block_size);
+
     #[cfg(feature = "tar")]
     use fstool::repack::RepackSink;
 
@@ -1938,6 +2028,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
             shrink,
             fs_type_override,
             block_size,
+            &bag,
             create_opts,
         );
     }
@@ -1991,6 +2082,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
                 .unwrap_or_else(|| "ext4".to_string());
             let lower = target_fs.to_ascii_lowercase();
             require_fs_feature("repack", &lower)?;
+            repack_check_options(&lower, &bag)?;
             // tar → tar is a pure forward re-mux: decode the source on the fly
             // and re-emit through the tar stream sink, no tempfile.
             if lower == "tar" {
@@ -2005,6 +2097,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
                     size_arg,
                     shrink,
                     block_size,
+                    &bag,
                     create_opts,
                 );
             }
@@ -2084,6 +2177,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
             });
         let lower = target_fs_str.to_ascii_lowercase();
         require_fs_feature("repack", &lower)?;
+        repack_check_options(&lower, &bag)?;
         // The metadata walk behind `--shrink` sizing, kept so the ext
         // formatter below reuses it instead of walking the source again.
         #[cfg(feature = "ext")]
@@ -2278,6 +2372,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
                 // the ext writer re-sparsifies all-zero blocks, so holes
                 // round-trip.
                 opts.sparse = true;
+                let mut opts = ext_format_opts_with(&lower, opts, bag.clone())?;
                 // dst_dev came from `block::create_image` above — a
                 // fresh sparse file or qcow2, already all-zero. Tell
                 // the formatter so it skips its upfront full-device
@@ -2470,6 +2565,29 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
     })
 }
 
+/// Refuse `-O` options `repack` cannot honour: any for a destination
+/// other than ext (the other writers format with their defaults here),
+/// and an ext volume that grows on demand, which is made by
+/// `fstool create` and grown by writing to it, not sized from a source.
+fn repack_check_options(fs_kind: &str, bag: &fstool::format_opts::OptionMap) -> fstool::Result<()> {
+    if bag.is_empty() {
+        return Ok(());
+    }
+    if !matches!(fs_kind, "ext2" | "ext3" | "ext4") {
+        return Err(fstool::Error::InvalidArgument(format!(
+            "repack: -O options apply to ext destinations only, not {fs_kind}"
+        )));
+    }
+    if bag.clone().take_bool("autogrow")? == Some(true) {
+        return Err(fstool::Error::InvalidArgument(format!(
+            "repack: cannot write an {fs_kind} that grows on demand (-O autogrow=true); \
+             make one with `fstool create -t {fs_kind} -O autogrow=true [SRC_DIR] -o IMAGE` \
+             and copy files in with `fstool add` (it grows as they are written)"
+        )));
+    }
+    Ok(())
+}
+
 /// Generic repack pipeline driven by [`fstool::fs::FilesystemFactory`].
 /// Formats `F` onto `dst_dev`, then walks the already-open source
 /// (`src_fs` + `src_dev`) into it through the unified [`fstool::repack`]
@@ -2610,6 +2728,7 @@ fn repack_layered_to_dst(
     shrink: bool,
     fs_type_override: Option<&str>,
     block_size: u32,
+    bag: &fstool::format_opts::OptionMap,
     create_opts: &fstool::block::CreateOpts,
 ) -> fstool::Result<()> {
     use fstool::merge::MergeModel;
@@ -2640,6 +2759,7 @@ fn repack_layered_to_dst(
         .unwrap_or_else(|| "ext4".to_string());
     let lower = target_fs.to_ascii_lowercase();
     require_fs_feature("repack", &lower)?;
+    repack_check_options(&lower, bag)?;
 
     let explicit = match size_arg {
         Some(s) => Some(fstool::spec::parse_size(s)?),
@@ -2709,6 +2829,7 @@ fn repack_layered_to_dst(
             };
             let mut opts = analysis.ext_format_opts(kind);
             opts.sparse = true;
+            let mut opts = ext_format_opts_with(&lower, opts, bag.clone())?;
             // dst_dev is a fresh image from `create_image` above.
             opts.prezeroed = true;
             let plan_size = opts.blocks_count as u64 * opts.block_size as u64;
@@ -2934,11 +3055,13 @@ fn repack_tar_stream_to_fs(
     size_arg: Option<&str>,
     shrink: bool,
     block_size: u32,
+    bag: &fstool::format_opts::OptionMap,
     create_opts: &fstool::block::CreateOpts,
 ) -> fstool::Result<()> {
     #[cfg(feature = "ext")]
     use fstool::fs::ext::{Ext, FsKind};
     let _ = shrink; // sizing always uses a pass when no explicit size
+    repack_check_options(lower, bag)?;
 
     let explicit = match size_arg {
         Some(s) => Some(fstool::spec::parse_size(s)?),
@@ -2968,6 +3091,7 @@ fn repack_tar_stream_to_fs(
             };
             let mut opts = analysis.ext_format_opts(kind);
             opts.sparse = true;
+            let mut opts = ext_format_opts_with(lower, opts, bag.clone())?;
             // dst_dev is created fresh below via `create_image`, so the
             // formatter can skip its full-device zero pass.
             opts.prezeroed = true;
@@ -3651,6 +3775,7 @@ fn shell_cmd(
     with_cache: bool,
     style: PathStyle,
     password: Option<&str>,
+    journal: JournalMode,
 ) -> fstool::Result<()> {
     let image = image.ok_or_else(|| {
         fstool::Error::InvalidArgument(
@@ -3692,7 +3817,7 @@ fn shell_cmd(
     // refuse non-mutable filesystems.
     fstool::inspect::reject_compressed_for_mutation(&target)?;
     fstool::inspect::with_target_device(&target, |dev| {
-        let fs = fstool::inspect::AnyFs::open_writable_target(dev, &target)?;
+        let fs = open_for_write(dev, &target, journal)?;
         // Shell exists for in-place mutation (`put` / `rm`). A
         // filesystem that can't support those — tar, ISO 9660,
         // SquashFS, etc. — has nothing useful to offer here; point
@@ -3719,8 +3844,7 @@ fn shell_cmd(
             sh.enable_cache();
         }
         run_shell(&mut sh, dev)?;
-        dev.sync()?;
-        Ok(())
+        finish_write(sh.fs_mut(), dev, &target)
     })
 }
 
@@ -3754,8 +3878,8 @@ fn note_recovered_view(target: &fstool::inspect::Target) {
     let jpath = fstool::inspect::ext_journal_path(target);
     eprintln!(
         "note: {} needs recovery from its external journal {}; showing the recovered \
-         state, replayed in memory (nothing was written). Settle it with any fstool \
-         write command (e.g. `fstool shell {} </dev/null`) or with \
+         state, replayed in memory (nothing was written). Settle it on disk with \
+         `fstool settle {}` (any fstool write command does it too) or with \
          `e2fsck -fy -j {} {}`",
         target.path.display(),
         jpath.display(),
@@ -3789,15 +3913,218 @@ fn with_target_view<R>(
     })
 }
 
-fn rm(image: &str, fs_path: &str, style: PathStyle, password: Option<&str>) -> fstool::Result<()> {
+/// Open `target` for a write session: [`fstool::inspect::AnyFs::open_writable_target`]
+/// (which first recovers and settles an ext image a crashed session left
+/// attached to its journal file), then, for an ext image `journal` says
+/// to protect, a new session journaled into the sibling journal file
+/// ([`fstool::inspect::ext_journal_path`]). Close it with
+/// [`finish_write`], which settles the image again.
+///
+/// ext3/ext4 keep their metadata consistent across a crash only through a
+/// journal; an image formatted without one (an autogrow volume, `-O
+/// external_journal=true`, or one made by another tool without
+/// `has_journal`) gets it from a file that exists only while fstool
+/// writes. By default that covers ext4 (told apart by its extents: a
+/// journal-less ext3 looks exactly like ext2, which has no journal by
+/// design) in a regular image file: a journal file in `/dev` next to a
+/// block device would be wrong. `--ext-journal` asks for it on any ext
+/// image without an internal journal, `--no-journal` turns it off.
+fn open_for_write(
+    dev: &mut dyn BlockDevice,
+    target: &fstool::inspect::Target,
+    journal: JournalMode,
+) -> fstool::Result<fstool::inspect::AnyFs> {
+    #[allow(unused_mut)]
+    let mut fs = fstool::inspect::AnyFs::open_writable_target(dev, target)?;
+    #[cfg(feature = "ext")]
+    #[allow(irrefutable_let_patterns)]
+    if let fstool::inspect::AnyFs::Ext(ext) = &mut fs
+        && wants_ext_journal(ext, &target.path, journal)
+    {
+        let jpath = fstool::inspect::ext_journal_path(target);
+        fstool::fs::ext::extjournal::begin_session(ext, dev, &jpath)
+            .map_err(|e| journal_start_error(&jpath, e))?;
+    }
+    #[cfg(not(feature = "ext"))]
+    let _ = journal;
+    Ok(fs)
+}
+
+/// Whether a write session on `ext` (opened from `path`) journals into an
+/// external journal file under `journal`. Never for an image with an
+/// internal journal, which protects its writes itself.
+#[cfg(feature = "ext")]
+fn wants_ext_journal(ext: &Ext, path: &std::path::Path, journal: JournalMode) -> bool {
+    use fstool::fs::ext::constants::feature;
+    let internal = ext.sb.feature_compat & feature::COMPAT_HAS_JOURNAL != 0
+        && ext.external_journal_uuid().is_none();
+    if internal {
+        return false;
+    }
+    match journal {
+        JournalMode::Never => false,
+        JournalMode::Always => true,
+        JournalMode::Auto => {
+            ext.kind == FsKind::Ext4 && !fstool::block::file::is_block_device(path)
+        }
+    }
+}
+
+/// The error for a write session whose journal file could not be set up:
+/// say where it was going and how to write without it.
+#[cfg(feature = "ext")]
+fn journal_start_error(jpath: &std::path::Path, e: fstool::Error) -> fstool::Error {
+    fstool::Error::InvalidArgument(format!(
+        "cannot start the journal file {} that protects this write ({e}); pass \
+         --no-journal to write without it (an interrupted write may then need e2fsck)",
+        jpath.display()
+    ))
+}
+
+/// Close a write session opened with [`open_for_write`]: an ext image
+/// journaling into its journal file is settled (last flush, journal
+/// detached, file deleted), so it is self-contained again; then the
+/// device is synced.
+fn finish_write(
+    fs: &mut fstool::inspect::AnyFs,
+    dev: &mut dyn BlockDevice,
+    target: &fstool::inspect::Target,
+) -> fstool::Result<()> {
+    #[cfg(feature = "ext")]
+    #[allow(irrefutable_let_patterns)]
+    if let fstool::inspect::AnyFs::Ext(ext) = fs
+        && ext.has_external_journal()
+    {
+        let jpath = fstool::inspect::ext_journal_path(target);
+        fstool::fs::ext::extjournal::end_session(ext, dev, &jpath)?;
+    }
+    #[cfg(not(feature = "ext"))]
+    let _ = (fs, target);
+    dev.sync()
+}
+
+/// `fstool settle IMAGE[:N]`: leave an ext image self-contained. See the
+/// `Settle` command's help.
+#[cfg(feature = "ext")]
+fn settle(image: &str, password: Option<&str>) -> fstool::Result<()> {
+    use fstool::fs::ext::extjournal;
+
+    let target = fstool::inspect::Target::parse(image).with_password(password.map(str::to_owned));
+    fstool::inspect::reject_compressed_for_mutation(&target)?;
+    let spec = target_spec(&target);
+    let jpath = fstool::inspect::ext_journal_path(&target);
+    fstool::inspect::with_target_device(&target, |dev| {
+        let kind = fstool::inspect::detect_fs(dev)?;
+        if kind != fstool::inspect::FsKind::Ext {
+            return Err(fstool::Error::InvalidArgument(format!(
+                "settle: {spec} holds {kind:?}, not ext; only an ext image has a journal to settle"
+            )));
+        }
+        let mut ext = Ext::open(dev)?;
+        let had_file = jpath.exists();
+        let Some(uuid) = ext.external_journal_uuid() else {
+            let mut did_something = false;
+            // A crash with an internal journal (under the kernel, say):
+            // replay it, then flush so the superblock drops
+            // `needs_recovery`.
+            if ext.needs_recovery() && ext.replay_pending_journal(dev)? {
+                ext.flush(dev)?;
+                println!("{spec}: replayed its internal journal");
+                did_something = true;
+            }
+            // Deletes a journal file a session that crashed while
+            // settling left, when it is provably stale.
+            extjournal::recover(&mut ext, dev, &jpath)?;
+            dev.sync()?;
+            if had_file && !jpath.exists() {
+                println!(
+                    "{spec}: deleted {}, a stale journal file the image no longer references",
+                    jpath.display()
+                );
+                did_something = true;
+            } else if had_file {
+                println!(
+                    "{spec}: left {} alone: the image references no journal, and that file \
+                     may be another filesystem's journal",
+                    jpath.display()
+                );
+            }
+            if !did_something {
+                println!("{spec}: already settled (no external journal); nothing to do");
+            }
+            return Ok(());
+        };
+        let uuid = render_uuid(&uuid);
+        let needs_recovery = ext.needs_recovery();
+        if !had_file && needs_recovery {
+            return Err(fstool::Error::InvalidImage(format!(
+                "settle: {spec} needs recovery from its external journal (UUID {uuid}), but the \
+                 journal file {} does not exist. Put the journal file back there and run \
+                 `fstool settle {spec}` again, or repair the image without it with \
+                 `e2fsck -fy {}` (answer yes to clearing the journal), which loses the \
+                 interrupted transaction",
+                jpath.display(),
+                match target.partition {
+                    // e2fsck needs the partition as a device of its own.
+                    Some(i) => format!("<partition {} of {}>", i + 1, target.path.display()),
+                    None => target.path.display().to_string(),
+                },
+            )));
+        }
+        let replayed = extjournal::recover(&mut ext, dev, &jpath)?;
+        dev.sync()?;
+        if !had_file {
+            println!(
+                "{spec}: its external journal (UUID {uuid}) is gone, but the log was clean; \
+                 dropped the reference"
+            );
+        } else {
+            if replayed {
+                println!(
+                    "{spec}: replayed committed transactions from {}",
+                    jpath.display()
+                );
+            } else {
+                println!("{spec}: {} held nothing to replay", jpath.display());
+            }
+            println!(
+                "{spec}: detached the external journal (UUID {uuid}) and deleted {}",
+                jpath.display()
+            );
+        }
+        Ok(())
+    })
+}
+
+/// A UUID in its usual `8-4-4-4-12` spelling.
+#[cfg(feature = "ext")]
+fn render_uuid(u: &[u8; 16]) -> String {
+    let hex: String = u.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
+fn rm(
+    image: &str,
+    fs_path: &str,
+    style: PathStyle,
+    password: Option<&str>,
+    journal: JournalMode,
+) -> fstool::Result<()> {
     let target = fstool::inspect::Target::parse(image).with_password(password.map(str::to_owned));
     fstool::inspect::reject_compressed_for_mutation(&target)?;
     fstool::inspect::with_target_device(&target, |dev| {
-        let mut fs = fstool::inspect::AnyFs::open_writable_target(dev, &target)?;
+        let mut fs = open_for_write(dev, &target, journal)?;
         let cpath = path_style::to_canonical(fs_path, fs.kind(), style);
         fs.remove(dev, &cpath)?;
         fs.flush(dev)?;
-        dev.sync()?;
+        finish_write(&mut fs, dev, &target)?;
         eprintln!("removed {fs_path}");
         Ok(())
     })
@@ -3809,12 +4136,13 @@ fn add(
     fs_dest: &str,
     style: PathStyle,
     password: Option<&str>,
+    journal: JournalMode,
 ) -> fstool::Result<()> {
     let meta = std::fs::symlink_metadata(host_src)?;
     let target = fstool::inspect::Target::parse(image).with_password(password.map(str::to_owned));
     fstool::inspect::reject_compressed_for_mutation(&target)?;
     fstool::inspect::with_target_device(&target, |dev| {
-        let mut fs = fstool::inspect::AnyFs::open_writable_target(dev, &target)?;
+        let mut fs = open_for_write(dev, &target, journal)?;
         // Only the in-image destination is style-translated; `host_src` is a
         // real host path and must be left untouched.
         let dest = path_style::to_canonical(fs_dest, fs.kind(), style);
@@ -3829,7 +4157,7 @@ fn add(
             )));
         }
         fs.flush(dev)?;
-        dev.sync()?;
+        finish_write(&mut fs, dev, &target)?;
         eprintln!("added {} → {fs_dest}", host_src.display());
         Ok(())
     })
@@ -4315,44 +4643,51 @@ fn create_ext(
     // letting the generic per-FS `apply_options` consume it.
     let block_size = bag.take_u32("block_size")?.unwrap_or(1024);
 
-    let mut plan = BuildPlan::new(block_size, kind);
-    if let Some(src) = source {
-        match src {
-            fstool::repack::Source::HostDir(p) => plan.scan_host_path(p)?,
-            _ => {
-                return Err(fstool::Error::InvalidArgument(
-                    "create: ext only accepts a host directory as source".into(),
-                ));
-            }
-        }
+    if let Some(src) = source
+        && !matches!(src, fstool::repack::Source::HostDir(_))
+    {
+        return Err(fstool::Error::InvalidArgument(
+            "create: ext only accepts a host directory as source".into(),
+        ));
     }
-    let mut format_opts = plan.to_format_opts();
-    // The plan turns flex_bg on for a large ext4 tree, which an autogrow
-    // volume cannot have: keep it only when autogrow is off, while an
-    // explicit `-O log_groups_per_flex=` still reaches the formatter
-    // (and its error, combined with autogrow).
-    let planned_flex = std::mem::replace(&mut format_opts.log_groups_per_flex, FLEX_UNSET);
-    format_opts.apply_options(&mut bag)?;
-    bag.check_empty(fs_kind)?;
-    if format_opts.log_groups_per_flex == FLEX_UNSET {
-        format_opts.log_groups_per_flex = if format_opts.autogrow {
-            0
-        } else {
-            planned_flex
+    // A volume that grows on demand sizes itself as the tree is copied
+    // in, so it needs no plan (and no walk of the source to make one).
+    let empty_plan = BuildPlan::new(block_size, kind).to_format_opts();
+    if let Some(format_opts) = ext_autogrow_opts(fs_kind, empty_plan, &bag)? {
+        let size = match size_arg {
+            Some(s) => Some(fstool::spec::parse_size(s)?),
+            None => None,
         };
-    }
-
-    if format_opts.autogrow {
-        return create_ext_autogrow(
-            fs_kind,
-            source,
+        let populate = |dev: &mut dyn BlockDevice, ext: &mut Ext| match source {
+            Some(src) => fstool::repack::populate_ext_from_source(dev, ext, src),
+            None => Ok(()),
+        };
+        let done = write_ext_autogrow(
+            "create",
             output,
-            size_arg,
+            size,
             format_opts,
             is_device,
             create_opts,
+            populate,
+        )?;
+        eprintln!(
+            "wrote {} ({} bytes, {fs_kind}, grows on demand{}{}, {} inodes, {} blocks)",
+            output.display(),
+            done.bytes,
+            if done.sparse { ", sparse" } else { "" },
+            if is_device { ", block device" } else { "" },
+            done.inodes,
+            done.blocks
         );
+        return Ok(());
     }
+
+    let mut plan = BuildPlan::new(block_size, kind);
+    if let Some(fstool::repack::Source::HostDir(p)) = source {
+        plan.scan_host_path(p)?;
+    }
+    let mut format_opts = ext_format_opts_with(fs_kind, plan.to_format_opts(), bag)?;
 
     // Sizing: explicit --size beats the plan; on a block device the
     // device's capacity wins.
@@ -4402,68 +4737,113 @@ fn create_ext(
     Ok(())
 }
 
+/// The ext [`fstool::fs::ext::FormatOpts`] for a new image: `planned`
+/// (from a source plan, or an empty one) with the `-O` options in `bag`
+/// applied; a key no ext option takes is an error naming `fs_kind`.
+///
+/// A plan turns flex_bg on for a large ext4 tree, which a volume that
+/// grows on demand cannot have: the planned setting is kept only when
+/// autogrow is off, while an explicit `-O log_groups_per_flex=` still
+/// reaches the formatter (and its error, combined with autogrow).
+#[cfg(feature = "ext")]
+fn ext_format_opts_with(
+    fs_kind: &str,
+    mut planned: fstool::fs::ext::FormatOpts,
+    mut bag: fstool::format_opts::OptionMap,
+) -> fstool::Result<fstool::fs::ext::FormatOpts> {
+    let planned_flex = std::mem::replace(&mut planned.log_groups_per_flex, FLEX_UNSET);
+    planned.apply_options(&mut bag)?;
+    bag.check_empty(fs_kind)?;
+    if planned.log_groups_per_flex == FLEX_UNSET {
+        planned.log_groups_per_flex = if planned.autogrow { 0 } else { planned_flex };
+    }
+    Ok(planned)
+}
+
+/// When the `-O` options in `bag` ask for an ext volume that grows on
+/// demand: its format options, `base` (an empty plan's) with `bag`
+/// applied. Such a volume ignores a plan's block and inode counts and
+/// sizes itself as it is populated, so a caller that gets `Some` skips
+/// the source walk a fixed-size plan needs. `None` for any other volume
+/// (and `bag` is left for the caller to apply to its plan).
+#[cfg(feature = "ext")]
+fn ext_autogrow_opts(
+    fs_kind: &str,
+    base: fstool::fs::ext::FormatOpts,
+    bag: &fstool::format_opts::OptionMap,
+) -> fstool::Result<Option<fstool::fs::ext::FormatOpts>> {
+    let opts = ext_format_opts_with(fs_kind, base, bag.clone())?;
+    Ok(opts.autogrow.then_some(opts))
+}
+
 /// Placeholder for "`-O log_groups_per_flex` not given" (out of the
 /// valid 0..=5 range, so never a real setting).
 #[cfg(feature = "ext")]
 const FLEX_UNSET: u8 = u8::MAX;
 
-/// `create` of an ext volume that grows on demand (`-O autogrow=true`).
-///
-/// The source plan's size is not used: the image starts at the minimal
-/// size the formatter lays out (it grows a fresh raw / qcow2 / sparse
-/// image to that itself) and grows as the source is copied in, so the
-/// result is about as large as its contents. `--size` instead creates
-/// the image with that much room up front, which the volume grows into
-/// before extending the file; a block device, or an encrypted container
-/// (which cannot grow), is grown into up to its capacity.
+/// What [`write_ext_autogrow`] produced, for the command's summary line.
 #[cfg(feature = "ext")]
-fn create_ext_autogrow(
-    fs_kind: &str,
-    source: Option<&fstool::repack::Source>,
+struct AutogrowDone {
+    /// Size of the image (or device) once populated.
+    bytes: u64,
+    inodes: u64,
+    blocks: u64,
+    sparse: bool,
+}
+
+/// Write a new ext volume that grows on demand (`-O autogrow=true`) at
+/// `output`.
+///
+/// No size plan is used: the image starts at the minimal size the
+/// formatter lays out (it grows a fresh raw / qcow2 / sparse image to
+/// that itself) and grows while `populate` copies the source in, so the
+/// result is about as large as its contents. `size` (`--size`) instead
+/// creates the image with that much room up front, which the volume
+/// grows into before extending the file; a block device, or an
+/// encrypted container (which cannot grow), is grown into up to its
+/// capacity.
+#[cfg(feature = "ext")]
+fn write_ext_autogrow(
+    cmd: &str,
     output: &std::path::Path,
-    size_arg: Option<&str>,
+    size: Option<u64>,
     mut format_opts: fstool::fs::ext::FormatOpts,
     is_device: bool,
     create_opts: &fstool::block::CreateOpts,
-) -> fstool::Result<()> {
+    populate: impl FnOnce(&mut dyn BlockDevice, &mut Ext) -> fstool::Result<()>,
+) -> fstool::Result<AutogrowDone> {
     use fstool::fs::Filesystem;
 
-    let want_size = match size_arg {
+    let want_size = match size {
         // A device is as large as it is; `create_image` checks the
         // request against it, and 0 always passes.
         _ if is_device => 0,
-        Some(s) => fstool::spec::parse_size(s)?,
+        Some(s) => s,
         None if create_opts.encrypt.is_some() => {
-            return Err(fstool::Error::InvalidArgument(
-                "create: an encrypted image cannot grow; give autogrow room to grow \
+            return Err(fstool::Error::InvalidArgument(format!(
+                "{cmd}: an encrypted image cannot grow; give autogrow room to grow \
                  into with --size"
-                    .into(),
-            ));
+            )));
         }
         // Smaller than any volume: the formatter grows the image to the
         // size it needs.
         None => format_opts.block_size as u64,
     };
     let mut dev = fstool::block::create_image(output, want_size, create_opts)?;
-    // Freshly created, so it reads as zeros (see `create_ext`).
+    // Freshly created, so it reads as zeros: skip the formatter's
+    // zeroing pass.
     format_opts.prezeroed = true;
     let mut ext = Ext::format_with(dev.as_mut(), &format_opts)?;
-    if let Some(src) = source {
-        fstool::repack::populate_ext_from_source(dev.as_mut(), &mut ext, src)?;
-    }
+    populate(dev.as_mut(), &mut ext)?;
     ext.flush(dev.as_mut())?;
     dev.sync()?;
     let st = ext.statfs(dev.as_mut())?;
-    eprintln!(
-        "wrote {} ({} bytes, {fs_kind}, grows on demand{}{}, {} inodes, {} blocks)",
-        output.display(),
-        dev.total_size(),
-        if format_opts.sparse { ", sparse" } else { "" },
-        if is_device { ", block device" } else { "" },
-        st.inodes,
-        st.blocks
-    );
-    Ok(())
+    Ok(AutogrowDone {
+        bytes: dev.total_size(),
+        inodes: st.inodes,
+        blocks: st.blocks,
+        sparse: format_opts.sparse,
+    })
 }
 
 /// FAT arm of `create` — `fat12`, `fat16`, `fat32` / `vfat`. FAT32's
