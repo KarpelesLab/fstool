@@ -66,11 +66,21 @@ pub const MIN_JOURNAL_BLOCKS: u32 = 1024;
 /// take space.
 const MAX_DEFAULT_JOURNAL_BLOCKS: u64 = 1 << 24;
 
-/// The only JBD2 incompat feature an attached journal may carry. The
-/// writer emits classic 8-byte tags with no checksums, so a log declaring
-/// 64-bit or checksummed tags would be misread by the kernel; `revoke` only
-/// says revoke records may be present, which replay handles.
+/// The only JBD2 incompat feature an attached journal keeps. The writer
+/// emits classic 8-byte tags with no checksums, so a log declaring 64-bit
+/// or checksummed tags would be misread by the kernel; `revoke` only says
+/// revoke records may be present, which replay handles.
 const ATTACHABLE_JBD2_INCOMPAT: u32 = 0x1;
+
+/// JBD2 incompat features whose logs replay understands: `revoke`,
+/// `64bit` and the v2/v3 checksummed tag layouts. The kernel sets the
+/// last three on a journal it mounts for a `metadata_csum` filesystem.
+/// Once the log is clean they describe nothing on disk, so attaching
+/// drops them (the kernel sets them again on its next mount).
+const REPLAYABLE_JBD2_INCOMPAT: u32 = 0x1
+    | jbd2::JBD2_FEATURE_INCOMPAT_64BIT
+    | jbd2::JBD2_FEATURE_INCOMPAT_CSUM_V2
+    | jbd2::JBD2_FEATURE_INCOMPAT_CSUM_V3;
 
 // Superblock offsets of the journal-reference fields (`s_journal_uuid`,
 // `s_journal_dev`), which the typed superblock carries in `raw`.
@@ -83,6 +93,8 @@ const SB_OFF_CHECKSUM: usize = 0x3FC;
 
 // JBD2 superblock offsets not covered by `jbd2::JSB_OFF_*`.
 const JSB_OFF_NR_USERS: usize = 0x40;
+const JSB_OFF_CHECKSUM_TYPE: usize = 0x50;
+const JSB_OFF_CHECKSUM: usize = 0xFC;
 const JSB_OFF_USERS: usize = 0x100;
 
 /// An external journal device attached to an [`Ext`].
@@ -351,6 +363,16 @@ impl Ext {
             )));
         }
 
+        // A log in a format replay does not know (fast commits, async
+        // commit blocks, ...) is refused before anything is written.
+        if jsb.feature_incompat & !REPLAYABLE_JBD2_INCOMPAT != 0 {
+            return Err(crate::Error::Unsupported(format!(
+                "ext: external journal uses JBD2 incompat features {:#x} that this \
+                 implementation cannot replay",
+                jsb.feature_incompat & !REPLAYABLE_JBD2_INCOMPAT
+            )));
+        }
+
         // Replay whatever a crash left committed. A clean log is a no-op.
         let replayed =
             jbd2::replay_journal_from(self, dev, &mut JournalTarget::Device(jdev.as_mut()))?;
@@ -365,12 +387,23 @@ impl Ext {
         let mut jsb_buf = vec![0u8; bs as usize];
         jdev.read_at(sb_idx * bs as u64, &mut jsb_buf)?;
         let jsb = jbd2::JournalSuperblock::decode(&jsb_buf)?;
+        if jsb.start != 0 {
+            // `s_start` set but no committed transaction behind it (the
+            // crash fell inside the first commit): nothing to replay.
+            // Start the next transaction on a fresh sequence number so no
+            // block of the torn one can pass for part of it.
+            jbd2::set_start(&mut jsb_buf, 0);
+            jbd2::set_sequence(&mut jsb_buf, jsb.sequence.wrapping_add(1));
+        }
         if jsb.feature_incompat & !ATTACHABLE_JBD2_INCOMPAT != 0 {
-            return Err(crate::Error::Unsupported(format!(
-                "ext: external journal uses JBD2 incompat features {:#x} \
-                 (64-bit or checksummed tags) that this writer does not emit",
-                jsb.feature_incompat
-            )));
+            // The log is empty, so its tag format is moot: switch it to the
+            // classic tags this writer emits, and drop the superblock
+            // checksum that came with the checksummed formats.
+            let keep = jsb.feature_incompat & ATTACHABLE_JBD2_INCOMPAT;
+            jsb_buf[jbd2::JSB_OFF_FEATURE_INCOMPAT..jbd2::JSB_OFF_FEATURE_INCOMPAT + 4]
+                .copy_from_slice(&keep.to_be_bytes());
+            jsb_buf[JSB_OFF_CHECKSUM_TYPE] = 0;
+            jsb_buf[JSB_OFF_CHECKSUM..JSB_OFF_CHECKSUM + 4].fill(0);
         }
         jsb_buf[JSB_OFF_NR_USERS..JSB_OFF_NR_USERS + 4].copy_from_slice(&1u32.to_be_bytes());
         jsb_buf[JSB_OFF_USERS..JSB_OFF_USERS + 16].copy_from_slice(&self.sb.uuid);
@@ -924,10 +957,145 @@ pub fn settle_image(dev: &mut dyn BlockDevice, journal_path: &Path) -> Result<bo
     recover(&mut ext, dev, journal_path)
 }
 
+/// A crash that stops the filesystem device and its journal device at the
+/// same moment. `CrashInject` crashes one device; a commit that goes on
+/// writing to the other (here: marking the external log clean after the
+/// dropped checkpoint) would leave a pair no real crash can produce.
+#[cfg(test)]
+pub(crate) mod crash_pair {
+    use crate::Result;
+    use crate::block::BlockDevice;
+    use crate::io::{self, Read, Seek, SeekFrom, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// One device of a crashing pair: drops every write (and sync) once
+    /// the shared flag is set. The [`Linked::leader`] sets it when its
+    /// write budget runs out.
+    pub(crate) struct Linked<B: BlockDevice> {
+        inner: B,
+        crashed: Arc<AtomicBool>,
+        writes_left: Option<u64>,
+    }
+
+    impl<B: BlockDevice> Linked<B> {
+        /// A device that lets `writes` writes through, then crashes the
+        /// pair.
+        pub(crate) fn leader(inner: B, writes: u64, crashed: Arc<AtomicBool>) -> Self {
+            Self {
+                inner,
+                crashed,
+                writes_left: Some(writes),
+            }
+        }
+
+        /// A device that stops when its leader crashes.
+        pub(crate) fn follower(inner: B, crashed: Arc<AtomicBool>) -> Self {
+            Self {
+                inner,
+                crashed,
+                writes_left: None,
+            }
+        }
+
+        pub(crate) fn into_inner(self) -> B {
+            self.inner
+        }
+
+        /// Whether a write may go through, spending one of the budget.
+        fn admit(&mut self) -> bool {
+            if self.crashed.load(Ordering::SeqCst) {
+                return false;
+            }
+            if let Some(n) = self.writes_left.as_mut() {
+                if *n == 0 {
+                    self.crashed.store(true, Ordering::SeqCst);
+                    return false;
+                }
+                *n -= 1;
+            }
+            true
+        }
+    }
+
+    impl<B: BlockDevice> Read for Linked<B> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl<B: BlockDevice> Write for Linked<B> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if !self.admit() {
+                return Ok(buf.len());
+            }
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl<B: BlockDevice> Seek for Linked<B> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    impl<B: BlockDevice> BlockDevice for Linked<B> {
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+        fn total_size(&self) -> u64 {
+            self.inner.total_size()
+        }
+        fn sync(&mut self) -> Result<()> {
+            if self.crashed.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            self.inner.sync()
+        }
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
+            if !self.admit() {
+                return Ok(());
+            }
+            self.inner.write_at(offset, buf)
+        }
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            self.inner.read_at(offset, buf)
+        }
+        fn zero_range(&mut self, offset: u64, len: u64) -> Result<()> {
+            if !self.admit() {
+                return Ok(());
+            }
+            self.inner.zero_range(offset, len)
+        }
+        fn can_grow(&self) -> bool {
+            self.inner.can_grow()
+        }
+        fn max_size(&self) -> Option<u64> {
+            self.inner.max_size()
+        }
+        // Growth only adds zeros; refusing it after the crash would turn
+        // the rest of the run into errors instead of silent loss.
+        fn grow_to(&mut self, new_size: u64) -> Result<()> {
+            self.inner.grow_to(new_size)
+        }
+    }
+
+    /// Everything on `dev`, as a fresh (uncrashed) memory device.
+    pub(crate) fn snapshot(dev: &mut dyn BlockDevice) -> crate::block::MemoryBackend {
+        let mut bytes = vec![0u8; dev.total_size() as usize];
+        dev.read_at(0, &mut bytes).unwrap();
+        crate::block::MemoryBackend::from_bytes(bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::crash_pair::{Linked, snapshot};
     use super::*;
-    use crate::block::{CrashInject, FailAfter, MemoryBackend};
+    use crate::block::MemoryBackend;
     use crate::fs::ext::{FormatOpts, FsKind};
     use crate::fs::{FileMeta, FileSource, Filesystem};
 
@@ -1073,16 +1241,18 @@ mod tests {
     /// external journal on attach brings the file back.
     fn crashed_image() -> (MemoryBackend, Box<dyn BlockDevice>) {
         let (mut ext, mut dev) = fresh_fs();
-        ext.attach_external_journal(&mut dev, Box::new(journal_dev(0x33)))
-            .unwrap();
+        let crashed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let j = Linked::follower(journal_dev(0x33), crashed.clone());
+        ext.attach_external_journal(&mut dev, Box::new(j)).unwrap();
         put_file(&mut ext, &mut dev, "/crash.txt", b"survives the crash");
         // The first main-device write of the flush is the superblock
-        // carrying needs_recovery; drop everything after it.
-        let mut cdev = CrashInject::new(dev, FailAfter::Writes(1));
+        // carrying needs_recovery; the machine stops right after it, the
+        // journal device included.
+        let mut cdev = Linked::leader(dev, 1, crashed.clone());
         ext.flush(&mut cdev).unwrap();
-        assert!(cdev.crashed());
-        let jdev = ext.ext_journal.take().unwrap().dev;
-        (cdev.into_inner(), jdev)
+        assert!(crashed.load(std::sync::atomic::Ordering::SeqCst));
+        let mut jdev = ext.ext_journal.take().unwrap().dev;
+        (cdev.into_inner(), Box::new(snapshot(jdev.as_mut())))
     }
 
     #[test]
@@ -1434,5 +1604,116 @@ mod tests {
         begin_session(&mut ext, &mut dev, &jpath).unwrap();
         end_session(&mut ext, &mut dev, &jpath).unwrap();
         assert!(!jpath.exists());
+    }
+
+    const KERNEL_INCOMPAT: u32 =
+        0x1 | jbd2::JBD2_FEATURE_INCOMPAT_64BIT | jbd2::JBD2_FEATURE_INCOMPAT_CSUM_V3;
+
+    /// Rewrite the journal superblock of `j` through `f`.
+    fn edit_jsb(j: &mut dyn BlockDevice, f: impl FnOnce(&mut [u8])) {
+        let off = jbd2::journal_dev_sb_block(BS) as u64 * BS as u64;
+        let mut buf = vec![0u8; BS as usize];
+        j.read_at(off, &mut buf).unwrap();
+        f(&mut buf);
+        j.write_at(off, &buf).unwrap();
+    }
+
+    fn jsb_raw(j: &mut dyn BlockDevice) -> Vec<u8> {
+        let mut buf = vec![0u8; BS as usize];
+        j.read_at(jbd2::journal_dev_sb_block(BS) as u64 * BS as u64, &mut buf)
+            .unwrap();
+        buf
+    }
+
+    fn set_incompat(buf: &mut [u8], v: u32) {
+        buf[jbd2::JSB_OFF_FEATURE_INCOMPAT..jbd2::JSB_OFF_FEATURE_INCOMPAT + 4]
+            .copy_from_slice(&v.to_be_bytes());
+    }
+
+    /// A journal the kernel mounted (64bit + checksum v3 tags, superblock
+    /// checksum) attaches: its clean log is switched back to classic tags,
+    /// and commits go through it.
+    #[test]
+    fn kernel_mounted_clean_journal_attaches() {
+        let (mut ext, mut dev) = fresh_fs();
+        let mut j = journal_dev(0x91);
+        edit_jsb(&mut j, |b| {
+            set_incompat(b, KERNEL_INCOMPAT);
+            b[JSB_OFF_CHECKSUM_TYPE] = 4; // crc32c
+            b[JSB_OFF_CHECKSUM..JSB_OFF_CHECKSUM + 4].copy_from_slice(&[1, 2, 3, 4]);
+        });
+        assert!(!ext.attach_external_journal(&mut dev, Box::new(j)).unwrap());
+        let att = ext.ext_journal.as_mut().unwrap();
+        let raw = jsb_raw(att.dev.as_mut());
+        assert_eq!(jsb_of(att.dev.as_mut()).feature_incompat, 0x1);
+        assert_eq!(raw[JSB_OFF_CHECKSUM_TYPE], 0);
+        assert_eq!(&raw[JSB_OFF_CHECKSUM..JSB_OFF_CHECKSUM + 4], &[0; 4]);
+        put_file(&mut ext, &mut dev, "/k.txt", b"after a kernel mount");
+        ext.flush(&mut dev).unwrap();
+        let mut re = Ext::open(&mut dev).unwrap();
+        assert_eq!(
+            get_file(&mut re, &mut dev, "/k.txt"),
+            b"after a kernel mount"
+        );
+    }
+
+    /// A crashed kernel transaction in the 64bit + checksum-v3 format is
+    /// replayed, then the clean log is switched to classic tags.
+    #[test]
+    fn kernel_format_log_is_replayed() {
+        let (mut ext, mut dev) = fresh_fs();
+        ext.attach_external_journal(&mut dev, Box::new(journal_dev(0x92)))
+            .unwrap();
+        let mut j = ext.ext_journal.take().unwrap().dev;
+        let first = jsb_of(j.as_mut()).first;
+        let seq = 7u32;
+        // Descriptor: one 16-byte v3 tag for fs block 4000 (high half 0),
+        // then its UUID (no SAME_UUID), then the checksum tail.
+        let mut desc = vec![0u8; BS as usize];
+        desc[..12].copy_from_slice(&jbd2::encode_header(jbd2::JBD2_DESCRIPTOR_BLOCK, seq));
+        desc[12..16].copy_from_slice(&4000u32.to_be_bytes());
+        desc[16..20].copy_from_slice(&(jbd2::JBD2_FLAG_LAST_TAG as u32).to_be_bytes());
+        desc[28..44].copy_from_slice(&[0x92; 16]);
+        j.write_at(first as u64 * BS as u64, &desc).unwrap();
+        j.write_at((first as u64 + 1) * BS as u64, &vec![0xAB; BS as usize])
+            .unwrap();
+        let mut commit = vec![0u8; BS as usize];
+        commit[..12].copy_from_slice(&jbd2::encode_header(jbd2::JBD2_COMMIT_BLOCK, seq));
+        j.write_at((first as u64 + 2) * BS as u64, &commit).unwrap();
+        edit_jsb(j.as_mut(), |b| {
+            set_incompat(b, KERNEL_INCOMPAT);
+            jbd2::set_start(b, first);
+            jbd2::set_sequence(b, seq);
+        });
+
+        assert!(ext.attach_external_journal(&mut dev, j).unwrap());
+        let mut got = vec![0u8; BS as usize];
+        dev.read_at(4000 * BS as u64, &mut got).unwrap();
+        assert!(got.iter().all(|&b| b == 0xAB));
+        let att = ext.ext_journal.as_mut().unwrap();
+        let jsb = jsb_of(att.dev.as_mut());
+        assert_eq!(jsb.start, 0);
+        assert_eq!(jsb.feature_incompat, 0x1);
+        assert_eq!(jsb.sequence, seq + 1);
+        // The next commit uses classic tags and replays as such.
+        put_file(&mut ext, &mut dev, "/n.txt", b"next");
+        ext.flush(&mut dev).unwrap();
+    }
+
+    #[test]
+    fn unknown_journal_format_is_refused_before_replay() {
+        let (mut ext, mut dev) = fresh_fs();
+        ext.attach_external_journal(&mut dev, Box::new(journal_dev(0x93)))
+            .unwrap();
+        let mut j = ext.ext_journal.take().unwrap().dev;
+        let first = jsb_of(j.as_mut()).first;
+        // A fast-commit journal with a (pretend) dirty log.
+        edit_jsb(j.as_mut(), |b| {
+            set_incompat(b, 0x1 | 0x20);
+            jbd2::set_start(b, first);
+        });
+        let err = ext.attach_external_journal(&mut dev, j).unwrap_err();
+        assert!(matches!(err, crate::Error::Unsupported(_)), "{err}");
+        assert!(!ext.has_external_journal());
     }
 }

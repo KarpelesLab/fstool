@@ -759,11 +759,41 @@ mod tests {
                 )
                 .unwrap();
             }
-            ext.flush(&mut dev).unwrap();
+            // Those may well fit in what the first phase left free, so
+            // force growth deterministically: one more file than there
+            // are free inodes (empty, so they take no blocks) ...
+            ext.recompute_free_counts();
+            for i in 0..=ext.sb.free_inodes_count {
+                ext.add_file_to_streaming(
+                    &mut dev,
+                    constants::INO_ROOT_DIR,
+                    format!("e{i}").as_bytes(),
+                    &mut &[0u8; 0][..],
+                    0,
+                    meta(),
+                )
+                .unwrap();
+            }
             assert!(ext.layout.num_groups() > groups_before);
+            // ... and a file larger than the free blocks.
+            ext.recompute_free_counts();
+            let blocks_before = ext.sb.blocks_count;
+            let fill = vec![0xC3u8; (ext.sb.free_blocks_count as usize + 64) * 1024];
+            ext.add_file_to_streaming(
+                &mut dev,
+                constants::INO_ROOT_DIR,
+                b"fill",
+                &mut fill.as_slice(),
+                fill.len() as u64,
+                meta(),
+            )
+            .unwrap();
+            assert!(ext.layout.blocks_count > blocks_before);
+            ext.flush(&mut dev).unwrap();
             check_consistent(&mut ext, &dev);
             let ext = Ext::open(&mut dev).unwrap();
             assert_eq!(read_all(&ext, &mut dev, "/g39"), vec![39u8; 3000]);
+            assert_eq!(read_all(&ext, &mut dev, "/fill"), fill);
             assert_eq!(read_all(&ext, &mut dev, "/big"), big);
         }
     }
@@ -928,8 +958,9 @@ mod tests {
 
     // ---- autogrow + external journal --------------------------------
 
-    use crate::block::{CrashInject, FailAfter, MemoryBackend};
+    use crate::block::MemoryBackend;
     use crate::fs::ext::extjournal;
+    use crate::fs::ext::extjournal::crash_pair::{Linked, snapshot};
 
     fn journaled_opts(kind: FsKind) -> FormatOpts {
         FormatOpts {
@@ -1000,13 +1031,6 @@ mod tests {
         constants::feature::INCOMPAT_RECOVER
     }
 
-    /// Everything of a journal device, as a memory device.
-    fn copy_out(j: &mut dyn BlockDevice) -> MemoryBackend {
-        let mut bytes = vec![0u8; j.total_size() as usize];
-        j.read_at(0, &mut bytes).unwrap();
-        MemoryBackend::from_bytes(bytes)
-    }
-
     /// An attached autogrow volume that crashed between committing a
     /// grow across a meta-group boundary and checkpointing it. Returns
     /// the image, its journal, and the block and group counts before
@@ -1014,21 +1038,26 @@ mod tests {
     fn crashed_grow() -> (GrowDev, MemoryBackend, (u32, u32), (u32, u32)) {
         let mut dev = GrowDev::default();
         let mut ext = Ext::format_with(&mut dev, &journaled_opts(FsKind::Ext4)).unwrap();
-        ext.attach_external_journal(&mut dev, jdev(4096, 0x42))
+        let crashed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut j = MemoryBackend::new(4096 * 1024);
+        extjournal::format_journal_device(&mut j, 1024, [0x42; 16]).unwrap();
+        ext.attach_external_journal(&mut dev, Box::new(Linked::follower(j, crashed.clone())))
             .unwrap();
         put(&mut ext, &mut dev, "small", b"before the grow");
         ext.flush(&mut dev).unwrap();
         let before = (ext.sb.blocks_count, ext.layout.num_groups());
 
         put(&mut ext, &mut dev, "big", &big_body());
-        let mut cdev = CrashInject::new(dev, FailAfter::Writes(1));
+        // The machine stops right after the first write of the flush (the
+        // superblock flagging needs_recovery), journal device included.
+        let mut cdev = Linked::leader(dev, 1, crashed.clone());
         ext.flush(&mut cdev).unwrap();
-        assert!(cdev.crashed());
+        assert!(crashed.load(std::sync::atomic::Ordering::SeqCst));
         let after = (ext.sb.blocks_count, ext.layout.num_groups());
         // Group 25 (a superblock backup) is among the new ones.
         assert!(after.1 > 33 && before.1 < 25, "{before:?} {after:?}");
         let mut j = ext.ext_journal.take().unwrap().dev;
-        (cdev.into_inner(), copy_out(j.as_mut()), before, after)
+        (cdev.into_inner(), snapshot(j.as_mut()), before, after)
     }
 
     #[test]
