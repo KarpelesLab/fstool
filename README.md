@@ -63,7 +63,7 @@ See [web/README.md](web/README.md) for the build and local-dev steps.
 |------------|------|-------|----------------|--------------------------------------------------------------------------------------------------------------------|
 | ext2       | ✅    | ✅     | ✅              | byte-exact with `genext2fs` on the same input                                                                      |
 | ext3       | ✅    | ✅     | ✅              | + JBD2 journal — real transactions on `open_file_rw` (Path A)                                                      |
-| ext4       | ✅    | ✅     | ✅              | extents (read + write: any depth), FILETYPE, `metadata_csum`, xattrs, JBD2                                         |
+| ext4       | ✅    | ✅     | ✅              | extents (read + write: any depth), FILETYPE, `metadata_csum`, xattrs, JBD2; images that **grow on demand** (`-O autogrow=true`) and an **external journal** file (`-O external_journal=true`) — see [Growing ext images](#growing-ext-images-autogrow) |
 | FAT12/16/32 | ✅    | ✅     | ✅              | one backend for all three widths; the flavour follows the data-cluster count, not the `fs_type` string. VFAT LFN entries, 8.3 short-name aliases. FAT12/16 use the fixed root region (sized by `-O root_entries=`, default 224 on floppy-sized media / 512 otherwise) and so cannot grow the root; validated against `fsck.vfat` + `mtools` both ways |
 | exFAT      | ✅    | ✅     | ✅              | format + create + remove + flush + `open_file_rw`                                                                  |
 | tar        | ✅    | ✅     | —              | ustar + PAX, `SCHILY.xattr.*` for xattrs; streaming-only                                                           |
@@ -130,19 +130,20 @@ through xattrs under `user.ntfs.*` and `system.ntfs_security`.
 
 | Command       | What it does                                                            |
 |---------------|-------------------------------------------------------------------------|
-| `create`      | Build a bare image of any supported FS (`-t ext4` / `fat12` / `fat16` / `fat32` / `xfs` / `hfs+` / `ntfs` / `f2fs` / `littlefs` / `squashfs` / `cramfs` / `iso` / `apfs` / `exfat` / `grf` / `zip` / `7z` / `cpio` / `ar`) from a host directory tree. FS-specific knobs go through `-O key=val,key=val`. |
+| `create`      | Build a bare image of any supported FS (`-t ext4` / `fat12` / `fat16` / `fat32` / `xfs` / `hfs+` / `ntfs` / `f2fs` / `littlefs` / `squashfs` / `cramfs` / `iso` / `apfs` / `exfat` / `grf` / `zip` / `7z` / `cpio` / `ar`) from a host directory tree. FS-specific knobs go through `-O key=val,key=val`; ext's `-O autogrow=true` starts minimal and grows the image as the tree is copied in. |
 | `build`       | Build from a TOML spec — bare FS or a partitioned disk image.           |
-| `info`        | Print partition table (whole-disk) or FS summary + root listing.        |
+| `info`        | Print partition table (whole-disk) or FS summary + root listing. For ext, also says whether the image grows on demand and whether it still references an external journal. |
 | `ls`          | List a directory inside an image; `-R` walks subdirectories recursively. |
 | `cat`         | Stream a file's bytes out of an image to stdout. `--rsrc` streams the resource fork (HFS / HFS+). |
 | `resources`   | Inventory an HFS / HFS+ file's resource fork (ResEdit-style: `vers`/`ICN#`/`DITL`/… with decoded summaries); `--extract TYPE:ID` dumps one resource. |
-| `add`         | Copy a host file / tree into an existing image (any mutable FS).        |
+| `add`         | Copy a host file / tree into an existing image (any mutable FS). An ext autogrow image grows to fit; an ext image a crashed write session left attached to its journal file is recovered first. |
 | `rm`          | Unlink a file, symlink, device, or empty directory.                     |
 | `shell`       | SFTP-style REPL — `ls cd pwd cat put get rm mkdir info` (`get` copies a file/dir out of the image to the host — the inverse of `put`), plus `find` (name/type/mtime filters, `-sort`/`-limit` for e.g. the N newest files) and `grep` (`-i`/`-n`/`-r`/`-v`/`-l`/`-c`; binary matches print as `hexdump -C`). Ctrl-C cancels a running `find`/`grep` without leaving the shell. `--with-cache` preloads all inodes into RAM so `find`/`ls` are instant; `--ro` browses read-only (incl. tar/ISO/SquashFS). On a TTY it has line editing + ↑/↓ command history (rustyline). |
 | `convert`     | Byte-level raw ↔ qcow2 conversion with optional grow.                   |
 | `check`       | Read-only filesystem check (`fsck -n`) with structured, bounded diagnostics; exits nonzero on errors. HFS+ / HFSX / FAT12/16/32. |
 | `resize-fs`   | Grow or shrink an HFS+ / HFSX filesystem — and with `IMG:N` its GPT / MBR / APM partition, keeping neighbours and GUIDs. Plans first (typed refusal reasons), `--dry-run` stops there. |
 | `repack`      | Walk one or more source FSes, merge bottom→top with whiteouts, rebuild into a fresh image. |
+| `mount`       | Mount an image at a host directory through FUSE (`fuse` feature). `--ext-journal` journals an ext image's metadata into `IMAGE.journal` while mounted and settles it on unmount; `df` on a growing ext image counts the host's free space. |
 | `dd`          | Resilient raw block copy (file/device → file/device), `ddrescue`-style: reads in 1 MiB blocks that halve on error down to the source sector and skip unreadable spots. Threaded reader/writer pipeline with a live progress bar (%, ETA, separate read/write speed, buffer occupancy, current block, bytes skipped). Ctrl-C cancels cleanly. |
 
 All commands accept partition-aware `disk.img:N` targets (1-indexed) — see
@@ -585,6 +586,105 @@ treated the same way: open the image, walk the mish table for the
 chunk layout, and the rest of the stack reads through it as if it were
 a flat block device — including the encrypted (`encrcdsa` v2) variant
 when an unlock password is supplied.
+
+## Growing ext images (autogrow)
+
+`-O autogrow=true` makes an ext2 / ext4 image that starts as small as the
+format allows (one partial block group) and **extends itself — and the
+image file — while fstool writes to it**: `create` from a tree, `add`,
+`shell put`, a FUSE `mount`. The file ends up about as large as
+what it holds, and nothing has to be sized up front.
+
+```sh
+# An empty growing image (a few hundred KiB), then add to it.
+fstool create -t ext4 -O autogrow=true -o grow.ext4
+fstool add grow.ext4 ./photos /photos        # the file grows as needed
+
+# Populate from a tree; the size follows the contents, not a plan.
+fstool create -t ext4 -O autogrow=true,block_size=4096 ./rootfs -o root.ext4
+
+# Small groups / few inodes per group, e.g. for tests or tiny images.
+fstool create -t ext4 -O autogrow=true,blocks_per_group=256,inodes_per_group=16 -o t.ext4
+```
+
+| Option | Meaning |
+|---|---|
+| `autogrow` | Grow on demand (ext2 / ext4; ext3 is refused — the volume has no journal inode). `flex_bg` is off. |
+| `blocks_per_group` | Group size, a multiple of 8 in `256..=8×block_size` (default `8×block_size`, as mke2fs). |
+| `inodes_per_group` | Inodes per group (default one per 16 KiB of group, mke2fs's ratio). |
+
+In a TOML spec put the same keys in `[filesystem.options]`. `--size` (or
+a spec `size`) is room the image *starts* with, not a cap. On a block
+device, a partition, or an encrypted (LUKS) container — none of which can
+grow — the volume grows inside the space it has.
+
+The result is a standard ext2 / ext4 that the Linux kernel and e2fsprogs
+accept: `meta_bg` from the first descriptor block on (`s_first_meta_bg =
+0`), classic `sparse_super` backups and no `resize_inode`, which is what
+lets a group be appended without moving anything. fstool recognises such
+a layout on reopen (also one made by `mke2fs -O meta_bg,^resize_inode,^flex_bg`)
+and keeps growing it when the device can grow. Caveats:
+
+- **Growth happens only while fstool writes.** Under the kernel the volume
+  is a fixed size: a loop mount sees what is there and `ENOSPC` when it
+  fills. To give the kernel room, extend the file and the filesystem:
+  `truncate -s +1G grow.ext4 && resize2fs grow.ext4` (unmounted), or grow
+  the file and run `resize2fs` on the mounted device.
+- Space comes in steps of a sixteenth of the volume (1 MiB to 64 MiB), so a
+  grown image carries up to one step of slack.
+- **Inodes only come with new groups.** Running out of inodes fills the
+  last group to full size and appends another — a sparse hole until used,
+  but it counts towards the file's apparent size. A volume meant for many
+  small files wants a larger `inodes_per_group`.
+- Freed space is returned to the host as holes (`fallocate` punch) on
+  64-bit Linux only; elsewhere the file keeps its size and the freed blocks
+  are reused by later writes.
+- A FUSE mount's `df` counts the host's free space on top of the volume's,
+  capped at what the format and the container can reach.
+
+### External journal (`IMAGE.journal`)
+
+`-O external_journal=true` (ext3 / ext4) formats an image with no journal
+inode. Every fstool write session — `add`, `rm`, `shell`, `mount
+--ext-journal` — journals its metadata into a sparse file next to the image
+(`disk.ext4.journal`; `disk.img.p2.journal` for partition 2), laid out like
+`mke2fs -O journal_dev`. On a clean close the session **settles**: the
+journal is checkpointed, detached and deleted, and the image is a plain,
+self-contained, journal-less ext again. So the journal costs nothing at
+rest and protects every write that is in flight.
+
+```sh
+fstool create -t ext4 -O external_journal=true ./tree -o disk.ext4
+fstool mount --ext-journal disk.ext4 /mnt/x     # disk.ext4.journal while mounted
+```
+
+If a session dies (crash, `kill -9`, power loss), the image still names its
+journal and may say `needs_recovery`:
+
+- Any fstool **write** command (`add`, `rm`, `shell`, `mount`) replays the
+  journal file and settles the image before doing anything else —
+  `fstool shell disk.ext4 </dev/null` does just that.
+- **Read-only** commands (`ls`, `cat`, `info`, `shell --ro`, and `repack` /
+  `analyze` sources) replay the journal into memory only and show the
+  recovered tree, with a note; neither the image nor the journal is
+  written. The in-memory library surfaces (`memconv`, `memedit`) have no
+  journal file and refuse such an image with instructions instead.
+- e2fsprogs: `e2fsck -fy -j disk.ext4.journal disk.ext4`.
+- The kernel: attach both files to loop devices and mount with
+  `journal_path=`:
+
+  ```sh
+  J=$(sudo losetup -f --show disk.ext4.journal)
+  I=$(sudo losetup -f --show disk.ext4)
+  sudo mount -o journal_path=$J $I /mnt/x
+  ```
+
+  The kernel replays the log and journals into the same file while mounted.
+  After unmounting, the next fstool write settles the image.
+
+A lost journal file is reported with how to repair the image without it
+(`e2fsck -fy disk.ext4`, losing the interrupted transaction). A settled
+image needs no journal and mounts anywhere.
 
 ## ext-specific niceties
 
