@@ -280,7 +280,10 @@ impl MemImage {
                 let slice = buf[start as usize..end as usize].to_vec();
                 let mut dev = MemoryBackend::from_bytes(slice);
                 match AnyFs::open(&mut dev) {
-                    Ok(fs) => {
+                    Ok(mut fs) => {
+                        // Not a candidate to skip past: the filesystem is
+                        // the right one, it just cannot be read here.
+                        inspect::require_settled_ext(&mut fs, &mut dev, false)?;
                         let kind = fs.kind_string();
                         return Ok(Self { dev, fs, kind });
                     }
@@ -293,7 +296,8 @@ impl MemImage {
         }
 
         let mut dev = probe_dev;
-        let fs = AnyFs::open(&mut dev)?;
+        let mut fs = AnyFs::open(&mut dev)?;
+        inspect::require_settled_ext(&mut fs, &mut dev, false)?;
         let kind = fs.kind_string();
         Ok(Self { dev, fs, kind })
     }

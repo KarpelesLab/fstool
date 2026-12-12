@@ -734,7 +734,8 @@ impl Workspace {
         let disk = probe.into_bytes();
         let len = disk.len() as u64;
         let mut dev = MemoryBackend::from_bytes(disk.clone());
-        let fs = AnyFs::open_writable(&mut dev).or_else(|_| AnyFs::open(&mut dev))?;
+        let mut fs = AnyFs::open_writable(&mut dev).or_else(|_| AnyFs::open(&mut dev))?;
+        crate::inspect::require_settled_ext(&mut fs, &mut dev, true)?;
         Ok(Self {
             disk,
             table: None,
@@ -941,7 +942,8 @@ impl Workspace {
         let (start, len) = self.partition_range(index)?;
         let slice = self.disk[start as usize..(start + len) as usize].to_vec();
         let mut dev = MemoryBackend::from_bytes(slice);
-        let fs = AnyFs::open_writable(&mut dev).or_else(|_| AnyFs::open(&mut dev))?;
+        let mut fs = AnyFs::open_writable(&mut dev).or_else(|_| AnyFs::open(&mut dev))?;
+        crate::inspect::require_settled_ext(&mut fs, &mut dev, true)?;
         self.part_fs[index - 1] = Some(fs.kind_string().to_string());
         self.open = Some(OpenFs {
             partition: Some(index),

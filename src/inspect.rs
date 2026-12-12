@@ -2008,6 +2008,43 @@ where
     op(dev, false)
 }
 
+/// For an image held without the files around it (the in-memory
+/// [`crate::memconv`] / [`crate::memedit`] surfaces): an ext image that
+/// still names an external journal — a write session that did not settle
+/// — cannot be recovered here, since its journal is a separate file.
+/// One that needs recovery is refused with an error saying how to settle
+/// it first; with `settle`, one whose log was clean has the stale
+/// reference dropped (as [`crate::fs::ext::extjournal::recover`] does), so
+/// a later flush does not refuse to write around a journal that is not
+/// there. Every other filesystem is left alone.
+pub(crate) fn require_settled_ext(
+    fs: &mut AnyFs,
+    dev: &mut dyn BlockDevice,
+    settle: bool,
+) -> Result<()> {
+    #[cfg(feature = "ext")]
+    #[allow(irrefutable_let_patterns)]
+    if let AnyFs::Ext(ext) = fs
+        && ext.external_journal_uuid().is_some()
+    {
+        if ext.needs_recovery() {
+            return Err(ext.missing_external_journal_error(
+                "an in-memory image has no journal file to replay. Settle it where its \
+                 `<image>.journal` sits (any fstool write command, or \
+                 `e2fsck -fy -j <image>.journal <image>`) before loading it",
+            ));
+        }
+        if settle {
+            // A path that never names a file: `recover` then only drops
+            // the reference of a clean log.
+            crate::fs::ext::extjournal::recover(ext, dev, Path::new(""))?;
+        }
+    }
+    #[cfg(not(feature = "ext"))]
+    let _ = (fs, dev, settle);
+    Ok(())
+}
+
 /// Whether `dev` holds an ext superblock that names an external journal
 /// and says `needs_recovery`. Reads the primary superblock's raw fields
 /// rather than opening the filesystem, so the common case costs one
@@ -2490,6 +2527,14 @@ mod tests {
         let err = with_recovered_view(&mut dev, &dir.path().join("gone"), |_, _| Ok(()))
             .unwrap_err();
         assert!(err.to_string().contains("e2fsck"), "{err}");
+
+        // The in-memory surfaces have no journal file: they refuse the
+        // image instead of showing its pre-replay state.
+        let err = match crate::memconv::MemImage::open(image_before.clone()) {
+            Ok(_) => panic!("a crashed image must not open in memory"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("in-memory image"), "{err}");
     }
 
     /// A settled image passes through untouched.
