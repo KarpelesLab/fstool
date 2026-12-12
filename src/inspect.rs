@@ -2473,9 +2473,11 @@ mod tests {
     #[cfg(feature = "ext")]
     #[test]
     fn recovered_view_replays_external_journal_without_writing() {
-        use crate::block::{CrashInject, FailAfter};
         use crate::fs::ext::extjournal;
+        use crate::fs::ext::extjournal::crash_pair::Linked;
         use crate::fs::{FileMeta, FileSource, Filesystem};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
 
         let dir = tempfile::tempdir().unwrap();
         let jpath = dir.path().join("disk.ext4.journal");
@@ -2490,7 +2492,13 @@ mod tests {
         };
         let mut dev = MemoryBackend::new(8192 * 1024);
         let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
-        extjournal::begin_session(&mut ext, &mut dev, &jpath).unwrap();
+        // The crash must stop the journal file at the same moment as the
+        // image: a commit that goes on marking the log clean after the
+        // image stopped leaves a pair no real crash produces.
+        let crashed = Arc::new(AtomicBool::new(false));
+        let jfile = extjournal::create_journal_file(&jpath, 1024, 4096).unwrap();
+        ext.attach_external_journal(&mut dev, Box::new(Linked::follower(jfile, crashed.clone())))
+            .unwrap();
         let body = b"only in the journal".to_vec();
         ext.create_file(
             &mut dev,
@@ -2503,9 +2511,9 @@ mod tests {
         )
         .unwrap();
         // Keep only the superblock carrying needs_recovery.
-        let mut cdev = CrashInject::new(dev, FailAfter::Writes(1));
+        let mut cdev = Linked::leader(dev, 1, crashed.clone());
         ext.flush(&mut cdev).unwrap();
-        assert!(cdev.crashed());
+        assert!(crashed.load(std::sync::atomic::Ordering::SeqCst));
         drop(ext);
         let mut dev = cdev.into_inner();
 
