@@ -699,6 +699,26 @@ impl AnyFs {
         Self::open_kind(dev, kind, None)
     }
 
+    /// [`Self::open_writable`] for a CLI [`Target`]. An ext image whose
+    /// superblock still references an external journal (a write session
+    /// that crashed, see [`crate::fs::ext::extjournal`]) is recovered
+    /// from its journal file, [`ext_journal_path`], and settled back to a
+    /// plain image before it is handed out; when the file is missing and
+    /// the image needs recovery, this fails with an error explaining how
+    /// to repair it.
+    pub fn open_writable_target(dev: &mut dyn BlockDevice, target: &Target) -> Result<Self> {
+        #[allow(unused_mut)]
+        let mut fs = Self::open_writable(dev)?;
+        #[cfg(feature = "ext")]
+        #[allow(irrefutable_let_patterns)]
+        if let Self::Ext(ext) = &mut fs {
+            crate::fs::ext::extjournal::recover(ext, dev, &ext_journal_path(target))?;
+        }
+        #[cfg(not(feature = "ext"))]
+        let _ = target;
+        Ok(fs)
+    }
+
     /// Which filesystem this handle is talking to.
     pub fn kind(&self) -> FsKind {
         match self {
@@ -1708,6 +1728,18 @@ impl Target {
         self.password = password;
         self
     }
+}
+
+/// Where the external ext journal of `target` lives: the image path with
+/// `.journal` appended (`disk.ext4.journal`), or with `.p<N>.journal` for
+/// partition `N` of a partitioned image, so each partition has its own.
+pub fn ext_journal_path(target: &Target) -> PathBuf {
+    let mut s = target.path.as_os_str().to_owned();
+    if let Some(i) = target.partition {
+        s.push(format!(".p{}", i + 1));
+    }
+    s.push(".journal");
+    PathBuf::from(s)
 }
 
 /// A disk's partition table. Box-wrapped behind [`PartitionTable`] so

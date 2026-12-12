@@ -736,6 +736,13 @@ enum Command {
         #[cfg(feature = "ramfs")]
         #[arg(long, value_name = "SOURCE")]
         from: Option<String>,
+        /// ext: journal metadata into a sparse `IMAGE.journal` file while
+        /// mounted, and settle on unmount (detach the journal, delete the
+        /// file), leaving a plain journal-less image. An image a crashed
+        /// session left attached is recovered and mounted this way even
+        /// without the flag.
+        #[arg(long)]
+        ext_journal: bool,
     },
 }
 
@@ -1389,12 +1396,13 @@ fn run(cli: Cli) -> fstool::Result<()> {
             new_ramfs,
             #[cfg(feature = "ramfs")]
             from,
+            ext_journal,
         } => {
             #[cfg(feature = "ramfs")]
             if new_ramfs {
                 return mount_ramfs_cmd(image.as_deref(), mountpoint.as_deref(), from.as_deref());
             }
-            mount_cmd(image.as_deref(), mountpoint.as_deref())
+            mount_cmd(image.as_deref(), mountpoint.as_deref(), ext_journal)
         }
     }
 }
@@ -1440,7 +1448,11 @@ fn mount_ramfs_cmd(
 }
 
 #[cfg(feature = "fuse")]
-fn mount_cmd(image: Option<&str>, mountpoint: Option<&std::path::Path>) -> fstool::Result<()> {
+fn mount_cmd(
+    image: Option<&str>,
+    mountpoint: Option<&std::path::Path>,
+    ext_journal: bool,
+) -> fstool::Result<()> {
     use fstool::fs::Filesystem;
 
     let image = image.ok_or_else(|| {
@@ -1467,14 +1479,29 @@ fn mount_cmd(image: Option<&str>, mountpoint: Option<&std::path::Path>) -> fstoo
     let mut dev: Box<dyn fstool::block::BlockDevice + Send> =
         Box::new(fstool::block::FileBackend::open(path)?);
     let kind = fstool::inspect::detect_fs(dev.as_mut())?;
+    // Set when the ext image is mounted in external-journal mode, so it
+    // is settled after the unmount.
+    #[allow(unused_mut)]
+    let mut settle_ext_journal: Option<std::path::PathBuf> = None;
+    #[cfg(not(feature = "ext"))]
+    let _ = (ext_journal, &settle_ext_journal);
     let (fs, fs_name): (Box<dyn Filesystem + Send>, &'static str) = match kind {
         #[cfg(feature = "ext")]
         fstool::inspect::FsKind::Ext => {
+            use fstool::fs::ext::extjournal;
             let mut ext = fstool::fs::ext::Ext::open(dev.as_mut())?;
-            // Replay any pending journal so the mounted view matches
-            // what the kernel would see on first mount of an unclean
-            // shutdown.
-            let _ = ext.replay_pending_journal(dev.as_mut())?;
+            if ext_journal || ext.external_journal_uuid().is_some() {
+                // Recovers a journal a crashed session left (refusing if
+                // it is missing), then journals into a fresh sibling file.
+                let jpath = extjournal::journal_path_for(path);
+                extjournal::begin_session(&mut ext, dev.as_mut(), &jpath)?;
+                settle_ext_journal = Some(jpath);
+            } else {
+                // Replay any pending journal so the mounted view matches
+                // what the kernel would see on first mount of an unclean
+                // shutdown.
+                let _ = ext.replay_pending_journal(dev.as_mut())?;
+            }
             (Box::new(ext), "ext")
         }
         #[cfg(feature = "fat")]
@@ -1620,8 +1647,15 @@ fn mount_cmd(image: Option<&str>, mountpoint: Option<&std::path::Path>) -> fstoo
         "fstool: mounted {image} as {fs_name}{ro_suffix} at {} (umount to detach)",
         mountpoint.display()
     );
-    adapter.mount(mountpoint).map_err(fstool::Error::Io)?;
-    Ok(())
+    let mounted = adapter.mount(mountpoint).map_err(fstool::Error::Io);
+    // The adapter owned the handle and flushed it on unmount; reopen the
+    // image to detach the journal and delete its file.
+    #[cfg(feature = "ext")]
+    if let Some(jpath) = settle_ext_journal {
+        let mut dev = fstool::block::FileBackend::open(path)?;
+        fstool::fs::ext::extjournal::settle_image(&mut dev, &jpath)?;
+    }
+    mounted
 }
 
 /// Parse a `--compress` spec into `(compression_type, level)`. Accepts
@@ -3646,7 +3680,7 @@ fn shell_cmd(
     // refuse non-mutable filesystems.
     fstool::inspect::reject_compressed_for_mutation(&target)?;
     fstool::inspect::with_target_device(&target, |dev| {
-        let fs = fstool::inspect::AnyFs::open_writable(dev)?;
+        let fs = fstool::inspect::AnyFs::open_writable_target(dev, &target)?;
         // Shell exists for in-place mutation (`put` / `rm`). A
         // filesystem that can't support those — tar, ISO 9660,
         // SquashFS, etc. — has nothing useful to offer here; point
@@ -3705,7 +3739,7 @@ fn rm(image: &str, fs_path: &str, style: PathStyle, password: Option<&str>) -> f
     let target = fstool::inspect::Target::parse(image).with_password(password.map(str::to_owned));
     fstool::inspect::reject_compressed_for_mutation(&target)?;
     fstool::inspect::with_target_device(&target, |dev| {
-        let mut fs = fstool::inspect::AnyFs::open_writable(dev)?;
+        let mut fs = fstool::inspect::AnyFs::open_writable_target(dev, &target)?;
         let cpath = path_style::to_canonical(fs_path, fs.kind(), style);
         fs.remove(dev, &cpath)?;
         fs.flush(dev)?;
@@ -3726,7 +3760,7 @@ fn add(
     let target = fstool::inspect::Target::parse(image).with_password(password.map(str::to_owned));
     fstool::inspect::reject_compressed_for_mutation(&target)?;
     fstool::inspect::with_target_device(&target, |dev| {
-        let mut fs = fstool::inspect::AnyFs::open_writable(dev)?;
+        let mut fs = fstool::inspect::AnyFs::open_writable_target(dev, &target)?;
         // Only the in-image destination is style-translated; `host_src` is a
         // real host path and must be left untouched.
         let dest = path_style::to_canonical(fs_dest, fs.kind(), style);
