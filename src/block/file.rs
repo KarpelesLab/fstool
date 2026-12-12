@@ -400,42 +400,45 @@ pub(crate) fn pwrite_all(file: &File, mut buf: &[u8], mut offset: u64) -> io::Re
 /// `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`.
 ///
 /// oscall exposes `fallocate`'s modes only through its io_uring layer, so
-/// this is the raw system call. Only on 64-bit targets: there `off_t` fits
-/// one register, where 32-bit ABIs split it in ways that differ per
-/// architecture.
-#[cfg(all(
-    target_os = "linux",
-    target_pointer_width = "64",
-    feature = "unix-host"
-))]
+/// this is the raw system call.
+#[cfg(all(target_os = "linux", feature = "unix-host"))]
 fn punch_hole(file: &File, offset: u64, len: u64) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     const FALLOC_FL_KEEP_SIZE: usize = 0x01;
     const FALLOC_FL_PUNCH_HOLE: usize = 0x02;
     let fd = file.as_raw_fd();
+    let mode = FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE;
+    #[cfg(target_pointer_width = "64")]
     // SAFETY: fallocate only reads its integer arguments and acts on a
     // descriptor `file` keeps open for the duration of the call.
+    unsafe { oscall::raw::linux::syscall!(FALLOCATE, fd, mode, offset, len) }?;
+    // On 32-bit targets `offset` and `len` take two registers each, low
+    // half first (oscall only builds for little-endian Linux). After two
+    // one-register arguments the offset already starts on an even
+    // register, so arm's pair alignment adds no padding and the call is
+    // the same on x86, arm and riscv32 — the split oscall's own
+    // `allocate` uses for this very system call.
+    #[cfg(target_pointer_width = "32")]
+    // SAFETY: as above.
     unsafe {
         oscall::raw::linux::syscall!(
             FALLOCATE,
             fd,
-            FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-            offset,
-            len
+            mode,
+            offset as u32,
+            (offset >> 32) as u32,
+            len as u32,
+            (len >> 32) as u32
         )
     }?;
     Ok(())
 }
 
-#[cfg(not(all(
-    target_os = "linux",
-    target_pointer_width = "64",
-    feature = "unix-host"
-)))]
+#[cfg(not(all(target_os = "linux", feature = "unix-host")))]
 fn punch_hole(_file: &File, _offset: u64, _len: u64) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "fstool: hole punching is only implemented on 64-bit Linux",
+        "fstool: hole punching is only implemented on Linux",
     ))
 }
 
@@ -573,6 +576,9 @@ impl BlockDevice for FileBackend {
         Ok(())
     }
 
+    // `max_size` keeps its `None` default: the host filesystem's largest
+    // file is not something it reports portably, and its free space is
+    // what binds first in practice.
     fn can_grow(&self) -> bool {
         self.regular && !self.read_only
     }
@@ -824,11 +830,7 @@ mod tests {
         assert_eq!(std::fs::metadata(tmp.path()).unwrap().len(), 1 << 20);
     }
 
-    #[cfg(all(
-        target_os = "linux",
-        target_pointer_width = "64",
-        feature = "unix-host"
-    ))]
+    #[cfg(all(target_os = "linux", feature = "unix-host"))]
     #[test]
     fn zero_range_releases_storage_on_linux() {
         use std::os::unix::fs::MetadataExt;
