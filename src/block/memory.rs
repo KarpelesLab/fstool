@@ -113,7 +113,9 @@ impl MemoryBackend {
 
     /// Ensure the buffer is at least `end` bytes long, zero-filling any new
     /// space. Only meaningful for growable backends.
-    fn grow_to(&mut self, end: u64) {
+    // Not named `grow_to`: an inherent method of that name would shadow
+    // [`BlockDevice::grow_to`] for every caller.
+    fn extend_to(&mut self, end: u64) {
         if end > self.buf.len() as u64 {
             self.buf.resize(end as usize, 0);
         }
@@ -140,7 +142,7 @@ impl Write for MemoryBackend {
             // Extend to cover the whole write, zero-filling any gap between
             // the current end and the (possibly seeked-past-end) cursor.
             let end = self.cursor.saturating_add(data.len() as u64);
-            self.grow_to(end);
+            self.extend_to(end);
             let start = self.cursor as usize;
             self.buf[start..start + data.len()].copy_from_slice(data);
             self.cursor += data.len() as u64;
@@ -202,7 +204,7 @@ impl BlockDevice for MemoryBackend {
             if !self.growable {
                 return Err(crate::Error::OutOfBounds { offset, len, size });
             }
-            self.grow_to(end);
+            self.extend_to(end);
         }
         // Newly grown bytes are already zero; only an explicit fill of the
         // pre-existing range is needed.
@@ -219,7 +221,7 @@ impl BlockDevice for MemoryBackend {
                     size: self.total_size(),
                 }
             })?;
-            self.grow_to(end);
+            self.extend_to(end);
             self.buf[offset as usize..end as usize].copy_from_slice(buf);
             self.cursor = end;
             return Ok(());
@@ -246,6 +248,33 @@ impl BlockDevice for MemoryBackend {
     }
 
     fn sync(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn can_grow(&self) -> bool {
+        self.growable
+    }
+
+    fn grow_to(&mut self, new_size: u64) -> Result<()> {
+        let size = self.total_size();
+        if new_size <= size {
+            return Ok(());
+        }
+        if !self.growable {
+            return Err(crate::Error::Unsupported(
+                "fixed-capacity MemoryBackend cannot grow".into(),
+            ));
+        }
+        // On a 32-bit target (wasm) a size past the address space cannot
+        // be held; refuse rather than truncate the length.
+        if usize::try_from(new_size).is_err() {
+            return Err(crate::Error::OutOfBounds {
+                offset: size,
+                len: new_size - size,
+                size,
+            });
+        }
+        self.extend_to(new_size);
         Ok(())
     }
 }
@@ -341,5 +370,37 @@ mod tests {
         assert_eq!(dev.seek(SeekFrom::Current(5)).unwrap(), 15);
         assert_eq!(dev.seek(SeekFrom::End(-1)).unwrap(), 99);
         assert!(dev.seek(SeekFrom::End(-101)).is_err());
+    }
+
+    #[test]
+    fn growable_grow_to_extends_with_zeros() {
+        let mut dev = MemoryBackend::growable();
+        assert!(dev.can_grow());
+        dev.write_at(0, &[7u8; 4]).unwrap();
+        dev.grow_to(4096).unwrap();
+        assert_eq!(dev.total_size(), 4096);
+        assert_eq!(&dev.as_slice()[..4], &[7u8; 4]);
+        assert!(dev.as_slice()[4..].iter().all(|&b| b == 0));
+        // Never shrinks.
+        dev.grow_to(10).unwrap();
+        assert_eq!(dev.total_size(), 4096);
+    }
+
+    #[test]
+    fn fixed_capacity_cannot_grow() {
+        let mut dev = MemoryBackend::new(64);
+        assert!(!dev.can_grow());
+        dev.grow_to(64).unwrap();
+        assert!(matches!(dev.grow_to(65), Err(crate::Error::Unsupported(_))));
+        assert_eq!(dev.total_size(), 64);
+    }
+
+    #[test]
+    fn boxed_device_forwards_growth() {
+        let mut dev: alloc::boxed::Box<dyn BlockDevice> =
+            alloc::boxed::Box::new(MemoryBackend::growable());
+        assert!(dev.can_grow());
+        dev.grow_to(1024).unwrap();
+        assert_eq!(dev.total_size(), 1024);
     }
 }

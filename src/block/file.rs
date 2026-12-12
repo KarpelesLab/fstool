@@ -132,6 +132,14 @@ pub struct FileBackend {
     /// format does) neither costs I/O nor fills in the file's holes.
     /// `u64::MAX` — nothing known — for opened files and block devices.
     zero_from: u64,
+    /// True for a regular file (as opposed to a block device). Only a
+    /// regular file can be lengthened with `set_len` or have holes
+    /// punched in it.
+    regular: bool,
+    /// Cleared the first time punching a hole fails (a filesystem without
+    /// `FALLOC_FL_PUNCH_HOLE`), so later `zero_range` calls go straight to
+    /// writing zeros instead of retrying a call bound to fail.
+    punch_holes: bool,
 }
 
 impl FileBackend {
@@ -176,6 +184,8 @@ impl FileBackend {
                 read_only: false,
                 pos: 0,
                 zero_from: u64::MAX,
+                regular: false,
+                punch_holes: false,
             });
         }
         let file = OpenOptions::new()
@@ -193,6 +203,8 @@ impl FileBackend {
             pos: 0,
             // Truncated to nothing and then extended: all of it is hole.
             zero_from: 0,
+            regular: true,
+            punch_holes: true,
         })
     }
 
@@ -224,6 +236,8 @@ impl FileBackend {
             read_only: false,
             pos: 0,
             zero_from: u64::MAX,
+            regular: !is_block,
+            punch_holes: !is_block,
         })
     }
 
@@ -261,6 +275,8 @@ impl FileBackend {
             read_only: true,
             pos: 0,
             zero_from: u64::MAX,
+            regular: !is_block,
+            punch_holes: false,
         })
     }
 
@@ -379,6 +395,50 @@ pub(crate) fn pwrite_all(file: &File, mut buf: &[u8], mut offset: u64) -> io::Re
     Ok(())
 }
 
+/// Release the storage behind `[offset, offset + len)` of a regular file,
+/// keeping its length: the range reads back as zeros. Linux
+/// `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`.
+///
+/// oscall exposes `fallocate`'s modes only through its io_uring layer, so
+/// this is the raw system call. Only on 64-bit targets: there `off_t` fits
+/// one register, where 32-bit ABIs split it in ways that differ per
+/// architecture.
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    feature = "unix-host"
+))]
+fn punch_hole(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    const FALLOC_FL_KEEP_SIZE: usize = 0x01;
+    const FALLOC_FL_PUNCH_HOLE: usize = 0x02;
+    let fd = file.as_raw_fd();
+    // SAFETY: fallocate only reads its integer arguments and acts on a
+    // descriptor `file` keeps open for the duration of the call.
+    unsafe {
+        oscall::raw::linux::syscall!(
+            FALLOCATE,
+            fd,
+            FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+            offset,
+            len
+        )
+    }?;
+    Ok(())
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    feature = "unix-host"
+)))]
+fn punch_hole(_file: &File, _offset: u64, _len: u64) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "fstool: hole punching is only implemented on 64-bit Linux",
+    ))
+}
+
 /// Bytes [`FileBackend::zero_range`] writes per syscall.
 const ZERO_CHUNK: usize = 64 * 1024;
 
@@ -478,10 +538,25 @@ impl BlockDevice for FileBackend {
         }
         self.refuse_read_only()?;
         // What lies at or past `zero_from` already reads as zero (and is
-        // most likely a hole): leave it alone. On Linux we could also
-        // punch a hole below the mark; for portability the rest is plain
-        // zero writes, which read back the same.
+        // most likely a hole): leave it alone.
         let stop = end.min(self.zero_from.max(offset));
+        if stop == offset {
+            self.pos = end;
+            return Ok(());
+        }
+        // Below the mark, a hole both zeroes the range and gives its
+        // storage back to the host, which is what a filesystem freeing
+        // blocks wants. Where that is not possible, zero writes read back
+        // the same.
+        if self.punch_holes {
+            match punch_hole(&self.file, offset, stop - offset) {
+                Ok(()) => {
+                    self.pos = end;
+                    return Ok(());
+                }
+                Err(_) => self.punch_holes = false,
+            }
+        }
         let zero = vec![0u8; (stop - offset).min(ZERO_CHUNK as u64) as usize];
         let mut at = offset;
         while at < stop {
@@ -495,6 +570,32 @@ impl BlockDevice for FileBackend {
 
     fn sync(&mut self) -> Result<()> {
         self.file.sync_data()?;
+        Ok(())
+    }
+
+    fn can_grow(&self) -> bool {
+        self.regular && !self.read_only
+    }
+
+    fn grow_to(&mut self, new_size: u64) -> Result<()> {
+        let old = self.size;
+        if new_size <= old {
+            return Ok(());
+        }
+        if !self.can_grow() {
+            return Err(crate::Error::Unsupported(if self.read_only {
+                "FileBackend opened read-only cannot grow".into()
+            } else {
+                "a block device cannot grow".into()
+            }));
+        }
+        // `set_len` leaves the added range a hole: no storage is taken
+        // until something is written there.
+        self.file.set_len(new_size)?;
+        self.size = new_size;
+        // The new tail reads as zero, so the mark may drop to the old end
+        // (it never rises: what lay past it before still reads as zero).
+        self.zero_from = self.zero_from.min(old);
         Ok(())
     }
 
@@ -650,6 +751,102 @@ mod tests {
         let mut b = [0u8; 4];
         dev.read_at(1020, &mut b).unwrap();
         assert_eq!(b, [1; 4]);
+    }
+
+    #[test]
+    fn grow_to_extends_sparsely_and_reads_zero() {
+        let tmp = temp_path();
+        let mut dev = FileBackend::create(tmp.path(), 4096).unwrap();
+        assert!(dev.can_grow());
+        dev.write_at(4000, b"tail").unwrap();
+        // Writes past the end stay rejected: growth is explicit only.
+        assert!(dev.write_at(4096, b"x").is_err());
+        dev.grow_to(1 << 20).unwrap();
+        assert_eq!(dev.total_size(), 1 << 20);
+        assert_eq!(std::fs::metadata(tmp.path()).unwrap().len(), 1 << 20);
+        let mut buf = vec![0xffu8; (1 << 20) - 4000];
+        dev.read_at(4000, &mut buf).unwrap();
+        assert_eq!(&buf[..4], b"tail");
+        assert!(buf[4..].iter().all(|&b| b == 0));
+        dev.write_at((1 << 20) - 3, b"end").unwrap();
+        // Never shrinks.
+        dev.grow_to(10).unwrap();
+        assert_eq!(dev.total_size(), 1 << 20);
+        assert!(dev.write_at(1 << 20, b"x").is_err());
+    }
+
+    #[test]
+    fn grow_to_lowers_the_zero_mark_of_an_opened_file() {
+        let tmp = temp_path();
+        std::fs::write(tmp.path(), [0x55u8; 1024]).unwrap();
+        let mut dev = FileBackend::open(tmp.path()).unwrap();
+        assert!(dev.can_grow());
+        assert_eq!(dev.zero_from, u64::MAX);
+        dev.grow_to(8192).unwrap();
+        assert_eq!(dev.zero_from, 1024);
+        let mut buf = [0xffu8; 8192];
+        dev.read_at(0, &mut buf).unwrap();
+        assert!(buf[..1024].iter().all(|&b| b == 0x55));
+        assert!(buf[1024..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn read_only_cannot_grow() {
+        let tmp = temp_path();
+        std::fs::write(tmp.path(), [1u8; 1024]).unwrap();
+        let mut dev = FileBackend::open_read_only(tmp.path()).unwrap();
+        assert!(!dev.can_grow());
+        dev.grow_to(512).unwrap();
+        assert!(matches!(
+            dev.grow_to(2048),
+            Err(crate::Error::Unsupported(_))
+        ));
+        assert_eq!(std::fs::metadata(tmp.path()).unwrap().len(), 1024);
+    }
+
+    #[test]
+    fn zero_range_on_written_data_reads_back_zero() {
+        // Exercises the hole-punching path where the host supports it and
+        // the zero-write fallback elsewhere; either must read back zeros.
+        let tmp = temp_path();
+        let mut dev = FileBackend::create(tmp.path(), 1 << 20).unwrap();
+        dev.write_at(0, &vec![0xaa; 1 << 20]).unwrap();
+        dev.zero_range(4096, 65536).unwrap();
+        dev.zero_range(100_001, 3).unwrap();
+        let mut buf = vec![0u8; 1 << 20];
+        dev.read_at(0, &mut buf).unwrap();
+        assert!(buf[..4096].iter().all(|&b| b == 0xaa));
+        assert!(buf[4096..69632].iter().all(|&b| b == 0));
+        assert!(buf[69632..100_001].iter().all(|&b| b == 0xaa));
+        assert!(buf[100_001..100_004].iter().all(|&b| b == 0));
+        assert!(buf[100_004..].iter().all(|&b| b == 0xaa));
+        assert_eq!(dev.total_size(), 1 << 20);
+        assert_eq!(std::fs::metadata(tmp.path()).unwrap().len(), 1 << 20);
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        feature = "unix-host"
+    ))]
+    #[test]
+    fn zero_range_releases_storage_on_linux() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = temp_path();
+        let mut dev = FileBackend::create(tmp.path(), 4 << 20).unwrap();
+        dev.write_at(0, &vec![0xaa; 4 << 20]).unwrap();
+        dev.sync().unwrap();
+        let before = std::fs::metadata(tmp.path()).unwrap().blocks();
+        dev.zero_range(0, 4 << 20).unwrap();
+        let after = std::fs::metadata(tmp.path()).unwrap().blocks();
+        // tmpfs, ext4, xfs and btrfs all punch holes; a host filesystem
+        // that cannot just keeps the zero writes.
+        if dev.punch_holes {
+            assert!(
+                after < before,
+                "{after} blocks after punch, {before} before"
+            );
+        }
     }
 
     #[cfg(unix)]
