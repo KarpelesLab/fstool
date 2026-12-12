@@ -829,6 +829,13 @@ impl AnyFs {
         self.as_filesystem_dyn(|fs| fs.statfs(dev))
     }
 
+    /// Whether the inner backend grows its image on demand — delegates to
+    /// [`crate::fs::Filesystem::grows_on_demand`]. Takes `&mut self` only
+    /// because the dispatch goes through the one mutable accessor.
+    pub fn grows_on_demand(&mut self) -> bool {
+        self.as_filesystem_mut().grows_on_demand()
+    }
+
     /// Full attributes for `path` — delegates to the inner backend's
     /// [`crate::fs::Filesystem::getattr`]. Used by the repack walker to
     /// read source metadata uniformly.
