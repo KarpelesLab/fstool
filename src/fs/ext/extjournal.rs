@@ -77,10 +77,7 @@ const ATTACHABLE_JBD2_INCOMPAT: u32 = 0x1;
 /// last three on a journal it mounts for a `metadata_csum` filesystem.
 /// Once the log is clean they describe nothing on disk, so attaching
 /// drops them (the kernel sets them again on its next mount).
-const REPLAYABLE_JBD2_INCOMPAT: u32 = 0x1
-    | jbd2::JBD2_FEATURE_INCOMPAT_64BIT
-    | jbd2::JBD2_FEATURE_INCOMPAT_CSUM_V2
-    | jbd2::JBD2_FEATURE_INCOMPAT_CSUM_V3;
+const REPLAYABLE_JBD2_INCOMPAT: u32 = jbd2::JBD2_KNOWN_INCOMPAT;
 
 // Superblock offsets of the journal-reference fields (`s_journal_uuid`,
 // `s_journal_dev`), which the typed superblock carries in `raw`.
@@ -1657,6 +1654,56 @@ mod tests {
         );
     }
 
+    /// A crashed kernel transaction in the 64bit + checksum-v3 format
+    /// (written by `jbd2::write_transaction`, which follows the journal
+    /// superblock's features) on a journal device, with `corrupt` a flipped
+    /// byte in its payload.
+    fn kernel_format_journal(
+        ext: &Ext,
+        dev: &mut MemoryBackend,
+        corrupt: bool,
+    ) -> Box<dyn BlockDevice> {
+        let mut j: Box<dyn BlockDevice> = Box::new(journal_dev(0x92));
+        let seq = 7u32;
+        edit_jsb(j.as_mut(), |b| {
+            set_incompat(b, KERNEL_INCOMPAT);
+            b[JSB_OFF_CHECKSUM_TYPE] = 4; // crc32c
+            jbd2::set_sequence(b, seq); // recomputes s_checksum
+        });
+        let mut jsb_buf = jsb_raw(j.as_mut());
+        let jsb = jbd2::JournalSuperblock::decode(&jsb_buf).unwrap();
+        let blocks = [jbd2::JournalBlock {
+            fs_block: 4000,
+            bytes: vec![0xAB; BS as usize],
+        }];
+        jbd2::write_transaction(
+            ext,
+            dev,
+            &mut JournalTarget::Device(j.as_mut()),
+            &mut jsb_buf,
+            &jsb,
+            jsb.first,
+            seq,
+            &blocks,
+            1,
+            0,
+        )
+        .unwrap();
+        // The descriptor, with a 16-byte v3 tag and a block tail.
+        let mut desc = vec![0u8; BS as usize];
+        j.read_at(jsb.first as u64 * BS as u64, &mut desc).unwrap();
+        let (tags, _) = jbd2::parse_descriptor_tags(&desc, BS, KERNEL_INCOMPAT).unwrap();
+        assert_eq!(tags[0].fs_block, 4000);
+        assert_ne!(tags[0].csum, 0);
+        if corrupt {
+            let at = (jsb.first as u64 + 1) * BS as u64 + 5;
+            j.write_at(at, &[0x00]).unwrap();
+        }
+        let off = jbd2::journal_dev_sb_block(BS) as u64 * BS as u64;
+        j.write_at(off, &jsb_buf).unwrap();
+        j
+    }
+
     /// A crashed kernel transaction in the 64bit + checksum-v3 format is
     /// replayed, then the clean log is switched to classic tags.
     #[test]
@@ -1664,27 +1711,8 @@ mod tests {
         let (mut ext, mut dev) = fresh_fs();
         ext.attach_external_journal(&mut dev, Box::new(journal_dev(0x92)))
             .unwrap();
-        let mut j = ext.ext_journal.take().unwrap().dev;
-        let first = jsb_of(j.as_mut()).first;
-        let seq = 7u32;
-        // Descriptor: one 16-byte v3 tag for fs block 4000 (high half 0),
-        // then its UUID (no SAME_UUID), then the checksum tail.
-        let mut desc = vec![0u8; BS as usize];
-        desc[..12].copy_from_slice(&jbd2::encode_header(jbd2::JBD2_DESCRIPTOR_BLOCK, seq));
-        desc[12..16].copy_from_slice(&4000u32.to_be_bytes());
-        desc[16..20].copy_from_slice(&(jbd2::JBD2_FLAG_LAST_TAG as u32).to_be_bytes());
-        desc[28..44].copy_from_slice(&[0x92; 16]);
-        j.write_at(first as u64 * BS as u64, &desc).unwrap();
-        j.write_at((first as u64 + 1) * BS as u64, &vec![0xAB; BS as usize])
-            .unwrap();
-        let mut commit = vec![0u8; BS as usize];
-        commit[..12].copy_from_slice(&jbd2::encode_header(jbd2::JBD2_COMMIT_BLOCK, seq));
-        j.write_at((first as u64 + 2) * BS as u64, &commit).unwrap();
-        edit_jsb(j.as_mut(), |b| {
-            set_incompat(b, KERNEL_INCOMPAT);
-            jbd2::set_start(b, first);
-            jbd2::set_sequence(b, seq);
-        });
+        ext.ext_journal = None;
+        let j = kernel_format_journal(&ext, &mut dev, false);
 
         assert!(ext.attach_external_journal(&mut dev, j).unwrap());
         let mut got = vec![0u8; BS as usize];
@@ -1694,10 +1722,31 @@ mod tests {
         let jsb = jsb_of(att.dev.as_mut());
         assert_eq!(jsb.start, 0);
         assert_eq!(jsb.feature_incompat, 0x1);
-        assert_eq!(jsb.sequence, seq + 1);
+        assert_eq!(jsb.sequence, 8);
         // The next commit uses classic tags and replays as such.
         put_file(&mut ext, &mut dev, "/n.txt", b"next");
         ext.flush(&mut dev).unwrap();
+    }
+
+    /// The same log with a corrupt payload is not replayed: attaching
+    /// fails, naming the transaction.
+    #[test]
+    fn corrupt_kernel_format_log_is_refused() {
+        let (mut ext, mut dev) = fresh_fs();
+        ext.attach_external_journal(&mut dev, Box::new(journal_dev(0x92)))
+            .unwrap();
+        ext.ext_journal = None;
+        let j = kernel_format_journal(&ext, &mut dev, true);
+
+        let err = ext.attach_external_journal(&mut dev, j).unwrap_err();
+        assert!(
+            err.to_string().contains("transaction 7 is corrupt"),
+            "{err}"
+        );
+        assert!(!ext.has_external_journal());
+        let mut got = vec![0u8; BS as usize];
+        dev.read_at(4000 * BS as u64, &mut got).unwrap();
+        assert!(got.iter().all(|&b| b != 0xAB), "nothing replayed");
     }
 
     #[test]

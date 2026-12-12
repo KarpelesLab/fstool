@@ -1,6 +1,6 @@
 //! JBD2 (ext3/4 journal) on-disk format and transaction commit/replay.
 //!
-//! genfs writes only the simplest flavour of JBD2 transactions:
+//! fstool's own journals use the simplest flavour of JBD2 transactions:
 //!
 //! - Journal feature flags are all clear (no `INCOMPAT_64BIT`, no
 //!   `INCOMPAT_CSUM_V2/V3`). Tags are the classic 8- (SAME_UUID) or
@@ -13,6 +13,14 @@
 //!   superblock), the kernel/e2fsck accept the transaction.
 //! - The commit block is the 32-byte header form: nothing past
 //!   `h_commit_nsec` is used.
+//!
+//! The kernel switches a journal to 64-bit, checksum-v3 tags when it
+//! mounts a `metadata_csum` filesystem. The writer follows whatever format
+//! the journal superblock declares (see `write_transaction`), and replay
+//! reads every format and verifies every checksum the way the kernel's
+//! `fs/jbd2/recovery.c` does (see `replay_journal_from`): the journal
+//! superblock, descriptor and revoke block tails, data-block tags and
+//! commit blocks (v2/v3), and the v1 commit-block crc32.
 //!
 //! ## Why JBD2 fields are big-endian
 //!
@@ -82,6 +90,238 @@ pub const JSB_OFF_UUID: usize = 48;
 pub const JBD2_FEATURE_INCOMPAT_64BIT: u32 = 0x0000_0002;
 pub const JBD2_FEATURE_INCOMPAT_CSUM_V2: u32 = 0x0000_0008;
 pub const JBD2_FEATURE_INCOMPAT_CSUM_V3: u32 = 0x0000_0010;
+
+/// `s_feature_compat` (BE u32). Its only defined bit is
+/// [`JBD2_FEATURE_COMPAT_CHECKSUM`].
+pub(crate) const JSB_OFF_FEATURE_COMPAT: usize = 36;
+/// `s_checksum_type` (u8): the algorithm behind the v2/v3 checksums.
+const JSB_OFF_CHECKSUM_TYPE: usize = 0x50;
+/// `s_checksum` (BE u32): crc32c of the superblock with this field zero.
+const JSB_OFF_CHECKSUM: usize = 0xFC;
+/// `sizeof(journal_superblock_t)`: the span `s_checksum` covers.
+const JSB_CSUM_LEN: usize = 1024;
+
+/// Checksum v1: a crc32 over each transaction's descriptor and data
+/// blocks, stored in its commit block. Replaced by `CSUM_V2/V3`, which
+/// the kernel refuses to combine with it.
+pub(crate) const JBD2_FEATURE_COMPAT_CHECKSUM: u32 = 0x0000_0001;
+/// Revoke records may be present.
+pub(crate) const JBD2_FEATURE_INCOMPAT_REVOKE: u32 = 0x0000_0001;
+/// Incompat features whose logs replay understands. Async commit (commit
+/// blocks written without waiting for the data) and fast commits (a
+/// second log area replayed after this one) are not among them.
+pub(crate) const JBD2_KNOWN_INCOMPAT: u32 = JBD2_FEATURE_INCOMPAT_REVOKE
+    | JBD2_FEATURE_INCOMPAT_64BIT
+    | JBD2_FEATURE_INCOMPAT_CSUM_V2
+    | JBD2_FEATURE_INCOMPAT_CSUM_V3;
+
+/// `s_checksum_type` / `h_chksum_type` values.
+const JBD2_CRC32_CHKSUM: u8 = 1;
+const JBD2_CRC32C_CHKSUM: u8 = 4;
+/// `h_chksum_size` of a v1 (crc32) commit checksum.
+const JBD2_CRC32_CHKSUM_SIZE: u8 = 4;
+
+/// Commit block offsets: `h_chksum_type`, `h_chksum_size`, `h_chksum[0]`
+/// and `h_commit_sec`.
+const COMMIT_OFF_CHKSUM_TYPE: usize = 12;
+const COMMIT_OFF_CHKSUM_SIZE: usize = 13;
+const COMMIT_OFF_CHKSUM: usize = 16;
+const COMMIT_OFF_SEC: usize = 48;
+
+/// The kernel's `jbd2_chksum()`: crc32c continued from `state` with no
+/// inversion on either side (Linux's `crc32c()` is the raw register
+/// update; JBD2 seeds it with `~0` and stores the register as is) — the
+/// same convention as ext4's metadata checksums.
+fn jbd2_chksum(state: u32, data: &[u8]) -> u32 {
+    super::csum::raw_update(state, data)
+}
+
+/// [`jbd2_chksum`] over `block` with the four bytes at `hole` read as zero
+/// — how every v2/v3 checksum covers the block that stores it.
+fn jbd2_chksum_with_hole(state: u32, block: &[u8], hole: usize) -> u32 {
+    let c = jbd2_chksum(state, &block[..hole]);
+    let c = jbd2_chksum(c, &[0; 4]);
+    jbd2_chksum(c, &block[hole + 4..])
+}
+
+/// Table for [`crc32_be`]: the IEEE polynomial, MSB first.
+const CRC32_BE_TABLE: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = (i as u32) << 24;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 0x8000_0000 != 0 {
+                (c << 1) ^ 0x04C1_1DB7
+            } else {
+                c << 1
+            };
+            k += 1;
+        }
+        t[i] = c;
+        i += 1;
+    }
+    t
+};
+
+/// The kernel's `crc32_be()`: the IEEE CRC-32 polynomial processed MSB
+/// first, raw register in and out. Checksum v1 commit blocks store it,
+/// seeded `~0` per transaction.
+fn crc32_be(mut crc: u32, data: &[u8]) -> u32 {
+    for &b in data {
+        crc = (crc << 8) ^ CRC32_BE_TABLE[((crc >> 24) ^ b as u32) as usize];
+    }
+    crc
+}
+
+/// The checksum features of a journal and the seed its v2/v3 checksums
+/// start from. Kept apart from [`JournalSuperblock`], whose fields are
+/// public API.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct LogFormat {
+    pub(crate) incompat: u32,
+    pub(crate) compat: u32,
+    /// `crc32c(~0, s_uuid)`, the kernel's `j_csum_seed`.
+    seed: u32,
+}
+
+impl LogFormat {
+    /// Read the format from a journal superblock block. Does not check
+    /// anything; see [`LogFormat::check`].
+    pub(crate) fn from_jsb(buf: &[u8]) -> Self {
+        let be = |off: usize| u32::from_be_bytes(buf[off..off + 4].try_into().unwrap());
+        Self {
+            incompat: be(JSB_OFF_FEATURE_INCOMPAT),
+            compat: be(JSB_OFF_FEATURE_COMPAT),
+            seed: jbd2_chksum(!0, &buf[JSB_OFF_UUID..JSB_OFF_UUID + 16]),
+        }
+    }
+
+    /// Checksum v2 or v3 (`jbd2_journal_has_csum_v2or3`).
+    pub(crate) fn csum_v2or3(&self) -> bool {
+        self.incompat & (JBD2_FEATURE_INCOMPAT_CSUM_V2 | JBD2_FEATURE_INCOMPAT_CSUM_V3) != 0
+    }
+
+    fn csum_v3(&self) -> bool {
+        self.incompat & JBD2_FEATURE_INCOMPAT_CSUM_V3 != 0
+    }
+
+    /// Checksum v1: a crc32 of the transaction in its commit block. Only
+    /// meaningful without v2/v3 ([`LogFormat::check`] refuses both).
+    fn csum_v1(&self) -> bool {
+        self.compat & JBD2_FEATURE_COMPAT_CHECKSUM != 0 && !self.csum_v2or3()
+    }
+
+    /// Validate the journal superblock `buf` the way the kernel's
+    /// `journal_get_superblock()` does before it recovers a log: known
+    /// incompat features only, not two checksum versions at once, and
+    /// with v2/v3 a crc32c checksum type and a matching `s_checksum`.
+    pub(crate) fn check(buf: &[u8]) -> Result<Self> {
+        let fmt = Self::from_jsb(buf);
+        let unknown = fmt.incompat & !JBD2_KNOWN_INCOMPAT;
+        if unknown != 0 {
+            return Err(crate::Error::Unsupported(format!(
+                "ext: journal uses JBD2 incompat features {unknown:#x} that this \
+                 implementation cannot replay"
+            )));
+        }
+        if fmt.incompat & JBD2_FEATURE_INCOMPAT_CSUM_V2 != 0
+            && fmt.incompat & JBD2_FEATURE_INCOMPAT_CSUM_V3 != 0
+        {
+            return Err(crate::Error::InvalidImage(
+                "ext: journal superblock declares checksum v2 and v3 at once".into(),
+            ));
+        }
+        if fmt.csum_v2or3() {
+            if fmt.compat & JBD2_FEATURE_COMPAT_CHECKSUM != 0 {
+                return Err(crate::Error::InvalidImage(
+                    "ext: journal superblock declares checksum v1 and v2/v3 at once".into(),
+                ));
+            }
+            let ty = buf[JSB_OFF_CHECKSUM_TYPE];
+            if ty != JBD2_CRC32C_CHKSUM {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ext: journal superblock has unknown checksum type {ty}"
+                )));
+            }
+            if buf.len() < JSB_CSUM_LEN {
+                return Err(crate::Error::InvalidImage(
+                    "ext: journal superblock block is too short".into(),
+                ));
+            }
+            let stored = u32::from_be_bytes(
+                buf[JSB_OFF_CHECKSUM..JSB_OFF_CHECKSUM + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            let want = jbd2_chksum_with_hole(!0, &buf[..JSB_CSUM_LEN], JSB_OFF_CHECKSUM);
+            if stored != want {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ext: journal superblock checksum mismatch (stored {stored:#010x}, \
+                     computed {want:#010x}); not replaying a log whose superblock may be \
+                     corrupt"
+                )));
+            }
+        }
+        Ok(fmt)
+    }
+
+    /// `jbd2_descriptor_block_csum_verify`: the `jbd2_journal_block_tail`
+    /// of a descriptor or revoke block.
+    fn block_tail_ok(&self, block: &[u8]) -> bool {
+        if !self.csum_v2or3() {
+            return true;
+        }
+        let at = block.len() - 4;
+        let stored = u32::from_be_bytes(block[at..].try_into().unwrap());
+        jbd2_chksum_with_hole(self.seed, block, at) == stored
+    }
+
+    /// Stamp the block tail of a descriptor or revoke block.
+    fn set_block_tail(&self, block: &mut [u8]) {
+        if !self.csum_v2or3() {
+            return;
+        }
+        let at = block.len() - 4;
+        let c = jbd2_chksum_with_hole(self.seed, block, at);
+        block[at..].copy_from_slice(&c.to_be_bytes());
+    }
+
+    /// `jbd2_commit_block_csum_verify`: `h_chksum[0]` of a commit block.
+    fn commit_ok(&self, block: &[u8]) -> bool {
+        if !self.csum_v2or3() {
+            return true;
+        }
+        let stored = u32::from_be_bytes(
+            block[COMMIT_OFF_CHKSUM..COMMIT_OFF_CHKSUM + 4]
+                .try_into()
+                .unwrap(),
+        );
+        jbd2_chksum_with_hole(self.seed, block, COMMIT_OFF_CHKSUM) == stored
+    }
+
+    /// The v2/v3 checksum of one journaled data block (as it sits in the
+    /// log, i.e. escaped) of transaction `tid`: `jbd2_block_tag_csum_set`.
+    /// v2 tags keep only the low 16 bits.
+    fn data_csum(&self, tid: u32, data: &[u8]) -> u32 {
+        let c = jbd2_chksum(self.seed, &tid.to_be_bytes());
+        let c = jbd2_chksum(c, data);
+        if self.csum_v3() { c } else { c & 0xFFFF }
+    }
+}
+
+/// Recompute `s_checksum` of an encoded journal superblock that declares
+/// checksum v2/v3 (the kernel's `jbd2_superblock_csum_set`); a no-op for
+/// other journals. Every helper that edits the superblock calls it, so a
+/// journal the kernel switched to checksums stays loadable.
+fn refresh_jsb_checksum(buf: &mut [u8]) {
+    if buf.len() < JSB_CSUM_LEN || !LogFormat::from_jsb(buf).csum_v2or3() {
+        return;
+    }
+    let c = jbd2_chksum_with_hole(!0, &buf[..JSB_CSUM_LEN], JSB_OFF_CHECKSUM);
+    buf[JSB_OFF_CHECKSUM..JSB_OFF_CHECKSUM + 4].copy_from_slice(&c.to_be_bytes());
+}
 
 /// Decoded view of the parts of the journal superblock we care about.
 #[derive(Debug, Clone, Copy)]
@@ -240,9 +480,11 @@ pub fn encode_commit_block(
 }
 
 /// Update the journal SB's `s_sequence` field (BE u32 at offset 24).
-/// Caller is responsible for writing the buffer back.
+/// Caller is responsible for writing the buffer back. A superblock with
+/// checksum v2/v3 gets its `s_checksum` recomputed.
 pub fn set_sequence(buf: &mut [u8], sequence: u32) {
     buf[JSB_OFF_SEQUENCE..JSB_OFF_SEQUENCE + 4].copy_from_slice(&sequence.to_be_bytes());
+    refresh_jsb_checksum(buf);
 }
 
 /// Update the journal SB's `s_start` field (BE u32 at offset 28). A
@@ -250,11 +492,13 @@ pub fn set_sequence(buf: &mut [u8], sequence: u32) {
 /// that block; zero is the clean-shutdown sentinel.
 pub fn set_start(buf: &mut [u8], start: u32) {
     buf[JSB_OFF_START..JSB_OFF_START + 4].copy_from_slice(&start.to_be_bytes());
+    refresh_jsb_checksum(buf);
 }
 
 /// Set `s_maxlen` (journal length in blocks) in an encoded JBD2 superblock.
 pub(crate) fn set_maxlen(buf: &mut [u8], maxlen: u32) {
     buf[JSB_OFF_MAXLEN..JSB_OFF_MAXLEN + 4].copy_from_slice(&maxlen.to_be_bytes());
+    refresh_jsb_checksum(buf);
 }
 
 /// Size of one descriptor tag (excluding a trailing UUID) for the journal's
@@ -525,12 +769,125 @@ struct StagedBlock {
     journal_idx: u32,
     /// Tag flags (only `JBD2_FLAG_ESCAPE` matters at replay time).
     flags: u16,
+    /// The tag's checksum of the payload (checksum v2/v3 only).
+    csum: u32,
 }
 
 /// One committed transaction found during the scan pass.
 struct StagedTransaction {
     tid: u32,
     blocks: Vec<StagedBlock>,
+    /// Filesystem blocks this transaction revokes.
+    revokes: Vec<u64>,
+}
+
+/// A committed transaction the log holds but that cannot be trusted, and
+/// why. Recovery stops before it.
+struct Corrupt {
+    tid: u32,
+    why: String,
+}
+
+/// Map each revoked filesystem block to the highest transaction id in
+/// `staged` that revoked it.
+fn build_revoke_table(staged: &[StagedTransaction]) -> std::collections::HashMap<u64, u32> {
+    let mut table: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    for txn in staged {
+        for &b in &txn.revokes {
+            table
+                .entry(b)
+                .and_modify(|t| {
+                    if tid_geq(txn.tid, *t) {
+                        *t = txn.tid;
+                    }
+                })
+                .or_insert(txn.tid);
+        }
+    }
+    table
+}
+
+/// Whether `table` says `fs_block`, journaled by transaction `tid`, was
+/// revoked by that or a later transaction (`jbd2_journal_test_revoke`).
+fn is_revoked(table: &std::collections::HashMap<u64, u32>, fs_block: u64, tid: u32) -> bool {
+    table
+        .get(&fs_block)
+        .is_some_and(|&revoked_at| tid_geq(revoked_at, tid))
+}
+
+/// Read the journal payloads of `blocks` a physically contiguous run at a
+/// time (one device read per run instead of one per block) and hand each
+/// run to `f` as `(dev, index of its first block in blocks, bytes)`.
+fn for_each_payload_run(
+    ext: &super::Ext,
+    dev: &mut dyn BlockDevice,
+    jt: &mut JournalTarget<'_>,
+    blocks: &[StagedBlock],
+    buf: &mut Vec<u8>,
+    mut f: impl FnMut(&mut dyn BlockDevice, usize, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let bs = ext.layout.block_size as usize;
+    let mut i = 0usize;
+    while i < blocks.len() {
+        // Longest prefix of `blocks[i..]` whose journal payloads are
+        // consecutive ring indices backed by contiguous physical blocks
+        // (a ring wrap or a fragmented journal ends it).
+        let idx0 = blocks[i].journal_idx;
+        let (run_phys, run_len) = jt.run(ext, dev, idx0)?;
+        let mut j = i + 1;
+        while j < blocks.len()
+            && j - i < REPLAY_MAX_RUN
+            && ((j - i) as u32) < run_len
+            && idx0.checked_add((j - i) as u32) == Some(blocks[j].journal_idx)
+        {
+            j += 1;
+        }
+        buf.resize((j - i) * bs, 0);
+        jt.read_phys(dev, run_phys * bs as u64, buf)?;
+        f(dev, i, buf)?;
+        i = j;
+    }
+    Ok(())
+}
+
+/// The first transaction in `staged` holding a data block whose v2/v3 tag
+/// checksum does not match its payload, with a description of the block.
+/// Blocks `table` says are revoked are not checked: they are never
+/// written, and the kernel does not check them either.
+fn first_bad_data_block(
+    ext: &super::Ext,
+    dev: &mut dyn BlockDevice,
+    jt: &mut JournalTarget<'_>,
+    fmt: &LogFormat,
+    staged: &[StagedTransaction],
+    table: &std::collections::HashMap<u64, u32>,
+) -> Result<Option<(usize, String)>> {
+    let bs = ext.layout.block_size as usize;
+    let mut buf = Vec::new();
+    for (t, txn) in staged.iter().enumerate() {
+        let mut bad: Option<String> = None;
+        for_each_payload_run(ext, dev, jt, &txn.blocks, &mut buf, |_, first, run| {
+            for (k, data) in run.chunks_exact(bs).enumerate() {
+                let b = &txn.blocks[first + k];
+                if bad.is_some() || is_revoked(table, b.fs_block, txn.tid) {
+                    continue;
+                }
+                let got = fmt.data_csum(txn.tid, data);
+                if got != b.csum {
+                    bad = Some(format!(
+                        "the copy of filesystem block {} in journal block {} fails its \
+                         checksum (tag {:#x}, data {got:#x})",
+                        b.fs_block, b.journal_idx, b.csum
+                    ));
+                }
+            }
+            Ok(())
+        })?;
+        if let Some(why) = bad {
+            return Ok(Some((t, why)));
+        }
+    }
+    Ok(None)
 }
 
 /// Replay any committed-but-not-checkpointed transactions in the journal.
@@ -550,6 +907,14 @@ struct StagedTransaction {
 ///    stale metadata being written over a block that was since freed and
 ///    reused as file data.
 ///
+/// Logs with checksums (v1 `COMPAT_CHECKSUM`, v2/v3 `INCOMPAT_CSUM_*`)
+/// are verified on the way, the way the kernel's `fs/jbd2/recovery.c`
+/// does. A failed check either marks the end of the log (a torn or
+/// stale transaction: recovery stops there, successfully) or means a
+/// committed transaction is corrupt. In the second case the transactions
+/// before it are replayed, the journal is left needing recovery, and an
+/// error names the transaction; see [`replay_journal_from`].
+///
 /// Returns `true` if any work was replayed (caller may need to refresh
 /// in-memory bitmaps from disk).
 pub(crate) fn replay_journal(ext: &super::Ext, dev: &mut dyn BlockDevice) -> Result<bool> {
@@ -563,6 +928,45 @@ pub(crate) fn replay_journal(ext: &super::Ext, dev: &mut dyn BlockDevice) -> Res
 
 /// [`replay_journal`] for a journal at `jt` — the internal journal inode or
 /// an attached external journal device.
+///
+/// ## Checksums
+///
+/// With a dirty log, the journal superblock is checked first (known
+/// features, crc32c checksum type, `s_checksum`); a mismatch refuses the
+/// whole replay, as the kernel refuses to load such a journal. A clean
+/// log is not checked: there is nothing to replay from it.
+///
+/// During the scan:
+///
+/// * A descriptor or revoke block whose `jbd2_journal_block_tail` does
+///   not match (v2/v3) dooms its transaction; what that means is decided
+///   at the transaction's commit block, as the kernel does with
+///   `need_check_commit_time`. No commit block (the next block is stale
+///   or of another sequence): the transaction was torn by a crash and
+///   the log ends before it. A commit block older than the previous
+///   transaction's (`h_commit_sec`): a stale block left over from an
+///   earlier lap of the ring, also the end of the log. Otherwise the
+///   transaction was committed and is corrupt.
+/// * A commit block whose checksum does not match (`h_chksum[0]` for
+///   v2/v3, the crc32 of the descriptor and data blocks for v1) is the
+///   same: end of the log when older than its predecessor, else corrupt.
+///   The kernel records it as `j_failed_commit` and fails the mount.
+///
+/// After the scan, with v2/v3, each data block that would be written is
+/// checked against its tag's checksum (`jbd2_block_tag_csum_verify`,
+/// over the transaction id and the block as logged).
+///
+/// For a corrupt transaction the kernel's choices vary: a bad commit
+/// block replays the transactions before it and then fails the mount, a
+/// bad descriptor with a good commit replays nothing, and a bad data
+/// block skips only that block and fails the mount after replaying
+/// everything else. fstool does one thing in all three cases, the one
+/// that never writes an untrusted block: replay every transaction before
+/// the corrupt one (each was committed and verified whole, so the image
+/// ends up exactly as it was after that transaction), leave the journal
+/// superblock as it was (still needing recovery: replaying that prefix
+/// again is harmless) and return an error naming the transaction, so
+/// that e2fsck can take over.
 pub(crate) fn replay_journal_from(
     ext: &super::Ext,
     dev: &mut dyn BlockDevice,
@@ -581,16 +985,21 @@ pub(crate) fn replay_journal_from(
             jsb.blocksize
         )));
     }
+    let fmt = LogFormat::check(&jsb_buf)?;
 
     // -- pass 1: scan ---------------------------------------------------
     //
-    // Collect committed transactions and the revoke table. Nothing is
+    // Collect committed transactions and their revoke records. Nothing is
     // written to the filesystem in this pass.
     let mut idx = jsb.start;
     let mut expected_tid = jsb.sequence;
-    // Filesystem block -> highest transaction id that revoked it.
-    let mut revoke_table: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
     let mut staged: Vec<StagedTransaction> = Vec::new();
+    let mut corrupt: Option<Corrupt> = None;
+    // `h_commit_sec` of the last good commit block. A checksum failure
+    // in a transaction whose commit block is older is a stale block from
+    // an earlier lap of the ring that happens to carry the expected
+    // sequence number (the kernel's `last_trans_commit_time`).
+    let mut last_commit_time: u64 = 0;
     // A forged log can chain descriptors that never make forward progress.
     // The usable ring is `first..maxlen`; a scan can never legitimately
     // visit more journal blocks than the ring holds.
@@ -602,6 +1011,11 @@ pub(crate) fn replay_journal_from(
         // Revokes seen in this transaction, held aside until it commits —
         // an uncommitted transaction's records must not affect recovery.
         let mut pending_revokes: Vec<u64> = Vec::new();
+        // A descriptor or revoke block of this transaction failed its
+        // checksum; decided at the commit block (see above).
+        let mut bad_block: Option<&'static str> = None;
+        // Checksum v1: crc32 of the descriptor and data blocks so far.
+        let mut v1_crc: u32 = !0;
         loop {
             blocks_visited += 1;
             if blocks_visited > ring_size {
@@ -623,7 +1037,22 @@ pub(crate) fn replay_journal_from(
 
             match blocktype {
                 JBD2_DESCRIPTOR_BLOCK => {
-                    let (tags, _) = parse_descriptor_tags(&block, bs, jsb.feature_incompat)?;
+                    if !fmt.block_tail_ok(&block) {
+                        bad_block.get_or_insert("a descriptor block fails its checksum");
+                    }
+                    let tags = match parse_descriptor_tags(&block, bs, fmt.incompat) {
+                        Ok((tags, _)) => tags,
+                        // A torn descriptor can hold anything; with its
+                        // checksum failed, the tags cannot be walked to a
+                        // commit block, so the log ends here (the kernel's
+                        // `count_tags` would walk somewhere arbitrary and
+                        // end the same way).
+                        Err(_) if bad_block.is_some() => break 'transactions,
+                        Err(e) => return Err(e),
+                    };
+                    if fmt.csum_v1() {
+                        v1_crc = crc32_be(v1_crc, &block);
+                    }
                     for tag in tags {
                         blocks_visited += 1;
                         if blocks_visited > ring_size {
@@ -631,33 +1060,74 @@ pub(crate) fn replay_journal_from(
                                 "ext4: journal replay exceeded ring size".into(),
                             ));
                         }
+                        if fmt.csum_v1() && bad_block.is_none() {
+                            let data = jt.read_block(ext, dev, idx)?;
+                            v1_crc = crc32_be(v1_crc, &data);
+                        }
                         // Record where the payload lives; pass 2 reads it.
                         pending.push(StagedBlock {
                             fs_block: tag.fs_block,
                             journal_idx: idx,
                             flags: tag.flags,
+                            csum: tag.csum,
                         });
                         idx = ring_next(idx, &jsb);
                     }
                 }
                 JBD2_REVOKE_BLOCK => {
-                    pending_revokes.extend(parse_revoke_records(&block, bs, jsb.feature_incompat)?);
+                    if fmt.block_tail_ok(&block) {
+                        pending_revokes.extend(parse_revoke_records(&block, bs, fmt.incompat)?);
+                    } else {
+                        // Its records cannot be trusted, and the
+                        // transaction is not replayed either way.
+                        bad_block.get_or_insert("a revoke block fails its checksum");
+                    }
                 }
                 JBD2_COMMIT_BLOCK => {
-                    for b in pending_revokes {
-                        // Keep the highest revoking tid per block.
-                        revoke_table
-                            .entry(b)
-                            .and_modify(|t| {
-                                if tid_geq(tid, *t) {
-                                    *t = tid;
-                                }
-                            })
-                            .or_insert(tid);
+                    let commit_time = u64::from_be_bytes(
+                        block[COMMIT_OFF_SEC..COMMIT_OFF_SEC + 8]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let mut commit_bad = !fmt.commit_ok(&block);
+                    if fmt.csum_v1() {
+                        // A v1 commit block carries the crc32 of its
+                        // transaction, or no checksum at all (one written
+                        // before the feature was turned on).
+                        let ty = block[COMMIT_OFF_CHKSUM_TYPE];
+                        let size = block[COMMIT_OFF_CHKSUM_SIZE];
+                        let found = u32::from_be_bytes(
+                            block[COMMIT_OFF_CHKSUM..COMMIT_OFF_CHKSUM + 4]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        let matches = ty == JBD2_CRC32_CHKSUM
+                            && size == JBD2_CRC32_CHKSUM_SIZE
+                            && found == v1_crc;
+                        let unused = ty == 0 && size == 0 && found == 0;
+                        commit_bad |= !(matches || unused);
                     }
+                    if commit_bad || bad_block.is_some() {
+                        if commit_time < last_commit_time {
+                            // Stale: the log ended before this block.
+                            break 'transactions;
+                        }
+                        let why = if commit_bad {
+                            "its commit block fails its checksum"
+                        } else {
+                            bad_block.unwrap_or_default()
+                        };
+                        corrupt = Some(Corrupt {
+                            tid,
+                            why: why.into(),
+                        });
+                        break 'transactions;
+                    }
+                    last_commit_time = commit_time;
                     staged.push(StagedTransaction {
                         tid,
                         blocks: pending,
+                        revokes: pending_revokes,
                     });
                     expected_tid = expected_tid.wrapping_add(1);
                     break;
@@ -670,6 +1140,29 @@ pub(crate) fn replay_journal_from(
         }
     }
 
+    // With v2/v3, check every data block that will be written against its
+    // tag before writing any. A bad one makes its transaction corrupt;
+    // recovery stops before it. Dropping a transaction drops its revokes,
+    // which can expose blocks of earlier transactions that were skipped
+    // as revoked, so check again until nothing changes (each round only
+    // happens on corruption, and the prefix shrinks every time).
+    if fmt.csum_v2or3() {
+        loop {
+            let table = build_revoke_table(&staged);
+            match first_bad_data_block(ext, dev, jt, &fmt, &staged, &table)? {
+                None => break,
+                Some((t, why)) => {
+                    corrupt = Some(Corrupt {
+                        tid: staged[t].tid,
+                        why,
+                    });
+                    staged.truncate(t);
+                }
+            }
+        }
+    }
+    let revoke_table = build_revoke_table(&staged);
+
     let replayed = !staged.is_empty();
 
     // A committed grow of an autogrow volume journals blocks past the
@@ -681,9 +1174,7 @@ pub(crate) fn replay_journal_from(
     let mut need_end = 0u64;
     for txn in &staged {
         for b in &txn.blocks {
-            if let Some(&revoked_at) = revoke_table.get(&b.fs_block)
-                && tid_geq(revoked_at, txn.tid)
-            {
+            if is_revoked(&revoke_table, b.fs_block, txn.tid) {
                 continue;
             }
             let end = b
@@ -726,41 +1217,22 @@ pub(crate) fn replay_journal_from(
     // transaction in order.
     //
     // A descriptor's payload blocks sit at consecutive journal indices,
-    // so they are read a physically-contiguous run at a time (one device
-    // read per run instead of one per block), and runs of consecutive
-    // target blocks land with one write. Blocks are still applied in log
-    // order, and a revoked block is never written.
+    // so they are read a physically-contiguous run at a time, and runs of
+    // consecutive target blocks land with one write. Blocks are still
+    // applied in log order, and a revoked block is never written.
     let bsz = bs as usize;
     let mut run_buf: Vec<u8> = Vec::new();
     let mut out_buf: Vec<u8> = Vec::new();
     for txn in &staged {
         let blocks = &txn.blocks;
-        let mut i = 0usize;
-        while i < blocks.len() {
-            // Longest prefix of `blocks[i..]` whose journal payloads are
-            // consecutive ring indices backed by contiguous physical
-            // blocks (a ring wrap or a fragmented journal ends it).
-            let idx0 = blocks[i].journal_idx;
-            let (run_phys, run_len) = jt.run(ext, dev, idx0)?;
-            let mut j = i + 1;
-            while j < blocks.len()
-                && j - i < REPLAY_MAX_RUN
-                && ((j - i) as u32) < run_len
-                && idx0.checked_add((j - i) as u32) == Some(blocks[j].journal_idx)
-            {
-                j += 1;
-            }
-            run_buf.resize((j - i) * bsz, 0);
-            jt.read_phys(dev, run_phys * bs as u64, &mut run_buf)?;
-
+        for_each_payload_run(ext, dev, jt, blocks, &mut run_buf, |dev, i, run| {
             // Apply the run's blocks in order, merging writes to
             // consecutive filesystem blocks.
             let mut pending: Option<u64> = None; // first fs block of `out_buf`
             out_buf.clear();
-            for (k, b) in blocks[i..j].iter().enumerate() {
-                if let Some(&revoked_at) = revoke_table.get(&b.fs_block)
-                    && tid_geq(revoked_at, txn.tid)
-                {
+            for (k, data) in run.chunks_exact(bsz).enumerate() {
+                let b = &blocks[i + k];
+                if is_revoked(&revoke_table, b.fs_block, txn.tid) {
                     // Revoked by this or a later transaction — the block
                     // was freed and may now hold unrelated data. Leave it
                     // alone.
@@ -776,7 +1248,7 @@ pub(crate) fn replay_journal_from(
                     pending = Some(b.fs_block);
                 }
                 let at = out_buf.len();
-                out_buf.extend_from_slice(&run_buf[k * bsz..(k + 1) * bsz]);
+                out_buf.extend_from_slice(data);
                 if b.flags & JBD2_FLAG_ESCAPE != 0 {
                     out_buf[at..at + 4].copy_from_slice(&JBD2_MAGIC.to_be_bytes());
                 }
@@ -784,8 +1256,22 @@ pub(crate) fn replay_journal_from(
             if let Some(first) = pending {
                 dev.write_at(first * bs as u64, &out_buf)?;
             }
-            i = j;
-        }
+            Ok(())
+        })?;
+    }
+
+    if let Some(c) = corrupt {
+        // The journal superblock is left alone: the log still needs
+        // recovering, and the prefix just written is replayed again,
+        // harmlessly, by whoever does it.
+        return Err(crate::Error::InvalidImage(format!(
+            "ext: journal transaction {} is corrupt: {}. Replayed the {} committed \
+             transaction(s) before it and left the journal needing recovery; run \
+             e2fsck on the image to repair it",
+            c.tid,
+            c.why,
+            staged.len()
+        )));
     }
 
     if replayed {
@@ -812,6 +1298,9 @@ pub(crate) fn ring_next(idx: u32, jsb: &JournalSuperblock) -> u32 {
 pub(crate) struct ParsedTag {
     pub fs_block: u64,
     pub flags: u16,
+    /// The tag's data-block checksum: 32-bit `t_checksum` of a v3 tag,
+    /// 16-bit `t_checksum` of a v2 one, zero without either.
+    pub csum: u32,
 }
 
 /// Parse a descriptor block's tag array into `(tags, total_count)`.
@@ -833,7 +1322,20 @@ pub(crate) fn parse_descriptor_tags(
             // Empty descriptor — bail.
             break;
         }
-        out.push(ParsedTag { fs_block, flags });
+        let csum = if feature_incompat & JBD2_FEATURE_INCOMPAT_CSUM_V3 != 0 {
+            // journal_block_tag3_t: {blocknr, flags, blocknr_high, checksum}.
+            u32::from_be_bytes(buf[off + 12..off + 16].try_into().unwrap())
+        } else if feature_incompat & JBD2_FEATURE_INCOMPAT_CSUM_V2 != 0 {
+            // journal_block_tag_t: {blocknr, checksum (16), flags, ...}.
+            u16::from_be_bytes(buf[off + 4..off + 6].try_into().unwrap()) as u32
+        } else {
+            0
+        };
+        out.push(ParsedTag {
+            fs_block,
+            flags,
+            csum,
+        });
         off += sz;
         first = false;
         if flags & JBD2_FLAG_LAST_TAG != 0 {
@@ -890,6 +1392,73 @@ pub(crate) fn parse_revoke_records(
     Ok(records)
 }
 
+/// Tags one descriptor block holds in the log format `fmt` — the
+/// feature-aware [`descriptor_tag_capacity`]. The first descriptor of a
+/// transaction loses 16 bytes to the UUID after its first tag, and v2/v3
+/// lose 4 more to the block tail.
+pub(crate) fn tag_capacity(fmt: &LogFormat, block_size: u32, is_first_descriptor: bool) -> usize {
+    let uuid_overhead = if is_first_descriptor { 16 } else { 0 };
+    (descriptor_payload_len(block_size, fmt.incompat) - 12 - uuid_overhead)
+        / journal_tag_bytes(fmt.incompat)
+}
+
+/// One tag to encode: target block, flags (`ESCAPE` only; the encoder adds
+/// `SAME_UUID` and `LAST_TAG`) and the data checksum (v2/v3).
+struct TagSpec {
+    fs_block: u64,
+    flags: u16,
+    csum: u32,
+}
+
+/// Encode a descriptor block in the log format `fmt`: the tag layout its
+/// features select (classic, 64-bit, v2, v3) and, with v2/v3, the block
+/// tail checksum. With no features it matches [`encode_descriptor_block`].
+fn encode_descriptor_fmt(
+    fmt: &LogFormat,
+    block_size: u32,
+    sequence: u32,
+    tags: &[TagSpec],
+    uuid: &[u8; 16],
+    is_first_descriptor: bool,
+    is_last_descriptor: bool,
+) -> Vec<u8> {
+    let mut out = vec![0u8; block_size as usize];
+    out[..12].copy_from_slice(&encode_header(JBD2_DESCRIPTOR_BLOCK, sequence));
+    let tag_bytes = journal_tag_bytes(fmt.incompat);
+    let is_64bit = fmt.incompat & JBD2_FEATURE_INCOMPAT_64BIT != 0;
+    let mut off = 12usize;
+    for (i, t) in tags.iter().enumerate() {
+        let is_very_first_tag = is_first_descriptor && i == 0;
+        let mut flags = t.flags;
+        if !is_very_first_tag {
+            flags |= JBD2_FLAG_SAME_UUID;
+        }
+        if is_last_descriptor && i + 1 == tags.len() {
+            flags |= JBD2_FLAG_LAST_TAG;
+        }
+        let tag = &mut out[off..off + tag_bytes];
+        tag[0..4].copy_from_slice(&(t.fs_block as u32).to_be_bytes());
+        if fmt.csum_v3() {
+            tag[4..8].copy_from_slice(&(flags as u32).to_be_bytes());
+            tag[8..12].copy_from_slice(&((t.fs_block >> 32) as u32).to_be_bytes());
+            tag[12..16].copy_from_slice(&t.csum.to_be_bytes());
+        } else {
+            tag[4..6].copy_from_slice(&(t.csum as u16).to_be_bytes());
+            tag[6..8].copy_from_slice(&flags.to_be_bytes());
+            if is_64bit {
+                tag[8..12].copy_from_slice(&((t.fs_block >> 32) as u32).to_be_bytes());
+            }
+        }
+        off += tag_bytes;
+        if is_very_first_tag {
+            out[off..off + 16].copy_from_slice(uuid);
+            off += 16;
+        }
+    }
+    fmt.set_block_tail(&mut out);
+    out
+}
+
 /// Write a fresh transaction into the journal: descriptor, data payload
 /// blocks, commit. Updates the in-memory `jsb` view (the caller is
 /// responsible for stamping the new `s_sequence` / `s_start` into the
@@ -897,8 +1466,15 @@ pub(crate) fn parse_revoke_records(
 ///
 /// `jsb_buf` is the live journal-superblock block (read+modified+written
 /// here). `start_idx` is the journal block index where this transaction
-/// begins; on return the caller knows it lands at `start_idx` and
-/// occupies `1 + blocks.len() + 1` journal blocks.
+/// begins.
+///
+/// The log is written in the format the journal superblock declares —
+/// classic tags for fstool's own journals, and for one the kernel
+/// switched to 64-bit and checksummed tags (it does so on every mount of
+/// a `metadata_csum` filesystem) the matching tags, block tails and
+/// commit checksum, so the kernel and e2fsck can recover it. A payload
+/// starting with the JBD2 magic is escaped (`JBD2_FLAG_ESCAPE`) so it
+/// cannot pass for a journal block.
 ///
 /// Returns the journal block index immediately past the commit block —
 /// where the next transaction would start.
@@ -916,8 +1492,9 @@ pub(crate) fn write_transaction(
     commit_nsec: u32,
 ) -> Result<u32> {
     let bs = ext.layout.block_size;
-    let first_cap = descriptor_tag_capacity(bs, true);
-    let next_cap = descriptor_tag_capacity(bs, false);
+    let fmt = LogFormat::from_jsb(jsb_buf);
+    let first_cap = tag_capacity(&fmt, bs, true);
+    let next_cap = tag_capacity(&fmt, bs, false);
 
     // Total journal blocks: one descriptor per chunk + every data
     // block + one trailing commit. First chunk holds up to `first_cap`
@@ -940,44 +1517,80 @@ pub(crate) fn write_transaction(
         )));
     }
 
+    // The payloads as logged: a block starting with the journal magic
+    // goes in with those four bytes zeroed and `ESCAPE` on its tag;
+    // replay puts the magic back.
+    let magic = JBD2_MAGIC.to_be_bytes();
+    let payloads: Vec<(u16, std::borrow::Cow<'_, [u8]>)> = blocks
+        .iter()
+        .map(|jb| {
+            debug_assert_eq!(jb.bytes.len(), bs as usize, "journal payload wrong size");
+            if jb.bytes.starts_with(&magic) {
+                let mut v = jb.bytes.clone();
+                v[..4].fill(0);
+                (JBD2_FLAG_ESCAPE, std::borrow::Cow::Owned(v))
+            } else {
+                (0, std::borrow::Cow::Borrowed(&jb.bytes[..]))
+            }
+        })
+        .collect();
+
     // Lay the transaction out first — (descriptor, its data blocks) per
     // chunk, then the commit — so it can be written a contiguous run of
     // journal blocks at a time rather than one device write per block.
-    let mut chunks: Vec<(Vec<u8>, &[JournalBlock])> = Vec::with_capacity(n_descs);
+    let mut chunks: Vec<(Vec<u8>, std::ops::Range<usize>)> = Vec::with_capacity(n_descs);
+    let mut v1_crc: u32 = !0;
     let mut chunk_start = 0usize;
     let mut is_first_desc = true;
-    while chunk_start < blocks.len().max(1) {
+    loop {
         let cap = if is_first_desc { first_cap } else { next_cap };
         let chunk_end = (chunk_start + cap).min(blocks.len());
-        let chunk = if blocks.is_empty() {
-            &[][..]
-        } else {
-            &blocks[chunk_start..chunk_end]
-        };
         let is_last_desc = chunk_end == blocks.len();
-
-        let desc = encode_descriptor_block(bs, tid, chunk, &jsb.uuid, is_first_desc, is_last_desc);
-        chunks.push((desc, chunk));
-
+        let tags: Vec<TagSpec> = (chunk_start..chunk_end)
+            .map(|k| TagSpec {
+                fs_block: blocks[k].fs_block as u64,
+                flags: payloads[k].0,
+                csum: if fmt.csum_v2or3() {
+                    fmt.data_csum(tid, &payloads[k].1)
+                } else {
+                    0
+                },
+            })
+            .collect();
+        let desc =
+            encode_descriptor_fmt(&fmt, bs, tid, &tags, &jsb.uuid, is_first_desc, is_last_desc);
+        if fmt.csum_v1() {
+            v1_crc = crc32_be(v1_crc, &desc);
+            for (_, data) in &payloads[chunk_start..chunk_end] {
+                v1_crc = crc32_be(v1_crc, data);
+            }
+        }
+        chunks.push((desc, chunk_start..chunk_end));
         chunk_start = chunk_end;
         is_first_desc = false;
-        if blocks.is_empty() {
-            // Special case: an empty transaction emits one empty
-            // descriptor followed by the commit. Break to skip the
-            // outer loop's bounds bump (which would underflow).
+        // An empty transaction is one empty descriptor and the commit.
+        if is_last_desc {
             break;
         }
     }
-    let commit = encode_commit_block(bs, tid, commit_sec, commit_nsec);
+    let mut commit = encode_commit_block(bs, tid, commit_sec, commit_nsec);
+    if fmt.csum_v1() {
+        commit[COMMIT_OFF_CHKSUM_TYPE] = JBD2_CRC32_CHKSUM;
+        commit[COMMIT_OFF_CHKSUM_SIZE] = JBD2_CRC32_CHKSUM_SIZE;
+        commit[COMMIT_OFF_CHKSUM..COMMIT_OFF_CHKSUM + 4].copy_from_slice(&v1_crc.to_be_bytes());
+    }
+    if fmt.csum_v2or3() {
+        let c = jbd2_chksum_with_hole(fmt.seed, &commit, COMMIT_OFF_CHKSUM);
+        commit[COMMIT_OFF_CHKSUM..COMMIT_OFF_CHKSUM + 4].copy_from_slice(&c.to_be_bytes());
+    }
 
     let mut items: Vec<(u32, &[u8])> = Vec::with_capacity(need as usize);
     let mut idx = start_idx;
-    for (desc, chunk) in &chunks {
+    for (desc, range) in &chunks {
         items.push((idx, desc));
         idx = ring_next(idx, jsb);
-        for jb in chunk.iter() {
-            debug_assert_eq!(jb.bytes.len(), bs as usize, "journal payload wrong size");
-            items.push((idx, &jb.bytes));
+        for (_, data) in &payloads[range.clone()] {
+            items.push((idx, data));
             idx = ring_next(idx, jsb);
         }
     }
@@ -1493,5 +2106,434 @@ mod revoke_tests {
         // Wrapped: 1 is "after" u32::MAX.
         assert!(tid_geq(1, u32::MAX));
         assert!(!tid_geq(u32::MAX, 1));
+    }
+
+    // -- checksummed logs ---------------------------------------------------
+
+    const V3: u32 =
+        JBD2_FEATURE_INCOMPAT_REVOKE | JBD2_FEATURE_INCOMPAT_64BIT | JBD2_FEATURE_INCOMPAT_CSUM_V3;
+    const V2: u32 = JBD2_FEATURE_INCOMPAT_REVOKE | JBD2_FEATURE_INCOMPAT_CSUM_V2;
+
+    /// Switch the harness journal to the given features, the way the
+    /// kernel does when it mounts a `metadata_csum` filesystem.
+    fn set_format(h: &mut Harness, compat: u32, incompat: u32) -> LogFormat {
+        let b = &mut h.jsb_buf;
+        b[JSB_OFF_FEATURE_INCOMPAT..JSB_OFF_FEATURE_INCOMPAT + 4]
+            .copy_from_slice(&incompat.to_be_bytes());
+        b[JSB_OFF_FEATURE_COMPAT..JSB_OFF_FEATURE_COMPAT + 4]
+            .copy_from_slice(&compat.to_be_bytes());
+        if incompat & (JBD2_FEATURE_INCOMPAT_CSUM_V2 | JBD2_FEATURE_INCOMPAT_CSUM_V3) != 0 {
+            b[JSB_OFF_CHECKSUM_TYPE] = JBD2_CRC32C_CHKSUM;
+        }
+        refresh_jsb_checksum(b);
+        h.jsb = JournalSuperblock::decode(b).unwrap();
+        let sb = h.jsb_buf.clone();
+        h.put(0, &sb);
+        LogFormat::check(&sb).unwrap()
+    }
+
+    /// Where one logged transaction sits in the ring.
+    #[derive(Debug, Clone, Copy)]
+    struct Placed {
+        desc: u32,
+        /// First payload block; payloads follow in tag order.
+        data: u32,
+        commit: u32,
+    }
+
+    /// Log each `(tid, commit_sec, blocks)` with the production writer,
+    /// back to back from `s_first`, then arm the journal at the first.
+    /// `(tid, commit_sec, [(fs block, payload)])`.
+    type Txn = (u32, u64, Vec<(u32, Vec<u8>)>);
+
+    fn log(h: &mut Harness, txns: &[Txn]) -> Vec<Placed> {
+        let mut idx = h.jsb.first;
+        let mut out = Vec::new();
+        for (tid, sec, blocks) in txns {
+            let blocks: Vec<JournalBlock> = blocks
+                .iter()
+                .map(|(b, bytes)| JournalBlock {
+                    fs_block: *b,
+                    bytes: bytes.clone(),
+                })
+                .collect();
+            let mut jt = JournalTarget::Inode(h.journal_inode);
+            let mut sb = h.jsb_buf.clone();
+            let after = write_transaction(
+                &h.ext, &mut h.dev, &mut jt, &mut sb, &h.jsb, idx, *tid, &blocks, *sec, 0,
+            )
+            .unwrap();
+            out.push(Placed {
+                desc: idx,
+                data: idx + 1,
+                commit: after - 1,
+            });
+            idx = after;
+        }
+        h.arm(h.jsb.first, txns[0].0);
+        out
+    }
+
+    fn get(h: &mut Harness, idx: u32) -> Vec<u8> {
+        read_journal_block(&h.ext, &mut h.dev, &h.journal_inode, idx).unwrap()
+    }
+
+    /// Flip one byte of journal block `idx`.
+    fn flip(h: &mut Harness, idx: u32, at: usize) {
+        let mut b = get(h, idx);
+        b[at] ^= 0x40;
+        h.put(idx, &b);
+    }
+
+    fn replay(h: &mut Harness) -> Result<bool> {
+        let mut dev = std::mem::replace(&mut h.dev, MemoryBackend::new(0));
+        let r = replay_journal(&h.ext, &mut dev);
+        h.dev = dev;
+        r
+    }
+
+    fn jsb_now(h: &mut Harness) -> JournalSuperblock {
+        JournalSuperblock::decode(&get(h, 0)).unwrap()
+    }
+
+    fn fill(h: &Harness, v: u8) -> Vec<u8> {
+        vec![v; h.bs as usize]
+    }
+
+    /// Two transactions: 100 writes TARGET=0xAA and UNTOUCHED=0xBB, 101
+    /// writes TARGET=0xCC.
+    fn two_txns(h: &mut Harness) -> Vec<Placed> {
+        h.set_fs_block(TARGET, 0x55);
+        h.set_fs_block(UNTOUCHED, 0x55);
+        let (a, b, c) = (fill(h, 0xAA), fill(h, 0xBB), fill(h, 0xCC));
+        log(
+            h,
+            &[
+                (100, 1_000, vec![(TARGET as u32, a), (UNTOUCHED as u32, b)]),
+                (101, 1_001, vec![(TARGET as u32, c)]),
+            ],
+        )
+    }
+
+    /// Replay must fail naming transaction `tid` for `why`, having
+    /// replayed only transaction 100, and leave the journal dirty.
+    fn assert_corrupt_101(h: &mut Harness, why: &str) {
+        let err = replay(h).unwrap_err().to_string();
+        assert!(err.contains("transaction 101 is corrupt"), "{err}");
+        assert!(err.contains(why), "{err}");
+        assert_eq!(h.fs_block(TARGET)[0], 0xAA, "100 is replayed, 101 is not");
+        assert_eq!(h.fs_block(UNTOUCHED)[0], 0xBB);
+        assert_ne!(jsb_now(h).start, 0, "the journal still needs recovery");
+    }
+
+    #[test]
+    fn checksum_primitives_match_the_kernel_conventions() {
+        // crc32c("123456789") = 0xE3069283 once framed with ~0 both ways.
+        assert_eq!(!jbd2_chksum(!0, b"123456789"), 0xE306_9283);
+        // crc32_be is CRC-32/BZIP2 without its final inversion.
+        assert_eq!(!crc32_be(!0, b"123456789"), 0xFC89_1918);
+    }
+
+    #[test]
+    fn v3_log_with_valid_checksums_replays() {
+        let mut h = harness();
+        set_format(&mut h, 0, V3);
+        two_txns(&mut h);
+        assert!(replay(&mut h).unwrap());
+        assert_eq!(h.fs_block(TARGET)[0], 0xCC);
+        assert_eq!(h.fs_block(UNTOUCHED)[0], 0xBB);
+        let sb = get(&mut h, 0);
+        assert_eq!(JournalSuperblock::decode(&sb).unwrap().start, 0);
+        assert_eq!(JournalSuperblock::decode(&sb).unwrap().sequence, 102);
+        LogFormat::check(&sb).expect("the reset superblock keeps a valid checksum");
+    }
+
+    /// A payload that starts with the JBD2 magic is escaped in the log,
+    /// checksummed as logged, and restored on replay.
+    #[test]
+    fn escaped_payload_round_trips_with_checksums() {
+        let mut h = harness();
+        set_format(&mut h, 0, V3);
+        let mut magic_block = fill(&h, 0x77);
+        magic_block[..4].copy_from_slice(&JBD2_MAGIC.to_be_bytes());
+        let placed = log(
+            &mut h,
+            &[(100, 1, vec![(TARGET as u32, magic_block.clone())])],
+        );
+        assert_eq!(&get(&mut h, placed[0].data)[..4], &[0; 4]);
+        assert!(replay(&mut h).unwrap());
+        assert_eq!(h.fs_block(TARGET), magic_block);
+    }
+
+    #[test]
+    fn flipped_data_byte_stops_replay_before_its_transaction() {
+        let mut h = harness();
+        set_format(&mut h, 0, V3);
+        let placed = two_txns(&mut h);
+        flip(&mut h, placed[1].data, 100);
+        assert_corrupt_101(&mut h, "fails its checksum");
+    }
+
+    #[test]
+    fn bad_tag_checksum_stops_replay_before_its_transaction() {
+        let mut h = harness();
+        let fmt = set_format(&mut h, 0, V3);
+        let placed = two_txns(&mut h);
+        // Corrupt the 32-bit t_checksum of 101's only tag, then re-seal
+        // the descriptor so only the tag is wrong.
+        let mut d = get(&mut h, placed[1].desc);
+        d[12 + 12] ^= 0x01;
+        fmt.set_block_tail(&mut d);
+        h.put(placed[1].desc, &d);
+        assert_corrupt_101(&mut h, "fails its checksum");
+    }
+
+    #[test]
+    fn bad_descriptor_tail_in_a_committed_transaction_is_corrupt() {
+        let mut h = harness();
+        set_format(&mut h, 0, V3);
+        let placed = two_txns(&mut h);
+        // An unused byte: the tags still parse, only the tail fails.
+        let at = h.bs as usize - 10;
+        flip(&mut h, placed[1].desc, at);
+        assert_corrupt_101(&mut h, "descriptor block fails its checksum");
+    }
+
+    #[test]
+    fn bad_commit_checksum_is_corrupt() {
+        let mut h = harness();
+        set_format(&mut h, 0, V3);
+        let placed = two_txns(&mut h);
+        flip(&mut h, placed[1].commit, 59); // h_commit_nsec
+        assert_corrupt_101(&mut h, "commit block fails its checksum");
+    }
+
+    /// A crash before 101's commit block landed: the log just ends.
+    #[test]
+    fn torn_last_transaction_is_dropped_quietly() {
+        let mut h = harness();
+        set_format(&mut h, 0, V3);
+        let placed = two_txns(&mut h);
+        let zero = fill(&h, 0);
+        h.put(placed[1].commit, &zero);
+        // Its payload was half written too.
+        flip(&mut h, placed[1].data, 7);
+        assert!(replay(&mut h).unwrap());
+        assert_eq!(h.fs_block(TARGET)[0], 0xAA);
+        assert_eq!(h.fs_block(UNTOUCHED)[0], 0xBB);
+        assert_eq!(jsb_now(&mut h).start, 0);
+    }
+
+    /// A torn descriptor (checksum fails) with no commit after it is the
+    /// end of the log too.
+    #[test]
+    fn torn_descriptor_without_commit_ends_the_log() {
+        let mut h = harness();
+        set_format(&mut h, 0, V3);
+        let placed = two_txns(&mut h);
+        let zero = fill(&h, 0);
+        h.put(placed[1].commit, &zero);
+        let at = h.bs as usize - 10;
+        flip(&mut h, placed[1].desc, at);
+        assert!(replay(&mut h).unwrap());
+        assert_eq!(h.fs_block(TARGET)[0], 0xAA);
+    }
+
+    /// A commit block older than its predecessor that fails its checksum
+    /// is a stale block from an earlier lap of the ring: end of log.
+    #[test]
+    fn stale_commit_block_ends_the_log() {
+        let mut h = harness();
+        set_format(&mut h, 0, V3);
+        h.set_fs_block(TARGET, 0x55);
+        let (a, c) = (fill(&h, 0xAA), fill(&h, 0xCC));
+        let placed = log(
+            &mut h,
+            &[
+                (100, 1_000, vec![(TARGET as u32, a)]),
+                (101, 500, vec![(TARGET as u32, c)]),
+            ],
+        );
+        flip(&mut h, placed[1].commit, 59);
+        assert!(replay(&mut h).unwrap());
+        assert_eq!(h.fs_block(TARGET)[0], 0xAA);
+    }
+
+    #[test]
+    fn journal_superblock_checksum_mismatch_is_refused() {
+        let mut h = harness();
+        set_format(&mut h, 0, V3);
+        two_txns(&mut h);
+        flip(&mut h, 0, JSB_OFF_CHECKSUM);
+        let err = replay(&mut h).unwrap_err().to_string();
+        assert!(err.contains("superblock checksum mismatch"), "{err}");
+        assert_eq!(h.fs_block(TARGET)[0], 0x55, "nothing replayed");
+    }
+
+    #[test]
+    fn unknown_checksum_type_or_mixed_versions_are_refused() {
+        let mut h = harness();
+        set_format(&mut h, 0, V3);
+        two_txns(&mut h);
+        let mut sb = get(&mut h, 0);
+        sb[JSB_OFF_CHECKSUM_TYPE] = JBD2_CRC32_CHKSUM;
+        refresh_jsb_checksum(&mut sb);
+        h.put(0, &sb);
+        assert!(replay(&mut h).is_err());
+        sb[JSB_OFF_CHECKSUM_TYPE] = JBD2_CRC32C_CHKSUM;
+        sb[JSB_OFF_FEATURE_COMPAT + 3] = JBD2_FEATURE_COMPAT_CHECKSUM as u8;
+        refresh_jsb_checksum(&mut sb);
+        h.put(0, &sb);
+        assert!(replay(&mut h).is_err());
+        assert_eq!(h.fs_block(TARGET)[0], 0x55, "nothing replayed");
+    }
+
+    #[test]
+    fn v2_log_replays_and_catches_a_flipped_byte() {
+        let mut h = harness();
+        set_format(&mut h, 0, V2);
+        let placed = two_txns(&mut h);
+        let snapshot = h.dev.clone();
+        assert!(replay(&mut h).unwrap());
+        assert_eq!(h.fs_block(TARGET)[0], 0xCC);
+
+        h.dev = snapshot;
+        flip(&mut h, placed[1].data, 0);
+        assert_corrupt_101(&mut h, "fails its checksum");
+    }
+
+    #[test]
+    fn v1_commit_crc_is_checked() {
+        let mut h = harness();
+        set_format(
+            &mut h,
+            JBD2_FEATURE_COMPAT_CHECKSUM,
+            JBD2_FEATURE_INCOMPAT_REVOKE,
+        );
+        let placed = two_txns(&mut h);
+        let snapshot = h.dev.clone();
+        assert!(replay(&mut h).unwrap());
+        assert_eq!(h.fs_block(TARGET)[0], 0xCC);
+
+        h.dev = snapshot;
+        flip(&mut h, placed[1].data, 0);
+        assert_corrupt_101(&mut h, "commit block fails its checksum");
+    }
+
+    /// Without any checksum feature a flipped byte goes unnoticed, as it
+    /// does in the kernel: the classic format has nothing to check.
+    #[test]
+    fn classic_log_has_nothing_to_verify() {
+        let mut h = harness();
+        let placed = two_txns(&mut h);
+        flip(&mut h, placed[1].data, 0);
+        assert!(replay(&mut h).unwrap());
+        assert_eq!(h.fs_block(TARGET)[0], 0xCC ^ 0x40);
+    }
+
+    /// A v2/v3 revoke block, 64-bit records, sealed with its tail.
+    fn revoke_v3(fmt: &LogFormat, bs: u32, tid: u32, blocks: &[u64]) -> Vec<u8> {
+        let mut out = vec![0u8; bs as usize];
+        out[..12].copy_from_slice(&encode_header(JBD2_REVOKE_BLOCK, tid));
+        let count = 16 + blocks.len() * 8;
+        out[12..16].copy_from_slice(&(count as u32).to_be_bytes());
+        for (i, &b) in blocks.iter().enumerate() {
+            out[16 + i * 8..24 + i * 8].copy_from_slice(&b.to_be_bytes());
+        }
+        fmt.set_block_tail(&mut out);
+        out
+    }
+
+    fn commit_v3(fmt: &LogFormat, bs: u32, tid: u32, sec: u64) -> Vec<u8> {
+        let mut c = encode_commit_block(bs, tid, sec, 0);
+        let sum = jbd2_chksum_with_hole(fmt.seed, &c, COMMIT_OFF_CHKSUM);
+        c[COMMIT_OFF_CHKSUM..COMMIT_OFF_CHKSUM + 4].copy_from_slice(&sum.to_be_bytes());
+        c
+    }
+
+    #[test]
+    fn v3_revoke_blocks_are_verified() {
+        for corrupt in [false, true] {
+            let mut h = harness();
+            let fmt = set_format(&mut h, 0, V3);
+            let bs = h.bs;
+            h.set_fs_block(TARGET, 0x55);
+            let a = fill(&h, 0xAA);
+            let placed = log(&mut h, &[(100, 1, vec![(TARGET as u32, a)])]);
+            // Transaction 101: revoke TARGET, commit.
+            let mut rv = revoke_v3(&fmt, bs, 101, &[TARGET]);
+            if corrupt {
+                rv[16] ^= 0x01;
+            }
+            h.put(placed[0].commit + 1, &rv);
+            h.put(placed[0].commit + 2, &commit_v3(&fmt, bs, 101, 2));
+            let r = replay(&mut h);
+            if corrupt {
+                let err = r.unwrap_err().to_string();
+                assert!(err.contains("transaction 101"), "{err}");
+                assert!(err.contains("revoke block fails its checksum"), "{err}");
+                assert_eq!(h.fs_block(TARGET)[0], 0xAA, "100 replays unrevoked");
+            } else {
+                assert!(r.unwrap());
+                assert_eq!(h.fs_block(TARGET)[0], 0x55, "revoked by 101");
+            }
+        }
+    }
+
+    /// A bad payload of a block a later transaction revokes is never
+    /// written, so (like the kernel) replay does not hold it against the
+    /// log. Once that later transaction is itself dropped as corrupt the
+    /// block would be written after all, and then it does count.
+    #[test]
+    fn revoked_blocks_are_checked_only_if_they_would_be_written() {
+        let mut h = harness();
+        let fmt = set_format(&mut h, 0, V3);
+        let bs = h.bs;
+        h.set_fs_block(TARGET, 0x55);
+        h.set_fs_block(UNTOUCHED, 0x55);
+        let (a, b) = (fill(&h, 0xAA), fill(&h, 0xBB));
+        let placed = log(&mut h, &[(100, 1, vec![(TARGET as u32, a)])]);
+        flip(&mut h, placed[0].data, 0);
+        // 101 revokes TARGET.
+        let at = placed[0].commit + 1;
+        h.put(at, &revoke_v3(&fmt, bs, 101, &[TARGET]));
+        h.put(at + 1, &commit_v3(&fmt, bs, 101, 2));
+        let snapshot = h.dev.clone();
+        assert!(replay(&mut h).unwrap());
+        assert_eq!(h.fs_block(TARGET)[0], 0x55);
+
+        // Now 101 also logs a corrupt block, then 102 follows.
+        h.dev = snapshot;
+        let mut jt = JournalTarget::Inode(h.journal_inode);
+        let mut sb = h.jsb_buf.clone();
+        // Rewrite 101 as revoke + descriptor/data + commit.
+        let jsb = h.jsb;
+        let after = write_transaction(
+            &h.ext,
+            &mut h.dev,
+            &mut jt,
+            &mut sb,
+            &jsb,
+            at + 1,
+            101,
+            &[JournalBlock {
+                fs_block: UNTOUCHED as u32,
+                bytes: b,
+            }],
+            2,
+            0,
+        )
+        .unwrap();
+        // write_transaction's descriptor sits at at+1, its data at at+2.
+        assert_eq!(after, at + 4);
+        flip(&mut h, at + 2, 0);
+        h.arm(h.jsb.first, 100);
+        let err = replay(&mut h).unwrap_err().to_string();
+        assert!(
+            err.contains("transaction 100 is corrupt"),
+            "dropping 101 exposes 100's bad block: {err}"
+        );
+        assert_eq!(h.fs_block(TARGET)[0], 0x55);
+        assert_eq!(h.fs_block(UNTOUCHED)[0], 0x55);
     }
 }
