@@ -96,15 +96,43 @@ const JSB_OFF_USERS: usize = 0x100;
 
 /// An external journal device attached to an [`Ext`].
 pub(crate) struct AttachedJournal {
-    pub(crate) dev: Box<dyn BlockDevice>,
+    /// Behind a `Mutex` only so `Ext` stays `Sync` and unwind-safe (a
+    /// `Box<dyn BlockDevice>` is neither, and both are part of `Ext`'s
+    /// public surface). Every use has `&mut`, so [`Self::dev`] reaches
+    /// it through `get_mut` and never locks.
+    cell: std::sync::Mutex<Box<dyn BlockDevice>>,
     pub(crate) uuid: [u8; 16],
+}
+
+impl AttachedJournal {
+    pub(crate) fn new(dev: Box<dyn BlockDevice>, uuid: [u8; 16]) -> Self {
+        Self {
+            cell: std::sync::Mutex::new(dev),
+            uuid,
+        }
+    }
+
+    /// The journal device. A poisoned lock (a panic mid-commit) still
+    /// hands it out: replay is what recovers from an interrupted commit.
+    pub(crate) fn dev(&mut self) -> &mut Box<dyn BlockDevice> {
+        self.cell
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn into_dev(self) -> Box<dyn BlockDevice> {
+        self.cell
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 impl core::fmt::Debug for AttachedJournal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let size = self.cell.try_lock().ok().map(|d| d.total_size());
         f.debug_struct("AttachedJournal")
             .field("uuid", &self.uuid)
-            .field("size", &self.dev.total_size())
+            .field("size", &size)
             .finish()
     }
 }
@@ -414,7 +442,7 @@ impl Ext {
         self.sb.raw[SB_OFF_JOURNAL_DEV..SB_OFF_JOURNAL_DEV + 4].fill(0);
         self.write_superblocks(dev)?;
         dev.sync()?;
-        self.ext_journal = Some(AttachedJournal { dev: jdev, uuid });
+        self.ext_journal = Some(AttachedJournal::new(jdev, uuid));
         Ok(replayed)
     }
 
@@ -433,7 +461,7 @@ impl Ext {
         }
         self.flush(dev)?;
         self.clear_journal_reference(dev)?;
-        Ok(self.ext_journal.take().map(|j| j.dev))
+        Ok(self.ext_journal.take().map(AttachedJournal::into_dev))
     }
 
     /// Drop the superblock's reference to an external journal and write
@@ -536,7 +564,7 @@ impl Ext {
             .ext_journal
             .take()
             .ok_or_else(|| self.missing_external_journal_error("no journal is attached"))?;
-        let r = self.commit_external_inner(dev, att.dev.as_mut(), images);
+        let r = self.commit_external_inner(dev, att.dev().as_mut(), images);
         self.ext_journal = Some(att);
         r
     }
@@ -1205,11 +1233,11 @@ mod tests {
         // The flush went through the journal: the log advanced one
         // transaction and was left clean, and needs_recovery is clear.
         let att = ext.ext_journal.as_mut().unwrap();
-        let jsb = jsb_of(att.dev.as_mut());
+        let jsb = jsb_of(att.dev().as_mut());
         assert_eq!(jsb.start, 0);
         assert_eq!(jsb.sequence, 2);
         let mut desc = vec![0u8; BS as usize];
-        att.dev
+        att.dev()
             .read_at(jsb.first as u64 * BS as u64, &mut desc)
             .unwrap();
         assert_eq!(
@@ -1222,7 +1250,7 @@ mod tests {
         );
         // Claimed by exactly this filesystem.
         let mut jsb_buf = vec![0u8; BS as usize];
-        att.dev.read_at(2 * BS as u64, &mut jsb_buf).unwrap();
+        att.dev().read_at(2 * BS as u64, &mut jsb_buf).unwrap();
         assert_eq!(
             u32::from_be_bytes(jsb_buf[0x40..0x44].try_into().unwrap()),
             1
@@ -1250,7 +1278,7 @@ mod tests {
         let mut cdev = Linked::leader(dev, 1, crashed.clone());
         ext.flush(&mut cdev).unwrap();
         assert!(crashed.load(std::sync::atomic::Ordering::SeqCst));
-        let mut jdev = ext.ext_journal.take().unwrap().dev;
+        let mut jdev = ext.ext_journal.take().unwrap().into_dev();
         (cdev.into_inner(), Box::new(snapshot(jdev.as_mut())))
     }
 
@@ -1444,21 +1472,21 @@ mod tests {
         // the transaction, its two headers agree on the new size, and
         // the log advanced one transaction and is clean.
         let att = ext.ext_journal.as_mut().unwrap();
-        let jsb = jsb_of(att.dev.as_mut());
+        let jsb = jsb_of(att.dev().as_mut());
         assert!(
             jsb.maxlen as u64 >= jsb.first as u64 + 1500 + 2,
             "{}",
             jsb.maxlen
         );
-        assert_eq!(att.dev.total_size(), jsb.maxlen as u64 * BS as u64);
+        assert_eq!(att.dev().total_size(), jsb.maxlen as u64 * BS as u64);
         let mut sb = [0u8; constants::SUPERBLOCK_SIZE];
-        att.dev
+        att.dev()
             .read_at(constants::SUPERBLOCK_OFFSET, &mut sb)
             .unwrap();
         assert_eq!(u32::from_le_bytes(sb[4..8].try_into().unwrap()), jsb.maxlen);
         assert_eq!(jsb.start, 0);
         assert_eq!(jsb.sequence, 2);
-        let (_, jsb_again) = read_journal_device(att.dev.as_mut(), BS).unwrap();
+        let (_, jsb_again) = read_journal_device(att.dev().as_mut(), BS).unwrap();
         assert_eq!(jsb_again.maxlen, jsb.maxlen);
         for (blk, bytes) in [&images[0], &images[1499]] {
             let mut got = vec![0u8; BS as usize];
@@ -1491,9 +1519,9 @@ mod tests {
         // The transaction's last tag is the primary superblock (block 1
         // with 1 KiB blocks), flagged needs_recovery like the kernel's.
         let att = ext.ext_journal.as_mut().unwrap();
-        let jsb = jsb_of(att.dev.as_mut());
+        let jsb = jsb_of(att.dev().as_mut());
         let mut desc = vec![0u8; BS as usize];
-        att.dev
+        att.dev()
             .read_at(jsb.first as u64 * BS as u64, &mut desc)
             .unwrap();
         let (tags, _) = jbd2::parse_descriptor_tags(&desc, BS, jsb.feature_incompat).unwrap();
@@ -1501,7 +1529,7 @@ mod tests {
         assert_eq!(last.fs_block, 1);
         let mut payload = vec![0u8; BS as usize];
         let at = jsb.first as u64 + tags.len() as u64;
-        att.dev.read_at(at * BS as u64, &mut payload).unwrap();
+        att.dev().read_at(at * BS as u64, &mut payload).unwrap();
         let sb = crate::fs::ext::superblock::Superblock::decode(
             payload[..constants::SUPERBLOCK_SIZE].try_into().unwrap(),
         )
@@ -1643,8 +1671,8 @@ mod tests {
         });
         assert!(!ext.attach_external_journal(&mut dev, Box::new(j)).unwrap());
         let att = ext.ext_journal.as_mut().unwrap();
-        let raw = jsb_raw(att.dev.as_mut());
-        assert_eq!(jsb_of(att.dev.as_mut()).feature_incompat, 0x1);
+        let raw = jsb_raw(att.dev().as_mut());
+        assert_eq!(jsb_of(att.dev().as_mut()).feature_incompat, 0x1);
         assert_eq!(raw[JSB_OFF_CHECKSUM_TYPE], 0);
         assert_eq!(&raw[JSB_OFF_CHECKSUM..JSB_OFF_CHECKSUM + 4], &[0; 4]);
         put_file(&mut ext, &mut dev, "/k.txt", b"after a kernel mount");
@@ -1721,7 +1749,7 @@ mod tests {
         dev.read_at(4000 * BS as u64, &mut got).unwrap();
         assert!(got.iter().all(|&b| b == 0xAB));
         let att = ext.ext_journal.as_mut().unwrap();
-        let jsb = jsb_of(att.dev.as_mut());
+        let jsb = jsb_of(att.dev().as_mut());
         assert_eq!(jsb.start, 0);
         assert_eq!(jsb.feature_incompat, 0x1);
         assert_eq!(jsb.sequence, 8);
@@ -1756,7 +1784,7 @@ mod tests {
         let (mut ext, mut dev) = fresh_fs();
         ext.attach_external_journal(&mut dev, Box::new(journal_dev(0x93)))
             .unwrap();
-        let mut j = ext.ext_journal.take().unwrap().dev;
+        let mut j = ext.ext_journal.take().unwrap().into_dev();
         let first = jsb_of(j.as_mut()).first;
         // A fast-commit journal with a (pretend) dirty log.
         edit_jsb(j.as_mut(), |b| {

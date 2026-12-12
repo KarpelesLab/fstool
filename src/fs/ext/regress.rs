@@ -1596,3 +1596,18 @@ fn removed_file_blocks_are_discarded_after_flush() {
     }
     assert_eq!(read_path(&ext, &mut dev.inner, "/b"), body);
 }
+
+// ───────────────────── auto traits are public API ─────────────────────
+
+/// `Ext` and its readers are shared across threads and caught panics by
+/// callers; losing an auto trait is a breaking change, so pin them.
+#[test]
+fn ext_types_keep_their_auto_traits() {
+    fn send<T: Send>() {}
+    fn sync<T: Sync>() {}
+    fn unwind<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+    send::<Ext>();
+    sync::<Ext>();
+    unwind::<Ext>();
+    send::<super::FileReader<'static>>();
+}

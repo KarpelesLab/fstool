@@ -1056,7 +1056,7 @@ mod tests {
         let after = (ext.sb.blocks_count, ext.layout.num_groups());
         // Group 25 (a superblock backup) is among the new ones.
         assert!(after.1 > 33 && before.1 < 25, "{before:?} {after:?}");
-        let mut j = ext.ext_journal.take().unwrap().dev;
+        let mut j = ext.ext_journal.take().unwrap().into_dev();
         (cdev.into_inner(), snapshot(j.as_mut()), before, after)
     }
 

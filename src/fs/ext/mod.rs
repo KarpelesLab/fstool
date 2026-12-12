@@ -1009,7 +1009,7 @@ impl Ext {
             let r = jbd2::replay_journal_from(
                 self,
                 dev,
-                &mut jbd2::JournalTarget::Device(att.dev.as_mut()),
+                &mut jbd2::JournalTarget::Device(att.dev().as_mut()),
             );
             self.ext_journal = Some(att);
             if r? {
