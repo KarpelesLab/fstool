@@ -136,14 +136,15 @@ through xattrs under `user.ntfs.*` and `system.ntfs_security`.
 | `ls`          | List a directory inside an image; `-R` walks subdirectories recursively. |
 | `cat`         | Stream a file's bytes out of an image to stdout. `--rsrc` streams the resource fork (HFS / HFS+). |
 | `resources`   | Inventory an HFS / HFS+ file's resource fork (ResEdit-style: `vers`/`ICN#`/`DITL`/… with decoded summaries); `--extract TYPE:ID` dumps one resource. |
-| `add`         | Copy a host file / tree into an existing image (any mutable FS). An ext autogrow image grows to fit; an ext image a crashed write session left attached to its journal file is recovered first. |
+| `add`         | Copy a host file / tree into an existing image (any mutable FS). An ext autogrow image grows to fit; an ext4 image without a journal of its own is protected by a temporary `IMAGE.journal` while fstool writes (`--no-journal` to skip); an ext image a crashed write session left attached to its journal file is recovered first. |
 | `rm`          | Unlink a file, symlink, device, or empty directory.                     |
+| `settle`      | Make an ext image standalone again after an interrupted write: apply what its leftover `IMAGE.journal` holds, drop the image's reference to it and delete the file. Prints what it did; a no-op on a clean image. See [External journal](#external-journal-imagejournal). |
 | `shell`       | SFTP-style REPL — `ls cd pwd cat put get rm mkdir info` (`get` copies a file/dir out of the image to the host — the inverse of `put`), plus `find` (name/type/mtime filters, `-sort`/`-limit` for e.g. the N newest files) and `grep` (`-i`/`-n`/`-r`/`-v`/`-l`/`-c`; binary matches print as `hexdump -C`). Ctrl-C cancels a running `find`/`grep` without leaving the shell. `--with-cache` preloads all inodes into RAM so `find`/`ls` are instant; `--ro` browses read-only (incl. tar/ISO/SquashFS). On a TTY it has line editing + ↑/↓ command history (rustyline). |
 | `convert`     | Byte-level raw ↔ qcow2 conversion with optional grow.                   |
 | `check`       | Read-only filesystem check (`fsck -n`) with structured, bounded diagnostics; exits nonzero on errors. HFS+ / HFSX / FAT12/16/32. |
 | `resize-fs`   | Grow or shrink an HFS+ / HFSX filesystem — and with `IMG:N` its GPT / MBR / APM partition, keeping neighbours and GUIDs. Plans first (typed refusal reasons), `--dry-run` stops there. |
-| `repack`      | Walk one or more source FSes, merge bottom→top with whiteouts, rebuild into a fresh image. |
-| `mount`       | Mount an image at a host directory through FUSE (`fuse` feature). `--ext-journal` journals an ext image's metadata into `IMAGE.journal` while mounted and settles it on unmount; `df` on a growing ext image counts the host's free space. |
+| `repack`      | Walk one or more source FSes, merge bottom→top with whiteouts, rebuild into a fresh image. `-O key=val` passes ext format options to an ext destination (an image that grows on demand is refused: make it with `create`). |
+| `mount`       | Mount an image at a host directory through FUSE (`fuse` feature). An ext4 image without a journal of its own journals its metadata into `IMAGE.journal` while mounted and is settled on unmount (`--ext-journal` does this for ext2 too, `--no-journal` turns it off); `df` on a growing ext image counts the host's free space. |
 | `dd`          | Resilient raw block copy (file/device → file/device), `ddrescue`-style: reads in 1 MiB blocks that halve on error down to the source sector and skip unreadable spots. Threaded reader/writer pipeline with a live progress bar (%, ETA, separate read/write speed, buffer occupancy, current block, bytes skipped). Ctrl-C cancels cleanly. |
 
 All commands accept partition-aware `disk.img:N` targets (1-indexed) — see
@@ -636,6 +637,8 @@ and keeps growing it when the device can grow. Caveats:
   last group to full size and appends another — a sparse hole until used,
   but it counts towards the file's apparent size. A volume meant for many
   small files wants a larger `inodes_per_group`.
+- `repack` does not write an image that grows on demand (`-O autogrow=true`
+  is refused): make one with `create` and copy files in with `add`.
 - Freed space is returned to the host as holes (`fallocate` punch) on
   64-bit Linux only; elsewhere the file keeps its size and the freed blocks
   are reused by later writes.
@@ -644,26 +647,45 @@ and keeps growing it when the device can grow. Caveats:
 
 ### External journal (`IMAGE.journal`)
 
-`-O external_journal=true` (ext3 / ext4) formats an image with no journal
-inode. Every fstool write session — `add`, `rm`, `shell`, `mount
---ext-journal` — journals its metadata into a sparse file next to the image
-(`disk.ext4.journal`; `disk.img.p2.journal` for partition 2), laid out like
-`mke2fs -O journal_dev`. On a clean close the session **settles**: the
-journal is checkpointed, detached and deleted, and the image is a plain,
-self-contained, journal-less ext again. So the journal costs nothing at
-rest and protects every write that is in flight.
+ext3 / ext4 stay consistent across a crash only through a journal: a log of
+each change written before the change itself. An image formatted without a
+journal inode — an autogrow image, `-O external_journal=true` (ext3 / ext4),
+or one another tool made without `has_journal` — gets one from a file that
+exists only while fstool writes to it. Every fstool **write** session on such
+an ext4 image — `add`, `rm`, `shell`, `mount` — journals its metadata into a
+sparse file next to the image (`disk.ext4.journal`; `disk.img.p2.journal` for
+partition 2), laid out like `mke2fs -O journal_dev`. On a clean close the
+session **settles**: the journal is checkpointed, detached and deleted, and
+the image is a plain, self-contained, journal-less ext again. So the journal
+costs nothing at rest and protects every write that is in flight.
 
 ```sh
 fstool create -t ext4 -O external_journal=true ./tree -o disk.ext4
-fstool mount --ext-journal disk.ext4 /mnt/x     # disk.ext4.journal while mounted
+fstool add disk.ext4 ./more /more              # disk.ext4.journal while it runs
+fstool mount disk.ext4 /mnt/x                  # ... and while mounted
+fstool --no-journal add disk.ext4 ./f /f       # no journal file (read-only dir, say)
 ```
+
+- ext4 is recognised by its extents. ext2 has no journal by design, and a
+  journal-less ext3 looks exactly like ext2, so neither gets one unless asked
+  with `--ext-journal`. An image with its own (internal) journal never needs
+  the file.
+- `--no-journal` writes without it: for an image in a directory fstool cannot
+  create the file in (it says so and points at the flag), or when you accept
+  that an interrupted write may need `e2fsck` to repair the image.
+- A block device (`/dev/sdX`) gets no journal file by default (`/dev` is no
+  place for one); `--ext-journal` asks for it anyway.
+- Read-only commands never create one.
 
 If a session dies (crash, `kill -9`, power loss), the image still names its
 journal and may say `needs_recovery`:
 
-- Any fstool **write** command (`add`, `rm`, `shell`, `mount`) replays the
-  journal file and settles the image before doing anything else —
-  `fstool shell disk.ext4 </dev/null` does just that.
+- **`fstool settle disk.ext4`** finishes the job: replays the journal file,
+  detaches it and deletes it, printing what it did (a no-op on a clean
+  image). If the journal file is gone and the image needs it, it says how to
+  repair the image without it.
+- Any fstool **write** command (`add`, `rm`, `shell`, `mount`) does the same
+  before doing anything else.
 - **Read-only** commands (`ls`, `cat`, `info`, `shell --ro`, and `repack` /
   `analyze` sources) replay the journal into memory only and show the
   recovered tree, with a note; neither the image nor the journal is
@@ -680,7 +702,8 @@ journal and may say `needs_recovery`:
   ```
 
   The kernel replays the log and journals into the same file while mounted.
-  After unmounting, the next fstool write settles the image.
+  After unmounting, `fstool settle disk.ext4` (or the next fstool write)
+  settles the image.
 
 A lost journal file is reported with how to repair the image without it
 (`e2fsck -fy disk.ext4`, losing the interrupted transaction). A settled
