@@ -162,6 +162,16 @@ impl<B: BlockDevice> BlockDevice for CrashInject<B> {
         self.inner.zero_range(offset, len)
     }
 
+    // A discard writes no data, so it does not count towards the write
+    // budget (crash points stay where existing tests put them); after
+    // the crash it is dropped like every other change.
+    fn discard(&mut self, offset: u64, len: u64) -> Result<()> {
+        if self.crashed {
+            return Ok(());
+        }
+        self.inner.discard(offset, len)
+    }
+
     fn can_grow(&self) -> bool {
         self.inner.can_grow()
     }

@@ -554,6 +554,27 @@ impl BlockDevice for FileBackend {
         Ok(())
     }
 
+    fn discard(&mut self, offset: u64, len: u64) -> Result<()> {
+        if self.read_only || !self.punch_holes {
+            return Ok(());
+        }
+        let Ok(stop) = self.check(offset, len) else {
+            return Ok(());
+        };
+        // Above the high-water mark nothing was ever written: already a
+        // hole.
+        let stop = stop.min(self.zero_from);
+        if offset >= stop {
+            return Ok(());
+        }
+        // A hint, not a promise: where the host cannot punch holes the
+        // freed bytes simply stay, and later discards skip the attempt.
+        if punch_hole(&self.file, offset, stop - offset).is_err() {
+            self.punch_holes = false;
+        }
+        Ok(())
+    }
+
     fn sync(&mut self) -> Result<()> {
         self.file.sync_data()?;
         Ok(())
@@ -832,6 +853,47 @@ mod tests {
                 "{after} blocks after punch, {before} before"
             );
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "unix-host"))]
+    #[test]
+    fn discard_releases_storage_on_linux() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = temp_path();
+        let mut dev = FileBackend::create(tmp.path(), 4 << 20).unwrap();
+        dev.write_at(0, &vec![0xaa; 4 << 20]).unwrap();
+        dev.sync().unwrap();
+        let before = std::fs::metadata(tmp.path()).unwrap().blocks();
+        dev.discard(1 << 20, 2 << 20).unwrap();
+        let after = std::fs::metadata(tmp.path()).unwrap().blocks();
+        if dev.punch_holes {
+            assert!(
+                after < before,
+                "{after} blocks after discard, {before} before"
+            );
+            let mut buf = vec![0u8; 4 << 20];
+            dev.read_at(0, &mut buf).unwrap();
+            assert!(buf[..1 << 20].iter().all(|&b| b == 0xaa));
+            assert!(buf[3 << 20..].iter().all(|&b| b == 0xaa));
+        }
+        assert_eq!(std::fs::metadata(tmp.path()).unwrap().len(), 4 << 20);
+    }
+
+    #[test]
+    fn discard_is_a_no_op_read_only_or_out_of_range() {
+        let tmp = temp_path();
+        {
+            let mut dev = FileBackend::create(tmp.path(), 1 << 20).unwrap();
+            dev.write_at(0, &vec![0x77; 1 << 20]).unwrap();
+            dev.sync().unwrap();
+            // Past the end: ignored, not an error (it is only a hint).
+            dev.discard(1 << 20, 4096).unwrap();
+        }
+        let mut ro = FileBackend::open_read_only(tmp.path()).unwrap();
+        ro.discard(0, 1 << 20).unwrap();
+        let mut buf = vec![0u8; 1 << 20];
+        ro.read_at(0, &mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0x77));
     }
 
     #[cfg(unix)]

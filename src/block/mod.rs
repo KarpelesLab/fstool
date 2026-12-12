@@ -614,6 +614,20 @@ pub trait BlockDevice: Read + Write + Seek + Send {
         Ok(())
     }
 
+    /// Hint that nothing needs the bytes of `[offset, offset+len)` any
+    /// more — a filesystem freed the blocks there — so the device may
+    /// give their storage back. Afterwards the range reads as zeros or
+    /// as its old contents, whichever the device chose: a caller must
+    /// not rely on either.
+    ///
+    /// Default: a no-op. An image file punches a hole where its host
+    /// filesystem can (see [`FileBackend`]); devices without a cheap way
+    /// to release storage keep the default rather than write zeros.
+    fn discard(&mut self, offset: u64, len: u64) -> Result<()> {
+        let _ = (offset, len);
+        Ok(())
+    }
+
     /// Persist outstanding writes. For [`FileBackend`] this is `fsync`; for
     /// [`MemoryBackend`] it is a no-op.
     fn sync(&mut self) -> Result<()>;
@@ -728,6 +742,10 @@ impl<B: BlockDevice + ?Sized> BlockDevice for Box<B> {
 
     fn zero_range(&mut self, offset: u64, len: u64) -> Result<()> {
         (**self).zero_range(offset, len)
+    }
+
+    fn discard(&mut self, offset: u64, len: u64) -> Result<()> {
+        (**self).discard(offset, len)
     }
 
     fn sync(&mut self) -> Result<()> {

@@ -1461,3 +1461,138 @@ fn i_blocks_keeps_counting_the_xattr_block() {
         "1 data + 1 xattr after the shrink"
     );
 }
+
+// ───────────────────── freed blocks are discarded ─────────────────────
+
+/// A memory device that records every discard it is asked for.
+struct DiscardLog {
+    inner: MemoryBackend,
+    discards: Vec<(u64, u64)>,
+}
+
+impl std::io::Read for DiscardLog {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+impl std::io::Write for DiscardLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+impl std::io::Seek for DiscardLog {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+impl BlockDevice for DiscardLog {
+    fn block_size(&self) -> u32 {
+        self.inner.block_size()
+    }
+    fn total_size(&self) -> u64 {
+        self.inner.total_size()
+    }
+    fn sync(&mut self) -> crate::Result<()> {
+        self.inner.sync()
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> crate::Result<()> {
+        self.inner.read_at(offset, buf)
+    }
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> crate::Result<()> {
+        self.inner.write_at(offset, buf)
+    }
+    fn zero_range(&mut self, offset: u64, len: u64) -> crate::Result<()> {
+        self.inner.zero_range(offset, len)
+    }
+    fn discard(&mut self, offset: u64, len: u64) -> crate::Result<()> {
+        self.discards.push((offset, len));
+        Ok(())
+    }
+}
+
+/// The physical blocks backing `path`, from its extent map.
+fn file_blocks(ext: &Ext, dev: &mut dyn BlockDevice, path: &str) -> Vec<u64> {
+    let ino = ext.path_to_inode(dev, path).expect("path");
+    let inode = ext.read_inode(dev, ino).expect("inode");
+    let bs = ext.layout.block_size as u64;
+    let n = (inode.size as u64).div_ceil(bs) as u32;
+    (0..n)
+        .map(|k| ext.file_block(dev, &inode, k).expect("map") as u64)
+        .filter(|&b| b != 0)
+        .collect()
+}
+
+/// Deleting a file discards its blocks, after the flush that freed
+/// them; blocks freed and reallocated before that flush are kept.
+#[test]
+fn removed_file_blocks_are_discarded_after_flush() {
+    use crate::fs::Filesystem as _;
+    let opts = ext4_opts();
+    let mut dev = DiscardLog {
+        inner: MemoryBackend::new(opts.blocks_count as u64 * opts.block_size as u64),
+        discards: Vec::new(),
+    };
+    let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+    let body = vec![0x5Au8; 40 * 4096];
+    ext.add_file_to_streaming(
+        &mut dev,
+        INO_ROOT_DIR,
+        b"gone",
+        &mut std::io::Cursor::new(body.clone()),
+        body.len() as u64,
+        FileMeta::with_mode(0o644),
+    )
+    .unwrap();
+    ext.flush(&mut dev).unwrap();
+    let gone = file_blocks(&ext, &mut dev, "/gone");
+    assert_eq!(gone.len(), 40);
+    dev.discards.clear();
+
+    ext.remove(&mut dev, std::path::Path::new("/gone")).unwrap();
+    assert!(dev.discards.is_empty(), "discarded before the flush");
+    ext.flush(&mut dev).unwrap();
+    let bs = opts.block_size as u64;
+    let discarded: std::collections::BTreeSet<u64> = dev
+        .discards
+        .iter()
+        .flat_map(|&(off, len)| (off / bs)..((off + len) / bs))
+        .collect();
+    for b in &gone {
+        assert!(discarded.contains(b), "block {b} not discarded");
+    }
+
+    // Free and reallocate within one flush: nothing live is discarded.
+    ext.add_file_to_streaming(
+        &mut dev,
+        INO_ROOT_DIR,
+        b"a",
+        &mut std::io::Cursor::new(body.clone()),
+        body.len() as u64,
+        FileMeta::with_mode(0o644),
+    )
+    .unwrap();
+    ext.flush(&mut dev).unwrap();
+    dev.discards.clear();
+    ext.remove(&mut dev, std::path::Path::new("/a")).unwrap();
+    ext.add_file_to_streaming(
+        &mut dev,
+        INO_ROOT_DIR,
+        b"b",
+        &mut std::io::Cursor::new(body.clone()),
+        body.len() as u64,
+        FileMeta::with_mode(0o644),
+    )
+    .unwrap();
+    ext.flush(&mut dev).unwrap();
+    let live: std::collections::BTreeSet<u64> =
+        file_blocks(&ext, &mut dev, "/b").into_iter().collect();
+    for &(off, len) in &dev.discards {
+        for b in (off / bs)..((off + len) / bs) {
+            assert!(!live.contains(&b), "live block {b} of /b was discarded");
+        }
+    }
+    assert_eq!(read_path(&ext, &mut dev.inner, "/b"), body);
+}

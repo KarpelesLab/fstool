@@ -529,6 +529,10 @@ pub struct Ext {
     /// External journal device every flush commits into, when attached
     /// (see [`extjournal`]).
     ext_journal: Option<extjournal::AttachedJournal>,
+    /// Blocks freed since the last flush. Once that flush has put the
+    /// freeing metadata on disk, the ones still free are discarded, so
+    /// an image file gives their storage back to the host.
+    freed_blocks: Vec<u32>,
 }
 
 /// Most directory paths [`Ext::path_cache`] holds before it starts over.
@@ -760,6 +764,7 @@ impl Ext {
             last_created: None,
             autogrow: None,
             ext_journal: None,
+            freed_blocks: Vec::new(),
         };
 
         // Set feature flags up front — before create_root / create_lost_found
@@ -4354,6 +4359,7 @@ impl Ext {
                 let bit = blk - g.start_block;
                 group::clear_bit(&mut self.groups[gi].block_bitmap, bit);
                 self.groups[gi].dirty = true;
+                self.freed_blocks.push(blk);
                 // Rewind the per-group allocation cursor so the next
                 // `alloc_data_block` can reuse this freed bit. Without
                 // this, append-only workloads stay O(1) but anything
@@ -4489,7 +4495,62 @@ impl Ext {
     /// superblock) to the device. The primary superblock is written last.
     pub fn flush(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
         self.recompute_free_counts();
-        self.flush_metadata(dev)
+        self.flush_metadata(dev)?;
+        self.discard_freed_blocks(dev)
+    }
+
+    /// Discard the blocks freed since the last flush that are still
+    /// free. Runs only after the metadata that freed them is durable:
+    /// discarding first, a crash could leave a file whose blocks were
+    /// released but whose inode still points at them. A block freed and
+    /// allocated again in between has its bitmap bit set and is kept.
+    fn discard_freed_blocks(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
+        if self.freed_blocks.is_empty() {
+            return Ok(());
+        }
+        let mut freed = std::mem::take(&mut self.freed_blocks);
+        dev.sync()?;
+        freed.sort_unstable();
+        freed.dedup();
+        let bs = self.layout.block_size as u64;
+        let mut run: Option<(u32, u32)> = None;
+        for blk in freed {
+            if !self.block_is_free(blk) {
+                continue;
+            }
+            run = match run {
+                Some((start, len)) if start as u64 + len as u64 == blk as u64 => {
+                    Some((start, len + 1))
+                }
+                Some((start, len)) => {
+                    dev.discard(start as u64 * bs, len as u64 * bs)?;
+                    Some((blk, 1))
+                }
+                None => Some((blk, 1)),
+            };
+        }
+        if let Some((start, len)) = run {
+            dev.discard(start as u64 * bs, len as u64 * bs)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `blk`'s block-bitmap bit is clear. A block outside every
+    /// group (a shrunk or bogus number) counts as not free.
+    fn block_is_free(&self, blk: u32) -> bool {
+        // Groups are `blocks_per_group` long from `first_data_block` on,
+        // so the group is a division away (deleting a large file frees
+        // millions of blocks; a scan of the groups for each would crawl).
+        let Some(rel) = blk.checked_sub(self.layout.first_data_block) else {
+            return false;
+        };
+        let gi = (rel / self.layout.blocks_per_group.max(1)) as usize;
+        match self.layout.groups.get(gi) {
+            Some(g) if blk >= g.start_block && blk <= g.end_block => {
+                !group::test_bit(&self.groups[gi].block_bitmap, blk - g.start_block)
+            }
+            _ => false,
+        }
     }
 
     /// Recursively copy a host directory into `parent_ino`. Each file's
@@ -4751,6 +4812,7 @@ impl Ext {
             last_created: None,
             autogrow,
             ext_journal: None,
+            freed_blocks: Vec::new(),
         })
     }
 
