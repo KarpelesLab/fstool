@@ -8,10 +8,14 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-use fstool::block::{BlockDevice, CrashInject, FailAfter, FileBackend};
+use fstool::block::{BlockDevice, FileBackend};
+
+#[path = "ext_common/linked_crash.rs"]
+mod linked_crash;
 use fstool::fs::ext::extjournal;
 use fstool::fs::ext::{Ext, FormatOpts, FsKind};
 use fstool::fs::{FileMeta, FileSource, Filesystem};
+use linked_crash::Linked;
 
 fn which(tool: &str) -> Option<std::path::PathBuf> {
     let out = Command::new("sh")
@@ -86,6 +90,21 @@ fn format_image(path: &Path, block_size: u32, blocks: u32) -> (Ext, FileBackend)
     opts.prezeroed = true;
     let ext = Ext::format_with(&mut dev, &opts).unwrap();
     (ext, dev)
+}
+
+/// Start a session like `extjournal::begin_session` does, but with the
+/// journal file behind a [`Linked`] follower, so a crash of the image
+/// stops the journal too.
+fn begin_linked_session(
+    ext: &mut Ext,
+    dev: &mut dyn BlockDevice,
+    journal: &Path,
+    flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let blocks = extjournal::default_journal_blocks(ext.layout.blocks_count as u64);
+    let j = extjournal::create_journal_file(journal, ext.layout.block_size, blocks).unwrap();
+    ext.attach_external_journal(dev, Box::new(Linked::follower(j, flag.clone())))
+        .unwrap();
 }
 
 fn put(ext: &mut Ext, dev: &mut dyn BlockDevice, path: &str, body: Vec<u8>) {
@@ -206,7 +225,8 @@ fn e2fsck_replays_a_crashed_session_from_the_journal_file() {
     let journal = extjournal::journal_path_for(&image);
 
     let (mut ext, mut dev) = format_image(&image, 1024, 16384);
-    extjournal::begin_session(&mut ext, &mut dev, &journal).unwrap();
+    let flag = linked_crash::flag();
+    begin_linked_session(&mut ext, &mut dev, &journal, &flag);
     put(
         &mut ext,
         &mut dev,
@@ -218,10 +238,11 @@ fn e2fsck_replays_a_crashed_session_from_the_journal_file() {
         .unwrap();
     put(&mut ext, &mut dev, "/sub/new", vec![7u8; 5000]);
     // The first image write of this flush is the superblock flagging
-    // needs_recovery; everything after it (the checkpoint) is lost.
-    let mut cdev = CrashInject::new(dev, FailAfter::Writes(1));
+    // needs_recovery; the machine stops right after it, journal file
+    // included, so the checkpoint and the log's clean mark are lost.
+    let mut cdev = Linked::leader(dev, 1, flag.clone());
     ext.flush(&mut cdev).unwrap();
-    assert!(cdev.crashed());
+    assert!(linked_crash::crashed(&flag));
     drop(ext);
     drop(cdev);
 
@@ -275,9 +296,10 @@ fn fstool_recovers_a_crashed_session() {
     let journal = extjournal::journal_path_for(&image);
 
     let (mut ext, mut dev) = format_image(&image, 4096, 8192);
-    extjournal::begin_session(&mut ext, &mut dev, &journal).unwrap();
+    let flag = linked_crash::flag();
+    begin_linked_session(&mut ext, &mut dev, &journal, &flag);
     put(&mut ext, &mut dev, "/x", vec![1u8; 70_000]);
-    let mut cdev = CrashInject::new(dev, FailAfter::Writes(1));
+    let mut cdev = Linked::leader(dev, 1, flag.clone());
     ext.flush(&mut cdev).unwrap();
     drop(ext);
     drop(cdev);

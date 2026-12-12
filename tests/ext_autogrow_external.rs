@@ -14,6 +14,10 @@ use fstool::fs::FileMeta;
 use fstool::fs::ext::{Ext, FormatOpts, FsKind};
 use tempfile::NamedTempFile;
 
+#[path = "ext_common/linked_crash.rs"]
+mod linked_crash;
+use linked_crash::Linked;
+
 fn which(tool: &str) -> Option<std::path::PathBuf> {
     let out = Command::new("sh")
         .arg("-c")
@@ -295,4 +299,130 @@ fn grown_default_geometry_ext4_is_clean() {
     }
     e2fsck_clean(tmp.path());
     assert_eq!(debugfs_cat(tmp.path(), "/f99"), pattern(5000, 99));
+}
+
+fn run_e2fsck(args: &[&std::ffi::OsStr]) -> std::process::Output {
+    Command::new("e2fsck").args(args).output().unwrap()
+}
+
+fn show(o: &std::process::Output) -> String {
+    format!(
+        "exit {:?}\nstdout:\n{}\nstderr:\n{}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+/// `e2fsck -fn [-j journal] image` exits clean.
+fn e2fsck_clean_with(image: &Path, journal: Option<&Path>) {
+    let mut args: Vec<&std::ffi::OsStr> = vec!["-fn".as_ref()];
+    if let Some(j) = journal {
+        args.push("-j".as_ref());
+        args.push(j.as_os_str());
+    }
+    args.push(image.as_os_str());
+    let o = run_e2fsck(&args);
+    assert!(o.status.success(), "e2fsck {args:?}: {}", show(&o));
+}
+
+/// An autogrow volume journaled into a sibling file: it grows across a
+/// meta-group boundary while attached (e2fsck, given the journal, finds
+/// it clean), then crashes between committing a further grow and
+/// checkpointing it. Both e2fsck and fstool recover the grow from the
+/// journal, and the settled images are clean.
+#[test]
+fn autogrow_with_external_journal_survives_a_crash() {
+    use fstool::fs::ext::extjournal;
+    if !have_tools() {
+        return;
+    }
+    for kind in [FsKind::Ext3, FsKind::Ext4] {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("grow.img");
+        let journal = extjournal::journal_path_for(&image);
+        let big = pattern(9 << 20, 11);
+        let late = pattern(3 << 20, 13);
+
+        let mut opts = small_opts(kind);
+        opts.external_journal = true;
+        let mut dev = GrowFile::create(&image);
+        let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+        // A session as `extjournal::begin_session` starts one, with the
+        // journal file linked to the image's crash below.
+        let flag = linked_crash::flag();
+        let j = extjournal::create_journal_file(&journal, 1024, 1 << 16).unwrap();
+        ext.attach_external_journal(&mut dev, Box::new(Linked::follower(j, flag.clone())))
+            .unwrap();
+        for i in 0..40 {
+            add(&mut ext, &mut dev, &format!("f{i}"), &pattern(900, i));
+        }
+        ext.flush(&mut dev).unwrap();
+        add(&mut ext, &mut dev, "big", &big);
+        ext.flush(&mut dev).unwrap();
+        let groups = ext.layout.num_groups();
+        assert!(groups > 33, "{kind:?}: {groups} groups");
+        e2fsck_clean_with(&image, Some(&journal));
+        let dump = dumpe2fs_header(&image);
+        assert!(dump.contains("has_journal"), "{dump}");
+        assert!(dump.contains("meta_bg"), "{dump}");
+
+        // Crash: the next grow is committed to the journal (and the
+        // superblock flagged needs_recovery), and the machine stops.
+        add(&mut ext, &mut dev, "late", &late);
+        assert!(ext.layout.num_groups() > groups);
+        let mut cdev = Linked::leader(dev, 1, flag.clone());
+        ext.flush(&mut cdev).unwrap();
+        assert!(linked_crash::crashed(&flag));
+        drop(ext);
+        drop(cdev);
+        assert!(journal.exists());
+        assert!(dumpe2fs_header(&image).contains("needs_recovery"));
+
+        // A second copy of the crashed pair, for fstool's own recovery.
+        let image2 = dir.path().join("grow2.img");
+        let journal2 = extjournal::journal_path_for(&image2);
+        std::fs::copy(&image, &image2).unwrap();
+        std::fs::copy(&journal, &journal2).unwrap();
+
+        // e2fsck replays the grow from the journal file.
+        let o = run_e2fsck(&[
+            "-fy".as_ref(),
+            "-j".as_ref(),
+            journal.as_os_str(),
+            image.as_os_str(),
+        ]);
+        assert!(
+            matches!(o.status.code(), Some(0 | 1)),
+            "{kind:?}: e2fsck -fy -j: {}",
+            show(&o)
+        );
+        e2fsck_clean_with(&image, Some(&journal));
+        // fstool settles what e2fsck recovered.
+        {
+            let mut dev = GrowFile::open(&image);
+            let mut ext = Ext::open(&mut dev).unwrap();
+            extjournal::recover(&mut ext, &mut dev, &journal).unwrap();
+            assert!(ext.layout.num_groups() > groups);
+        }
+        assert!(!journal.exists());
+        e2fsck_clean(&image);
+        assert_eq!(debugfs_cat(&image, "/late"), late);
+        assert_eq!(debugfs_cat(&image, "/big"), big);
+
+        // fstool recovers the other copy by itself.
+        {
+            let mut dev = GrowFile::open(&image2);
+            let mut ext = Ext::open(&mut dev).unwrap();
+            assert!(ext.needs_recovery());
+            assert!(extjournal::recover(&mut ext, &mut dev, &journal2).unwrap());
+            assert!(ext.layout.num_groups() > groups);
+        }
+        assert!(!journal2.exists());
+        e2fsck_clean(&image2);
+        assert_eq!(debugfs_cat(&image2, "/late"), late);
+        assert_eq!(debugfs_cat(&image2, "/f39"), pattern(900, 39));
+        let dump = dumpe2fs_header(&image2);
+        assert!(!dump.contains("has_journal"), "{dump}");
+    }
 }
