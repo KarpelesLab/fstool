@@ -275,6 +275,9 @@ fn ext2_journals_only_when_asked() {
 
 /// `--no-journal` writes without the file; a directory the file cannot
 /// be created in is an error that names the flag.
+// Directory permissions are what make the journal file uncreatable;
+// Windows has no mode bits to clear.
+#[cfg(unix)]
 #[test]
 fn no_journal_flag_and_unwritable_directory() {
     use std::os::unix::fs::PermissionsExt;

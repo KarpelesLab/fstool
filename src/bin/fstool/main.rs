@@ -2738,10 +2738,6 @@ fn repack_layered_to_dst(
     use fstool::repack::{RepackSink, TarStreamSink};
     let _ = shrink; // sizing always derives from the model when no explicit size
 
-    // Pass 1 — build the metadata-only model. No file body is read here.
-    let model = MergeModel::build(&layers)?;
-    let analysis = model.analysis(block_size);
-
     // Resolve destination fs-type. With a layered source there's no source
     // "kind" to preserve — default to ext4 unless the dst extension says
     // tar.
@@ -2759,7 +2755,13 @@ fn repack_layered_to_dst(
         .unwrap_or_else(|| "ext4".to_string());
     let lower = target_fs.to_ascii_lowercase();
     require_fs_feature("repack", &lower)?;
+    // Refuse what the destination cannot be before reading any layer, so
+    // the refusal does not depend on whether the layers would merge.
     repack_check_options(&lower, bag)?;
+
+    // Pass 1 — build the metadata-only model. No file body is read here.
+    let model = MergeModel::build(&layers)?;
+    let analysis = model.analysis(block_size);
 
     let explicit = match size_arg {
         Some(s) => Some(fstool::spec::parse_size(s)?),
