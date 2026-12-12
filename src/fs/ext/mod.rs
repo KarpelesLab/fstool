@@ -19,6 +19,7 @@
 //! timestamps, -q = squash uids/perms). See `tests/ext2_genext2fs_compat.rs`
 //! for the diff harness once it lands.
 
+mod autogrow;
 pub mod build_plan;
 pub mod constants;
 pub mod csum;
@@ -188,6 +189,29 @@ pub struct FormatOpts {
     /// plus room for in-inode xattrs — which `inline_data` needs for
     /// its `system.data` marker.
     pub inode_size: u16,
+    /// When true, produce a volume that grows on demand: it starts as one
+    /// partial block group just big enough for the superblock, the
+    /// group's bitmaps and inode table, the root directory and
+    /// `lost+found`, and extends itself (and the device, through
+    /// [`BlockDevice::grow_to`]) whenever an allocation runs out of
+    /// room. `blocks_count`, `inodes_count`, `sparse_super2` and the
+    /// journal settings are ignored; `log_groups_per_flex` must be 0.
+    ///
+    /// The result is a standard ext2/ext4 the kernel and e2fsck accept:
+    /// `meta_bg` from the first descriptor block on, classic
+    /// `sparse_super` backups and no `resize_inode`, which is what lets
+    /// a group be appended without moving anything. ext3 is refused
+    /// (an autogrow volume carries no internal journal), and an ext4
+    /// one is written without a journal. Off by default.
+    pub autogrow: bool,
+    /// Blocks per group of an `autogrow` volume: a multiple of 8 in
+    /// `256..=8 * block_size`; 0 (the default) means `8 * block_size`,
+    /// what mke2fs uses. Ignored otherwise.
+    pub blocks_per_group: u32,
+    /// Inodes per group of an `autogrow` volume, rounded up to whole
+    /// inode-table blocks; 0 (the default) gives one inode per 16 KiB of
+    /// group, mke2fs's default ratio. Ignored otherwise.
+    pub inodes_per_group: u32,
 }
 
 impl Default for FormatOpts {
@@ -212,6 +236,9 @@ impl Default for FormatOpts {
             metadata_csum_seed: false,
             prezeroed: false,
             inode_size: constants::INODE_SIZE_DYNAMIC,
+            autogrow: false,
+            blocks_per_group: 0,
+            inodes_per_group: 0,
         }
     }
 }
@@ -245,6 +272,9 @@ impl FormatOpts {
     /// - `inode_size` (u16, power of two in 128..=block_size)
     /// - `volume_label` (string, ≤ 16 bytes; longer is rejected)
     /// - `create_lost_found` (bool)
+    /// - `autogrow` (bool)
+    /// - `blocks_per_group` (u32, autogrow only)
+    /// - `inodes_per_group` (u32, autogrow only)
     ///
     /// Leaves `kind` and `uuid` alone — those are set by the caller
     /// (the CLI's `--type` flag drives `kind`; the spec doesn't
@@ -298,6 +328,15 @@ impl FormatOpts {
         }
         if let Some(v) = map.take_bool("create_lost_found")? {
             self.create_lost_found = v;
+        }
+        if let Some(v) = map.take_bool("autogrow")? {
+            self.autogrow = v;
+        }
+        if let Some(v) = map.take_u32("blocks_per_group")? {
+            self.blocks_per_group = v;
+        }
+        if let Some(v) = map.take_u32("inodes_per_group")? {
+            self.inodes_per_group = v;
         }
         if let Some(label) = map.take_label::<16>("volume_label", 0)? {
             self.volume_label = label;
@@ -467,6 +506,9 @@ pub struct Ext {
     /// whole parent directory for the name it just appended. Cleared
     /// with [`Self::path_cache`].
     last_created: Option<(String, u32)>,
+    /// Grow-on-demand state, `Some` when this volume extends itself (and
+    /// its device) as allocations run out of room. See [`autogrow`].
+    autogrow: Option<autogrow::AutoGrow>,
 }
 
 /// Most directory paths [`Ext::path_cache`] holds before it starts over.
@@ -506,6 +548,9 @@ impl Ext {
     /// `/lost+found` if requested in `opts`).
     pub fn format_with(dev: &mut dyn BlockDevice, opts: &FormatOpts) -> Result<Self> {
         opts.check_flex_bg()?;
+        if opts.autogrow {
+            autogrow::check_opts(opts)?;
+        }
         // Pre-compute the sparse-super mode and the `s_backup_bgs` pair so
         // both the layout planner and the on-disk superblock agree on
         // which groups carry SB+GDT backups.
@@ -514,7 +559,7 @@ impl Ext {
         // two backup groups (`[1, last]` matches mke2fs's default). Probe
         // the layout once with All to get `num_groups`, then replan with
         // the real mode if sparse_super2 is on.
-        let (sparse_mode, backup_bgs) = if opts.sparse_super2 {
+        let (sparse_mode, backup_bgs) = if opts.sparse_super2 && !opts.autogrow {
             // First pass: just need group count.
             let probe = layout::plan_layout_sized(
                 opts.block_size,
@@ -539,15 +584,19 @@ impl Ext {
         } else {
             (layout::SparseSuperMode::All, [0, 0])
         };
-        let layout = layout::plan_layout_sized(
-            opts.block_size,
-            opts.blocks_count,
-            opts.inodes_count,
-            sparse_mode,
-            opts.log_groups_per_flex,
-            opts.use_64bit,
-            opts.inode_size,
-        )?;
+        let layout = if opts.autogrow {
+            autogrow::initial_layout(opts)?
+        } else {
+            layout::plan_layout_sized(
+                opts.block_size,
+                opts.blocks_count,
+                opts.inodes_count,
+                sparse_mode,
+                opts.log_groups_per_flex,
+                opts.use_64bit,
+                opts.inode_size,
+            )?
+        };
         // `inline_data` needs the `system.data` marker xattr *inside* the
         // inode: the kernel's inline-data probe (`ext4_find_inline_data_nolock`)
         // only looks at the in-inode xattr area, so with 128-byte inodes
@@ -560,6 +609,9 @@ impl Ext {
             )));
         }
         let total_bytes = layout.blocks_count as u64 * layout.block_size as u64;
+        if opts.autogrow && dev.total_size() < total_bytes && dev.can_grow() {
+            dev.grow_to(total_bytes)?;
+        }
         if dev.total_size() < total_bytes {
             return Err(crate::Error::InvalidArgument(format!(
                 "ext: device has {} bytes, need {total_bytes}",
@@ -686,6 +738,7 @@ impl Ext {
             bootstrap: true,
             path_cache: std::collections::HashMap::new(),
             last_created: None,
+            autogrow: None,
         };
 
         // Set feature flags up front — before create_root / create_lost_found
@@ -719,11 +772,21 @@ impl Ext {
             // kernel indexes later; 0 would mean the legacy hash.
             ext.sb.def_hash_version = htree::DX_HASH_HALF_MD4;
         }
-        if opts.sparse_super {
+        if opts.sparse_super || opts.autogrow {
             ext.sb.feature_ro_compat |= constants::feature::RO_COMPAT_SPARSE_SUPER;
         }
-        if opts.kind.has_journal() {
+        if opts.kind.has_journal() && !opts.autogrow {
             ext.sb.feature_compat |= constants::feature::COMPAT_HAS_JOURNAL;
+        }
+        if opts.autogrow {
+            // Every descriptor block in its meta group (`s_first_meta_bg`
+            // stays 0): the layout the planner produced and the one
+            // that lets groups be appended in place. See `autogrow`.
+            ext.sb.feature_incompat |= constants::feature::INCOMPAT_META_BG;
+            ext.autogrow = Some(
+                autogrow::AutoGrow::new(dev, &ext.sb)
+                    .with_reserved(opts.reserved_blocks_percent as u64, 100),
+            );
         }
         // flex_bg: when log_groups_per_flex != 0 the layout planner has
         // already packed metadata into the first group of each flex unit;
@@ -756,7 +819,7 @@ impl Ext {
         // its own feature word so both bits *could* be set. We only flip
         // the sparse_super2 bit; the on-disk `s_backup_bgs` array carries
         // the actual group numbers.
-        if opts.sparse_super2 {
+        if opts.sparse_super2 && !opts.autogrow {
             ext.sb.feature_compat |= constants::feature::COMPAT_SPARSE_SUPER2;
             ext.sb.backup_bgs = backup_bgs;
         }
@@ -802,7 +865,7 @@ impl Ext {
 
         // Optional journal (ext3 / ext4). JBD2 requires a minimum of 1024
         // blocks; smaller journals are rejected by the kernel + e2fsck.
-        if opts.kind.has_journal() {
+        if opts.kind.has_journal() && !opts.autogrow {
             let blocks = if opts.journal_blocks == 0 {
                 1024
             } else {
@@ -2216,6 +2279,11 @@ impl Ext {
         if let Some(ino) = self.scan_free_inode(first, cursor.saturating_sub(1)) {
             return Ok(ino);
         }
+        // An autogrow volume appends a group (inodes come with groups)
+        // and retries; the new group's inodes are all free.
+        if self.autogrow_for_inodes()? {
+            return self.alloc_inode();
+        }
         Err(crate::Error::Unsupported(format!(
             "ext: out of inodes (max {})",
             self.layout.inodes_count
@@ -2317,6 +2385,11 @@ impl Ext {
                 self.alloc_group_hint = gi + 1;
             }
         }
+        // An autogrow volume lengthens its last group (or appends one)
+        // and retries; the growth always adds free data blocks.
+        if self.autogrow_for_blocks()? {
+            return self.alloc_data_block();
+        }
         Err(crate::Error::Unsupported(
             "ext: filesystem has no free data blocks".into(),
         ))
@@ -2356,6 +2429,9 @@ impl Ext {
     /// updates ride a real journal transaction (descriptor + data + commit);
     /// otherwise they go straight to the device (ext2 path).
     fn flush_metadata(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
+        // A volume that grew since the last flush must have its device
+        // cover the new groups before their metadata lands there.
+        self.autogrow_sync_dev(dev)?;
         // Stamp dir-block checksum tails into `data_blocks` before we
         // serialise the metadata image set; the journal must carry the
         // checksum-stamped versions.
@@ -3082,7 +3158,10 @@ impl Ext {
                     0
                 } else {
                     allocated_data += 1;
-                    self.alloc_data_block()?
+                    let blk = self.alloc_data_block()?;
+                    // The block may lie past the device's old end.
+                    self.autogrow_sync_dev(dev)?;
+                    blk
                 };
                 data_blocks.push(phys);
                 let extends = matches!(run, Some((p, from)) if phys != 0
@@ -3528,6 +3607,7 @@ impl Ext {
         } else {
             // Slow symlink: target gets a data block.
             let blk = self.alloc_data_block()?;
+            self.autogrow_sync_dev(dev)?;
             inode.block[0] = blk;
             inode.blocks_512 = bs / 512;
             let mut buf = vec![0u8; bs as usize];
@@ -4580,6 +4660,7 @@ impl Ext {
         // bitmap of every candidate across all groups, so starting at
         // the first non-reserved inode is always safe.
         let next_inode = sb.first_ino;
+        let autogrow = autogrow::AutoGrow::detect(&sb, dev);
 
         // Infer kind from feature flags on the parsed superblock so reads
         // post-open know whether to expect extent trees or indirect blocks.
@@ -4621,6 +4702,7 @@ impl Ext {
             bootstrap: false,
             path_cache: std::collections::HashMap::new(),
             last_created: None,
+            autogrow,
         })
     }
 
@@ -5140,6 +5222,7 @@ impl Ext {
         let bs = self.layout.block_size;
         let mut block = xattr::encode_block(xattrs, bs as usize)?;
         let block_num = self.alloc_data_block()?;
+        self.autogrow_sync_dev(dev)?;
         if self.has_metadata_csum() {
             xattr::stamp_checksum(&mut block, self.csum_seed(), block_num as u64);
         }
@@ -6037,7 +6120,18 @@ impl crate::fs::Filesystem for Ext {
         self.set_xattrs(dev, ino, &converted)
     }
 
+    fn grows_on_demand(&self) -> bool {
+        self.autogrow.as_ref().is_some_and(|a| a.device_can_grow())
+    }
+
     fn statfs(&mut self, _dev: &mut dyn BlockDevice) -> Result<crate::fs::StatFs> {
+        // An autogrow volume changes size between flushes, which is when
+        // the superblock counts are otherwise brought up to date: count
+        // from the live bitmaps so the totals and the free figures
+        // describe the same geometry.
+        if self.autogrow.is_some() {
+            self.recompute_free_counts();
+        }
         let sb = &self.sb;
         Ok(crate::fs::StatFs {
             block_size: self.layout.block_size,

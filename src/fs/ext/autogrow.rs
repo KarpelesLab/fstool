@@ -1,0 +1,758 @@
+//! ext volumes that grow on demand ([`super::FormatOpts::autogrow`]).
+//!
+//! ## Layout
+//!
+//! An autogrow volume starts as a single partial block group and only
+//! ever grows at its end, so nothing already written has to move. That
+//! rules out the classic contiguous group descriptor table (it would
+//! outgrow the space after group 0's superblock) and the `resize_inode`
+//! reserve (finite). Instead the volume is `meta_bg` from the first
+//! descriptor block on (`s_first_meta_bg = 0`): the descriptors of meta
+//! group `m` — groups `m * D .. (m + 1) * D` with `D = block_size /
+//! desc_size` — live in one block kept in that meta group's first,
+//! second and last groups. Superblock backups follow classic
+//! `sparse_super` (groups 1 and powers of 3, 5, 7), a rule that does not
+//! depend on the group count, so appending a group never moves a backup.
+//! Every group holds its own bitmaps and inode table (no `flex_bg`).
+//!
+//! ## Growing
+//!
+//! The two allocation choke points ([`Ext::alloc_data_block`] and
+//! [`Ext::alloc_inode`]) call in here when they run out. Blocks are
+//! added by lengthening the last group, up to `blocks_per_group`, and
+//! then by appending groups, in steps of a sixteenth of the volume
+//! (1 MiB to 64 MiB) to keep metadata churn down. Inodes only come with
+//! new groups, so running out of them fills the last group and appends
+//! one; the filled range is a sparse hole until used, but it does count
+//! towards the image's apparent size, so a volume meant for many small
+//! files wants a generous `inodes_per_group`. The in-memory geometry changes at once; the device is extended
+//! lazily by [`Ext::autogrow_sync_dev`], which every path that writes a
+//! freshly allocated block (and every flush) calls first.
+//!
+//! A new group's inode table lands on space the device did not have
+//! before, which reads as zeros, so its descriptor says
+//! `ITABLE_ZEROED` honestly. Where the device was already larger (a
+//! fixed-size device the volume grows inside, or a file left longer by
+//! an earlier session), the table is zeroed explicitly first.
+//!
+//! ## Recognising an autogrow volume on reopen
+//!
+//! No marker is stored. Any free superblock byte the kernel ignores
+//! today may be claimed by a future feature, and the fields it tolerates
+//! (`s_last_mounted`, `s_mount_opts`) are rewritten or parsed by it.
+//! Instead [`Ext::open`] treats the layout itself as the signature:
+//! `meta_bg` with `s_first_meta_bg == 0`, no `resize_inode` reserve, no
+//! `flex_bg` and no `sparse_super2` is exactly the shape this module
+//! can append groups to, and a device that can grow is the other half
+//! of the condition. A volume mke2fs made that way (`-O
+//! meta_bg,^resize_inode,^flex_bg`) is grown just as correctly; a
+//! caller that wants a fixed size uses [`Ext::set_autogrow`] to turn
+//! growth off (or on, for a device that cannot grow but has room).
+
+use super::group::{BG_INODE_ZEROED, GroupDesc, clear_bit, set_bit};
+use super::layout::{self, Layout};
+use super::{Ext, FormatOpts, FsKind, GroupState, constants};
+use crate::Result;
+use crate::block::BlockDevice;
+
+/// Bytes of group per inode when `inodes_per_group` is left at 0:
+/// mke2fs's default `inode_ratio`.
+const INODE_RATIO: u64 = 16 * 1024;
+/// Growth step bounds: a sixteenth of the current size, within these.
+const MIN_STEP_BYTES: u64 = 1 << 20;
+const MAX_STEP_BYTES: u64 = 64 << 20;
+/// Data blocks an appended group holds at the least, besides its
+/// metadata.
+const MIN_GROUP_DATA_BLOCKS: u32 = 16;
+
+/// Grow-on-demand state of an open volume.
+#[derive(Debug, Clone)]
+pub(crate) struct AutoGrow {
+    /// Bytes the device is known to have: the size the last
+    /// [`Ext::autogrow_sync_dev`] left it at.
+    dev_bytes: u64,
+    /// Whether the device itself can be extended. When not, the volume
+    /// only grows into room the device already has.
+    can_grow: bool,
+    /// Largest `s_blocks_count` the volume may reach.
+    limit_blocks: u64,
+    /// `s_r_blocks_count / s_blocks_count` when growth was enabled,
+    /// kept as a fraction so the reserve scales without drifting.
+    reserved: (u64, u64),
+    /// Inode tables `(first block, blocks)` of groups appended since the
+    /// last device sync, which must read as zeros before the next flush.
+    unzeroed_itables: Vec<(u32, u32)>,
+}
+
+impl AutoGrow {
+    /// Growth state for a volume of `sb`'s geometry on `dev`.
+    pub(crate) fn new(dev: &dyn BlockDevice, sb: &super::superblock::Superblock) -> Self {
+        let bs = sb.block_size() as u64;
+        let dev_bytes = dev.total_size();
+        let can_grow = dev.can_grow();
+        let limit_blocks = if can_grow {
+            u32::MAX as u64
+        } else {
+            (dev_bytes / bs).min(u32::MAX as u64)
+        };
+        Self {
+            dev_bytes,
+            can_grow,
+            limit_blocks,
+            reserved: (sb.r_blocks_count as u64, (sb.blocks_count as u64).max(1)),
+            unzeroed_itables: Vec::new(),
+        }
+    }
+
+    /// Growth state for an opened volume, when its layout is one this
+    /// module can append to and its device can grow (see the module
+    /// docs for why the layout is the signature).
+    pub(crate) fn detect(
+        sb: &super::superblock::Superblock,
+        dev: &dyn BlockDevice,
+    ) -> Option<Self> {
+        (layout_can_grow(sb) && dev.can_grow()).then(|| Self::new(dev, sb))
+    }
+
+    /// Keep the reserve at exactly `num / den` of the volume as it grows
+    /// (the format-time percentage), rather than the ratio of the
+    /// rounded-down initial counts.
+    pub(crate) fn with_reserved(mut self, num: u64, den: u64) -> Self {
+        self.reserved = (num, den.max(1));
+        self
+    }
+
+    /// Whether the device extends itself as the volume grows.
+    pub(crate) fn device_can_grow(&self) -> bool {
+        self.can_grow
+    }
+}
+
+/// Whether `sb` describes a layout groups can be appended to in place:
+/// every descriptor block in its own meta group, no reserved GDT, every
+/// group's metadata inside the group, backups fixed by group number.
+fn layout_can_grow(sb: &super::superblock::Superblock) -> bool {
+    use constants::feature as f;
+    sb.first_meta_bg() == Some(0)
+        && sb.feature_compat & (f::COMPAT_RESIZE_INODE | f::COMPAT_SPARSE_SUPER2) == 0
+        && sb.feature_incompat & f::INCOMPAT_FLEX_BG == 0
+        && sb.reserved_gdt_blocks == 0
+        && sb.blocks_per_group.is_multiple_of(8)
+        && sb.blocks_per_group <= 8 * sb.block_size()
+}
+
+/// Reject option combinations an autogrow volume cannot honour.
+pub(crate) fn check_opts(opts: &FormatOpts) -> Result<()> {
+    if opts.kind == FsKind::Ext3 {
+        return Err(crate::Error::InvalidArgument(
+            "ext: an autogrow volume carries no internal journal; use ext2 or ext4".into(),
+        ));
+    }
+    if opts.log_groups_per_flex != 0 {
+        return Err(crate::Error::InvalidArgument(
+            "ext: autogrow keeps each group's metadata inside the group; \
+             log_groups_per_flex must be 0"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The initial layout of an autogrow volume: one partial group with
+/// room for the root directory and (if asked for) `lost+found`.
+pub(crate) fn initial_layout(opts: &FormatOpts) -> Result<Layout> {
+    let bs = opts.block_size;
+    let bpg = if opts.blocks_per_group == 0 {
+        bs.saturating_mul(8)
+    } else {
+        opts.blocks_per_group
+    };
+    // Inodes fill whole table blocks and whole bitmap bytes.
+    let per_block = (bs / (opts.inode_size as u32).max(1)).max(1);
+    let unit = per_block.max(8);
+    let ipg = if opts.inodes_per_group == 0 {
+        let by_ratio = (bpg as u64 * bs as u64 / INODE_RATIO) as u32;
+        let cap = bs.saturating_mul(8) / unit * unit;
+        by_ratio.clamp(16, cap.max(16)).div_ceil(unit) * unit
+    } else {
+        opts.inodes_per_group.div_ceil(unit).saturating_mul(unit)
+    };
+    // Root's one block, and lost+found's 16 KiB plus a possible
+    // indirect block; anything more is grown into.
+    let mut data = 1;
+    if opts.create_lost_found {
+        data += 16384u32.div_ceil(bs) + 1;
+    }
+    layout::plan_autogrow(bs, bpg, ipg, opts.inode_size, opts.use_64bit, data)
+}
+
+impl Ext {
+    /// Whether this volume grows on demand: allocations that run out of
+    /// room extend the volume (and, when it can, the device) instead of
+    /// failing.
+    pub fn is_autogrow(&self) -> bool {
+        self.autogrow.is_some()
+    }
+
+    /// Turn growing on demand on or off for this open volume.
+    ///
+    /// [`Ext::open`] turns it on by itself for a volume laid out the way
+    /// [`FormatOpts::autogrow`] lays it out, on a device that can grow;
+    /// this overrides that. Enabled on a device that cannot grow, the
+    /// volume grows only into the room the device already has. Enabling
+    /// fails with [`crate::Error::Unsupported`] for any other layout
+    /// (classic descriptor table, `resize_inode`, `flex_bg`,
+    /// `sparse_super2`), where appending a group would mean moving
+    /// metadata.
+    pub fn set_autogrow(&mut self, dev: &mut dyn BlockDevice, enable: bool) -> Result<()> {
+        if !enable {
+            self.autogrow = None;
+            return Ok(());
+        }
+        if !layout_can_grow(&self.sb) {
+            return Err(crate::Error::Unsupported(
+                "ext: only a meta_bg volume with s_first_meta_bg = 0 and no resize_inode, \
+                 flex_bg or sparse_super2 can grow in place"
+                    .into(),
+            ));
+        }
+        if self.autogrow.is_none() {
+            self.autogrow = Some(AutoGrow::new(dev, &self.sb));
+        }
+        Ok(())
+    }
+
+    /// Make the device cover the volume's current geometry, and zero
+    /// the inode tables of groups appended since the last call where
+    /// they overlap what the device held before. Cheap when nothing
+    /// grew; a no-op for a volume that does not grow on demand.
+    pub(crate) fn autogrow_sync_dev(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
+        let Some(ag) = self.autogrow.as_mut() else {
+            return Ok(());
+        };
+        let bs = self.layout.block_size as u64;
+        let need = self.layout.blocks_count as u64 * bs;
+        if need <= ag.dev_bytes && ag.unzeroed_itables.is_empty() {
+            return Ok(());
+        }
+        let before = dev.total_size();
+        if need > before {
+            dev.grow_to(need)?;
+        }
+        for &(start, blocks) in &ag.unzeroed_itables {
+            let off = start as u64 * bs;
+            let stale_end = (off + blocks as u64 * bs).min(before);
+            if stale_end > off {
+                dev.zero_range(off, stale_end - off)?;
+            }
+        }
+        ag.unzeroed_itables.clear();
+        ag.dev_bytes = before.max(need);
+        Ok(())
+    }
+
+    /// Room for at least one more data block, if this volume grows on
+    /// demand and has not reached its limit: lengthen the last group, or
+    /// append one when it is full. `Ok(false)` leaves the caller's
+    /// out-of-space error standing.
+    pub(super) fn autogrow_for_blocks(&mut self) -> Result<bool> {
+        let Some(room) = self.autogrow_room() else {
+            return Ok(false);
+        };
+        let bpg = self.layout.blocks_per_group;
+        let last_len = self.last_group_len();
+        let step = self.grow_step_blocks();
+        if last_len < bpg {
+            let add = step.min((bpg - last_len) as u64).min(room) as u32;
+            if add == 0 {
+                return Ok(false);
+            }
+            self.extend_last_group(last_len + add);
+            return Ok(true);
+        }
+        Ok(self.append_group(step, room))
+    }
+
+    /// Room for at least one more inode, if this volume grows on demand:
+    /// fill the last group out to `blocks_per_group` and append a group,
+    /// whose inodes are all free.
+    pub(super) fn autogrow_for_inodes(&mut self) -> Result<bool> {
+        let Some(room) = self.autogrow_room() else {
+            return Ok(false);
+        };
+        let bpg = self.layout.blocks_per_group;
+        let fill = (bpg - self.last_group_len()) as u64;
+        let g = self.layout.num_groups();
+        let meta = self
+            .layout
+            .appended_group_meta_blocks(g, self.group_gets_backup(g)) as u64;
+        // Check the whole move fits before making any of it.
+        if room < fill + meta + MIN_GROUP_DATA_BLOCKS as u64 {
+            return Ok(false);
+        }
+        if fill > 0 {
+            self.extend_last_group(bpg);
+        }
+        let step = self.grow_step_blocks();
+        Ok(self.append_group(step, room - fill))
+    }
+
+    /// Blocks the volume may still grow by, or `None` when it does not
+    /// grow on demand.
+    fn autogrow_room(&self) -> Option<u64> {
+        let ag = self.autogrow.as_ref()?;
+        Some(
+            ag.limit_blocks
+                .saturating_sub(self.layout.blocks_count as u64),
+        )
+    }
+
+    fn last_group_len(&self) -> u32 {
+        self.layout
+            .groups
+            .last()
+            .map_or(0, |g| g.end_block + 1 - g.start_block)
+    }
+
+    /// How far one growth step goes: a sixteenth of the volume, at least
+    /// 1 MiB and at most 64 MiB.
+    fn grow_step_blocks(&self) -> u64 {
+        let bs = self.layout.block_size as u64;
+        let size = self.layout.blocks_count as u64 * bs;
+        ((size / 16).clamp(MIN_STEP_BYTES, MAX_STEP_BYTES) / bs).max(1)
+    }
+
+    /// Whether group `g` carries a superblock backup: group 0 always;
+    /// with `sparse_super` groups 1 and powers of 3, 5 and 7, otherwise
+    /// every group. Neither rule depends on the group count.
+    fn group_gets_backup(&self, g: u32) -> bool {
+        let sparse = self.sb.feature_ro_compat & constants::feature::RO_COMPAT_SPARSE_SUPER != 0;
+        g == 0 || !sparse || layout::group_has_sparse_super(g)
+    }
+
+    /// Lengthen the last group to `new_len` blocks. The bits for the new
+    /// blocks were padding (set); clearing them makes the blocks free,
+    /// while the bits past the new end stay set, as e2fsck requires.
+    fn extend_last_group(&mut self, new_len: u32) {
+        let old_len = self.last_group_len();
+        let old_blocks = self.layout.blocks_count;
+        self.layout.extend_last_group(new_len);
+        let gi = self.groups.len() - 1;
+        let g = &mut self.groups[gi];
+        for bit in old_len..new_len {
+            clear_bit(&mut g.block_bitmap, bit);
+        }
+        g.dirty = true;
+        self.alloc_group_hint = self.alloc_group_hint.min(gi);
+        self.after_grow(old_blocks);
+    }
+
+    /// Append a group of `step` data blocks (within its metadata,
+    /// `blocks_per_group` and `room`) after the full last group.
+    /// `false` when the counts would overflow or there is no room.
+    fn append_group(&mut self, step: u64, room: u64) -> bool {
+        let g = self.layout.num_groups();
+        let ipg = self.layout.inodes_per_group;
+        if (g as u64 + 1) * ipg as u64 > u32::MAX as u64 {
+            return false;
+        }
+        let has_sb = self.group_gets_backup(g);
+        let meta = self.layout.appended_group_meta_blocks(g, has_sb) as u64;
+        let min_len = meta + MIN_GROUP_DATA_BLOCKS as u64;
+        let len = (meta + step)
+            .max(min_len)
+            .min(self.layout.blocks_per_group as u64)
+            .min(room);
+        if len < min_len {
+            return false;
+        }
+        let old_blocks = self.layout.blocks_count;
+        let gl = self.layout.push_group(has_sb, len as u32);
+
+        let bs = self.layout.block_size;
+        let mut block_bitmap = vec![0u8; bs as usize];
+        for bit in 0..gl.data_start - gl.start_block {
+            set_bit(&mut block_bitmap, bit);
+        }
+        for bit in len as u32..bs * 8 {
+            set_bit(&mut block_bitmap, bit);
+        }
+        let mut inode_bitmap = vec![0u8; bs as usize];
+        for bit in ipg..bs * 8 {
+            set_bit(&mut inode_bitmap, bit);
+        }
+        let mut desc = GroupDesc {
+            block_bitmap: gl.block_bitmap,
+            inode_bitmap: gl.inode_bitmap,
+            inode_table: gl.inode_table,
+            ..GroupDesc::default()
+        };
+        if self.has_group_desc_csum() {
+            // Zero once `autogrow_sync_dev` has run, which every flush
+            // does before it writes this descriptor.
+            desc.flags |= BG_INODE_ZEROED;
+        }
+        self.groups.push(GroupState {
+            block_bitmap,
+            inode_bitmap,
+            desc,
+            next_free_block_bit: 0,
+            zero_itable_from: None,
+            dirty: true,
+        });
+        self.sb.inodes_count = self.layout.inodes_count;
+        if let Some(ag) = self.autogrow.as_mut() {
+            ag.unzeroed_itables
+                .push((gl.inode_table, self.layout.inode_table_blocks));
+        }
+        self.after_grow(old_blocks);
+        true
+    }
+
+    /// Superblock bookkeeping common to both kinds of growth: the new
+    /// block count and the reserve scaled to it.
+    fn after_grow(&mut self, old_blocks: u32) {
+        debug_assert!(self.layout.blocks_count > old_blocks);
+        self.sb.blocks_count = self.layout.blocks_count;
+        if let Some(ag) = &self.autogrow {
+            let (num, den) = ag.reserved;
+            self.sb.r_blocks_count = (self.layout.blocks_count as u64 * num / den) as u32;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::FileMeta;
+    use crate::io::{self, Read, Seek, SeekFrom, Write};
+
+    /// In-memory device that grows only through `grow_to`, like a file
+    /// would through `set_len`: writes and reads past the end fail, so
+    /// a missed device sync shows up as an error.
+    #[derive(Debug, Default)]
+    struct GrowDev {
+        buf: Vec<u8>,
+        pos: u64,
+        grows: u32,
+    }
+
+    impl Read for GrowDev {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let start = (self.pos as usize).min(self.buf.len());
+            let n = out.len().min(self.buf.len() - start);
+            out[..n].copy_from_slice(&self.buf[start..start + n]);
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Write for GrowDev {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let start = self.pos as usize;
+            if start + data.len() > self.buf.len() {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "past end"));
+            }
+            self.buf[start..start + data.len()].copy_from_slice(data);
+            self.pos += data.len() as u64;
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for GrowDev {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.pos = match pos {
+                SeekFrom::Start(n) => n,
+                SeekFrom::End(d) => (self.buf.len() as i64 + d) as u64,
+                SeekFrom::Current(d) => (self.pos as i64 + d) as u64,
+            };
+            Ok(self.pos)
+        }
+    }
+
+    impl BlockDevice for GrowDev {
+        fn block_size(&self) -> u32 {
+            512
+        }
+        fn total_size(&self) -> u64 {
+            self.buf.len() as u64
+        }
+        fn sync(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn can_grow(&self) -> bool {
+            true
+        }
+        fn grow_to(&mut self, new_size: u64) -> Result<()> {
+            if new_size > self.buf.len() as u64 {
+                self.buf.resize(new_size as usize, 0);
+                self.grows += 1;
+            }
+            Ok(())
+        }
+    }
+
+    fn meta() -> FileMeta {
+        FileMeta {
+            mode: 0o644,
+            ..FileMeta::default()
+        }
+    }
+
+    /// 1 KiB blocks, 256-block groups, 16 inodes per group: a meta
+    /// group is 32 groups (8 MiB), so tests cross it cheaply.
+    fn small_opts(kind: FsKind) -> FormatOpts {
+        FormatOpts {
+            kind,
+            block_size: 1024,
+            autogrow: true,
+            blocks_per_group: 256,
+            inodes_per_group: 16,
+            prezeroed: true,
+            ..FormatOpts::default()
+        }
+    }
+
+    fn read_all(ext: &Ext, dev: &mut dyn BlockDevice, path: &str) -> Vec<u8> {
+        let ino = ext.path_to_inode(dev, path).unwrap();
+        let mut r = ext.open_file_reader(dev, ino).unwrap();
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    /// Free counts and totals agree with the bitmaps, and the device
+    /// covers the volume.
+    fn check_consistent(ext: &mut Ext, dev: &GrowDev) {
+        let bs = ext.layout.block_size as u64;
+        assert_eq!(dev.total_size(), ext.sb.blocks_count as u64 * bs);
+        assert_eq!(ext.sb.blocks_count, ext.layout.blocks_count);
+        assert_eq!(
+            ext.sb.inodes_count,
+            ext.layout.inodes_per_group * ext.layout.num_groups()
+        );
+        assert_eq!(ext.groups.len(), ext.layout.groups.len());
+        let free_before = ext.sb.free_blocks_count;
+        ext.recompute_free_counts();
+        assert_eq!(free_before, ext.sb.free_blocks_count);
+    }
+
+    #[test]
+    fn format_is_small_and_meta_bg() {
+        let mut dev = GrowDev::default();
+        let ext = Ext::format_with(&mut dev, &small_opts(FsKind::Ext4)).unwrap();
+        let f = constants::feature::INCOMPAT_META_BG;
+        assert_ne!(ext.sb.feature_incompat & f, 0);
+        assert_eq!(ext.sb.first_meta_bg(), Some(0));
+        assert_eq!(
+            ext.sb.feature_compat & constants::feature::COMPAT_HAS_JOURNAL,
+            0
+        );
+        assert_eq!(ext.layout.num_groups(), 1);
+        assert!(ext.sb.blocks_count < 64, "{}", ext.sb.blocks_count);
+        assert_eq!(dev.total_size(), ext.sb.blocks_count as u64 * 1024);
+        assert!(ext.is_autogrow());
+        assert!(crate::fs::Filesystem::grows_on_demand(&ext));
+    }
+
+    #[test]
+    fn default_geometry_is_small() {
+        let mut dev = GrowDev::default();
+        let opts = FormatOpts {
+            kind: FsKind::Ext4,
+            block_size: 4096,
+            inode_size: 256,
+            autogrow: true,
+            prezeroed: true,
+            ..FormatOpts::default()
+        };
+        let ext = Ext::format_with(&mut dev, &opts).unwrap();
+        assert_eq!(ext.sb.blocks_per_group, 32768);
+        assert_eq!(ext.sb.inodes_per_group, 8192);
+        // Superblock + descriptor + bitmaps + 512-block inode table +
+        // a few directory blocks.
+        assert!(dev.total_size() < 3 << 20, "{}", dev.total_size());
+    }
+
+    #[test]
+    fn rejects_ext3_and_flex_bg() {
+        let mut dev = GrowDev::default();
+        assert!(Ext::format_with(&mut dev, &small_opts(FsKind::Ext3)).is_err());
+        let opts = FormatOpts {
+            log_groups_per_flex: 2,
+            ..small_opts(FsKind::Ext4)
+        };
+        assert!(Ext::format_with(&mut dev, &opts).is_err());
+    }
+
+    #[test]
+    fn grows_across_meta_group_and_reopens() {
+        for kind in [FsKind::Ext2, FsKind::Ext4] {
+            let mut dev = GrowDev::default();
+            let mut ext = Ext::format_with(&mut dev, &small_opts(kind)).unwrap();
+            let initial = dev.total_size();
+
+            // Many small files: inodes run out every 16, forcing
+            // groups to be filled and appended.
+            for i in 0..60u32 {
+                let body = format!("file {i}\n").into_bytes();
+                ext.add_file_to_streaming(
+                    &mut dev,
+                    constants::INO_ROOT_DIR,
+                    format!("f{i}").as_bytes(),
+                    &mut body.as_slice(),
+                    body.len() as u64,
+                    meta(),
+                )
+                .unwrap();
+            }
+            // A 9 MiB file: more than one 32-group meta group of
+            // 256 KiB groups.
+            let big: Vec<u8> = (0..9u32 << 20).map(|i| (i % 251) as u8).collect();
+            ext.add_file_to_streaming(
+                &mut dev,
+                constants::INO_ROOT_DIR,
+                b"big",
+                &mut big.as_slice(),
+                big.len() as u64,
+                meta(),
+            )
+            .unwrap();
+            // Inode growth alone filled whole groups.
+            assert!(ext.layout.num_groups() >= 4);
+            ext.flush(&mut dev).unwrap();
+            assert!(dev.total_size() > initial);
+            assert!(ext.layout.num_groups() > 33, "{}", ext.layout.num_groups());
+            assert!(ext.layout.gdt_blocks >= 2);
+            check_consistent(&mut ext, &dev);
+
+            // Reopen: still autogrow, contents intact, keeps growing.
+            let mut ext = Ext::open(&mut dev).unwrap();
+            assert!(ext.is_autogrow());
+            assert_eq!(read_all(&ext, &mut dev, "/big"), big);
+            assert_eq!(read_all(&ext, &mut dev, "/f59"), b"file 59\n");
+            let groups_before = ext.layout.num_groups();
+            for i in 0..40u32 {
+                let body = vec![i as u8; 3000];
+                ext.add_file_to_streaming(
+                    &mut dev,
+                    constants::INO_ROOT_DIR,
+                    format!("g{i}").as_bytes(),
+                    &mut body.as_slice(),
+                    body.len() as u64,
+                    meta(),
+                )
+                .unwrap();
+            }
+            ext.flush(&mut dev).unwrap();
+            assert!(ext.layout.num_groups() > groups_before);
+            check_consistent(&mut ext, &dev);
+            let ext = Ext::open(&mut dev).unwrap();
+            assert_eq!(read_all(&ext, &mut dev, "/g39"), vec![39u8; 3000]);
+            assert_eq!(read_all(&ext, &mut dev, "/big"), big);
+        }
+    }
+
+    #[test]
+    fn grows_through_file_handles() {
+        use crate::fs::Filesystem;
+        let mut dev = GrowDev::default();
+        let mut ext = Ext::format_with(&mut dev, &small_opts(FsKind::Ext4)).unwrap();
+        let path = std::path::Path::new("/h");
+        let chunk = vec![0x5Au8; 64 * 1024];
+        {
+            let flags = crate::fs::OpenFlags {
+                create: true,
+                ..crate::fs::OpenFlags::default()
+            };
+            let mut h = ext
+                .open_file_rw(&mut dev, path, flags, Some(meta()))
+                .unwrap();
+            for _ in 0..40 {
+                h.write_all(&chunk).unwrap();
+            }
+        }
+        ext.flush(&mut dev).unwrap();
+        check_consistent(&mut ext, &dev);
+        let ext = Ext::open(&mut dev).unwrap();
+        let data = read_all(&ext, &mut dev, "/h");
+        assert_eq!(data.len(), 40 * chunk.len());
+        assert!(data.iter().all(|&b| b == 0x5A));
+    }
+
+    #[test]
+    fn statfs_tracks_growth() {
+        use crate::fs::Filesystem;
+        let mut dev = GrowDev::default();
+        let mut ext = Ext::format_with(&mut dev, &small_opts(FsKind::Ext4)).unwrap();
+        let before = ext.statfs(&mut dev).unwrap();
+        let body = vec![1u8; 2 << 20];
+        ext.add_file_to_streaming(
+            &mut dev,
+            constants::INO_ROOT_DIR,
+            b"x",
+            &mut body.as_slice(),
+            body.len() as u64,
+            meta(),
+        )
+        .unwrap();
+        let after = ext.statfs(&mut dev).unwrap();
+        assert!(after.blocks > before.blocks);
+        assert!(after.blocks_free < after.blocks);
+        assert!(after.blocks - after.blocks_free >= 2048);
+    }
+
+    #[test]
+    fn fixed_device_grows_only_into_its_room() {
+        // A device that cannot grow: autogrow is not detected on open,
+        // and an explicit opt-in grows only up to the device's end.
+        let mut grow = GrowDev::default();
+        Ext::format_with(&mut grow, &small_opts(FsKind::Ext2)).unwrap();
+        let mut bytes = grow.buf.clone();
+        bytes.resize(2 << 20, 0xEE); // stale bytes past the volume
+        let mut dev = crate::block::MemoryBackend::from_bytes(bytes);
+        let mut ext = Ext::open(&mut dev).unwrap();
+        assert!(!ext.is_autogrow());
+        ext.set_autogrow(&mut dev, true).unwrap();
+        assert!(!crate::fs::Filesystem::grows_on_demand(&ext));
+        let mut n = 0u32;
+        loop {
+            let body = vec![7u8; 4096];
+            let r = ext.add_file_to_streaming(
+                &mut dev,
+                constants::INO_ROOT_DIR,
+                format!("f{n}").as_bytes(),
+                &mut body.as_slice(),
+                body.len() as u64,
+                meta(),
+            );
+            if r.is_err() {
+                break;
+            }
+            n += 1;
+            assert!(n < 10_000);
+        }
+        assert!(n > 60, "{n}");
+        assert!(ext.sb.blocks_count as u64 * 1024 <= 2 << 20);
+        ext.flush(&mut dev).unwrap();
+        // Inode tables of appended groups were zeroed over the stale
+        // bytes: every free slot reads as zeros.
+        let isz = ext.layout.inode_size as u64;
+        for (gi, g) in ext.layout.groups.iter().enumerate().skip(1) {
+            for idx in 0..ext.layout.inodes_per_group {
+                if crate::fs::ext::group::test_bit(&ext.groups[gi].inode_bitmap, idx) {
+                    continue;
+                }
+                let mut slot = vec![0xFFu8; isz as usize];
+                dev.read_at(g.inode_table as u64 * 1024 + idx as u64 * isz, &mut slot)
+                    .unwrap();
+                assert!(slot.iter().all(|&b| b == 0), "group {gi} slot {idx}");
+            }
+        }
+        let ext = Ext::open(&mut dev).unwrap();
+        assert_eq!(read_all(&ext, &mut dev, "/f0"), vec![7u8; 4096]);
+    }
+}

@@ -1130,6 +1130,8 @@ impl<'a> Ext2FileHandle<'a> {
     /// Overwrite an entire data block with zeros. Used right after
     /// alloc_data_block so the next RMW reads a deterministic value.
     fn zero_block_on_disk(&mut self, blk: u32) -> Result<()> {
+        // A freshly allocated block may lie past the device's old end.
+        self.ext.autogrow_sync_dev(self.dev)?;
         let bs = self.ext.layout.block_size as u64;
         let zeros = vec![0u8; bs as usize];
         self.dev.write_at(blk as u64 * bs, &zeros)?;
@@ -1150,6 +1152,7 @@ impl<'a> Ext2FileHandle<'a> {
     /// [`Self::write_at_pos`]: `(device offset, data offset, length)`.
     fn write_pending(&mut self, data: &[u8], run: &mut Option<(u64, usize, usize)>) -> Result<()> {
         if let Some((abs, from, len)) = run.take() {
+            self.ext.autogrow_sync_dev(self.dev)?;
             self.dev.write_at(abs, &data[from..from + len])?;
         }
         Ok(())
@@ -1208,6 +1211,7 @@ impl<'a> Ext2FileHandle<'a> {
             } else {
                 self.write_pending(data, &mut pending)?;
                 // RMW.
+                self.ext.autogrow_sync_dev(self.dev)?;
                 rmw.resize(bs as usize, 0);
                 self.dev.read_at(abs, &mut rmw)?;
                 rmw[off_in_block..off_in_block + to_write]
