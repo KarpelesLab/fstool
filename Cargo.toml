@@ -109,7 +109,7 @@ default = [
 # are drawn from `std`'s own OS-seeded hasher keys (`src/guid.rs`), so
 # `std` brings no RNG crate either; without `std`, `Gpt::build_with_guids`
 # takes the GUIDs from you.
-std = ["alloc", "uuid/std"]
+std = ["alloc", "uuid/std", "dep:windows-sys"]
 
 # The `alloc` crate — a heap. On by default (through `std`), and what
 # most backends are built on: the hosted API hands back `Vec`s and
@@ -555,6 +555,10 @@ env_logger = "0.11"
 # production `compcol` LZFSE decoder must round-trip (compcol's LZFSE is
 # decode-only). Not linked into the shipped binary.
 lzfse_rust = "0.2"
+
+# Lock one byte outside the data range for Windows image sessions.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading"] }
 
 # wasm32's `std` has no OS randomness to seed `src/guid.rs` from, so there
 # GUIDs come from uuid's browser-backed v4 generator instead; plus the

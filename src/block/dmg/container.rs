@@ -24,7 +24,7 @@
 //!
 //! [`DmgBackend`]: super::DmgBackend
 
-use std::fs::File;
+use crate::block::LockedFile;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -375,7 +375,7 @@ impl std::fmt::Debug for Container {
 impl Container {
     /// Open the image whose first (or only) file is `path`.
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        let mut file = File::open(path)?;
+        let mut file = LockedFile::open(path, true)?;
         let len = file.metadata()?.len();
         let mut first = read_trailer(&mut file, len)?;
         first.path = Some(path.to_path_buf());
@@ -399,7 +399,7 @@ impl Container {
         let mut srcs: Vec<Box<dyn Source>> = vec![Box::new(file)];
         for n in 2..=count {
             let p = udif_segment_path(path, n);
-            let mut f = File::open(&p).map_err(|e| {
+            let mut f = LockedFile::open(&p, true).map_err(|e| {
                 crate::Error::InvalidImage(format!(
                     "dmg: segment {n} of {count} ({}) cannot be opened: {e}",
                     p.display()

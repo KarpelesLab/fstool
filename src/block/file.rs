@@ -16,7 +16,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use super::BlockDevice;
+use super::{BlockDevice, LockedFile};
 use crate::Result;
 
 /// True when `path` refers to a block device. False everywhere on Windows
@@ -111,9 +111,11 @@ pub const DEFAULT_SECTOR: u32 = 512;
 /// A [`BlockDevice`] backed by `std::fs::File`. Opened read+write by
 /// [`Self::create`] / [`Self::open`]; opened read-only (and refusing
 /// writes early at the API surface) by [`Self::open_read_only`].
+/// On Unix regular files take [`LockedFile`] advisory locks for the
+/// handle's lifetime, shared for readers and exclusive for writers.
 #[derive(Debug)]
 pub struct FileBackend {
-    file: File,
+    file: LockedFile,
     size: u64,
     block_size: u32,
     /// True when the underlying file was opened `O_RDONLY`. Writes
@@ -155,6 +157,15 @@ impl FileBackend {
         Self::create_with_block_size(path, size, DEFAULT_SECTOR)
     }
 
+    /// Exclusively create a new regular file. Refuse existing paths.
+    pub fn create_new(path: impl AsRef<Path>, size: u64) -> Result<Self> {
+        let path = path.as_ref();
+        let file = LockedFile::create_new(path)?;
+        Self::fresh(file, size, DEFAULT_SECTOR).inspect_err(|_| {
+            let _ = std::fs::remove_file(path);
+        })
+    }
+
     /// Create with an explicit advisory sector size.
     pub fn create_with_block_size<P: AsRef<Path>>(
         path: P,
@@ -167,7 +178,7 @@ impl FileBackend {
         );
         let p = path.as_ref();
         if p.exists() && is_block_device(p) {
-            let file = open_existing_for_write(p, /* exclusive = */ true)?;
+            let file = LockedFile::acquire(open_existing_for_write(p, true)?, false)?;
             let actual = block_device_size(&file).map_err(crate::Error::from)?;
             if actual < size {
                 return Err(crate::Error::InvalidArgument(format!(
@@ -188,12 +199,10 @@ impl FileBackend {
                 punch_holes: false,
             });
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(p)?;
+        Self::fresh(LockedFile::create(p)?, size, block_size)
+    }
+
+    fn fresh(file: LockedFile, size: u64, block_size: u32) -> Result<Self> {
         file.set_len(size)?;
         Ok(Self {
             file,
@@ -223,7 +232,7 @@ impl FileBackend {
         );
         let p = path.as_ref();
         let is_block = is_block_device(p);
-        let file = open_existing_for_write(p, /* exclusive = */ is_block)?;
+        let file = LockedFile::acquire(open_existing_for_write(p, is_block)?, false)?;
         let size = if is_block {
             block_device_size(&file).map_err(crate::Error::from)?
         } else {
@@ -262,7 +271,7 @@ impl FileBackend {
         );
         let p = path.as_ref();
         let is_block = is_block_device(p);
-        let file = OpenOptions::new().read(true).open(p)?;
+        let file = LockedFile::open(p, true)?;
         let size = if is_block {
             block_device_size(&file).map_err(crate::Error::from)?
         } else {

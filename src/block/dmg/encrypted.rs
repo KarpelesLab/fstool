@@ -770,7 +770,7 @@ pub(crate) fn public_key_records(
 /// scope of this module is the encryption layer alone.
 #[cfg(feature = "dmg-encrypted")]
 pub struct EncryptedDmgBackend {
-    file: File,
+    file: crate::block::LockedFile,
     header: EncryptedDmgHeader,
     /// AES key recovered from the keyblob — 16, 24 or 32 bytes.
     aes_key: SecretBytes,
@@ -814,7 +814,7 @@ impl EncryptedDmgBackend {
 
     /// Open `path` with any [`Credential`].
     pub fn open_with_credential(path: &Path, credential: Credential<'_>) -> Result<Self> {
-        let mut file = File::open(path)?;
+        let mut file = crate::block::LockedFile::open(path, true)?;
         let (header, buf) = read_header_buf(&mut file)?;
 
         let file_len = file.metadata()?.len();

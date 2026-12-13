@@ -56,9 +56,9 @@
 //!
 //! ## Concurrency
 //!
-//! qcow2 is not safe to share between writers. `Qcow2Backend` holds the
-//! file open `O_RDWR` without an exclusive lock — the caller is expected
-//! to not have another writer pointed at the same file.
+//! [`LockedFile`] protects writable images with exclusive locks and
+//! backing images with shared locks. Multiple children can share a
+//! parent. Keep backing files immutable even when no child is open.
 
 pub mod compress;
 #[cfg(feature = "qcow2-crypto")]
@@ -71,7 +71,7 @@ mod snapshot;
 
 pub use reclaim::{ReclaimOpts, ReclaimReport, ReclaimStats, reclaim};
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -79,7 +79,7 @@ use header::Header;
 use l1l2::{COPIED, L1L2, Mapping, ZERO};
 use refcount::Refcount;
 
-use super::BlockDevice;
+use super::{BlockDevice, LockedFile};
 use crate::Result;
 
 /// How many images deep a backing chain may go before we refuse.
@@ -89,9 +89,15 @@ use crate::Result;
 /// until the stack ran out.
 pub const MAX_BACKING_DEPTH: usize = 32;
 
+enum Creation<'a> {
+    Truncate,
+    New,
+    Snapshot(&'a Path),
+}
+
 /// A [`BlockDevice`] backed by a qcow2 image.
 pub struct Qcow2Backend {
-    file: File,
+    file: LockedFile,
     header: Header,
     cluster_size: u64,
     l1l2: L1L2,
@@ -188,12 +194,7 @@ impl Qcow2Backend {
                  (a loop, or a chain that long)"
             )));
         }
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        if !read_only {
-            opts.write(true);
-        }
-        let mut file = opts.open(path)?;
+        let mut file = LockedFile::open(path, read_only)?;
         let (header, head) = Self::read_header(&mut file)?;
         let cluster_size = header.cluster_size();
 
@@ -431,7 +432,7 @@ impl Qcow2Backend {
 
     /// A declared raw base may itself start with qcow2 magic. Use the
     /// same rule for opening the chain and for listing its dependencies.
-    fn backing_is_qcow2(path: &Path, format: Option<&str>) -> Result<bool> {
+    pub(crate) fn backing_is_qcow2(path: &Path, format: Option<&str>) -> Result<bool> {
         match format {
             Some("qcow2") => Ok(true),
             Some("raw") => Ok(false),
@@ -465,7 +466,30 @@ impl Qcow2Backend {
     /// data clusters are allocate-on-write. `cluster_size` must be a
     /// power of two from 512 B to 2 MiB.
     pub fn create<P: AsRef<Path>>(path: P, virtual_size: u64, cluster_size: u32) -> Result<Self> {
-        Self::create_full(path.as_ref(), virtual_size, cluster_size, None, None, None)
+        Self::create_full(
+            path.as_ref(),
+            virtual_size,
+            cluster_size,
+            None,
+            None,
+            Creation::Truncate,
+        )
+    }
+
+    /// Like [`Self::create`], with exclusive creation. Refuse existing paths.
+    pub fn create_new(
+        path: impl AsRef<Path>,
+        virtual_size: u64,
+        cluster_size: u32,
+    ) -> Result<Self> {
+        Self::create_full(
+            path.as_ref(),
+            virtual_size,
+            cluster_size,
+            None,
+            None,
+            Creation::New,
+        )
     }
 
     /// Format a fresh qcow2 v3 image that reads through to `backing`.
@@ -497,7 +521,7 @@ impl Qcow2Backend {
             cluster_size,
             backing,
             None,
-            None,
+            Creation::Truncate,
         )
     }
 
@@ -528,7 +552,26 @@ impl Qcow2Backend {
             cluster_size,
             None,
             Some((password, opts)),
+            Creation::Truncate,
+        )
+    }
+
+    /// Like [`Self::create_encrypted`], with exclusive creation. Refuse existing paths.
+    #[cfg(feature = "qcow2-crypto")]
+    pub fn create_encrypted_new(
+        path: impl AsRef<Path>,
+        virtual_size: u64,
+        cluster_size: u32,
+        password: &str,
+        opts: &crate::block::luks::FormatOpts,
+    ) -> Result<Self> {
+        Self::create_full(
+            path.as_ref(),
+            virtual_size,
+            cluster_size,
             None,
+            Some((password, opts)),
+            Creation::New,
         )
     }
 
@@ -540,7 +583,7 @@ impl Qcow2Backend {
         backing: Option<(&Path, Option<&str>)>,
         #[cfg(feature = "qcow2-crypto")] encrypt: Option<(&str, &crate::block::luks::FormatOpts)>,
         #[cfg(not(feature = "qcow2-crypto"))] encrypt: Option<()>,
-        snapshot_base: Option<&Path>,
+        creation: Creation<'_>,
     ) -> Result<Self> {
         let cluster_bits = header::cluster_bits_for_size(cluster_size)?;
         let cs = cluster_size as u64;
@@ -562,9 +605,9 @@ impl Qcow2Backend {
                 }
                 // Snapshots use exclusive creation, which already refuses
                 // all existing outputs, including links to a parent.
-                let output = snapshot_base.is_none().then_some(path);
+                let output = matches!(creation, Creation::Truncate).then_some(path);
                 let mut dev = Self::open_backing(path, name_str, format, 0, output)?;
-                if let Some(base) = snapshot_base {
+                if let Creation::Snapshot(base) = creation {
                     snapshot::check_source(dev.as_mut(), base)?;
                 }
                 Some((name_str.to_owned(), format.map(str::to_owned), dev))
@@ -713,14 +756,13 @@ impl Qcow2Backend {
         // Create the image file at exactly `file_len` bytes,
         // zero-filled by `set_len` (sparse).
         let mut pending = snapshot::Pending(None);
-        let mut options = OpenOptions::new();
-        options.read(true).write(true);
-        let mut file = if snapshot_base.is_some() {
-            let file = options.create_new(true).open(path)?;
-            pending.0 = Some(path);
-            file
-        } else {
-            options.create(true).truncate(true).open(path)?
+        let mut file = match creation {
+            Creation::Truncate => LockedFile::create(path)?,
+            Creation::New | Creation::Snapshot(_) => {
+                let file = LockedFile::create_new(path)?;
+                pending.0 = Some(path);
+                file
+            }
         };
         file.set_len(file_len)?;
 
@@ -816,7 +858,7 @@ impl Qcow2Backend {
     /// L1 table of qemu's maximum (`QCOW_MAX_L1_SIZE`) maps, capped at
     /// qemu's limit for any disk (`BDRV_MAX_LENGTH`, `i64::MAX` rounded
     /// down to a GiB) so qemu still opens the result.
-    fn format_limit(&self) -> u64 {
+    pub(crate) fn format_limit(&self) -> u64 {
         let cs = self.cluster_size;
         let by_l1 = (header::MAX_L1_BYTES / 8)
             .saturating_mul(cs / 8)
@@ -1856,8 +1898,11 @@ mod tests {
 
             back.write_at(8 * 1024 * 1024, b"flushed").unwrap();
             std::io::Write::flush(&mut back).unwrap();
-            // Peek through a second handle before this one is dropped.
-            let mut peek = Qcow2Backend::open_read_only(tmp.path()).unwrap();
+            // Inspect the bytes persisted before Drop, while the writer
+            // still holds the original file's exclusive lock.
+            let copy = tempfile::NamedTempFile::new().unwrap();
+            std::fs::copy(tmp.path(), copy.path()).unwrap();
+            let mut peek = Qcow2Backend::open_read_only(copy.path()).unwrap();
             let mut got = [0u8; 7];
             peek.read_at(8 * 1024 * 1024, &mut got).unwrap();
             assert_eq!(&got, b"flushed");
@@ -2111,7 +2156,9 @@ mod tests {
         assert_ne!(q.header.l1_table_offset, old_l1);
         // Fail the data write at the host file. The old L1 bytes must
         // stay invisible, and a retry must be able to reuse the cluster.
-        let writable = std::mem::replace(&mut q.file, File::open(tmp.path()).unwrap());
+        let read_only =
+            LockedFile::open(tempfile::NamedTempFile::new().unwrap().path(), true).unwrap();
+        let writable = std::mem::replace(&mut q.file, read_only);
         assert!(q.write_at(512 + 128, b"payload").is_err());
         q.file = writable;
         assert_eq!(q.l1l2.map(&mut q.file, 512).unwrap(), Mapping::Unallocated);

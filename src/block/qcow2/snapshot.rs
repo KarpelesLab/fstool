@@ -60,7 +60,8 @@ impl Qcow2Backend {
     /// and refuses ext volumes with an external journal reference or pending
     /// recovery, including in detected partitions. The caller must keep
     /// the entire backing chain unchanged and available for as long as any
-    /// child depends on it. No locks or permissions are changed.
+    /// child depends on it. The child holds shared locks on its backing
+    /// chain while open. Closing it releases those locks.
     ///
     /// An existing output (including a link to the source) is refused.
     /// To roll back, create another child of the desired point. To make
@@ -104,7 +105,7 @@ impl Qcow2Backend {
             65536,
             Some((&name, Some(kind.name()))),
             None,
-            Some(base),
+            super::Creation::Snapshot(base),
         )
     }
 }

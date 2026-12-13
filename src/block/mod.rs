@@ -49,6 +49,8 @@ pub mod dmg;
 pub mod file;
 #[cfg(feature = "std")]
 pub mod imageops;
+#[cfg(feature = "std")]
+mod locked_file;
 #[cfg(feature = "luks")]
 pub mod luks;
 pub mod memory;
@@ -71,6 +73,8 @@ pub use diskcopy::DiskCopy42Backend;
 pub use dmg::DmgBackend;
 #[cfg(feature = "std")]
 pub use file::FileBackend;
+#[cfg(feature = "std")]
+pub use locked_file::LockedFile;
 #[cfg(feature = "luks")]
 pub use luks::LuksBackend;
 pub use memory::MemoryBackend;

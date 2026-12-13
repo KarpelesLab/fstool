@@ -453,12 +453,7 @@ pub fn write_compressed_image(
     };
 
     // Write it all.
-    let mut f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
+    let mut f = crate::block::LockedFile::create(path)?;
     f.set_len(file_len)?;
 
     let mut header_cluster = vec![0u8; cs as usize];
