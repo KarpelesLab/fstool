@@ -697,41 +697,70 @@ mod macos {
         assert_eq!(&b, b"PAST4G");
     }
 
+    // Keep creation and writes separate so the original OS error identifies
+    // which operation failed and how much of the file reached the mount.
+    fn write_sample(path: &Path, data: &[u8]) -> std::io::Result<()> {
+        let mut file = std::fs::File::create(path).inspect_err(|e| {
+            eprintln!("create {} failed: {e:?}", path.display());
+        })?;
+        file.write_all(data).inspect_err(|e| {
+            let length = file.metadata().map(|m| m.len());
+            eprintln!(
+                "write {} failed: {e:?}, expected {} bytes, observed {length:?}",
+                path.display(),
+                data.len()
+            );
+        })
+    }
+
     /// Populate a mounted volume with the sample tree through the kernel.
-    fn populate(root: &Path) {
+    fn populate(root: &Path) -> std::io::Result<()> {
         let s = sample();
         for (d, _) in &s.dirs {
-            std::fs::create_dir_all(root.join(&d[1..])).unwrap();
+            std::fs::create_dir_all(root.join(&d[1..]))?;
         }
         for (p, body, mode) in &s.files {
             let path = root.join(&p[1..]);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::File::create(&path)
-                .unwrap()
-                .write_all(body)
-                .unwrap();
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            write_sample(&path, body)?;
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(u32::from(*mode)))
-                .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(u32::from(*mode)))?;
         }
         for i in 0..MANY {
-            std::fs::write(
-                root.join(format!("many/entry-with-a-longer-name-{i:04}.txt")),
-                format!("file {i}\n"),
-            )
-            .unwrap();
+            write_sample(
+                &root.join(format!("many/entry-with-a-longer-name-{i:04}.txt")),
+                format!("file {i}\n").as_bytes(),
+            )?;
         }
         for (l, t) in &s.symlinks {
-            std::os::unix::fs::symlink(t, root.join(&l[1..])).unwrap();
+            std::os::unix::fs::symlink(t, root.join(&l[1..]))?;
         }
         for (l, t) in &s.hardlinks {
-            std::fs::hard_link(root.join(&t[1..]), root.join(&l[1..])).unwrap();
+            std::fs::hard_link(root.join(&t[1..]), root.join(&l[1..]))?;
         }
-        let st = Command::new("mkfifo")
-            .arg(root.join("fifo"))
-            .status()
-            .unwrap();
+        let st = Command::new("mkfifo").arg(root.join("fifo")).status()?;
         assert!(st.success());
+        Ok(())
+    }
+
+    fn populate_udf(a: Attached, name: &str) {
+        let root = a.mountpoint.as_ref().unwrap();
+        if let Err(err) = populate(root) {
+            // Report the original error before any best-effort checks. Query
+            // both filesystems while mounted, then inspect the detached image.
+            eprintln!("newfs_udf {name} on {}: {err:?}", a.dev);
+            let space = Command::new("df")
+                .arg("-k")
+                .arg(root)
+                .arg(&a.image)
+                .output();
+            eprintln!("mount and backing store: {space:?}");
+            let image = a.image.clone();
+            drop(a);
+            let check = Command::new("/sbin/fsck_udf").arg("-n").arg(image).output();
+            eprintln!("fsck_udf -n: {check:?}");
+            panic!("newfs_udf {name} population failed: {err:?}");
+        }
     }
 
     #[test]
@@ -765,10 +794,8 @@ mod macos {
                 .output()
                 .unwrap();
             assert!(out.status.success(), "newfs_udf {args:?}: {out:?}");
-            {
-                let a = attach(&img, tmp.path(), true, true, true);
-                populate(a.mountpoint.as_ref().unwrap());
-            }
+            let a = attach(&img, tmp.path(), true, true, true);
+            populate_udf(a, name);
             let mut dev = FileBackend::open(&img).unwrap();
             let mut fs = Udf::open(&mut dev).unwrap_or_else(|e| panic!("{name}: {e}"));
             let info = fs.info().unwrap().clone();
@@ -791,7 +818,7 @@ mod macos {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src");
         std::fs::create_dir(&src).unwrap();
-        populate(&src);
+        populate(&src).unwrap();
         std::fs::remove_file(src.join("fifo")).unwrap();
         let cases: &[(&str, &[&str], u16)] = &[
             ("udf102", &["-udf", "-udf-version", "1.02"], 0x0102),
@@ -851,7 +878,7 @@ mod macos {
         // sample tree's host copy.
         let src = tmp.path().join("src");
         std::fs::create_dir(&src).unwrap();
-        populate(&src);
+        populate(&src).unwrap();
         std::fs::remove_file(src.join("fifo")).unwrap();
         let iso = tmp.path().join("src.iso");
         let bin = env!("CARGO_BIN_EXE_fstool");
