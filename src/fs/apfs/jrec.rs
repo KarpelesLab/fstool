@@ -85,6 +85,9 @@ pub fn split_obj_id(raw: u64) -> (u8, u64) {
 /// ```
 pub const J_INODE_VAL_FIXED_SIZE: usize = 92;
 
+/// BSD file flag for a body stored with decmpfs.
+pub const UF_COMPRESSED: u32 = 0x20;
+
 #[derive(Debug, Clone)]
 pub struct InodeVal {
     pub parent_id: u64,
@@ -95,6 +98,7 @@ pub struct InodeVal {
     pub access_time: u64,
     pub internal_flags: u64,
     pub nchildren_or_nlink: i32,
+    pub bsd_flags: u32,
     pub owner: u32,
     pub group: u32,
     pub mode: u16,
@@ -122,6 +126,7 @@ impl InodeVal {
         let access_time = u64::from_le_bytes(buf[40..48].try_into().unwrap());
         let internal_flags = u64::from_le_bytes(buf[48..56].try_into().unwrap());
         let nchildren_or_nlink = i32::from_le_bytes(buf[56..60].try_into().unwrap());
+        let bsd_flags = u32::from_le_bytes(buf[68..72].try_into().unwrap());
         let owner = u32::from_le_bytes(buf[72..76].try_into().unwrap());
         let group = u32::from_le_bytes(buf[76..80].try_into().unwrap());
         let mode = u16::from_le_bytes(buf[80..82].try_into().unwrap());
@@ -143,6 +148,7 @@ impl InodeVal {
             access_time,
             internal_flags,
             nchildren_or_nlink,
+            bsd_flags,
             owner,
             group,
             mode,
@@ -152,22 +158,13 @@ impl InodeVal {
         })
     }
 
-    /// Logical byte length of the inode's default data stream — the one
-    /// size every reader surface (directory listings, `getattr`, the file
-    /// body reader) reports, so they all agree on the same bytes.
-    ///
-    /// This is `j_dstream_t.size` from the `INO_EXT_TYPE_DSTREAM` xfield,
-    /// or 0 when the inode carries no data stream (an empty file written
-    /// without one, a directory, a native symlink).
-    ///
-    /// The fixed `uncompressed_size` field is deliberately *not*
-    /// consulted: on native images it is only meaningful for
-    /// `UF_COMPRESSED` (decmpfs) files and is commonly 0 for ordinary
-    /// ones. Compressed files are not decoded by this reader — their
-    /// body is read as the (usually absent) default data stream — so
-    /// reporting `uncompressed_size` for them would only trade one
-    /// size/bytes mismatch for another.
+    /// Logical byte length for directory listings and attributes. An
+    /// ordinary file stores its size in the data stream. A decmpfs inode
+    /// can lack that stream, so use its recorded uncompressed size.
     pub fn data_size(&self) -> u64 {
+        if self.bsd_flags & UF_COMPRESSED != 0 {
+            return self.uncompressed_size;
+        }
         self.dstream.map(|d| d.size).unwrap_or(0)
     }
 }
@@ -552,9 +549,7 @@ mod tests {
         assert_eq!(ino.data_size(), 53);
     }
 
-    /// No DSTREAM xfield → no data stream → size 0, even when the fixed
-    /// `uncompressed_size` is non-zero (a decmpfs-compressed file, whose
-    /// payload this reader does not decode and reads as empty).
+    /// Only a compressed inode can use the fixed uncompressed size.
     #[test]
     fn data_size_without_dstream_is_zero() {
         let mut buf = vec![0u8; J_INODE_VAL_FIXED_SIZE];

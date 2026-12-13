@@ -1729,32 +1729,23 @@ impl crate::fs::Filesystem for Fat32 {
         Ok(attrs)
     }
 
-    /// Update attributes on `path`. FAT carries no Unix mode, uid, or gid,
-    /// so the only attribute we can honour from a `chmod` is the requested
-    /// mode's owner-write bit, which maps onto the directory entry's
-    /// `ATTR_READ_ONLY` bit: a mode with no owner-write (`0o200` clear) sets
-    /// read-only; otherwise it clears read-only. uid/gid are silently
-    /// ignored (FAT has no owners). The write date/time is left intact when
-    /// only the attribute byte changes.
-    ///
-    /// TODO: honour `attrs.mtime` by rewriting the entry's write date/time
-    /// (via `unix_to_dos_datetime`) when set; today only the mode is applied.
+    /// Set FAT's read-only bit from the inverse of owner-write (`0o200`)
+    /// and store `mtime` at FAT's two-second resolution. Omitted fields
+    /// remain unchanged. Other Unix attributes are ignored.
     fn set_attrs(
         &mut self,
         dev: &mut dyn BlockDevice,
         path: &Path,
         attrs: crate::fs::SetAttrs,
     ) -> Result<()> {
-        let Some(mode) = attrs.mode else {
-            // Nothing FAT can represent was requested (uid/gid/times only).
+        if attrs.mode.is_none() && attrs.mtime.is_none() {
             return Ok(());
-        };
+        }
         let s = path
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("fat32: non-UTF-8 path".into()))?;
-        // No owner-write bit → read-only; otherwise writable.
-        let read_only = (mode & 0o200) == 0;
-        self.set_entry_readonly(dev, s, read_only)
+        let read_only = attrs.mode.map(|mode| mode & 0o200 == 0);
+        self.set_entry_attrs(dev, s, read_only, attrs.mtime)
     }
 
     fn read_file<'a>(
@@ -2475,6 +2466,56 @@ mod tests {
         let a = fs.getattr(&mut dev, Path::new("ro.txt")).unwrap();
         assert_eq!(a.mode, 0o644);
         assert_eq!(a.mtime, want_mtime);
+    }
+
+    #[test]
+    fn set_attrs_updates_write_time_without_replacing_the_short_entry() {
+        use crate::fs::SetAttrs;
+        let (mut dev, mut fs) = fresh_volume();
+        let name = "a long filename.txt";
+        let path = Path::new(name);
+        let created = 1_615_779_298;
+        fs.add_file_from_reader(&mut dev, name, &mut &b"data"[..], 4, created)
+            .unwrap();
+        // This must find the staged entry and patch both fields at once.
+        fs.set_attrs(
+            &mut dev,
+            path,
+            SetAttrs {
+                mode: Some(0o444),
+                mtime: Some(1_700_000_001),
+                ..SetAttrs::default()
+            },
+        )
+        .unwrap();
+        let attrs = fs.getattr(&mut dev, path).unwrap();
+        assert_eq!(attrs.mtime, 1_700_000_000);
+        assert_eq!(attrs.mode, 0o444);
+
+        let off = short_entry_offset(&mut fs, &mut dev, name);
+        let mut slot = [0; dir::ENTRY_SIZE];
+        dev.read_at(off, &mut slot).unwrap();
+        let (date, time) = dir::unix_to_dos_datetime(created);
+        assert_eq!(&slot[14..16], &time.to_le_bytes());
+        assert_eq!(&slot[16..18], &date.to_le_bytes());
+        assert_eq!(&slot[18..20], &date.to_le_bytes());
+
+        // A timestamp-only update leaves the read-only bit set.
+        fs.set_attrs(
+            &mut dev,
+            path,
+            SetAttrs {
+                mtime: Some(1_720_123_456),
+                ..SetAttrs::default()
+            },
+        )
+        .unwrap();
+        fs.flush(&mut dev).unwrap();
+        let mut fs = Fat32::open(&mut dev).unwrap();
+        let attrs = fs.getattr(&mut dev, path).unwrap();
+        assert_eq!(attrs.mode, 0o444);
+        assert_eq!(attrs.mtime, 1_720_123_456);
+        assert_eq!(read_all(&mut fs, &mut dev, name), b"data");
     }
 
     #[test]

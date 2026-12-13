@@ -707,18 +707,14 @@ impl Fat32 {
         Ok(())
     }
 
-    /// Set or clear the `ATTR_READ_ONLY` bit on the 8.3 entry for `path`,
-    /// rewriting only that entry's 32-byte slot in place. Used by the
-    /// cross-filesystem `chmod`: FAT has no Unix mode, so the requested
-    /// mode's owner-write bit maps onto this single attribute bit.
-    ///
-    /// Only byte 11 (the attr field) of the slot is touched, so the
-    /// entry's write date/time and every other field are preserved.
-    pub(super) fn set_entry_readonly(
+    /// Patch only the requested fields of the 8.3 slot. Re-encoding a
+    /// decoded entry would overwrite its creation and access timestamps.
+    pub(super) fn set_entry_attrs(
         &mut self,
         dev: &mut dyn BlockDevice,
         path: &str,
-        read_only: bool,
+        read_only: Option<bool>,
+        mtime: Option<u32>,
     ) -> Result<()> {
         // The lookup below reads on-disk directory blocks; serialize any
         // staged entries first so a just-created file is locatable.
@@ -728,7 +724,6 @@ impl Fat32 {
             layout,
             mut bytes,
             entry_pos,
-            entry,
             ..
         }) = self.find_entry(dev, parent_cluster, &leaf)?
         else {
@@ -736,19 +731,25 @@ impl Fat32 {
                 "fat32: {path:?} not found"
             )));
         };
-        let mut attr = entry.attr;
-        if read_only {
-            attr |= dir::ATTR_READ_ONLY;
-        } else {
-            attr &= !dir::ATTR_READ_ONLY;
+        let slot: &mut [u8; dir::ENTRY_SIZE] = (&mut bytes[entry_pos..entry_pos + dir::ENTRY_SIZE])
+            .try_into()
+            .unwrap();
+        let before = *slot;
+        if let Some(read_only) = read_only {
+            if read_only {
+                slot[11] |= dir::ATTR_READ_ONLY;
+            } else {
+                slot[11] &= !dir::ATTR_READ_ONLY;
+            }
         }
-        if attr == entry.attr {
-            return Ok(()); // already in the desired state
+        if let Some(mtime) = mtime {
+            let (date, time) = dir::unix_to_dos_datetime(mtime);
+            slot[22..24].copy_from_slice(&time.to_le_bytes());
+            slot[24..26].copy_from_slice(&date.to_le_bytes());
         }
-        // Patch byte 11 (the attr field) of the 8.3 slot only, leaving the
-        // write date/time and all other fields untouched.
-        bytes[entry_pos + 11] = attr;
-        layout.write_range(dev, &bytes, entry_pos, entry_pos + dir::ENTRY_SIZE)?;
+        if *slot != before {
+            layout.write_range(dev, &bytes, entry_pos, entry_pos + dir::ENTRY_SIZE)?;
+        }
         Ok(())
     }
 

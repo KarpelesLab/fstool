@@ -54,8 +54,8 @@
 //! - **Xattrs:** embedded xattrs are surfaced by
 //!   [`Apfs::read_xattrs`]. Dstream-backed xattrs (`XATTR_DATA_STREAM`)
 //!   are silently skipped on read and refused on write.
-//! - **No resource forks, no clones, no compressed files**
-//!   (`UF_COMPRESSED` files are read as if they had no data).
+//! - **No resource forks or clones**. Opening the contents of a
+//!   compressed file (`UF_COMPRESSED`) returns `Error::Unsupported`.
 //! - **Fletcher-64 checksum is computed but not enforced** by default —
 //!   we accept blocks whose checksum fails and emit no warnings, because
 //!   real images often disagree with the spec in subtle ways and we'd
@@ -1853,6 +1853,11 @@ impl Apfs {
                     ino.mode
                 )));
             }
+            if ino.bsd_flags & jrec::UF_COMPRESSED != 0 {
+                return Err(crate::Error::Unsupported(format!(
+                    "apfs: compressed file (decmpfs) at inode {oid:#x}"
+                )));
+            }
             let size = ino.data_size();
             let dstream_oid = if ino.private_id != 0 && ino.private_id != oid {
                 Some(ino.private_id)
@@ -3537,6 +3542,47 @@ mod tests {
             .read_to_end(&mut buf)
             .unwrap();
         assert_eq!(buf, b"top-level");
+    }
+
+    #[test]
+    fn compressed_file_reports_size_and_refuses_body_access() {
+        use crate::fs::{FileMeta, FileSource, Filesystem};
+        use std::path::Path;
+
+        let mut dev = MemoryBackend::new(256 * 4096);
+        let mut apfs = Apfs::format(&mut dev, 256, 4096, "Compression").unwrap();
+        let path = Path::new("/compressed");
+        apfs.create_file(
+            &mut dev,
+            path,
+            FileSource::Reader {
+                len: 0,
+                reader: Box::new(std::io::empty()),
+            },
+            FileMeta::with_mode(0o644),
+        )
+        .unwrap();
+        apfs.flush(&mut dev).unwrap();
+        let mut apfs = Apfs::open_writable(&mut dev).unwrap();
+        let oid = apfs.resolve_path_to_oid(&mut dev, "/compressed").unwrap();
+        rw::commit_with_mutator(&mut apfs, &mut dev, |cx| {
+            patch_inode_record(cx.records, oid, |val| {
+                val[68..72].copy_from_slice(&jrec::UF_COMPRESSED.to_le_bytes());
+                val[84..92].copy_from_slice(&1234u64.to_le_bytes());
+            });
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(apfs.getattr(&mut dev, path).unwrap().size, 1234);
+        assert!(matches!(
+            apfs.read_file(&mut dev, path),
+            Err(crate::Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            apfs.truncate(&mut dev, path, 0),
+            Err(crate::Error::Unsupported(_))
+        ));
     }
 
     /// Issue #58: directory listings report a regular file's data-stream
