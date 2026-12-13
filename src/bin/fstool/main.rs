@@ -713,7 +713,7 @@ enum Command {
     /// `fsck -n`): volume headers, allocation bitmap against what files
     /// own, B-tree / directory structure, catalog consistency, counts.
     /// Prints one line per finding and exits nonzero when errors are
-    /// found. Supports ext, HFS+, HFSX and FAT12/16/32. `IMAGE:N` checks
+    /// found. Supports ext, HFS+, HFSX, exFAT and FAT12/16/32. `IMAGE:N` checks
     /// partition N. (Filesystem metadata; `verify` checks container
     /// checksums instead.)
     #[cfg(any(feature = "hfs-plus", feature = "fat", feature = "ext"))]

@@ -87,3 +87,7 @@ mod hosted;
 
 #[cfg(feature = "alloc")]
 pub use hosted::*;
+
+/// Read-only consistency checks for one exFAT volume.
+#[cfg(feature = "std")]
+pub mod verify;

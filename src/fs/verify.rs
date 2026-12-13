@@ -21,7 +21,8 @@
 //! [`crate::fs::resize`].
 //!
 //! Supported today: HFS+ / HFSX ([`crate::fs::hfs_plus::verify`]) and
-//! FAT12/16/32 ([`crate::fs::fat::verify`]), plus ext2/3/4 ([`crate::fs::ext::verify`]).
+//! FAT12/16/32 ([`crate::fs::fat::verify`]), exFAT ([`crate::fs::exfat::verify`])
+//! and ext2/3/4 ([`crate::fs::ext::verify`]).
 
 use std::fmt;
 
@@ -579,13 +580,17 @@ pub fn verify_volume(
             return crate::fs::ext::verify::verify(dev, opts);
         }
     }
+    #[cfg(feature = "exfat")]
+    if crate::fs::exfat::probe(dev)? {
+        return crate::fs::exfat::verify::verify(dev, opts);
+    }
     #[cfg(feature = "fat")]
     if let Some(r) = crate::fs::fat::verify::probe_and_verify(dev, opts)? {
         return Ok(r);
     }
     let _ = (dev, opts);
     Err(crate::Error::Unsupported(
-        "verify: no verifier for this filesystem (supported: ext2/3/4, HFS+, HFSX, FAT12/16/32)"
+        "verify: no verifier for this filesystem (supported: ext2/3/4, HFS+, HFSX, FAT12/16/32, exFAT)"
             .into(),
     ))
 }
