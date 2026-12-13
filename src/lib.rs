@@ -62,6 +62,7 @@ compile_error!(
 #[cfg(all(
     feature = "std",
     not(any(
+        feature = "erofs",
         feature = "affs",
         feature = "apfs",
         feature = "archive",

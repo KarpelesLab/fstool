@@ -1837,6 +1837,11 @@ fn mount_cmd(
             Box::new(fstool::fs::exfat::Exfat::open(dev.as_mut())?),
             "exfat",
         ),
+        #[cfg(feature = "erofs")]
+        fstool::inspect::FsKind::Erofs => (
+            Box::new(fstool::fs::erofs::Erofs::open(dev.as_mut())?),
+            "erofs",
+        ),
         #[cfg(feature = "xfs")]
         fstool::inspect::FsKind::Xfs => {
             (Box::new(fstool::fs::xfs::Xfs::open(dev.as_mut())?), "xfs")
@@ -6228,6 +6233,7 @@ fn human_size(b: u64) -> String {
 fn print_fs_info(dev: &mut dyn fstool::block::BlockDevice, fs: &mut fstool::inspect::AnyFs) {
     println!("fs kind:           {}", fs.kind_string());
     #[cfg(any(
+        feature = "erofs",
         feature = "affs",
         feature = "apfs",
         feature = "archive",
@@ -6255,6 +6261,15 @@ fn print_fs_info(dev: &mut dyn fstool::block::BlockDevice, fs: &mut fstool::insp
         fstool::inspect::AnyFs::Fat32(fat) => print_fat_info(fat),
         #[cfg(feature = "tar")]
         fstool::inspect::AnyFs::Tar(tar) => print_tar_info(dev, tar),
+        #[cfg(feature = "erofs")]
+        fstool::inspect::AnyFs::Erofs(erofs) => {
+            println!(
+                "  volume name    {}",
+                safety::sanitize_name(erofs.volume_name())
+            );
+            println!("  block size     {}", erofs.block_size());
+            println!("  inode count    {}", erofs.inode_count());
+        }
         #[cfg(feature = "xfs")]
         fstool::inspect::AnyFs::Xfs(xfs) => print_xfs_info(xfs),
         #[cfg(feature = "exfat")]
