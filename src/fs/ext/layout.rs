@@ -725,6 +725,13 @@ pub fn from_superblock(sb: &super::superblock::Superblock) -> crate::Result<Layo
             "ext: blocks_per_group is zero".into(),
         ));
     }
+    if sb.blocks_per_group > 8 * block_size {
+        return Err(crate::Error::InvalidImage(format!(
+            "ext: blocks_per_group {} exceeds bitmap capacity {}",
+            sb.blocks_per_group,
+            8 * block_size
+        )));
+    }
     if sb.inodes_per_group == 0 {
         return Err(crate::Error::InvalidImage(
             "ext: inodes_per_group is zero".into(),
@@ -840,11 +847,13 @@ pub fn from_superblock(sb: &super::superblock::Superblock) -> crate::Result<Layo
     } else {
         0
     };
-    let flex_size: u32 = if log_groups_per_flex == 0 {
-        1
-    } else {
-        1u32 << log_groups_per_flex
-    };
+    let flex_size = 1u32
+        .checked_shl(log_groups_per_flex.into())
+        .ok_or_else(|| {
+            crate::Error::InvalidImage(format!(
+                "ext: bad log_groups_per_flex {log_groups_per_flex}"
+            ))
+        })?;
 
     let mut groups: Vec<GroupLayout> = Vec::with_capacity(num_groups as usize);
     for g in 0..num_groups {
@@ -1175,6 +1184,17 @@ mod tests {
             from_superblock(&sb),
             Err(crate::Error::InvalidImage(_))
         ));
+    }
+
+    #[test]
+    fn rejects_oversized_bitmap_and_flex_geometry() {
+        let mut sb = valid_sb();
+        sb.blocks_per_group = 8 * 1024 + 1;
+        assert!(from_superblock(&sb).is_err());
+        let mut sb = valid_sb();
+        sb.feature_incompat |= super::super::constants::feature::INCOMPAT_FLEX_BG;
+        sb.log_groups_per_flex = 32;
+        assert!(from_superblock(&sb).is_err());
     }
 
     #[test]

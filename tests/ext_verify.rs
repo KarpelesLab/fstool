@@ -1,0 +1,203 @@
+#![cfg(feature = "ext")]
+
+use fstool::block::{BlockDevice, FileBackend, MemoryBackend};
+use fstool::fs::ext::{Ext, FormatOpts, FsKind};
+use fstool::fs::verify::{DiagCode, Truncation, VerifyOpts, VerifyReport, verify_volume};
+use fstool::fs::{FileMeta, Filesystem};
+use fstool::{Image, Result};
+use std::process::Command;
+
+fn volume(kind: FsKind) -> Result<(MemoryBackend, Ext)> {
+    let mut dev = MemoryBackend::new(8 << 20);
+    let mut opts = FormatOpts::default();
+    opts.kind = kind;
+    opts.block_size = 1024;
+    opts.blocks_count = 8192;
+    opts.inodes_count = 512;
+    opts.inode_size = 256;
+    opts.use_64bit = kind == FsKind::Ext4;
+    opts.metadata_csum_seed = kind == FsKind::Ext4;
+    let mut fs = Ext::format_with(&mut dev, &opts)?;
+    fs.create_dir(&mut dev, "/dir".as_ref(), FileMeta::with_mode(0o755))?;
+    fs.create_file_streaming(
+        &mut dev,
+        "/dir/file".as_ref(),
+        &mut std::io::repeat(42),
+        300 << 10,
+        FileMeta::with_mode(0o644),
+    )?;
+    fs.flush(&mut dev)?;
+    Ok((dev, fs))
+}
+
+fn clean(report: &VerifyReport) {
+    assert!(report.is_clean(), "{report:#?}");
+}
+
+#[test]
+fn ext_family_checks_are_read_only_and_bounded() -> Result<()> {
+    for kind in [FsKind::Ext2, FsKind::Ext3, FsKind::Ext4] {
+        let (mut dev, _) = volume(kind)?;
+        let bytes = dev.as_slice().to_owned();
+        let report = verify_volume(&mut dev, &VerifyOpts::default())?;
+        clean(&report);
+        assert_eq!(report.stats.folders, 3);
+        assert_eq!(report.stats.files, 1);
+        assert!(report.stats.extents > 0);
+        assert_eq!(bytes, dev.as_slice());
+        for limit in [
+            Truncation::Nodes,
+            Truncation::Memory,
+            Truncation::Records,
+            Truncation::Extents,
+        ] {
+            let mut opts = VerifyOpts::default();
+            match limit {
+                Truncation::Nodes => opts.max_nodes = 0,
+                Truncation::Memory => opts.max_bitmap_bytes = 0,
+                Truncation::Records => opts.max_records = 0,
+                Truncation::Extents => opts.max_extents = 0,
+                _ => unreachable!(),
+            }
+            let report = verify_volume(&mut dev, &opts)?;
+            assert!(!report.is_clean());
+            assert!(report.truncated.contains(&limit), "{report:#?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn checksums_cover_every_group_structure_and_directory() -> Result<()> {
+    let (mut dev, fs) = volume(FsKind::Ext4)?;
+    let g = fs.layout.groups[0];
+    let bs = u64::from(fs.layout.block_size);
+    let root = fs.read_inode(&mut dev, 2)?;
+    let block = u64::from(fs.file_block(&mut dev, &root, 0)?);
+    for (name, off) in [
+        ("superblock", 1024 + 1000),
+        ("group-descriptor", 2 * bs + 30),
+        ("block-bitmap", bs * u64::from(g.block_bitmap)),
+        ("inode-bitmap", bs * u64::from(g.inode_bitmap)),
+        ("inode", bs * u64::from(g.inode_table) + 256 + 12),
+        ("directory", bs * block + bs - 1),
+    ] {
+        let b = dev.as_slice()[off as usize];
+        dev.write_at(off, &[b ^ 1])?;
+        let report = verify_volume(&mut dev, &VerifyOpts::default())?;
+        assert!(
+            report.errors().any(|d| d.code == DiagCode::ChecksumMismatch && d.location.structure == Some(name)),
+            "{name}: {report:#?}"
+        );
+        dev.write_at(off, &[b])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn unchecksummed_counts_bounds_and_duplicate_claims() -> Result<()> {
+    let (mut dev, fs) = volume(FsKind::Ext2)?;
+    let g = fs.layout.groups[0];
+    let bs = u64::from(fs.layout.block_size);
+    let root_offset = u64::from(g.inode_table) * bs + 256;
+    let root = fs.read_inode(&mut dev, 2)?;
+    for (off, value, code) in [
+        (1024 + 12, 0, DiagCode::FreeCountMismatch),
+        (1024 + 4, u32::MAX, DiagCode::VolumeLargerThanDevice),
+        (1024 + 24, 32, DiagCode::HeaderFieldInvalid),
+        (1024 + 96, 4, DiagCode::JournalNotEmpty),
+        (1024 + 96, 0x1_0000, DiagCode::Unsupported),
+        (
+            bs * u64::from(g.inode_bitmap) + bs - 4,
+            0,
+            DiagCode::BitmapInvalid,
+        ),
+        (2 * bs, u32::MAX, DiagCode::BitmapInvalid),
+        (root_offset + 40, u32::MAX, DiagCode::ExtentOutOfRange),
+        (root_offset + 40, g.inode_bitmap, DiagCode::ExtentOverlap),
+        (
+            u64::from(root.block[0]) * bs,
+            u32::MAX,
+            DiagCode::OrphanRecord,
+        ),
+    ] {
+        let mut copy = MemoryBackend::from_bytes(dev.as_slice().to_owned());
+        copy.write_at(off, &value.to_le_bytes())?;
+        let report = verify_volume(&mut copy, &VerifyOpts::default())?;
+        assert!(report.has(code), "{code}: {report:#?}");
+    }
+    let mut opts = VerifyOpts::default();
+    opts.max_diagnostics = 0;
+    dev.write_at(1024 + 12, &[0; 4])?;
+    let report = verify_volume(&mut dev, &opts)?;
+    assert_eq!(report.error_count, report.suppressed);
+    assert!(!report.is_clean());
+    Ok(())
+}
+
+#[test]
+fn mke2fs_lazy_bitmaps_and_standard_journals() -> Result<()> {
+    if Command::new("mke2fs").arg("-V").output().is_err() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    for kind in ["ext2", "ext3", "ext4"] {
+        let path = dir.path().join(kind);
+        let run = Command::new("mke2fs")
+            .args(["-q", "-F", "-t", kind, "-b", "1024"])
+            .arg(&path)
+            .arg("32M")
+            .output()?;
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let mut dev = FileBackend::open_read_only(&path)?;
+        let report = verify_volume(&mut dev, &VerifyOpts::default())?;
+        assert_eq!(report.fs, kind);
+        clean(&report);
+    }
+    Ok(())
+}
+
+#[test]
+fn image_checks_committed_autogrow_metadata() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("work.raw");
+    let mut image = Image::builder().create(&path)?;
+    image.write("/data", vec![1; 3 << 20])?;
+    image.flush()?;
+    image.verify()?;
+    let report = image.verify_with(&VerifyOpts::default())?;
+    assert_eq!(report.stats.files, 1);
+    image.close()?;
+    Image::open_read_only(path)?.verify()
+}
+
+#[test]
+#[cfg(feature = "cli")]
+fn cli_check_is_read_only_and_returns_failure_for_corruption() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("work.raw");
+    let (dev, _) = volume(FsKind::Ext4)?;
+    let mut bytes = dev.as_slice().to_owned();
+    let check = || {
+        Command::new(env!("CARGO_BIN_EXE_fstool"))
+            .arg("check")
+            .arg(&path)
+            .output()
+    };
+    std::fs::write(&path, &bytes)?;
+    let result = check()?;
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("ext4: 1 file"));
+    assert_eq!(std::fs::read(&path)?, bytes);
+    bytes[1024 + 1000] ^= 1;
+    std::fs::write(&path, &bytes)?;
+    let result = check()?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("checksum-mismatch"));
+    assert_eq!(std::fs::read(&path)?, bytes);
+    Ok(())
+}

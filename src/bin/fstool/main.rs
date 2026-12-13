@@ -16,7 +16,7 @@
 //!   on supported filesystems.
 
 mod dd;
-#[cfg(any(feature = "hfs-plus", feature = "fat"))]
+#[cfg(any(feature = "hfs-plus", feature = "fat", feature = "ext"))]
 mod fscheck;
 #[cfg(feature = "hybrid")]
 mod hybrid;
@@ -692,10 +692,10 @@ enum Command {
     /// `fsck -n`): volume headers, allocation bitmap against what files
     /// own, B-tree / directory structure, catalog consistency, counts.
     /// Prints one line per finding and exits nonzero when errors are
-    /// found. Supports HFS+, HFSX and FAT12/16/32. `IMAGE:N` checks
+    /// found. Supports ext, HFS+, HFSX and FAT12/16/32. `IMAGE:N` checks
     /// partition N. (Filesystem metadata; `verify` checks container
     /// checksums instead.)
-    #[cfg(any(feature = "hfs-plus", feature = "fat"))]
+    #[cfg(any(feature = "hfs-plus", feature = "fat", feature = "ext"))]
     Check {
         /// The image, optionally with `:N` to select partition N.
         #[arg(value_name = "IMAGE[:N]")]
@@ -708,14 +708,11 @@ enum Command {
         quiet: bool,
     },
 
-    /// Grow or shrink the filesystem itself (HFS+ / HFSX) — and, with
-    /// `IMAGE:N`, its partition (GPT / APM / MBR) along with it, keeping
-    /// the other partitions, the disk and partition GUIDs. Plans first and
-    /// prints the plan (with the reason when it is refused); `--dry-run`
-    /// stops there. A raw image file is grown or cut as needed; other
-    /// containers must be resized separately (with `resize`, which
-    /// changes the container's size and knows nothing of the filesystem).
-    #[cfg(feature = "hfs-plus")]
+    /// Resize an ext or HFS+ filesystem and optionally its partition.
+    /// Use --dry-run to see the plan and any reasons for refusal. Ext can
+    /// grow a raw or qcow2 disk. Shrinking ext leaves qcow2 capacity intact.
+    /// Keep a backup. The filesystem must be clean and offline.
+    #[cfg(any(feature = "ext", feature = "hfs-plus"))]
     ResizeFs {
         /// The image, optionally with `:N` to select partition N.
         #[arg(value_name = "IMAGE[:N]")]
@@ -1564,19 +1561,19 @@ fn run(cli: Cli) -> fstool::Result<()> {
         Command::UdifRez(a) => imgops::udif_rez_cmd(&a),
         #[cfg(feature = "dmg-write")]
         Command::Unsign(a) => imgops::unsign_cmd(&a),
-        #[cfg(any(feature = "hfs-plus", feature = "fat"))]
+        #[cfg(any(feature = "hfs-plus", feature = "fat", feature = "ext"))]
         Command::Check {
             image,
             max_diagnostics,
             quiet,
-        } => fscheck::check_cmd(&image, max_diagnostics, quiet),
-        #[cfg(feature = "hfs-plus")]
+        } => fscheck::check_cmd(&image, max_diagnostics, quiet, password.as_deref()),
+        #[cfg(any(feature = "ext", feature = "hfs-plus"))]
         Command::ResizeFs {
             image,
             size,
             dry_run,
             shrink_disk,
-        } => fscheck::resize_fs_cmd(&image, &size, dry_run, shrink_disk),
+        } => fscheck::resize_fs_cmd(&image, &size, dry_run, shrink_disk, password.as_deref()),
         Command::Dd {
             src,
             dst,

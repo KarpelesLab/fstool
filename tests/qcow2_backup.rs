@@ -45,7 +45,10 @@ fn changed_blocks_restore_without_intermediate_snapshots() -> Result<()> {
     assert!(Qcow2Backend::backup(&leaf, &leaf, &backup).is_err());
     assert!(!backup.exists());
     assert_eq!(Qcow2Backend::backup(&leaf, &base, &backup)?, changes);
-    assert_eq!(Qcow2Backend::backing_chain(&backup)?, [base.clone()]);
+    assert_eq!(
+        Qcow2Backend::backing_chain(&backup)?,
+        std::slice::from_ref(&base)
+    );
     assert!(Qcow2Backend::backup(&leaf, &base, &backup).is_err());
     fs::remove_file(&mid)?;
     fs::remove_file(&leaf)?;

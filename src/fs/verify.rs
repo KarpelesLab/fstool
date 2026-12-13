@@ -21,7 +21,7 @@
 //! [`crate::fs::resize`].
 //!
 //! Supported today: HFS+ / HFSX ([`crate::fs::hfs_plus::verify`]) and
-//! FAT12/16/32 ([`crate::fs::fat::verify`]).
+//! FAT12/16/32 ([`crate::fs::fat::verify`]), plus ext2/3/4 ([`crate::fs::ext::verify`]).
 
 use std::fmt;
 
@@ -62,6 +62,8 @@ pub enum DiagCode {
     HeaderUnreadable,
     /// A header field holds an impossible value (block size, counts).
     HeaderFieldInvalid,
+    /// A checksummed metadata record differs from its stored checksum.
+    ChecksumMismatch,
     /// The volume claims more bytes than its device holds.
     VolumeLargerThanDevice,
     /// The alternate (backup) header is missing or undecodable.
@@ -166,6 +168,7 @@ impl DiagCode {
         match self {
             HeaderUnreadable => "header-unreadable",
             HeaderFieldInvalid => "header-field-invalid",
+            ChecksumMismatch => "checksum-mismatch",
             VolumeLargerThanDevice => "volume-larger-than-device",
             AlternateHeaderMissing => "alternate-header-missing",
             AlternateHeaderMismatch => "alternate-header-mismatch",
@@ -460,7 +463,7 @@ impl VerifyReport {
     }
 
     /// Record a truncation (once per kind).
-    #[cfg(any(feature = "hfs-plus", feature = "fat"))]
+    #[cfg(any(feature = "hfs-plus", feature = "fat", feature = "ext"))]
     pub(crate) fn truncate(&mut self, t: Truncation) {
         if !self.truncated.contains(&t) {
             self.truncated.push(t);
@@ -468,7 +471,7 @@ impl VerifyReport {
     }
 }
 
-#[cfg(any(feature = "hfs-plus", feature = "fat"))]
+#[cfg(any(feature = "hfs-plus", feature = "fat", feature = "ext"))]
 /// Collector the verifiers share: applies `max_diagnostics`, counts by
 /// severity, and meters node/record/extent budgets.
 pub(crate) struct Collector {
@@ -476,7 +479,7 @@ pub(crate) struct Collector {
     pub opts: VerifyOpts,
 }
 
-#[cfg(any(feature = "hfs-plus", feature = "fat"))]
+#[cfg(any(feature = "hfs-plus", feature = "fat", feature = "ext"))]
 impl Collector {
     pub fn new(fs: &'static str, opts: &VerifyOpts) -> Self {
         Self {
@@ -568,13 +571,22 @@ pub fn verify_volume(
     if crate::fs::hfs_plus::probe(dev)? {
         return crate::fs::hfs_plus::verify::verify(dev, opts);
     }
+    #[cfg(feature = "ext")]
+    if dev.total_size() >= 2048 {
+        let mut magic = [0; 2];
+        dev.read_at(1024 + 56, &mut magic)?;
+        if u16::from_le_bytes(magic) == crate::fs::ext::constants::EXT2_MAGIC {
+            return crate::fs::ext::verify::verify(dev, opts);
+        }
+    }
     #[cfg(feature = "fat")]
     if let Some(r) = crate::fs::fat::verify::probe_and_verify(dev, opts)? {
         return Ok(r);
     }
     let _ = (dev, opts);
     Err(crate::Error::Unsupported(
-        "verify: no verifier for this filesystem (supported: HFS+, HFSX, FAT12/16/32)".into(),
+        "verify: no verifier for this filesystem (supported: ext2/3/4, HFS+, HFSX, FAT12/16/32)"
+            .into(),
     ))
 }
 

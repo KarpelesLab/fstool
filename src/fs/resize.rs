@@ -22,7 +22,7 @@
 //! shrink (see [`crate::part::resize`] for partitions, and
 //! `fstool resize` / the container APIs for image files).
 //!
-//! Implemented for HFS+ / HFSX: [`crate::fs::hfs_plus::resize`].
+//! Implemented in `fs::hfs_plus::resize` and `fs::ext::resize`.
 
 use std::fmt;
 
@@ -174,7 +174,7 @@ impl fmt::Display for ResizeRefusal {
     }
 }
 
-#[cfg(feature = "hfs-plus")]
+#[cfg(any(feature = "hfs-plus", feature = "ext"))]
 /// Render a refusal list as one error, for `apply_resize` on an
 /// infeasible plan.
 pub(crate) fn refusal_error(what: &str, refusals: &[ResizeRefusal]) -> crate::Error {

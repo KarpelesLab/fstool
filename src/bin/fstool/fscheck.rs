@@ -4,18 +4,23 @@
 //! `fstool resize` (container size), which know nothing about the
 //! filesystem inside.
 
-#[cfg(feature = "hfs-plus")]
+#[cfg(any(feature = "hfs-plus", feature = "ext"))]
 use std::path::Path;
 
-#[cfg(feature = "hfs-plus")]
+#[cfg(any(feature = "hfs-plus", feature = "ext"))]
 use fstool::block::BlockDevice;
 
 use fstool::fs::verify::{Severity, VerifyOpts, VerifyReport};
 use fstool::inspect::Target;
 
 /// `fstool check IMAGE[:N]`.
-pub fn check_cmd(image: &str, max_diagnostics: usize, quiet: bool) -> fstool::Result<()> {
-    let target = Target::parse(image);
+pub fn check_cmd(
+    image: &str,
+    max_diagnostics: usize,
+    quiet: bool,
+    password: Option<&str>,
+) -> fstool::Result<()> {
+    let target = Target::parse(image).with_password(password.map(str::to_owned));
     let mut opts = VerifyOpts::default();
     opts.max_diagnostics = max_diagnostics;
     let report = fstool::inspect::with_target_device_read_only(&target, |dev| {
@@ -70,7 +75,7 @@ fn print_report(r: &VerifyReport, quiet: bool) {
     );
 }
 
-#[cfg(feature = "hfs-plus")]
+#[cfg(any(feature = "hfs-plus", feature = "ext"))]
 /// True when `path` is a plain raw image file whose length is its
 /// virtual size — the only container `resize-fs` grows or cuts itself.
 fn is_raw_file(path: &Path, dev_size: u64) -> bool {
@@ -88,7 +93,7 @@ fn is_raw_file(path: &Path, dev_size: u64) -> bool {
     !(head.starts_with(b"QFI\xfb") || head.starts_with(b"sprs") || head.starts_with(b"LUKS"))
 }
 
-#[cfg(feature = "hfs-plus")]
+#[cfg(any(feature = "hfs-plus", feature = "ext"))]
 fn set_len(path: &Path, size: u64) -> fstool::Result<()> {
     let f = std::fs::OpenOptions::new().write(true).open(path)?;
     f.set_len(size)?;
@@ -96,60 +101,64 @@ fn set_len(path: &Path, size: u64) -> fstool::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "hfs-plus")]
+#[cfg(any(feature = "hfs-plus", feature = "ext"))]
 fn human(b: u64) -> String {
     super::human_size(b)
 }
 
-#[cfg(feature = "hfs-plus")]
+#[cfg(any(feature = "hfs-plus", feature = "ext"))]
 /// `fstool resize-fs IMAGE[:N] SIZE`.
 pub fn resize_fs_cmd(
     image: &str,
     size: &str,
     dry_run: bool,
     shrink_disk: bool,
+    password: Option<&str>,
 ) -> fstool::Result<()> {
-    use fstool::fs::hfs_plus::resize as r;
-    let target = Target::parse(image);
+    let target = Target::parse(image).with_password(password.map(str::to_owned));
     fstool::inspect::reject_compressed_for_mutation(&target)?;
     let new_size = fstool::spec::parse_size(size)?;
-    let opts = r::ResizeOpts::default();
+    #[cfg(feature = "ext")]
+    let is_ext = fstool::inspect::with_target_device_read_only(&target, |dev| {
+        Ok(matches!(
+            fstool::inspect::detect_fs(dev)?,
+            fstool::inspect::FsKind::Ext
+        ))
+    })?;
+    #[cfg(not(feature = "ext"))]
+    let is_ext = false;
     let path = target.path.clone();
 
     let Some(index) = target.partition else {
         // A bare volume.
-        let plan = {
-            let mut dev = fstool::block::open_image_read_only(&path)?;
-            let plan = r::plan_resize(dev.as_mut(), new_size, &opts)?;
-            print_fs_plan(&plan);
-            (plan, dev.total_size())
+        let (apply, dev_size) = {
+            let mut dev = fstool::block::open_image_read_only_with_password(&path, password)?;
+            (
+                prepare_resize(dev.as_mut(), new_size, is_ext, None)?,
+                dev.total_size(),
+            )
         };
-        let (plan, dev_size) = plan;
-        if !plan.is_feasible() {
-            return Err(refused(&plan.refusals));
-        }
         if dry_run {
             println!("dry run: nothing changed");
             return Ok(());
         }
         let raw = is_raw_file(&path, dev_size);
-        if dev_size < new_size {
+        // Ext can grow a supporting backend directly after rechecking
+        // the plan. HFS+ expects capacity to be supplied by the caller.
+        let mut dev = fstool::block::open_image_with_password(&path, password)?;
+        if !is_ext && dev_size < new_size {
             if !raw {
                 return Err(fstool::Error::InvalidArgument(format!(
-                    "{}: the image is {} — grow the container to {} first \
-                     (`fstool resize`), then run resize-fs",
+                    "{}: the image is {} — grow the container to {} first",
                     path.display(),
                     human(dev_size),
                     human(new_size)
                 )));
             }
-            set_len(&path, new_size)?;
+            dev.grow_to(new_size)?;
         }
-        {
-            let mut dev = fstool::block::open_image(&path)?;
-            r::apply_resize(dev.as_mut(), &plan)?;
-            dev.sync()?;
-        }
+        apply(dev.as_mut())?;
+        dev.sync()?;
         if new_size < dev_size {
             if raw {
                 set_len(&path, new_size)?;
@@ -174,7 +183,7 @@ pub fn resize_fs_cmd(
     // new size runs past the end; cut it after a shrink on request.
     let (disk_size, disk_new) = {
         use fstool::part::resize::{TableKind, plan_partition_resize};
-        let mut disk = fstool::block::open_image_read_only(&path)?;
+        let mut disk = fstool::block::open_image_read_only_with_password(&path, password)?;
         let disk_size = disk.total_size();
         let here = plan_partition_resize(disk.as_mut(), index, new_size / 512, None)?;
         // GPT keeps 33 sectors (backup entries + header) after the last
@@ -184,9 +193,18 @@ pub fn resize_fs_cmd(
         } else {
             0
         };
-        let wanted = here.start_lba * 512 + new_size + trailer;
+        let wanted = here
+            .start_lba
+            .checked_mul(512)
+            .and_then(|start| start.checked_add(new_size))
+            .and_then(|end| end.checked_add(trailer))
+            .ok_or_else(|| fstool::Error::InvalidArgument("partition size overflow".into()))?;
         let mut disk_new = None;
-        if here.new_size_lba > here.max_size_lba && is_raw_file(&path, disk_size) {
+        let can_extend = is_raw_file(&path, disk_size);
+        #[cfg(feature = "qcow2")]
+        let can_extend =
+            can_extend || (is_ext && path.is_file() && fstool::block::Qcow2Backend::probe(&path)?);
+        if here.new_size_lba > here.max_size_lba && can_extend {
             let bigger = plan_partition_resize(disk.as_mut(), index, new_size / 512, Some(wanted))?;
             if bigger.new_size_lba <= bigger.max_size_lba {
                 disk_new = Some(wanted);
@@ -201,43 +219,26 @@ pub fn resize_fs_cmd(
             "--shrink-disk: this is not a shrink, or nothing past the partition can go".into(),
         ));
     }
-    let plan = {
-        let mut disk = fstool::block::open_image_read_only(&path)?;
-        r::plan_resize_in_partition(disk.as_mut(), index, new_size, disk_new, &opts)?
+    let apply = {
+        let mut disk = fstool::block::open_image_read_only_with_password(&path, password)?;
+        prepare_resize(disk.as_mut(), new_size, is_ext, Some((index, disk_new)))?
     };
-    print_part_plan(&plan.partition);
-    print_fs_plan(&plan.filesystem);
-    if !plan.is_feasible() {
-        let mut list: Vec<String> = plan
-            .partition
-            .refusals
-            .iter()
-            .map(|r| r.to_string())
-            .collect();
-        list.extend(plan.filesystem.refusals.iter().map(|r| r.to_string()));
-        return Err(fstool::Error::InvalidArgument(format!(
-            "resize refused: {}",
-            list.join("; ")
-        )));
-    }
     if dry_run {
         println!("dry run: nothing changed");
         return Ok(());
     }
-    let new_disk = plan.partition.new_disk_size;
+    let new_disk = disk_new.unwrap_or(disk_size);
     if new_disk < disk_size && !is_raw_file(&path, disk_size) {
         return Err(fstool::Error::InvalidArgument(
             "--shrink-disk needs a raw image file".into(),
         ));
     }
+    let mut disk = fstool::block::open_image_with_password(&path, password)?;
     if new_disk > disk_size {
-        set_len(&path, new_disk)?;
+        disk.grow_to(new_disk)?;
     }
-    {
-        let mut disk = fstool::block::open_image(&path)?;
-        r::apply_resize_in_partition(disk.as_mut(), &plan)?;
-        disk.sync()?;
-    }
+    apply(disk.as_mut())?;
+    disk.sync()?;
     if new_disk < disk_size {
         set_len(&path, new_disk)?;
     }
@@ -255,10 +256,93 @@ pub fn resize_fs_cmd(
     Ok(())
 }
 
-#[cfg(feature = "hfs-plus")]
-fn refused(list: &[fstool::fs::resize::ResizeRefusal]) -> fstool::Error {
-    let v: Vec<String> = list.iter().map(|r| r.to_string()).collect();
-    fstool::Error::InvalidArgument(format!("resize refused: {}", v.join("; ")))
+#[cfg(any(feature = "hfs-plus", feature = "ext"))]
+type ApplyResize = Box<dyn FnOnce(&mut dyn BlockDevice) -> fstool::Result<()>>;
+
+/// Keep the typed plan computed on the read-only device until apply
+/// rechecks it with the image open exclusively for writing.
+#[cfg(any(feature = "hfs-plus", feature = "ext"))]
+fn prepare_resize(
+    dev: &mut dyn BlockDevice,
+    new_size: u64,
+    is_ext: bool,
+    partition: Option<(usize, Option<u64>)>,
+) -> fstool::Result<ApplyResize> {
+    #[cfg(feature = "ext")]
+    if is_ext {
+        use fstool::fs::ext::resize as r;
+        let opts = r::ResizeOpts::default();
+        if let Some((index, disk_new)) = partition {
+            let p = r::plan_resize_in_partition(dev, index, new_size, disk_new, &opts)?;
+            print_part_plan(&p.partition);
+            print_ext_plan(&p.filesystem);
+            feasible(Some(&p.partition), &p.filesystem.refusals)?;
+            return Ok(Box::new(move |dev| r::apply_resize_in_partition(dev, &p)));
+        }
+        let p = r::plan_resize(dev, new_size, &opts)?;
+        print_ext_plan(&p);
+        feasible(None, &p.refusals)?;
+        return Ok(Box::new(move |dev| r::apply_resize(dev, &p)));
+    }
+    #[cfg(feature = "hfs-plus")]
+    {
+        let _ = is_ext;
+        use fstool::fs::hfs_plus::resize as r;
+        let opts = r::ResizeOpts::default();
+        if let Some((index, disk_new)) = partition {
+            let p = r::plan_resize_in_partition(dev, index, new_size, disk_new, &opts)?;
+            print_part_plan(&p.partition);
+            print_fs_plan(&p.filesystem);
+            feasible(Some(&p.partition), &p.filesystem.refusals)?;
+            return Ok(Box::new(move |dev| r::apply_resize_in_partition(dev, &p)));
+        }
+        let p = r::plan_resize(dev, new_size, &opts)?;
+        print_fs_plan(&p);
+        feasible(None, &p.refusals)?;
+        Ok(Box::new(move |dev| r::apply_resize(dev, &p)))
+    }
+    #[cfg(not(feature = "hfs-plus"))]
+    Err(fstool::Error::Unsupported(
+        "this build can resize only ext filesystems".into(),
+    ))
+}
+
+#[cfg(any(feature = "hfs-plus", feature = "ext"))]
+fn feasible(
+    partition: Option<&fstool::part::resize::PartitionResizePlan>,
+    fs: &[fstool::fs::resize::ResizeRefusal],
+) -> fstool::Result<()> {
+    let mut list = Vec::new();
+    if let Some(p) = partition {
+        list.extend(p.refusals.iter().map(ToString::to_string));
+    }
+    list.extend(fs.iter().map(ToString::to_string));
+    if list.is_empty() {
+        Ok(())
+    } else {
+        Err(fstool::Error::InvalidArgument(format!(
+            "resize refused: {}",
+            list.join("; ")
+        )))
+    }
+}
+
+#[cfg(feature = "ext")]
+fn print_ext_plan(p: &fstool::fs::ext::resize::ExtResizePlan) {
+    println!(
+        "ext {}: {} -> {} ({} -> {} groups, {} bytes per block)",
+        p.direction,
+        human(p.old_size),
+        human(p.new_size),
+        p.old_groups,
+        p.new_groups,
+        p.block_size,
+    );
+    println!(
+        "  minimum {}, maximum {}",
+        human(p.min_size),
+        human(p.max_size)
+    );
 }
 
 #[cfg(feature = "hfs-plus")]
@@ -295,7 +379,7 @@ fn print_fs_plan(p: &fstool::fs::hfs_plus::resize::HfsPlusResizePlan) {
     }
 }
 
-#[cfg(feature = "hfs-plus")]
+#[cfg(any(feature = "hfs-plus", feature = "ext"))]
 fn print_part_plan(p: &fstool::part::resize::PartitionResizePlan) {
     println!(
         "{:?} partition {}: {} -> {} sectors at LBA {} (room for at most {}){}",

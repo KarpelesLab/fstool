@@ -31,8 +31,10 @@ pub mod htree;
 pub mod inode;
 pub mod jbd2;
 pub mod layout;
+pub mod resize;
 pub mod rw;
 pub mod superblock;
+pub mod verify;
 pub mod xattr;
 
 mod dirscan;

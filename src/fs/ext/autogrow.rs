@@ -78,7 +78,7 @@ const MIN_STEP_BYTES: u64 = 1 << 20;
 const MAX_STEP_BYTES: u64 = 64 << 20;
 /// Data blocks an appended group holds at the least, besides its
 /// metadata.
-const MIN_GROUP_DATA_BLOCKS: u32 = 16;
+pub(super) const MIN_GROUP_DATA_BLOCKS: u32 = 16;
 
 /// Grow-on-demand state of an open volume.
 #[derive(Debug, Clone)]
@@ -436,7 +436,7 @@ impl Ext {
     /// Whether group `g` carries a superblock backup: group 0 always;
     /// with `sparse_super` groups 1 and powers of 3, 5 and 7, otherwise
     /// every group. Neither rule depends on the group count.
-    fn group_gets_backup(&self, g: u32) -> bool {
+    pub(super) fn group_gets_backup(&self, g: u32) -> bool {
         let sparse = self.sb.feature_ro_compat & constants::feature::RO_COMPAT_SPARSE_SUPER != 0;
         g == 0 || !sparse || layout::group_has_sparse_super(g)
     }
@@ -518,6 +518,27 @@ impl Ext {
         }
         self.after_grow(old_blocks);
         true
+    }
+
+    /// Grow exactly to a checked offline resize target. Use the normal
+    /// allocator's bitmap updates and inode-table initialization, without
+    /// its heuristic growth step.
+    pub(super) fn grow_exact(&mut self, dev: &dyn BlockDevice, blocks: u32) -> Result<()> {
+        self.autogrow = Some(AutoGrow::new(dev, &self.sb));
+        let bpg = self.layout.blocks_per_group;
+        let last = self.last_group_len();
+        if last < bpg {
+            self.extend_last_group(last + (blocks - self.layout.blocks_count).min(bpg - last));
+        }
+        while self.layout.blocks_count < blocks {
+            let room = u64::from(blocks - self.layout.blocks_count);
+            if !self.append_group(room, room) {
+                return Err(crate::Error::InvalidArgument(
+                    "ext: resize target leaves too little room for a group".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Superblock bookkeeping common to both kinds of growth: the new

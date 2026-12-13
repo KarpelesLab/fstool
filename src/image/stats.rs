@@ -158,27 +158,31 @@ impl Image {
         self.source.backing_chain(&self.path)
     }
 
-    /// Check the open volume's geometry, free counters and root directory.
-    /// This does not repair anything, walk every inode, or check the qcow2
-    /// reference counts. Use e2fsck and qemu-img check for full offline checks.
+    /// Run the bounded native ext verifier on the last committed filesystem
+    /// metadata. Call [`Self::flush`] first to include pending edits.
+    /// This method does not write or repair the volume.
+    pub fn verify_with(
+        &mut self,
+        opts: &crate::fs::verify::VerifyOpts,
+    ) -> Result<crate::fs::verify::VerifyReport> {
+        crate::fs::ext::verify::verify(&mut self.dev, opts)
+    }
+
+    /// Check the last committed ext metadata with the default limits.
+    /// Returns an error on any defect or incomplete check. For detailed
+    /// findings use [`Self::verify_with`]. See [`crate::fs::ext::verify`] for
+    /// coverage. This does not validate qcow2 reference counts.
     pub fn verify(&mut self) -> Result<()> {
-        let st = self.statfs()?;
-        if st.blocks_free > st.blocks
-            || st.inodes_free > st.inodes
-            || st.total_bytes() > self.virtual_size()
-            || st.block_size == 0
-        {
-            return Err(Error::InvalidImage(
-                "image: inconsistent ext allocation counts or size".into(),
-            ));
+        let report = self.verify_with(&Default::default())?;
+        if let Some(error) = report.errors().next() {
+            return Err(Error::InvalidImage(error.to_string()));
         }
-        let root = self.metadata("/")?;
-        if root.kind != crate::fs::EntryKind::Dir {
-            return Err(Error::InvalidImage(
-                "image: root inode is not a directory".into(),
-            ));
+        if !report.is_clean() {
+            return Err(Error::InvalidImage(format!(
+                "image: verification incomplete ({:?})",
+                report.truncated
+            )));
         }
-        self.list("/")?;
         Ok(())
     }
 }
