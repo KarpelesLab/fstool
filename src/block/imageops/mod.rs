@@ -45,6 +45,7 @@ pub use convert::{
 };
 #[cfg(any(feature = "ext", feature = "fat", feature = "qcow2"))]
 pub(crate) use output::write_new;
+pub(crate) use output::write_regular;
 pub use output::{CompressionReport, write_image};
 pub use resize::{ContainerResizeOptions, ContainerResizeReport, ShrinkData, resize_container};
 

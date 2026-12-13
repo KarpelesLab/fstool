@@ -143,6 +143,8 @@ pub mod repack;
 pub mod resfork;
 #[cfg(feature = "std")]
 pub mod spec;
+#[cfg(feature = "std")]
+pub mod tree;
 /// WebAssembly bindings (browser UI). Only compiled for `wasm32` with the
 /// `wasm` feature; see `src/wasm.rs`.
 #[cfg(all(target_arch = "wasm32", feature = "wasm"))]

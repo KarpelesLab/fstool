@@ -493,6 +493,7 @@ impl CloneCapability {
 
 /// File-type bucket exposed by [`DirEntry`]. Mirrors POSIX `d_type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature="json", derive(serde::Serialize), serde(rename_all = "snake_case"))]
 pub enum EntryKind {
     Regular,
     Dir,

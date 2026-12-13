@@ -327,6 +327,40 @@ enum Command {
         /// printed under a `path:` header.
         #[arg(short = 'R', long)]
         recursive: bool,
+        /// Emit a JSON array with absolute paths and directory entry metadata.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Extract a directory of regular files into a fresh host directory.
+    Extract {
+        image: String,
+        destination: PathBuf,
+        #[arg(default_value = "/")]
+        path: String,
+        #[arg(long)]
+        progress: bool,
+    },
+    /// Compare two filesystem trees, including the bytes of same-size files.
+    Diff {
+        source: String,
+        destination: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        progress: bool,
+    },
+    /// Stage and verify a copy of an existing image with new and changed files.
+    /// Retain destination-only entries. Requires space for a full copy.
+    Sync {
+        source: String,
+        destination: String,
+        #[arg(long, short = 'n')]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        progress: bool,
     },
 
     /// Print the contents of a regular file from inside an image to stdout.
@@ -1210,13 +1244,53 @@ fn run(cli: Cli) -> fstool::Result<()> {
             image,
             path,
             recursive,
-        } => ls(
-            &image,
-            &path,
-            recursive,
-            cli.path_style,
-            password.as_deref(),
-        ),
+            json,
+        } => {
+            if json {
+                let target = fstool::inspect::Target::parse(&image).with_password(password);
+                let root = tree_root(&target, &path, cli.path_style)?;
+                print_json(&fstool::tree::list(&target, &root, recursive)?)
+            } else {
+                ls(
+                    &image,
+                    &path,
+                    recursive,
+                    cli.path_style,
+                    password.as_deref(),
+                )
+            }
+        }
+        Command::Extract {
+            image,
+            destination,
+            path,
+            progress,
+        } => {
+            let target = fstool::inspect::Target::parse(&image).with_password(password);
+            let root = tree_root(&target, &path, cli.path_style)?;
+            fstool::tree::extract(&target, &root, &destination, &mut tree_progress(progress))
+        }
+        Command::Diff {
+            source,
+            destination,
+            json,
+            progress,
+        } => tree_compare(&source, &destination, password, false, json, progress),
+        Command::Sync {
+            source,
+            destination,
+            dry_run,
+            json,
+            progress,
+        } => {
+            if !dry_run && (max_size.is_some() || cli.ext_journal || cli.no_journal) {
+                return Err(fstool::Error::Unsupported(
+                    "sync stages the entire image and does not accept journal or growth options"
+                        .into(),
+                ));
+            }
+            tree_compare(&source, &destination, password, !dry_run, json, progress)
+        }
         Command::Cat {
             image,
             path,
@@ -5553,6 +5627,75 @@ fn require_force_for_device(
             "refusing to format block device {} without --force",
             output.display()
         )));
+    }
+    Ok(())
+}
+
+fn print_json(value: &impl serde::Serialize) -> fstool::Result<()> {
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer_pretty(&mut out, value).map_err(std::io::Error::other)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+fn tree_root(
+    target: &fstool::inspect::Target,
+    path: &str,
+    style: PathStyle,
+) -> fstool::Result<String> {
+    if style == PathStyle::Unix {
+        return Ok(path.to_owned());
+    }
+    with_target_view(target, |dev| {
+        Ok(path_style::to_canonical(
+            path,
+            fstool::inspect::detect_fs(dev)?,
+            style,
+        ))
+    })
+}
+
+fn tree_progress(show: bool) -> impl FnMut(fstool::tree::Progress<'_>) -> bool {
+    interrupt::install();
+    move |p| {
+        if show && (p.bytes == 0 || p.bytes.is_multiple_of(8 << 20)) {
+            eprintln!(
+                "{} {}  {} bytes",
+                p.operation,
+                safety::sanitize_name(p.path),
+                p.bytes
+            );
+        }
+        !interrupt::interrupted()
+    }
+}
+
+fn tree_compare(
+    source: &str,
+    destination: &str,
+    password: Option<String>,
+    apply: bool,
+    json: bool,
+    progress: bool,
+) -> fstool::Result<()> {
+    let a = fstool::inspect::Target::parse(source).with_password(password.clone());
+    let b = fstool::inspect::Target::parse(destination).with_password(password);
+    let mut cb = tree_progress(progress);
+    let changes = if apply {
+        fstool::tree::sync(&a, &b, &mut cb)?
+    } else {
+        fstool::tree::diff(&a, &b, &mut cb)?
+    };
+    if json {
+        print_json(&changes)?;
+    } else {
+        for change in changes {
+            println!(
+                "{:?}\t{}",
+                change.difference,
+                safety::sanitize_name(&change.path)
+            );
+        }
     }
     Ok(())
 }

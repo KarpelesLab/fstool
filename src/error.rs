@@ -20,6 +20,11 @@ use crate::io;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
+    /// The caller interrupted a long operation at a cancellation point.
+    Cancelled { operation: &'static str },
+    /// The requested allocation does not fit the available space.
+    NoSpace { operation: &'static str, bytes: u64 },
+
     /// Underlying I/O failure (file backend, host file source, etc.).
     Io(io::Error),
 
@@ -69,6 +74,10 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Error::Cancelled { operation } => write!(f, "{operation} cancelled"),
+            Error::NoSpace { operation, bytes } => {
+                write!(f, "{operation} needs space for {bytes} bytes")
+            }
             Error::Io(e) => write!(f, "io: {e}"),
             Error::OutOfBounds { offset, len, size } => write!(
                 f,
