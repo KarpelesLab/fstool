@@ -588,6 +588,19 @@ impl Source {
         Ok(Self::Image(crate::inspect::Target::parse(spec)))
     }
 
+    /// Reject an output that would truncate a source file or one of
+    /// its qcow2 ancestors. Call before creating the output, even when
+    /// the source will only be opened during population.
+    pub fn check_destination(&self, output: &Path) -> Result<()> {
+        use crate::block::imageops::check_conversion_paths;
+        match self {
+            Self::HostDir(_) => Ok(()),
+            Self::TarArchive { path, .. } => check_conversion_paths(path, output),
+            Self::Image(target) => check_conversion_paths(&target.path, output),
+            Self::Layered(layers) => layers.iter().try_for_each(|s| s.check_destination(output)),
+        }
+    }
+
     /// Attach a passphrase to every image this source resolves to, so an
     /// encrypted container can be repacked. Non-image sources ignore it.
     pub fn with_password(self, password: Option<&str>) -> Self {

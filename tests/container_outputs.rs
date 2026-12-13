@@ -253,3 +253,79 @@ fn compact_and_reclaim_a_growing_snapshot() {
     );
     assert_eq!(fs::read(dir.join("base.qcow2")).unwrap(), parent);
 }
+
+#[test]
+fn repack_and_spec_cannot_replace_a_source_ancestor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    tree(dir);
+    success(dir, &["build", "grow.toml", "-o", "base.qcow2"]);
+    success(dir, &["snapshot", "base.qcow2", "-o", "child.qcow2"]);
+    success(dir, &["snapshot", "child.qcow2", "-o", "tip.qcow2"]);
+    let base = fs::read(dir.join("base.qcow2")).unwrap();
+    fs::write(
+        dir.join("from.toml"),
+        "[filesystem]\ntype='ext4'\nsource='tip.qcow2'\n",
+    )
+    .unwrap();
+    for args in [
+        vec!["repack", "tip.qcow2", "base.qcow2"],
+        vec!["repack", "child.qcow2", "tip.qcow2", "base.qcow2"],
+        vec!["build", "from.toml", "-o", "base.qcow2"],
+    ] {
+        let out = run(dir, &args);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("backing file"));
+        assert_eq!(fs::read(dir.join("base.qcow2")).unwrap(), base);
+    }
+}
+
+#[cfg(all(feature = "luks", feature = "tar"))]
+#[test]
+fn tar_stream_cannot_silently_drop_encryption() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    tree(dir);
+    success(dir, &["build", "grow.toml", "-o", "base.qcow2"]);
+    success(dir, &["repack", "base.qcow2", "source.tar"]);
+    for input in ["base.qcow2", "source.tar"] {
+        let out = run(
+            dir,
+            &[
+                "repack",
+                input,
+                "output.tar",
+                "--encrypt",
+                "--password",
+                "test",
+            ],
+        );
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--encrypt"));
+        assert!(!dir.join("output.tar").exists());
+    }
+}
+
+#[cfg(feature = "archive")]
+#[test]
+fn split_zip_cannot_cut_a_container_into_archive_volumes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    tree(dir);
+    let out = run(
+        dir,
+        &[
+            "create",
+            "-t",
+            "zip",
+            "tree",
+            "-o",
+            "archive.qcow2",
+            "-O",
+            "split=1MiB",
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("split volumes"));
+    assert!(!dir.join("archive.qcow2").exists());
+}

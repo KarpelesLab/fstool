@@ -209,6 +209,14 @@ pub fn build_with_options(
     options: &crate::block::CreateOpts,
 ) -> Result<()> {
     spec.validate()?;
+    // Formatting the first partition must not truncate a later source.
+    if output.try_exists()? {
+        let bare = spec.filesystem.iter();
+        let nested = spec.partitions.iter().filter_map(|p| p.filesystem.as_ref());
+        for src in bare.chain(nested).filter_map(|fs| fs.source.as_deref()) {
+            source_from_spec(src)?.check_destination(output)?;
+        }
+    }
     let target = BuildTarget {
         path: output,
         options,
@@ -879,26 +887,7 @@ fn format_fat_into(
 /// archive (by extension) becomes `TarArchive`, and any other string
 /// — including the `disk.img:N` partition selector — falls through
 /// to `Image`.
-#[cfg(all(
-    feature = "spec",
-    any(
-        feature = "ext",
-        feature = "fat",
-        feature = "hfs-plus",
-        feature = "hfs",
-        feature = "affs",
-        feature = "littlefs",
-        feature = "ntfs",
-        feature = "f2fs",
-        feature = "cramfs",
-        feature = "squashfs",
-        feature = "xfs",
-        feature = "iso9660",
-        feature = "udf",
-        feature = "grf",
-        feature = "archive"
-    )
-))]
+#[cfg(feature = "spec")]
 fn source_from_spec(src: &Path) -> Result<crate::repack::Source> {
     let s = src.to_str().ok_or_else(|| {
         crate::Error::InvalidArgument(format!("spec: source path {src:?} is not valid UTF-8"))

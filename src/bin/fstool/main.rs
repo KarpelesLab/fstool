@@ -2111,17 +2111,9 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
             "repack: at least one source is required".into(),
         ));
     }
-    // The destination is created (truncated) after the sources are
-    // opened; a source that is the destination would be zeroed under
-    // the walker. A `+`-joined layer spec is split the same way
-    // `Source::detect` splits it.
-    for src in srcs.iter().flat_map(|s| s.split('+')) {
-        let bare = std::path::Path::new(safety::strip_partition_selector(src));
-        if safety::same_file(bare, dst) {
-            return Err(fstool::Error::InvalidArgument(format!(
-                "repack: source {src} and destination {} are the same file",
-                dst.display()
-            )));
+    if dst.try_exists()? {
+        for src in srcs {
+            fstool::repack::Source::detect(src)?.check_destination(dst)?;
         }
     }
     require_force_for_device(dst, fstool::block::file::is_block_device(dst), force)?;
@@ -2197,7 +2189,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
                 .unwrap_or_else(|| "ext4".to_string());
             let lower = target_fs.to_ascii_lowercase();
             require_fs_feature("repack", &lower)?;
-            repack_check_options(&lower, &bag)?;
+            repack_check_options(&lower, &bag, dst, create_opts)?;
             // tar → tar is a pure forward re-mux: decode the source on the fly
             // and re-emit through the tar stream sink, no tempfile.
             if lower == "tar" {
@@ -2297,7 +2289,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
             });
         let lower = target_fs_str.to_ascii_lowercase();
         require_fs_feature("repack", &lower)?;
-        repack_check_options(&lower, &bag)?;
+        repack_check_options(&lower, &bag, dst, create_opts)?;
         // The metadata walk behind `--shrink` sizing, kept so the ext
         // formatter below reuses it instead of walking the source again.
         #[cfg(feature = "ext")]
@@ -2685,7 +2677,24 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
 /// other than ext (the other writers format with their defaults here),
 /// and an ext volume that grows on demand, which is made by
 /// `fstool create` and grown by writing to it, not sized from a source.
-fn repack_check_options(fs_kind: &str, bag: &fstool::format_opts::OptionMap) -> fstool::Result<()> {
+fn repack_check_options(
+    fs_kind: &str,
+    bag: &fstool::format_opts::OptionMap,
+    dst: &std::path::Path,
+    create_opts: &fstool::block::CreateOpts,
+) -> fstool::Result<()> {
+    // Tar streams go directly to the host file, bypassing create_image.
+    if fs_kind == "tar"
+        && (create_opts.encrypt.is_some()
+            || create_opts.backing.is_some()
+            || fstool::block::is_qcow2_path(dst)
+            || fstool::block::is_sparse_image_path(dst))
+    {
+        return Err(fstool::Error::Unsupported(
+            "repack: streaming tar output cannot use --encrypt, --backing or an image container"
+                .into(),
+        ));
+    }
     if bag.is_empty() {
         return Ok(());
     }
@@ -2873,7 +2882,7 @@ fn repack_layered_to_dst(
     require_fs_feature("repack", &lower)?;
     // Refuse what the destination cannot be before reading any layer, so
     // the refusal does not depend on whether the layers would merge.
-    repack_check_options(&lower, bag)?;
+    repack_check_options(&lower, bag, dst, create_opts)?;
 
     // Pass 1 — build the metadata-only model. No file body is read here.
     let model = MergeModel::build(&layers)?;
@@ -3178,7 +3187,7 @@ fn repack_tar_stream_to_fs(
     #[cfg(feature = "ext")]
     use fstool::fs::ext::{Ext, FsKind};
     let _ = shrink; // sizing always uses a pass when no explicit size
-    repack_check_options(lower, bag)?;
+    repack_check_options(lower, bag, dst, create_opts)?;
 
     let explicit = match size_arg {
         Some(s) => Some(fstool::spec::parse_size(s)?),
@@ -4284,6 +4293,7 @@ fn build(
     opts: &fstool::block::CreateOpts,
 ) -> fstool::Result<()> {
     let spec = fstool::spec::Spec::parse_file(spec_path)?;
+    fstool::block::imageops::check_conversion_paths(spec_path, output)?;
     fstool::spec::build_with_options(&spec, output, opts)?;
     eprintln!("built {} from {}", output.display(), spec_path.display());
     Ok(())
@@ -4661,7 +4671,18 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
             fstool::fs::archive::zip::ZipFormatOpts::default(),
             |o, m| {
                 o.password = args.password.map(str::to_owned);
-                o.apply_options(m)
+                o.apply_options(m)?;
+                if o.split.is_some()
+                    && (is_device
+                        || create_opts.encrypt.is_some()
+                        || fstool::block::is_qcow2_path(args.output)
+                        || fstool::block::is_sparse_image_path(args.output))
+                {
+                    return Err(fstool::Error::InvalidArgument(
+                        "zip: split volumes require a plain file destination".into(),
+                    ));
+                }
+                Ok(())
             },
             DEFAULT_MIN_SIZE,
         )?,

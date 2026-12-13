@@ -182,7 +182,7 @@ pub struct ConvertReport {
 }
 
 /// Refuse to convert an image onto itself or a qcow2 backing file.
-/// Shared by [`convert_image`] and the CLI's streaming converter.
+/// Shared by [`convert_image`], spec builds and the CLI.
 /// Use a fresh destination, as an unrelated image could depend on an
 /// existing destination and qcow2 records no links to children.
 pub fn check_conversion_paths(src: &Path, dst: &Path) -> Result<()> {
@@ -191,7 +191,7 @@ pub fn check_conversion_paths(src: &Path, dst: &Path) -> Result<()> {
     }
     if same_file(src, dst) {
         return Err(crate::Error::InvalidArgument(
-            "convert: source and destination are the same file".into(),
+            "source and destination are the same file".into(),
         ));
     }
     #[cfg(feature = "qcow2")]
@@ -199,7 +199,7 @@ pub fn check_conversion_paths(src: &Path, dst: &Path) -> Result<()> {
         for ancestor in crate::block::Qcow2Backend::backing_chain(src)? {
             if same_file(&ancestor, dst) {
                 return Err(crate::Error::InvalidArgument(format!(
-                    "convert: {} is a backing file of {}. Choose a fresh destination",
+                    "{} is a backing file of {}. Choose a fresh destination",
                     dst.display(),
                     src.display()
                 )));
