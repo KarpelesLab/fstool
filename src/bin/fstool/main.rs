@@ -5798,25 +5798,6 @@ fn parse_cluster_size(s: &str) -> fstool::Result<u32> {
 
 /// Refuse to format a block device without --force; emit a clear message
 /// pointing at the flag.
-#[cfg(any(
-    feature = "affs",
-    feature = "apfs",
-    feature = "archive",
-    feature = "exfat",
-    feature = "ext",
-    feature = "f2fs",
-    feature = "fat",
-    feature = "grf",
-    feature = "hfs",
-    feature = "hfs-plus",
-    feature = "iso9660",
-    feature = "udf",
-    feature = "littlefs",
-    feature = "ntfs",
-    feature = "cramfs",
-    feature = "squashfs",
-    feature = "xfs"
-))]
 fn require_force_for_device(
     output: &std::path::Path,
     is_device: bool,

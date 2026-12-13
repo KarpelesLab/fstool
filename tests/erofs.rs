@@ -1,8 +1,8 @@
 #![cfg(feature = "erofs")]
 
 use fstool::block::MemoryBackend;
+use fstool::fs::EntryKind;
 use fstool::fs::erofs::Erofs;
-use fstool::fs::{EntryKind, Filesystem};
 use fstool::inspect::{self, AnyFs, FsKind};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -99,6 +99,7 @@ fn rejects_corrupt_sizes_offsets_and_unsupported_layouts() {
 #[cfg(unix)]
 #[test]
 fn mkfs_extended_and_compact_multiblock_reads() {
+    use fstool::fs::Filesystem;
     use std::fs;
     use std::process::Command;
     if Command::new("mkfs.erofs")
