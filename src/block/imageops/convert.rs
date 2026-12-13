@@ -181,6 +181,34 @@ pub struct ConvertReport {
     pub udif: Option<crate::block::dmg::UdifSummary>,
 }
 
+/// Refuse to convert an image onto itself or a qcow2 backing file.
+/// Shared by [`convert_image`] and the CLI's streaming converter.
+/// Use a fresh destination, as an unrelated image could depend on an
+/// existing destination and qcow2 records no links to children.
+pub fn check_conversion_paths(src: &Path, dst: &Path) -> Result<()> {
+    if !dst.try_exists()? {
+        return Ok(());
+    }
+    if same_file(src, dst) {
+        return Err(crate::Error::InvalidArgument(
+            "convert: source and destination are the same file".into(),
+        ));
+    }
+    #[cfg(feature = "qcow2")]
+    if src.is_file() && crate::block::Qcow2Backend::probe(src)? {
+        for ancestor in crate::block::Qcow2Backend::backing_chain(src)? {
+            if same_file(&ancestor, dst) {
+                return Err(crate::Error::InvalidArgument(format!(
+                    "convert: {} is a backing file of {}. Choose a fresh destination",
+                    dst.display(),
+                    src.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Convert the image at `src` into a new image at `dst`, streaming its
 /// logical sectors through [`BlockDevice`] — no filesystem is read or
 /// rebuilt, so this works the same for partitioned disks, bare volumes
@@ -199,11 +227,7 @@ pub struct ConvertReport {
 /// The output is built in a hidden sibling of `dst` and renamed over it
 /// only once complete: on failure `dst`, if it existed, is untouched.
 pub fn convert_image(src: &Path, dst: &Path, opts: &ConvertOptions) -> Result<ConvertReport> {
-    if same_file(src, dst) {
-        return Err(crate::Error::InvalidArgument(
-            "convert: source and destination are the same file".into(),
-        ));
-    }
+    check_conversion_paths(src, dst)?;
     if crate::block::file::is_block_device(dst) {
         return Err(crate::Error::InvalidArgument(
             "convert: the destination must be an image file, not a block device".into(),

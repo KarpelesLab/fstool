@@ -54,6 +54,20 @@ fn branch_move_rollback_and_flatten() -> fstool::Result<()> {
     }
     assert_eq!(fs::read(&child)?, frozen);
     assert_eq!(fs::read(&base)?, data);
+    let chain = Qcow2Backend::backing_chain(&tip)?;
+    assert_eq!(chain.len(), 2);
+    assert_eq!(chain[0], child);
+    assert_eq!(chain[1].canonicalize()?, base.canonicalize()?);
+    for ancestor in [&child, &base] {
+        let err = imageops::convert_image(&tip, ancestor, &Default::default()).unwrap_err();
+        assert!(err.to_string().contains("backing file"), "{err}");
+    }
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("alias");
+        fs::hard_link(&base, &link)?;
+        assert!(imageops::check_conversion_paths(&tip, &link).is_err());
+    }
     let moved = dir.path().join("moved");
     fs::rename(&tree, &moved)?;
     let flat = dir.path().join("flat.qcow2");

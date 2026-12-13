@@ -192,12 +192,7 @@ impl Qcow2Backend {
         }
 
         let backing_file = Self::backing_name(&header, &head)?;
-        let backing_format = header
-            .extensions
-            .iter()
-            .find(|e| e.kind == header::ext_type::BACKING_FORMAT)
-            .and_then(|e| e.as_str())
-            .map(|s| s.trim_end_matches('\0').to_owned());
+        let backing_format = Self::declared_backing_format(&header).map(str::to_owned);
         let backing = match &backing_file {
             Some(name) => Some(Self::open_backing(
                 path,
@@ -326,6 +321,15 @@ impl Qcow2Backend {
         }
     }
 
+    fn declared_backing_format(header: &Header) -> Option<&str> {
+        header
+            .extensions
+            .iter()
+            .find(|e| e.kind == header::ext_type::BACKING_FORMAT)
+            .and_then(|e| e.as_str())
+            .map(|s| s.trim_end_matches('\0'))
+    }
+
     /// Pull the backing filename out of the header cluster.
     fn backing_name(header: &Header, head: &[u8]) -> Result<Option<String>> {
         if header.backing_file_offset == 0 || header.backing_file_size == 0 {
@@ -379,25 +383,29 @@ impl Qcow2Backend {
                 path.display()
             )));
         }
+        // No password is threaded down the chain. An encrypted backing
+        // file needs its own secret and is refused.
+        if Self::backing_is_qcow2(&path, format)? {
+            Ok(Box::new(Self::open_inner(&path, true, depth + 1, None)?))
+        } else if format == Some("raw") {
+            Ok(Box::new(super::FileBackend::open_read_only(&path)?))
+        } else {
+            super::open_image_read_only(&path)
+        }
+    }
+
+    /// A declared raw base may itself start with qcow2 magic. Use the
+    /// same rule for opening the chain and for listing its dependencies.
+    fn backing_is_qcow2(path: &Path, format: Option<&str>) -> Result<bool> {
         match format {
-            // An explicit format is authoritative — that is the whole
-            // reason the extension exists. A raw backing file that happens
-            // to start with qcow2 magic must still be read as raw.
-            // No password is threaded down the chain: an encrypted
-            // backing file needs its own, and qemu likewise takes a
-            // separate secret per image. It errors clearly if it is one.
-            Some("qcow2") => Ok(Box::new(Self::open_inner(&path, true, depth + 1, None)?)),
-            Some("raw") => Ok(Box::new(super::FileBackend::open_read_only(&path)?)),
+            Some("qcow2") => Ok(true),
+            Some("raw") => Ok(false),
             Some(other) => Err(crate::Error::Unsupported(format!(
                 "qcow2: backing file `{name}` declares format `{other}`, \
-                 which fstool does not open as a backing image"
+                 which fstool does not open as a backing image",
+                name = path.display()
             ))),
-            // No declared format: probe, exactly as qemu does when the
-            // extension is absent.
-            None if Self::probe(&path)? => {
-                Ok(Box::new(Self::open_inner(&path, true, depth + 1, None)?))
-            }
-            None => Ok(super::open_image_read_only(&path)?),
+            None => Self::probe(path),
         }
     }
 

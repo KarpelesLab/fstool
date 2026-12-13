@@ -676,6 +676,15 @@ fn snapshot_grows_and_flattens() {
         assert_eq!(cat(parent, "/orig"), orig);
         assert_eq!(std::fs::read(parent).unwrap(), before);
     }
+    let info = fstool(&["info".as_ref(), tip.as_os_str()]);
+    assert!(String::from_utf8_lossy(&info.stdout).contains("base.qcow2"));
+    let refused = fstool_raw(&["convert".as_ref(), tip.as_os_str(), base.as_os_str()]);
+    assert!(!refused.status.success());
+    assert!(
+        show(&refused).contains("backing file"),
+        "{}",
+        show(&refused)
+    );
     fstool(&["convert".as_ref(), tip.as_os_str(), flat.as_os_str()]);
     assert!(
         Qcow2Backend::open_read_only(&flat)

@@ -1926,11 +1926,7 @@ fn convert_cmd(
     force: bool,
     create_opts: &fstool::block::CreateOpts,
 ) -> fstool::Result<()> {
-    if safety::same_file(src, dst) {
-        return Err(fstool::Error::InvalidArgument(
-            "convert: source and destination are the same file".into(),
-        ));
-    }
+    fstool::block::imageops::check_conversion_paths(src, dst)?;
     require_force_for_device(dst, fstool::block::file::is_block_device(dst), force)?;
     let mut src_dev = fstool::block::open_image_read_only_with_password(src, password)?;
     let src_size = src_dev.total_size();
@@ -5689,9 +5685,21 @@ fn print_qcow2_container_info(path: &std::path::Path, password: Option<&str>) ->
     println!("virtual size:      {} bytes", h.size);
     println!("cluster size:      {} bytes", h.cluster_size());
     if let Some(name) = q.backing_file() {
+        let name = safety::sanitize_name(name);
         match q.backing_format() {
-            Some(fmt) => println!("backing file:      {name} (format {fmt})"),
+            Some(fmt) => println!(
+                "backing file:      {name} (format {})",
+                safety::sanitize_name(fmt)
+            ),
             None => println!("backing file:      {name}"),
+        }
+        if let Ok(chain) = fstool::block::Qcow2Backend::backing_chain(path) {
+            for ancestor in chain.iter().skip(1) {
+                println!(
+                    "backing ancestor:  {}",
+                    safety::sanitize_name(&ancestor.to_string_lossy())
+                );
+            }
         }
     }
     match h.crypt_method {

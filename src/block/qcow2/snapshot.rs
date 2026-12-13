@@ -19,6 +19,35 @@ impl Drop for Pending<'_> {
 }
 
 impl Qcow2Backend {
+    /// List all files a qcow2 image depends on, from its immediate parent
+    /// to its oldest base. A standalone image returns an empty list.
+    ///
+    /// This reads only headers. Paths are resolved against each referring
+    /// image, so the returned paths can be opened directly. Keep the listed
+    /// files with the image when archiving or moving it. This cannot find
+    /// *children* of an image, which are never recorded in their parent.
+    pub fn backing_chain(image: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
+        let mut current = image.as_ref().to_owned();
+        let mut chain = Vec::new();
+        loop {
+            if chain.len() > super::MAX_BACKING_DEPTH {
+                return Err(Error::InvalidImage(
+                    "qcow2: backing chain too deep or cyclic".into(),
+                ));
+            }
+            let (header, head) = Self::read_header(&mut std::fs::File::open(&current)?)?;
+            let Some(name) = Self::backing_name(&header, &head)? else {
+                break;
+            };
+            current = Self::resolve_backing_path(&current, &name);
+            chain.push(current.clone());
+            if !Self::backing_is_qcow2(&current, Self::declared_backing_format(&header))? {
+                break;
+            }
+        }
+        Ok(chain)
+    }
+
     /// Create an external snapshot of a closed raw or qcow2 image.
     ///
     /// The snapshot point is `base`. The returned **writable** qcow2 v3

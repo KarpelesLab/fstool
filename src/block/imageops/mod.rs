@@ -39,7 +39,9 @@ pub use checksum::{
     ChecksumAlgorithm, ChecksumHasher, ChecksumOptions, ChecksumScope, ImageChecksum,
     image_checksum,
 };
-pub use convert::{ConvertOptions, ConvertReport, ImageKind, ResourcePolicy, convert_image};
+pub use convert::{
+    ConvertOptions, ConvertReport, ImageKind, ResourcePolicy, check_conversion_paths, convert_image,
+};
 pub use resize::{ContainerResizeOptions, ContainerResizeReport, ShrinkData, resize_container};
 
 use std::path::{Path, PathBuf};
@@ -185,6 +187,11 @@ pub(crate) fn write_beside<T>(dst: &Path, build: impl FnOnce(&Path) -> Result<T>
 
 /// Whether `a` and `b` name the same existing file.
 pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    if let (Ok(x), Ok(y)) = (a.metadata(), b.metadata()) {
+        use std::os::unix::fs::MetadataExt;
+        return x.dev() == y.dev() && x.ino() == y.ino();
+    }
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(x), Ok(y)) => x == y,
         _ => false,
