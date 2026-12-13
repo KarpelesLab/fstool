@@ -1,4 +1,4 @@
-//! File-backed ext images. This API owns the filesystem, block device and
+//! File-backed ext, FAT and exFAT images. This API owns the filesystem, block device and
 //! write session together. Open a partition with [`ImageBuilder::partition`]
 //! or unlock an encrypted raw or qcow2 image with [`ImageBuilder::password`].
 //!
@@ -7,7 +7,11 @@
 //! # fn main() -> Result<()> {
 //! # let dir = tempfile::tempdir()?;
 //! # let path = dir.path().join("root.ext4");
-//! let mut image = Image::builder().ext4().autogrow(true).max_size(64 << 20).create(&path)?;
+//! # #[cfg(feature = "ext")]
+//! let options = Image::builder().ext4().autogrow(true);
+//! # #[cfg(not(feature = "ext"))]
+//! # let options = Image::builder().fat32();
+//! let mut image = options.max_size(64 << 20).create(&path)?;
 //! image.mkdir("/etc")?;
 //! image.write("/etc/hostname", b"guest\n")?;
 //! image.close()?;
@@ -23,6 +27,9 @@
 
 mod device;
 mod stats;
+mod volume;
+
+use volume::{Format, Volume};
 
 use device::{Disk, Source};
 pub use stats::{ImageStats, stats};
@@ -32,15 +39,19 @@ use std::path::{Path, PathBuf, absolute};
 #[cfg(feature = "qcow2")]
 use crate::block::Qcow2Backend;
 use crate::block::{BlockDevice, FileBackend, imageops::ImageKind, is_qcow2_path};
+#[cfg(feature = "ext")]
 use crate::fs::ext::{Ext, FormatOpts, FsKind, constants::feature, extjournal};
 use crate::fs::{
     DirEntry, FileAttrs, FileHandle, FileMeta, FileReadHandle, Filesystem, OpenFlags, StatFs,
+    StraightenOpts, StraightenReport,
 };
 use crate::{Error, Result};
 
 /// Options for [`Image::builder`]. Creation defaults to an auto-growing
-/// ext4 filesystem, or fixed-size ext4 with an internal journal when encrypted. Opening detects the filesystem and container unless
-/// the caller requests a specific kind.
+/// ext4 filesystem, or fixed-size ext4 with an internal journal when
+/// encrypted. Builds without `ext` require an explicit filesystem on
+/// creation. Opening detects the filesystem and container unless the
+/// caller requests a specific kind.
 #[derive(Default, Clone, Copy)]
 #[must_use]
 pub struct ImageBuilder<'a> {
@@ -48,7 +59,7 @@ pub struct ImageBuilder<'a> {
     password: Option<&'a str>,
     #[cfg(feature = "luks")]
     luks_options: Option<&'a crate::block::luks::FormatOpts>,
-    ext4: bool,
+    format: Option<Format>,
     container: Option<ImageKind>,
     autogrow: Option<bool>,
     max_size: Option<u64>,
@@ -59,7 +70,7 @@ impl std::fmt::Debug for ImageBuilder<'_> {
         f.debug_struct("ImageBuilder")
             .field("partition", &self.partition)
             .field("has_password", &self.password.is_some())
-            .field("ext4", &self.ext4)
+            .field("format", &self.format)
             .field("container", &self.container)
             .field("autogrow", &self.autogrow)
             .field("max_size", &self.max_size)
@@ -83,7 +94,7 @@ impl<'a> ImageBuilder<'a> {
     ///
     /// Creation uses LUKS2 on raw (feature `luks`) or embedded LUKS1 on
     /// qcow2 (`qcow2-crypto`). Set [`Self::max_size`] for the plaintext
-    /// capacity. Encrypted volumes use an internal journal so no plaintext
+    /// capacity. Encrypted ext4 creation uses an internal journal so no plaintext
     /// metadata is written to a sibling file. Encrypted autogrow and
     /// snapshots are unsupported.
     pub fn password(mut self, password: &'a str) -> Self {
@@ -100,8 +111,25 @@ impl<'a> ImageBuilder<'a> {
     }
 
     /// Create ext4 (the default) or require ext4 when opening.
+    #[cfg(feature = "ext")]
     pub fn ext4(mut self) -> Self {
-        self.ext4 = true;
+        self.format = Some(Format::Ext4);
+        self
+    }
+
+    /// Create fixed-size FAT32 with [`Self::max_size`] or require FAT32
+    /// when opening. An unqualified open also accepts FAT12 and FAT16.
+    #[cfg(feature = "fat")]
+    pub fn fat32(mut self) -> Self {
+        self.format = Some(Format::Fat32);
+        self
+    }
+
+    /// Create fixed-size exFAT with [`Self::max_size`] or require exFAT
+    /// when opening.
+    #[cfg(feature = "exfat")]
+    pub fn exfat(mut self) -> Self {
+        self.format = Some(Format::Exfat);
         self
     }
 
@@ -118,7 +146,7 @@ impl<'a> ImageBuilder<'a> {
         self
     }
 
-    /// Enable or disable automatic growth. A new fixed-size volume needs
+    /// Enable or disable automatic growth on ext. A new fixed-size ext4 volume needs
     /// [`Self::max_size`] for its size (at least 8 MiB, including the
     /// internal journal). On open this overrides automatic detection
     /// for this handle. Enabling it requires a compatible layout.
@@ -139,10 +167,11 @@ impl<'a> ImageBuilder<'a> {
         self
     }
 
-    /// Create a new ext4 image. Existing files are refused. By default
+    /// Create a new image. Existing files are refused. By default
     /// `.qcow2`, `.qcow` and `.q2` select qcow2 and other paths select raw.
-    /// The filesystem uses 4 KiB blocks and a fresh UUID. The initial
-    /// autogrow layout needs slightly more than 1 MiB for its metadata.
+    /// ext4 uses 4 KiB blocks and a fresh UUID. The initial autogrow
+    /// layout needs slightly more than 1 MiB for its metadata. FAT32 and
+    /// exFAT use 512-byte sectors and require [`Self::max_size`].
     pub fn create(self, path: impl AsRef<Path>) -> Result<Image> {
         if self.partition.is_some() {
             return Err(Error::InvalidArgument(
@@ -157,7 +186,7 @@ impl<'a> ImageBuilder<'a> {
         }
         if self.password.is_some() && self.autogrow == Some(true) {
             return Err(Error::Unsupported(
-                "image: encrypted images require fixed-size ext4 with an internal journal".into(),
+                "image: encrypted images require a fixed-size filesystem".into(),
             ));
         }
         let path = absolute(path)?;
@@ -168,6 +197,20 @@ impl<'a> ImageBuilder<'a> {
                 ImageKind::Raw
             }
         });
+        match self.format {
+            #[cfg(feature = "ext")]
+            Some(Format::Ext4) | None => self.create_ext(path, kind),
+            #[cfg(not(feature = "ext"))]
+            None => Err(Error::InvalidArgument(
+                "image: choose a filesystem explicitly or enable ext for the default".into(),
+            )),
+            #[cfg(feature = "fat")]
+            Some(format) => self.create_fat(path, kind, format),
+        }
+    }
+
+    #[cfg(feature = "ext")]
+    fn create_ext(self, path: PathBuf, kind: ImageKind) -> Result<Image> {
         let mut opts = FormatOpts {
             kind: FsKind::Ext4,
             block_size: 4096,
@@ -207,7 +250,7 @@ impl<'a> ImageBuilder<'a> {
             disk.dev.sync()?;
             Ok((disk, ext))
         })?;
-        self.start(path, disk, ext, false)
+        self.start(path, disk, Volume::Ext(Box::new(ext)), false)
     }
 
     /// Open an existing raw or qcow2 image for editing. The container is
@@ -233,15 +276,19 @@ impl<'a> ImageBuilder<'a> {
                 disk.source.kind.name()
             )));
         }
-        let ext = Ext::open(&mut disk.dev)?;
-        self.start(path, disk, ext, read_only)
+        let volume = Volume::open(&mut disk.dev)?;
+        self.start(path, disk, volume, read_only)
     }
 
-    fn start(self, path: PathBuf, disk: Disk, mut ext: Ext, read_only: bool) -> Result<Image> {
-        let Disk { mut dev, source } = disk;
-        if self.ext4 && ext.kind != FsKind::Ext4 {
-            return Err(Error::InvalidArgument("image: expected ext4".into()));
-        }
+    #[cfg(feature = "ext")]
+    fn start_ext(
+        &self,
+        path: &Path,
+        source: Source,
+        dev: &mut dyn BlockDevice,
+        ext: &mut Ext,
+        read_only: bool,
+    ) -> Result<()> {
         if read_only {
             if ext.needs_recovery() {
                 return Err(Error::InvalidImage(
@@ -251,15 +298,9 @@ impl<'a> ImageBuilder<'a> {
         } else {
             ext.check_writable()?;
             if let Some(enabled) = self.autogrow {
-                ext.set_autogrow(&mut dev, enabled)?;
+                ext.set_autogrow(dev, enabled)?;
             }
             if let Some(max) = self.max_size {
-                if max < dev.total_size() {
-                    return Err(Error::InvalidArgument(format!(
-                        "image: max_size {max} is below the image's {} virtual bytes",
-                        dev.total_size()
-                    )));
-                }
                 ext.limit_autogrow(max);
             }
             let journaled = ext.sb.feature_compat & feature::COMPAT_HAS_JOURNAL != 0;
@@ -272,14 +313,48 @@ impl<'a> ImageBuilder<'a> {
                 if source.encrypted {
                     return Err(Error::Unsupported("image: editing this encrypted volume would require a plaintext external journal".into()));
                 }
-                extjournal::begin_session(&mut ext, &mut dev, &source.journal(&path))?;
+                extjournal::begin_session(ext, dev, &source.journal(path))?;
             } else {
-                ext.replay_pending_journal(&mut dev)?;
+                ext.replay_pending_journal(dev)?;
             }
         }
+        Ok(())
+    }
+
+    fn start(self, path: PathBuf, disk: Disk, volume: Volume, read_only: bool) -> Result<Image> {
+        if let Some(expected) = self.format
+            && volume.name() != expected.name()
+        {
+            return Err(Error::InvalidArgument(format!(
+                "image: expected {}, found {}",
+                expected.name(),
+                volume.name()
+            )));
+        }
+        if self.autogrow == Some(true) && volume.is_fat_family() {
+            return Err(Error::Unsupported(
+                "image: FAT and exFAT are fixed-size".into(),
+            ));
+        }
+        if !read_only
+            && let Some(max) = self.max_size
+            && max < disk.dev.total_size()
+        {
+            return Err(Error::InvalidArgument(format!(
+                "image: max_size {max} is below the image's {} virtual bytes",
+                disk.dev.total_size()
+            )));
+        }
+        #[cfg(feature = "ext")]
+        let (mut disk, mut volume) = (disk, volume);
+        #[cfg(feature = "ext")]
+        if let Some(ext) = volume.ext() {
+            self.start_ext(&path, disk.source, disk.dev.as_mut(), ext, read_only)?;
+        }
+        let Disk { dev, source } = disk;
         Ok(Image {
             path,
-            ext,
+            volume,
             dev,
             read_only,
             source,
@@ -288,7 +363,7 @@ impl<'a> ImageBuilder<'a> {
                 partition: self.partition,
                 max_size: self.max_size,
                 autogrow: self.autogrow,
-                ext4: self.ext4,
+                format: self.format,
                 ..Default::default()
             },
         })
@@ -297,6 +372,7 @@ impl<'a> ImageBuilder<'a> {
 
 // A new child gets its parent's UUID. Never let a journal file left by
 // another branch at the destination be mistaken for a stale one.
+#[cfg(feature = "ext")]
 fn check_journal_path(journal: &Path) -> Result<()> {
     match journal.symlink_metadata() {
         Ok(_) => Err(Error::InvalidArgument(format!(
@@ -308,7 +384,26 @@ fn check_journal_path(journal: &Path) -> Result<()> {
     }
 }
 
-/// An open ext2/3/4 filesystem, on a whole image or one partition.
+/// Operations available on an open [`Image`]. These flags describe the
+/// selected volume and this session. Space and path checks still apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ImageCapabilities {
+    /// The handle permits writes.
+    pub writable: bool,
+    /// Automatic filesystem growth is active.
+    pub autogrow: bool,
+    /// The image can be a parent of a qcow2 overlay.
+    pub snapshot: bool,
+    /// A native read-only filesystem verifier is available.
+    pub verify: bool,
+    /// The filesystem supports file straightening. A read-only handle
+    /// permits only dry runs.
+    pub straighten: bool,
+}
+
+/// An open ext2/3/4, FAT12/16/32 or exFAT filesystem on a whole image
+/// or one partition.
 ///
 /// In-image paths are absolute UTF-8 paths such as `/etc/hostname`. Symlinks
 /// are not followed. Finish edits with [`Self::close`] to report any errors.
@@ -321,7 +416,7 @@ fn check_journal_path(journal: &Path) -> Result<()> {
 /// unchanged and available even after a child closes.
 pub struct Image {
     path: PathBuf,
-    ext: Ext,
+    volume: Volume,
     dev: Box<dyn BlockDevice>,
     read_only: bool,
     #[cfg(feature = "qcow2")]
@@ -359,6 +454,22 @@ impl Image {
         self.read_only
     }
 
+    /// Filesystem name, e.g. `ext4`, `fat32` or `exfat`.
+    pub fn filesystem(&self) -> &'static str {
+        self.volume.name()
+    }
+
+    /// Query this handle without scanning the device.
+    pub fn capabilities(&self) -> ImageCapabilities {
+        ImageCapabilities {
+            writable: !self.read_only,
+            autogrow: self.growth_limit().is_some(),
+            snapshot: cfg!(feature = "qcow2") && !self.source.encrypted,
+            verify: true,
+            straighten: self.volume.is_fat_family(),
+        }
+    }
+
     /// The current virtual size in bytes, including filesystem metadata.
     pub fn virtual_size(&self) -> u64 {
         self.dev.total_size()
@@ -367,27 +478,34 @@ impl Image {
     /// The effective growth ceiling in bytes, or `None` for a fixed-size
     /// volume or a read-only handle.
     pub fn growth_limit(&self) -> Option<u64> {
-        self.ext.growth_limit()
+        #[allow(unreachable_patterns)]
+        match &self.volume {
+            #[cfg(feature = "ext")]
+            Volume::Ext(ext) if !self.read_only => ext.growth_limit(),
+            _ => None,
+        }
     }
 
     /// Current filesystem capacity and available blocks.
     pub fn statfs(&mut self) -> Result<StatFs> {
-        self.ext.statfs(&mut self.dev)
+        self.volume.fs().statfs(&mut self.dev)
     }
 
     /// File attributes for a guest path.
     pub fn metadata(&mut self, path: &str) -> Result<FileAttrs> {
-        self.ext.getattr(&mut self.dev, Path::new(path))
+        self.volume.fs().getattr(&mut self.dev, Path::new(path))
     }
 
     /// Directory entries at `path`.
     pub fn list(&mut self, path: &str) -> Result<Vec<DirEntry>> {
-        self.ext.list(&mut self.dev, Path::new(path))
+        self.volume.fs().list(&mut self.dev, Path::new(path))
     }
 
     /// Open a seekable reader borrowing this image.
     pub fn open_file(&mut self, path: &str) -> Result<Box<dyn FileReadHandle + '_>> {
-        self.ext.open_file_ro(&mut self.dev, Path::new(path))
+        self.volume
+            .fs()
+            .open_file_ro(&mut self.dev, Path::new(path))
     }
 
     /// Read a regular file into memory. Use [`Self::open_file`] for large files.
@@ -415,7 +533,7 @@ impl Image {
         Ok(())
     }
 
-    /// Open a seekable read/write stream. Newly created files get mode
+    /// Open a seekable read/write stream. Newly created ext files get mode
     /// `0644`. Call [`Write::flush`] to report errors finalizing the file's
     /// metadata and [`Self::flush`] after releasing the stream for durability.
     pub fn open_file_rw(
@@ -424,7 +542,7 @@ impl Image {
         flags: OpenFlags,
     ) -> Result<Box<dyn FileHandle + '_>> {
         self.check_edit(path)?;
-        self.ext.open_file_rw(
+        self.volume.fs().open_file_rw(
             &mut self.dev,
             Path::new(path),
             flags,
@@ -448,35 +566,62 @@ impl Image {
         Ok(())
     }
 
-    /// Create one directory with mode `0755`. Its parent must already exist.
+    /// Create one directory (mode `0755` on ext). Its parent must already exist.
     pub fn mkdir(&mut self, path: &str) -> Result<()> {
         self.check_edit(path)?;
-        let (parent, name) = crate::fs::split_parent_name(path.trim_end_matches('/'));
-        let ino = self.ext.path_to_inode(&mut self.dev, parent)?;
-        if self
-            .ext
-            .lookup_dir_entry(&mut self.dev, ino, name.as_bytes())?
-            .is_some()
-        {
-            return Err(Error::InvalidArgument(format!(
-                "image: {path:?} already exists"
-            )));
+        #[cfg(feature = "ext")]
+        if let Some(ext) = self.volume.ext() {
+            let (parent, name) = crate::fs::split_parent_name(path.trim_end_matches('/'));
+            let ino = ext.path_to_inode(&mut self.dev, parent)?;
+            if ext
+                .lookup_dir_entry(&mut self.dev, ino, name.as_bytes())?
+                .is_some()
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "image: {path:?} already exists"
+                )));
+            }
         }
-        self.ext
+        self.volume
+            .fs()
             .create_dir(&mut self.dev, Path::new(path), FileMeta::with_mode(0o755))
     }
 
     /// Unlink a file, symlink or empty directory.
     pub fn remove(&mut self, path: &str) -> Result<()> {
         self.check_edit(path)?;
-        self.ext.remove(&mut self.dev, Path::new(path))
+        self.volume.fs().remove(&mut self.dev, Path::new(path))
+    }
+
+    /// Move a fragmented FAT or exFAT file into a contiguous free run.
+    /// Inspect [`StraightenReport::contiguous_range`] for the volume-relative
+    /// byte range. A lack of contiguous space is a report status.
+    pub fn straighten(&mut self, path: &str) -> Result<StraightenReport> {
+        self.straighten_with(path, &Default::default())
+    }
+
+    /// Inspect or straighten a file. Dry runs also work on read-only
+    /// handles. Flush pending changes before a dry run. The proposed
+    /// location is not reserved. After a failed relocation, check the
+    /// filesystem before making further changes.
+    pub fn straighten_with(
+        &mut self,
+        path: &str,
+        opts: &StraightenOpts,
+    ) -> Result<StraightenReport> {
+        if !opts.dry_run {
+            self.check_edit(path)?;
+        }
+        self.volume
+            .fs()
+            .straighten_with(&mut self.dev, Path::new(path), opts)
     }
 
     /// Commit staged metadata and sync the device. An external journal
     /// stays attached until [`Self::close`]. A read-only flush does nothing.
     pub fn flush(&mut self) -> Result<()> {
         if !self.read_only {
-            self.ext.flush(&mut self.dev)?;
+            self.volume.fs().flush(&mut self.dev)?;
             self.dev.sync()?;
         }
         Ok(())
@@ -488,15 +633,14 @@ impl Image {
         if std::mem::replace(&mut self.read_only, true) {
             return Ok(());
         }
-        if self.ext.has_external_journal() {
-            extjournal::end_session(
-                &mut self.ext,
-                &mut self.dev,
-                &self.source.journal(&self.path),
-            )?;
-        } else {
-            self.ext.flush(&mut self.dev)?;
+        #[cfg(feature = "ext")]
+        if let Some(ext) = self.volume.ext()
+            && ext.has_external_journal()
+        {
+            extjournal::end_session(ext, &mut self.dev, &self.source.journal(&self.path))?;
+            return self.dev.sync();
         }
+        self.volume.fs().flush(&mut self.dev)?;
         self.dev.sync()
     }
 
@@ -520,7 +664,10 @@ impl Image {
                 "image: encrypted snapshots are unsupported".into(),
             ));
         }
-        check_journal_path(&self.source.journal(&output))?;
+        #[cfg(feature = "ext")]
+        if self.volume.ext().is_some() {
+            check_journal_path(&self.source.journal(&output))?;
+        }
         self.finish()?;
         let options = self.options.qcow2();
         let path = self.path.clone();
@@ -540,7 +687,7 @@ impl Drop for Image {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ext"))]
 #[test]
 fn replay_before_editing_but_never_on_read_only_open() -> Result<()> {
     use extjournal::crash_pair::Linked;

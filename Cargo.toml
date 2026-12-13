@@ -62,6 +62,10 @@ name = "memconv_smoke"
 required-features = ["std"]
 
 [[example]]
+name = "image_fat"
+required-features = ["std", "exfat"]
+
+[[example]]
 name = "straighten"
 required-features = ["fat"]
 

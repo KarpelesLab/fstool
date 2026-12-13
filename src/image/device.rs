@@ -10,6 +10,7 @@ pub(super) struct Source {
     pub kind: ImageKind,
     pub encrypted: bool,
     pub partition: Option<usize>,
+    #[cfg(feature = "ext")]
     pub limit: u64,
 }
 
@@ -54,6 +55,7 @@ impl Disk {
             kind,
             encrypted: false,
             partition,
+            #[cfg(feature = "ext")]
             limit: u64::MAX,
         };
         let mut dev: Box<dyn BlockDevice> = match kind {
@@ -68,7 +70,10 @@ impl Disk {
                     (false, _) => Qcow2Backend::open(path)?,
                 };
                 source.encrypted = disk.header().crypt_method != 0;
-                source.limit = disk.format_limit();
+                #[cfg(feature = "ext")]
+                {
+                    source.limit = disk.format_limit();
+                }
                 Box::new(disk)
             }
             ImageKind::Raw | ImageKind::Other => {
@@ -188,6 +193,7 @@ impl ImageBuilder<'_> {
             kind,
             encrypted,
             partition: None,
+            #[cfg(feature = "ext")]
             limit: dev.max_size().unwrap_or(u64::MAX),
         };
         Ok(Disk { dev, source })

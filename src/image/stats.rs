@@ -63,6 +63,7 @@ impl ImageStats {
         })
     }
 
+    #[cfg(feature = "ext")]
     fn layout_limit(&self, source: Source, ext: &Ext) -> Option<u64> {
         if self.partition.is_some() || self.encrypted {
             return None;
@@ -114,6 +115,7 @@ pub fn stats(target: &Target) -> Result<ImageStats> {
         let st = fs.statfs(dev)?;
         result.free_bytes = (st.blocks > 0).then(|| st.free_bytes());
         result.growth_limit = fs.growth_limit();
+        #[cfg(feature = "ext")]
         #[allow(irrefutable_let_patterns)]
         if let AnyFs::Ext(ext) = &fs {
             if ext.needs_recovery() {
@@ -138,17 +140,15 @@ impl Image {
     pub fn stats(&mut self) -> Result<ImageStats> {
         let mut result =
             ImageStats::base(&self.path, self.source, self.virtual_size(), self.read_only)?;
-        result.filesystem = Some(match self.ext.kind {
-            FsKind::Ext2 => "ext2",
-            FsKind::Ext3 => "ext3",
-            FsKind::Ext4 => "ext4",
-        });
+        result.filesystem = Some(self.filesystem());
         result.free_bytes = Some(self.statfs()?.free_bytes());
-        result.growth_limit = if self.read_only {
-            result.layout_limit(self.source, &self.ext)
-        } else {
-            self.growth_limit()
-        };
+        result.growth_limit = self.growth_limit();
+        #[cfg(feature = "ext")]
+        if self.read_only
+            && let Some(ext) = self.volume.ext()
+        {
+            result.growth_limit = result.layout_limit(self.source, ext);
+        }
         Ok(result)
     }
 
@@ -158,20 +158,27 @@ impl Image {
         self.source.backing_chain(&self.path)
     }
 
-    /// Run the bounded native ext verifier on the last committed filesystem
+    /// Run the bounded native ext, FAT or exFAT verifier on the last committed filesystem
     /// metadata. Call [`Self::flush`] first to include pending edits.
     /// This method does not write or repair the volume.
     pub fn verify_with(
         &mut self,
         opts: &crate::fs::verify::VerifyOpts,
     ) -> Result<crate::fs::verify::VerifyReport> {
-        crate::fs::ext::verify::verify(&mut self.dev, opts)
+        match &self.volume {
+            #[cfg(feature = "ext")]
+            Volume::Ext(_) => crate::fs::ext::verify::verify(&mut self.dev, opts),
+            #[cfg(feature = "fat")]
+            Volume::Fat(_) => crate::fs::fat::verify::verify(&mut self.dev, opts),
+            #[cfg(feature = "exfat")]
+            Volume::Exfat(_) => crate::fs::exfat::verify::verify(&mut self.dev, opts),
+        }
     }
 
-    /// Check the last committed ext metadata with the default limits.
+    /// Check the last committed filesystem metadata with the default limits.
     /// Returns an error on any defect or incomplete check. For detailed
-    /// findings use [`Self::verify_with`]. See [`crate::fs::ext::verify`] for
-    /// coverage. This does not validate qcow2 reference counts.
+    /// findings use [`Self::verify_with`].
+    /// This does not validate qcow2 reference counts.
     pub fn verify(&mut self) -> Result<()> {
         let report = self.verify_with(&Default::default())?;
         if let Some(error) = report.errors().next() {

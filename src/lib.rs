@@ -115,7 +115,7 @@ pub mod fs;
 pub mod fuse_adapter;
 #[cfg(feature = "std")]
 pub(crate) mod guid;
-#[cfg(feature = "ext")]
+#[cfg(any(feature = "ext", all(feature = "std", feature = "fat")))]
 pub mod image;
 #[cfg(feature = "std")]
 pub mod inspect;
@@ -172,5 +172,5 @@ macro_rules! fstool_log {
 
 #[cfg(feature = "alloc")]
 pub use error::{Error, Result};
-#[cfg(feature = "ext")]
+#[cfg(any(feature = "ext", all(feature = "std", feature = "fat")))]
 pub use image::{Image, ImageBuilder};

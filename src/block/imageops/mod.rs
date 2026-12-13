@@ -43,7 +43,7 @@ pub use checksum::{
 pub use convert::{
     ConvertOptions, ConvertReport, ImageKind, ResourcePolicy, check_conversion_paths, convert_image,
 };
-#[cfg(any(feature = "ext", feature = "qcow2"))]
+#[cfg(any(feature = "ext", feature = "fat", feature = "qcow2"))]
 pub(crate) use output::write_new;
 pub use output::{CompressionReport, write_image};
 pub use resize::{ContainerResizeOptions, ContainerResizeReport, ShrinkData, resize_container};
