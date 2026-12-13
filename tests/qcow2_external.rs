@@ -374,6 +374,9 @@ fn write_compressed_512_byte_clusters_with_incompressible_data() {
     let mut all = Vec::new();
     ours.read_to_end(&mut all).unwrap();
     assert_eq!(all, data, "our reader mismatch on 512-byte-cluster image");
+    // Release the writer before handing the image to qemu-img. On macOS
+    // the advisory lock also conflicts with QEMU's byte-range locks.
+    drop(ours);
 
     if !which("qemu-img") {
         eprintln!("skipping qemu-img validation: not installed");
