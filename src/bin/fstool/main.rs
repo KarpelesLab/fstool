@@ -8,6 +8,7 @@
 //! - `fstool ls`     — list the contents of a directory inside an image.
 //! - `fstool cat`    — print a regular file's contents to stdout.
 //! - `fstool info`   — show a one-screen summary of an existing image.
+//! - `fstool snapshot` — branch a closed raw or qcow2 image.
 //! - `fstool repack` — rewrite an image into a possibly-different
 //!   filesystem at a different size; merge multiple sources.
 //! - `fstool build`  — drive a TOML spec.
@@ -135,7 +136,8 @@ struct Cli {
     /// Make a new `.qcow2` an overlay that reads through to FILE for
     /// every cluster it does not hold itself. A relative FILE is
     /// resolved against the new image's directory when it is opened, so
-    /// the pair stays movable together.
+    /// the pair stays movable together. `create` formats a new filesystem.
+    /// Use `snapshot` to inherit an existing filesystem unchanged.
     #[cfg(feature = "qcow2")]
     #[arg(long = "backing", global = true, value_name = "FILE")]
     backing: Option<PathBuf>,
@@ -431,6 +433,23 @@ enum Command {
         /// Image path, optionally with `:N` to select partition N.
         #[arg(value_name = "IMAGE[:N]")]
         image: String,
+    },
+
+    /// Create a writable qcow2 overlay of a closed raw or qcow2 image.
+    ///
+    /// Unmount and close all writers first. An ext journal that is still
+    /// attached or needs recovery must be settled before snapshotting.
+    /// Keep BASE and its ancestors unchanged. Write to OUTPUT from now on.
+    /// Roll back by branching from BASE again with a new output name.
+    /// Use `fstool convert OUTPUT standalone.qcow2` to flatten the chain.
+    #[cfg(feature = "qcow2")]
+    Snapshot {
+        /// Whole image to preserve as the snapshot point.
+        #[arg(value_name = "BASE")]
+        base: PathBuf,
+        /// New qcow2 file. An existing path is never overwritten.
+        #[arg(short, long, value_name = "OUTPUT")]
+        output: PathBuf,
     },
 
     /// Open an interactive shell over an image. Maintains a virtual cwd
@@ -1203,6 +1222,23 @@ fn run(cli: Cli) -> fstool::Result<()> {
         ),
         #[cfg(feature = "ext")]
         Command::Settle { image } => settle(&image, password.as_deref()),
+        #[cfg(feature = "qcow2")]
+        Command::Snapshot { base, output } => {
+            if container.backing.is_some() || container.base_opts().encrypt.is_some() {
+                return Err(fstool::Error::InvalidArgument(
+                    "snapshot: --backing and --encrypt are incompatible with snapshot".into(),
+                ));
+            }
+            let child = fstool::block::Qcow2Backend::create_snapshot(&base, &output)?;
+            eprintln!(
+                "created {} (qcow2, {} virtual bytes). Keep {} unchanged and write to {}.",
+                output.display(),
+                child.total_size(),
+                base.display(),
+                output.display()
+            );
+            Ok(())
+        }
         Command::Shell {
             image,
             ro,
@@ -1896,7 +1932,7 @@ fn convert_cmd(
         ));
     }
     require_force_for_device(dst, fstool::block::file::is_block_device(dst), force)?;
-    let mut src_dev = fstool::block::open_image_with_password(src, password)?;
+    let mut src_dev = fstool::block::open_image_read_only_with_password(src, password)?;
     let src_size = src_dev.total_size();
     let dst_size = match size_arg {
         None => src_size,
@@ -3907,7 +3943,7 @@ fn with_target_view<R>(
     target: &fstool::inspect::Target,
     op: impl FnOnce(&mut dyn fstool::block::BlockDevice) -> fstool::Result<R>,
 ) -> fstool::Result<R> {
-    fstool::inspect::with_target_device_recovered(target, |dev, replayed| {
+    fstool::inspect::with_target_device_read_only_recovered(target, |dev, replayed| {
         if replayed {
             note_recovered_view(target);
         }
@@ -5580,7 +5616,14 @@ fn info(image: &str, password: Option<&str>) -> fstool::Result<()> {
     // table, print the table instead of trying to open it as a single
     // filesystem (which would fail).
     if target.partition.is_none() {
-        let mut disk = fstool::block::open_image_with_password(&target.path, password)?;
+        // A writable open tells ext whether it could grow. A snapshot
+        // parent may be protected with read-only permissions.
+        let mut disk = match fstool::block::open_image_with_password(&target.path, password) {
+            Err(fstool::Error::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                fstool::block::open_image_read_only_with_password(&target.path, password)?
+            }
+            result => result?,
+        };
         if let Some(table) = fstool::inspect::detect_partition_table(disk.as_mut())? {
             print_partition_table(&target.path, disk.total_size(), &table);
             return Ok(());

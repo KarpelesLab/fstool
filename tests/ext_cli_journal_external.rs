@@ -590,3 +590,128 @@ fn repack_refuses_autogrow_and_passes_ext_options() {
         show(&o)
     );
 }
+
+/// A snapshot must wait for the source's journal to be detached. The
+/// command never settles the base behind an active writer's back.
+#[cfg(feature = "qcow2")]
+#[test]
+fn snapshot_waits_for_settle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (src, host, _) = fixture(tmp.path());
+    let base = tmp.path().join("base.ext4");
+    let child = tmp.path().join("child.qcow2");
+    let journal = extjournal::journal_path_for(&base);
+    create("ext4", Some("autogrow=true"), &src, &base);
+    let h = write_host(&host, "f", b"before snapshot");
+    let mut sh = Shell::spawn(&[], &base);
+    sh.run(&format!("put {} /f", h.display()), "put ");
+    sh.kill();
+    let args = [
+        "snapshot".as_ref(),
+        base.as_os_str(),
+        "-o".as_ref(),
+        child.as_os_str(),
+    ];
+    let before = std::fs::read(&base).unwrap();
+    let refused = fstool_raw(&args);
+    assert!(!refused.status.success());
+    assert!(
+        show(&refused).contains("fstool settle"),
+        "{}",
+        show(&refused)
+    );
+    assert!(journal.exists() && !child.exists());
+    assert_eq!(std::fs::read(&base).unwrap(), before);
+    fstool(&["settle".as_ref(), base.as_os_str()]);
+    fstool(&args);
+    assert_eq!(cat(&child, "/f"), b"before snapshot");
+    assert!(!fstool_raw(&args).status.success());
+    assert_eq!(cat(&child, "/f"), b"before snapshot");
+}
+
+/// Exercise the whole CLI path. When QEMU is available, also have it
+/// read the chain independently and check the resulting ext4 with e2fsck.
+#[cfg(feature = "qcow2")]
+#[test]
+fn snapshot_grows_and_flattens() {
+    use fstool::block::Qcow2Backend;
+    let tmp = tempfile::tempdir().unwrap();
+    let (src, host, orig) = fixture(tmp.path());
+    let base = tmp.path().join("base.qcow2");
+    let child = tmp.path().join("child.qcow2");
+    let tip = tmp.path().join("tip.qcow2");
+    let flat = tmp.path().join("flat.qcow2");
+    create("ext4", Some("autogrow=true,block_size=4096"), &src, &base);
+    let body = pattern(3 << 20, 17);
+    let h = write_host(&host, "new", &body);
+    for (parent, out, dest) in [(&base, &child, "/a"), (&child, &tip, "/b")] {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        let before = std::fs::read(parent).unwrap();
+        let size = Qcow2Backend::open_read_only(parent).unwrap().total_size();
+        fstool(&[
+            "snapshot".as_ref(),
+            parent.as_os_str(),
+            "-o".as_ref(),
+            out.as_os_str(),
+        ]);
+        let info = fstool(&["info".as_ref(), out.as_os_str()]);
+        let text = String::from_utf8_lossy(&info.stdout);
+        assert!(
+            text.contains("backing file:") && text.contains("grows on demand:"),
+            "{text}"
+        );
+        fstool(&[
+            "add".as_ref(),
+            out.as_os_str(),
+            h.as_os_str(),
+            dest.as_ref(),
+        ]);
+        assert!(!extjournal::journal_path_for(out).exists());
+        assert!(Qcow2Backend::open_read_only(out).unwrap().total_size() > size);
+        assert_eq!(cat(out, dest), body);
+        assert_eq!(cat(parent, "/orig"), orig);
+        assert_eq!(std::fs::read(parent).unwrap(), before);
+    }
+    fstool(&["convert".as_ref(), tip.as_os_str(), flat.as_os_str()]);
+    assert!(
+        Qcow2Backend::open_read_only(&flat)
+            .unwrap()
+            .backing_file()
+            .is_none()
+    );
+    assert_eq!(cat(&flat, "/a"), body);
+    assert_eq!(cat(&flat, "/b"), body);
+
+    if have("qemu-img") {
+        let raw = tmp.path().join("qemu.raw");
+        for image in [&base, &child, &tip, &flat] {
+            let o = Command::new("qemu-img")
+                .arg("check")
+                .arg(image)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{}", show(&o));
+        }
+        let o = Command::new("qemu-img")
+            .arg("compare")
+            .arg(&tip)
+            .arg(&flat)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", show(&o));
+        let o = Command::new("qemu-img")
+            .args(["convert", "-O", "raw"])
+            .arg(&tip)
+            .arg(&raw)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", show(&o));
+        e2fsck_clean(&raw, None);
+        assert_eq!(cat(&raw, "/a"), body);
+        assert_eq!(cat(&raw, "/b"), body);
+    }
+}
