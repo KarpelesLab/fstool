@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/KarpelesLab/fstool/compare/v0.5.9...v0.6.0) - 2026-12-13
+
+### Added
+
+- *(image)* manage growing ext4 images, journals and snapshots in one handle
+- *(qcow2)* reclaim free clusters and protect recycled storage and backing chains
+- *(qcow2)* expose backing chains and protect ancestors during conversion
+- *(cli)* branch closed images with fstool snapshot and read protected parents
+- *(qcow2)* create external snapshots of settled raw and qcow2 images
+- *(qcow2)* grow writable overlays that cover their backing image
+
+### Fixed
+
+- *(image)* release advisory locks explicitly before reopening snapshots
+- *(outputs)* protect input chains and reject unsupported archive containers
+- *(cli)* honor container options across builds and expose qcow2 reclamation
+- *(fs)* reject unreadable APFS compressed data and persist FAT modification times
+- *(cli)* retain writable access for internal journal replay during repack
+
+### Other
+
+- *(apfs)* verify native decmpfs sizes and unsupported reads on macOS
+- track fstool roadmap and explain the image API and qcow2 reclamation
+- walk through growing ext4 snapshots in Rust and the CLI
+
 ## [0.5.9](https://github.com/KarpelesLab/fstool/compare/v0.5.8...v0.5.9) - 2026-12-12
 
 ### Added
