@@ -10,7 +10,7 @@
 //!   deletes it, and says so; it is a no-op on a clean image, removes a
 //!   stale journal file, and explains how to repair an image whose
 //!   journal file is gone.
-//! * `fstool repack` refuses to write an ext image that grows on demand,
+//! * `fstool repack` can write an ext image that grows on demand,
 //!   and `-O` reaches an ext destination's formatter.
 //!
 //! e2fsprogs checks run when `e2fsck` / `dumpe2fs` are installed and are
@@ -240,7 +240,14 @@ fn shell_session_journals_while_open() {
     let mut sh = Shell::spawn(&[], &img);
     sh.run(&format!("put {} /f", h.display()), "put ");
     assert!(journal.exists(), "an open session journals into its file");
-    assert!(names_journal(&img));
+    #[cfg(any(unix, windows))]
+    assert!(matches!(FileBackend::open_read_only(&img),
+        Err(fstool::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock));
+    // Read a static byte copy to inspect the superblock while the shell
+    // holds the writer lock on the original.
+    let copy = tmp.path().join("checkpoint.ext4");
+    std::fs::copy(&img, &copy).unwrap();
+    assert!(names_journal(&copy));
     e2fsck_clean(&img, Some(&journal));
     sh.finish();
     assert!(!journal.exists());
@@ -499,35 +506,36 @@ fn settle_removes_a_stale_journal_file() {
     e2fsck_clean(&img, None);
 }
 
-/// `repack` never writes an ext image that grows on demand, from an
-/// image source or a layered one; `-O` reaches the ext formatter and is
-/// refused for other destinations.
+/// Image, layered and streaming tar sources all use the growable layout.
 #[test]
-fn repack_refuses_autogrow_and_passes_ext_options() {
+fn repack_autogrow_and_ext_options() {
     let tmp = tempfile::tempdir().unwrap();
     let (src, _, orig) = fixture(tmp.path());
     let a = tmp.path().join("a.ext4");
-    let b = tmp.path().join("b.ext4");
+    let top = tmp.path().join("top");
+    std::fs::create_dir(&top).unwrap();
+    write_host(&top, "layer", b"top");
     create("ext4", None, &src, &a);
-    create("ext4", None, &src, &b);
 
     let dst = tmp.path().join("dst.ext4");
-    for srcs in [vec![&a], vec![&a, &b]] {
+    let check = || {
+        assert!(
+            Ext::open(&mut FileBackend::open(&dst).unwrap())
+                .unwrap()
+                .is_autogrow()
+        );
+        assert_eq!(cat(&dst, "/orig"), orig);
+        e2fsck_clean(&dst, None);
+    };
+    for srcs in [vec![&a], vec![&src, &top]] {
         let mut args: Vec<&std::ffi::OsStr> = vec!["repack".as_ref()];
         args.extend(srcs.iter().map(|p| p.as_os_str()));
         args.extend([dst.as_os_str(), "-O".as_ref(), "autogrow=true".as_ref()]);
-        let o = fstool_raw(&args);
-        assert!(!o.status.success(), "{}", show(&o));
-        let msg = String::from_utf8_lossy(&o.stderr).into_owned();
-        assert!(msg.contains("grows on demand"), "{msg}");
-        assert!(msg.contains("fstool create"), "{msg}");
-        assert!(
-            !dst.exists(),
-            "a refused repack must not create {}",
-            dst.display()
-        );
+        fstool(&args);
+        check();
     }
 
+    assert_eq!(cat(&dst, "/layer"), b"top");
     #[cfg(feature = "tar")]
     if have("tar") {
         let tarball = tmp.path().join("src.tar");
@@ -540,7 +548,7 @@ fn repack_refuses_autogrow_and_passes_ext_options() {
             .status()
             .unwrap();
         assert!(st.success());
-        let o = fstool_raw(&[
+        fstool(&[
             "repack".as_ref(),
             tarball.as_os_str(),
             dst.as_os_str(),
@@ -549,13 +557,7 @@ fn repack_refuses_autogrow_and_passes_ext_options() {
             "-O".as_ref(),
             "autogrow=true".as_ref(),
         ]);
-        assert!(!o.status.success(), "{}", show(&o));
-        assert!(
-            String::from_utf8_lossy(&o.stderr).contains("grows on demand"),
-            "{}",
-            show(&o)
-        );
-        assert!(!dst.exists());
+        check();
     }
 
     // An ext option reaches the formatter.
@@ -723,4 +725,55 @@ fn snapshot_grows_and_flattens() {
         assert_eq!(cat(&raw, "/a"), body);
         assert_eq!(cat(&raw, "/b"), body);
     }
+}
+
+#[test]
+fn cli_growth_limits_are_session_local() {
+    let root = tempfile::tempdir().unwrap();
+    let (src, host, orig) = fixture(root.path());
+    let large = write_host(&host, "big", &pattern(3 << 20, 7));
+    let path = root.path().join("disk.img");
+    create("ext4", Some("autogrow=true"), &src, &path);
+    let disk = path.as_os_str();
+    let before = std::fs::read(&path).unwrap();
+    let o = fstool_raw(&[
+        "repack".as_ref(),
+        disk,
+        root.path().join("too-small.img").as_os_str(),
+        "-O".as_ref(),
+        "autogrow=true".as_ref(),
+        "--max-size".as_ref(),
+        "4KiB".as_ref(),
+    ]);
+    assert!(!o.status.success(), "{}", show(&o));
+    assert!(!root.path().join("too-small.img").exists());
+    let o = fstool_raw(&[
+        "create".as_ref(),
+        "-t".as_ref(),
+        "ext4".as_ref(),
+        host.as_os_str(),
+        "-o".as_ref(),
+        disk,
+        "-O".as_ref(),
+        "autogrow=true".as_ref(),
+        "--max-size".as_ref(),
+        "2MiB".as_ref(),
+    ]);
+    assert!(!o.status.success(), "{}", show(&o));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let args = ["add".as_ref(), disk, large.as_os_str(), "/big".as_ref()];
+    let o = fstool_raw(&[&args[..], &["--max-size".as_ref(), "2MiB".as_ref()]].concat());
+    assert!(!o.status.success(), "{}", show(&o));
+    assert!(path.metadata().unwrap().len() <= 2 << 20);
+    fstool(&["settle".as_ref(), disk]);
+    e2fsck_clean(&path, None);
+    assert_eq!(cat(&path, "/orig"), orig);
+    fstool(&args);
+    let o = fstool(&["info".as_ref(), "--json".as_ref(), disk]);
+    let stats: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(stats["virtual_bytes"], path.metadata().unwrap().len());
+    assert!(stats["virtual_bytes"].as_u64().unwrap() > 3 << 20);
+    assert!(stats["growth_limit"].as_u64().unwrap() > 3 << 20);
+    assert!(stats["free_bytes"].is_u64());
+    e2fsck_clean(&path, None);
 }

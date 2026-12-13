@@ -50,6 +50,8 @@ pub mod file;
 #[cfg(feature = "std")]
 pub mod imageops;
 #[cfg(feature = "std")]
+mod limited;
+#[cfg(feature = "std")]
 mod locked_file;
 #[cfg(feature = "luks")]
 pub mod luks;
@@ -371,6 +373,10 @@ mod host {
     #[derive(Debug, Clone)]
     #[non_exhaustive]
     pub struct CreateOpts {
+        /// Maximum virtual bytes, including filesystem metadata, for this
+        /// handle. Supply the limit again on reopen. This does not bound
+        /// container metadata or the size of a journal file.
+        pub max_size: Option<u64>,
         /// qcow2 cluster size in bytes (power of two, 512 B to 2 MiB). Default 64 KiB,
         /// matching qemu-img. Ignored when creating a raw image.
         pub cluster_size: u32,
@@ -409,6 +415,7 @@ mod host {
     impl Default for CreateOpts {
         fn default() -> Self {
             Self {
+                max_size: None,
                 cluster_size: 65_536,
                 encrypt: None,
                 backing: None,
@@ -449,6 +456,30 @@ mod host {
     /// destination, the new image reads through to that base for anything it
     /// does not hold.
     pub fn create_image(
+        path: &Path,
+        virtual_size: u64,
+        opts: &CreateOpts,
+    ) -> crate::Result<Box<dyn BlockDevice>> {
+        let Some(limit) = opts.max_size else {
+            return create_unlimited(path, virtual_size, opts);
+        };
+        let check = |bytes: u64| {
+            if bytes > limit {
+                return Err(crate::Error::InvalidArgument(format!(
+                    "image size {bytes} exceeds the growth limit of {limit} bytes"
+                )));
+            }
+            Ok(())
+        };
+        check(virtual_size)?;
+        let dev = create_unlimited(path, virtual_size, opts)?;
+        // A block device or an overlay which inherits its parent can be
+        // larger than the requested initial size.
+        check(dev.total_size())?;
+        Ok(Box::new(super::limited::Limited { dev, limit }))
+    }
+
+    fn create_unlimited(
         path: &Path,
         virtual_size: u64,
         opts: &CreateOpts,

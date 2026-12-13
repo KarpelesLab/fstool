@@ -172,6 +172,11 @@ struct Cli {
     #[arg(long = "no-journal", global = true)]
     no_journal: bool,
 
+    /// Cap virtual image size for this command, e.g. 2GiB. Applies to
+    /// new images and ext writes (add, rm, shell, mount). Repeat on reopen.
+    #[arg(long, global = true, value_name = "SIZE")]
+    max_size: Option<String>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -186,6 +191,25 @@ enum JournalMode {
     Always,
     /// Never (`--no-journal`).
     Never,
+}
+
+#[derive(Clone, Copy)]
+struct WriteSession {
+    journal: JournalMode,
+    max_size: Option<u64>,
+}
+
+impl WriteSession {
+    fn check_size(self, bytes: u64) -> fstool::Result<()> {
+        if let Some(max) = self.max_size
+            && max < bytes
+        {
+            return Err(fstool::Error::InvalidArgument(format!(
+                "--max-size {max} is below the existing image size of {bytes} bytes"
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl JournalMode {
@@ -339,6 +363,9 @@ enum Command {
     /// (no `:N`), prints the partition table; with `:N`, prints the
     /// filesystem summary for that partition.
     Info {
+        /// Emit storage statistics as JSON, with byte sizes and a one-based partition.
+        #[arg(long)]
+        json: bool,
         /// Image path, optionally with `:N` to select partition N.
         #[arg(value_name = "IMAGE[:N]")]
         image: String,
@@ -735,8 +762,8 @@ enum Command {
         block_size: u32,
         /// Destination filesystem options as `key=val[,key=val]…`, the
         /// keys `create -O` takes (ext destinations only). Repeatable.
-        /// `-O block_size=` overrides `--block-size`. An image that grows on
-        /// demand (`-O autogrow=true`) is refused: make it with `create`.
+        /// `-O block_size=` overrides `--block-size`. With `-O autogrow=true`
+        /// ext grows as data arrives. `--size` then sets initial capacity.
         #[arg(short = 'O', long = "options", value_name = "KEY=VAL", action = clap::ArgAction::Append)]
         options: Vec<String>,
         /// Required when the destination is a block device — refuses to
@@ -962,6 +989,7 @@ fn output_path_of(cmd: &Command) -> &std::path::Path {
 /// creating subcommand folds its own `--cluster-size` in through
 /// [`ContainerFlags::create_opts`].
 struct ContainerFlags {
+    max_size: Option<u64>,
     #[cfg(feature = "luks")]
     encrypt: Option<fstool::block::EncryptOpts>,
     #[cfg(feature = "qcow2")]
@@ -986,18 +1014,13 @@ impl ContainerFlags {
     }
 
     fn base_opts(&self) -> fstool::block::CreateOpts {
+        let mut opts = fstool::block::CreateOpts::default();
+        opts.max_size = self.max_size;
         #[cfg(feature = "luks")]
         {
-            {
-                let mut o = fstool::block::CreateOpts::default();
-                o.encrypt = self.encrypt.clone();
-                o
-            }
+            opts.encrypt = self.encrypt.clone();
         }
-        #[cfg(not(feature = "luks"))]
-        {
-            fstool::block::CreateOpts::default()
-        }
+        opts
     }
 }
 
@@ -1071,8 +1094,17 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> fstool::Result<()> {
     let password = resolve_password(cli.password.as_deref(), cli.password_file.as_deref())?;
-    let journal = JournalMode::from_flags(cli.ext_journal, cli.no_journal);
+    let max_size = cli
+        .max_size
+        .as_deref()
+        .map(fstool::spec::parse_size)
+        .transpose()?;
+    let session = WriteSession {
+        journal: JournalMode::from_flags(cli.ext_journal, cli.no_journal),
+        max_size,
+    };
     let container = ContainerFlags {
+        max_size,
         #[cfg(feature = "luks")]
         encrypt: resolve_encrypt(&cli, password.as_deref())?,
         #[cfg(feature = "qcow2")]
@@ -1184,7 +1216,27 @@ fn run(cli: Cli) -> fstool::Result<()> {
             cli.path_style,
             password.as_deref(),
         ),
-        Command::Info { image } => info(&image, password.as_deref()),
+        Command::Info { image, json } => {
+            if json {
+                #[cfg(feature = "ext")]
+                {
+                    let target = fstool::inspect::Target::parse(&image).with_password(password);
+                    let mut stats = fstool::image::stats(&target)?;
+                    stats.partition = stats.partition.map(|n| n + 1);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&stats)
+                            .map_err(|e| fstool::Error::Io(std::io::Error::other(e)))?
+                    );
+                    return Ok(());
+                }
+                #[cfg(not(feature = "ext"))]
+                return Err(fstool::Error::Unsupported(
+                    "info --json requires the ext feature".into(),
+                ));
+            }
+            info(&image, password.as_deref())
+        }
         Command::Analyze {
             source,
             fs_type,
@@ -1229,14 +1281,14 @@ fn run(cli: Cli) -> fstool::Result<()> {
             &fs_dest,
             cli.path_style,
             password.as_deref(),
-            journal,
+            session,
         ),
         Command::Rm { image, fs_path } => rm(
             &image,
             &fs_path,
             cli.path_style,
             password.as_deref(),
-            journal,
+            session,
         ),
         #[cfg(feature = "ext")]
         Command::Settle { image } => settle(&image, password.as_deref()),
@@ -1276,7 +1328,7 @@ fn run(cli: Cli) -> fstool::Result<()> {
                 with_cache,
                 cli.path_style,
                 password.as_deref(),
-                journal,
+                session,
             )
         }
         Command::Convert {
@@ -1538,7 +1590,7 @@ fn run(cli: Cli) -> fstool::Result<()> {
             if new_ramfs {
                 return mount_ramfs_cmd(image.as_deref(), mountpoint.as_deref(), from.as_deref());
             }
-            mount_cmd(image.as_deref(), mountpoint.as_deref(), journal)
+            mount_cmd(image.as_deref(), mountpoint.as_deref(), session)
         }
     }
 }
@@ -1587,7 +1639,7 @@ fn mount_ramfs_cmd(
 fn mount_cmd(
     image: Option<&str>,
     mountpoint: Option<&std::path::Path>,
-    journal: JournalMode,
+    session: WriteSession,
 ) -> fstool::Result<()> {
     use fstool::fs::Filesystem;
 
@@ -1614,13 +1666,14 @@ fn mount_cmd(
     let path = std::path::Path::new(image);
     let mut dev: Box<dyn fstool::block::BlockDevice + Send> =
         Box::new(fstool::block::FileBackend::open(path)?);
+    session.check_size(dev.total_size())?;
     let kind = fstool::inspect::detect_fs(dev.as_mut())?;
     // Set when the ext image is mounted in external-journal mode, so it
     // is settled after the unmount.
     #[allow(unused_mut)]
     let mut settle_ext_journal: Option<std::path::PathBuf> = None;
     #[cfg(not(feature = "ext"))]
-    let _ = (journal, &settle_ext_journal);
+    let _ = (session, &settle_ext_journal);
     let (fs, fs_name): (Box<dyn Filesystem + Send>, &'static str) = match kind {
         #[cfg(feature = "ext")]
         fstool::inspect::FsKind::Ext => {
@@ -1630,7 +1683,10 @@ fn mount_cmd(
             // Recover a journal a crashed session left (refusing if it is
             // missing), as every write command does.
             extjournal::recover(&mut ext, dev.as_mut(), &jpath)?;
-            if wants_ext_journal(&ext, path, journal) {
+            if let Some(max) = session.max_size {
+                ext.limit_autogrow(max);
+            }
+            if wants_ext_journal(&ext, path, session.journal) {
                 // Journal into a fresh sibling file while mounted (see
                 // `open_for_write`).
                 extjournal::begin_session(&mut ext, dev.as_mut(), &jpath)
@@ -2284,6 +2340,18 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
         let lower = target_fs_str.to_ascii_lowercase();
         require_fs_feature("repack", &lower)?;
         repack_check_options(&lower, &bag, dst, create_opts)?;
+        #[cfg(feature = "ext")]
+        if repack_growing_ext(
+            &lower,
+            block_size,
+            &bag,
+            dst,
+            size_arg,
+            create_opts,
+            |sink| fstool::repack::walk_anyfs(src_fs, src_dev, sink),
+        )? {
+            return Ok(());
+        }
         // The metadata walk behind `--shrink` sizing, kept so the ext
         // formatter below reuses it instead of walking the source again.
         #[cfg(feature = "ext")]
@@ -2667,10 +2735,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
     })
 }
 
-/// Refuse `-O` options `repack` cannot honour: any for a destination
-/// other than ext (the other writers format with their defaults here),
-/// and an ext volume that grows on demand, which is made by
-/// `fstool create` and grown by writing to it, not sized from a source.
+/// Check the requested filesystem and container before building the output.
 fn repack_check_options(
     fs_kind: &str,
     bag: &fstool::format_opts::OptionMap,
@@ -2697,14 +2762,45 @@ fn repack_check_options(
             "repack: -O options apply to ext destinations only, not {fs_kind}"
         )));
     }
-    if bag.clone().take_bool("autogrow")? == Some(true) {
-        return Err(fstool::Error::InvalidArgument(format!(
-            "repack: cannot write an {fs_kind} that grows on demand (-O autogrow=true); \
-             make one with `fstool create -t {fs_kind} -O autogrow=true [SRC_DIR] -o IMAGE` \
-             and copy files in with `fstool add` (it grows as they are written)"
-        )));
-    }
     Ok(())
+}
+
+/// Stream an ext destination without a sizing pass. All source types
+/// share the same layout, capacity and journal rules as create.
+#[cfg(feature = "ext")]
+fn repack_growing_ext(
+    fs_kind: &str,
+    block_size: u32,
+    bag: &fstool::format_opts::OptionMap,
+    dst: &std::path::Path,
+    size_arg: Option<&str>,
+    create_opts: &fstool::block::CreateOpts,
+    populate: impl FnOnce(&mut dyn fstool::repack::RepackSink) -> fstool::Result<()>,
+) -> fstool::Result<bool> {
+    if !bag.clone().take_bool("autogrow")?.unwrap_or(false) {
+        return Ok(false);
+    }
+    let kind = match fs_kind {
+        "ext2" => FsKind::Ext2,
+        "ext3" => FsKind::Ext3,
+        "ext4" => FsKind::Ext4,
+        _ => return Ok(false),
+    };
+    let mut base = fstool::fs::ext::BuildPlan::new(block_size, kind).to_format_opts();
+    base.sparse = true;
+    let opts = ext_format_opts_with(fs_kind, base, bag.clone())?;
+    let size = size_arg.map(fstool::spec::parse_size).transpose()?;
+    let done = write_ext_autogrow(
+        "repack",
+        dst,
+        size,
+        opts,
+        fstool::block::file::is_block_device(dst),
+        create_opts,
+        |dev, ext| populate(&mut fstool::repack::FsSink::new_ext(ext, dev)),
+    )?;
+    eprintln!("repacked {fs_kind}, {} bytes, grows on demand", done.bytes);
+    Ok(true)
 }
 
 /// Generic repack pipeline driven by [`fstool::fs::FilesystemFactory`].
@@ -2880,6 +2976,18 @@ fn repack_layered_to_dst(
 
     // Pass 1 — build the metadata-only model. No file body is read here.
     let model = MergeModel::build(&layers)?;
+    #[cfg(feature = "ext")]
+    if repack_growing_ext(
+        &lower,
+        block_size,
+        bag,
+        dst,
+        size_arg,
+        create_opts,
+        |sink| model.walk_into_sink(&layers, sink),
+    )? {
+        return Ok(());
+    }
     let analysis = model.analysis(block_size);
 
     let explicit = match size_arg {
@@ -3182,6 +3290,14 @@ fn repack_tar_stream_to_fs(
     use fstool::fs::ext::{Ext, FsKind};
     let _ = shrink; // sizing always uses a pass when no explicit size
     repack_check_options(lower, bag, dst, create_opts)?;
+    #[cfg(feature = "ext")]
+    if repack_growing_ext(lower, block_size, bag, dst, size_arg, create_opts, |sink| {
+        let reader = fstool::repack::open_tar_stream(tar_path, codec)?;
+        let mut stream = fstool::fs::tar::stream::TarArchiveStream::new(reader);
+        fstool::repack::walk_stream(&mut stream, sink)
+    })? {
+        return Ok(());
+    }
 
     let explicit = match size_arg {
         Some(s) => Some(fstool::spec::parse_size(s)?),
@@ -3893,7 +4009,7 @@ fn shell_cmd(
     with_cache: bool,
     style: PathStyle,
     password: Option<&str>,
-    journal: JournalMode,
+    session: WriteSession,
 ) -> fstool::Result<()> {
     let image = image.ok_or_else(|| {
         fstool::Error::InvalidArgument(
@@ -3935,7 +4051,7 @@ fn shell_cmd(
     // refuse non-mutable filesystems.
     fstool::inspect::reject_compressed_for_mutation(&target)?;
     fstool::inspect::with_target_device(&target, |dev| {
-        let fs = open_for_write(dev, &target, journal)?;
+        let fs = open_for_write(dev, &target, session)?;
         // Shell exists for in-place mutation (`put` / `rm`). A
         // filesystem that can't support those — tar, ISO 9660,
         // SquashFS, etc. — has nothing useful to offer here; point
@@ -4050,21 +4166,25 @@ fn with_target_view<R>(
 fn open_for_write(
     dev: &mut dyn BlockDevice,
     target: &fstool::inspect::Target,
-    journal: JournalMode,
+    session: WriteSession,
 ) -> fstool::Result<fstool::inspect::AnyFs> {
+    session.check_size(dev.total_size())?;
     #[allow(unused_mut)]
     let mut fs = fstool::inspect::AnyFs::open_writable_target(dev, target)?;
     #[cfg(feature = "ext")]
     #[allow(irrefutable_let_patterns)]
-    if let fstool::inspect::AnyFs::Ext(ext) = &mut fs
-        && wants_ext_journal(ext, &target.path, journal)
-    {
-        let jpath = fstool::inspect::ext_journal_path(target);
-        fstool::fs::ext::extjournal::begin_session(ext, dev, &jpath)
-            .map_err(|e| journal_start_error(&jpath, e))?;
+    if let fstool::inspect::AnyFs::Ext(ext) = &mut fs {
+        if let Some(max) = session.max_size {
+            ext.limit_autogrow(max);
+        }
+        if wants_ext_journal(ext, &target.path, session.journal) {
+            let jpath = fstool::inspect::ext_journal_path(target);
+            fstool::fs::ext::extjournal::begin_session(ext, dev, &jpath)
+                .map_err(|e| journal_start_error(&jpath, e))?;
+        }
     }
     #[cfg(not(feature = "ext"))]
-    let _ = journal;
+    let _ = session.journal;
     Ok(fs)
 }
 
@@ -4233,12 +4353,12 @@ fn rm(
     fs_path: &str,
     style: PathStyle,
     password: Option<&str>,
-    journal: JournalMode,
+    session: WriteSession,
 ) -> fstool::Result<()> {
     let target = fstool::inspect::Target::parse(image).with_password(password.map(str::to_owned));
     fstool::inspect::reject_compressed_for_mutation(&target)?;
     fstool::inspect::with_target_device(&target, |dev| {
-        let mut fs = open_for_write(dev, &target, journal)?;
+        let mut fs = open_for_write(dev, &target, session)?;
         let cpath = path_style::to_canonical(fs_path, fs.kind(), style);
         fs.remove(dev, &cpath)?;
         fs.flush(dev)?;
@@ -4254,13 +4374,13 @@ fn add(
     fs_dest: &str,
     style: PathStyle,
     password: Option<&str>,
-    journal: JournalMode,
+    session: WriteSession,
 ) -> fstool::Result<()> {
     let meta = std::fs::symlink_metadata(host_src)?;
     let target = fstool::inspect::Target::parse(image).with_password(password.map(str::to_owned));
     fstool::inspect::reject_compressed_for_mutation(&target)?;
     fstool::inspect::with_target_device(&target, |dev| {
-        let mut fs = open_for_write(dev, &target, journal)?;
+        let mut fs = open_for_write(dev, &target, session)?;
         // Only the in-image destination is style-translated; `host_src` is a
         // real host path and must be left untouched.
         let dest = path_style::to_canonical(fs_dest, fs.kind(), style);
