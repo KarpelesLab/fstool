@@ -278,9 +278,10 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
             return Err(Error::AlreadyExists);
         }
         // A directory is one zeroed cluster: a zeroed slot is what ends it.
-        let cluster = self.alloc_zeroed_cluster(None)?;
-        let cb = self.geom.cluster_bytes() as u64;
         let hash = self.name_hash(name)?;
+        let child = self.extend_chain(None, 1, true)?;
+        let cluster = child.first;
+        let cb = self.geom.cluster_bytes() as u64;
         let set = SetBuilder::new(
             name,
             layout::ATTR_DIRECTORY,
@@ -301,7 +302,7 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
             }
             Err(e) => {
                 // Give the cluster back rather than leaking it.
-                let _ = self.free_chain(cluster);
+                self.undo_extension(child)?;
                 Err(e)
             }
         }
@@ -531,15 +532,24 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
                 // so this is refused rather than converted.
                 return Err(Error::DirectoryFull);
             }
-            let mut last = self
-                .stream_cluster(&stream, (have - 1) as u32)?
+            let last = self
+                .stream_cluster(
+                    &stream,
+                    have.checked_sub(1).ok_or(Error::CorruptChain)? as u32,
+                )?
                 .ok_or(Error::CorruptChain)?;
-            for _ in have..need_clusters {
-                last = self.alloc_zeroed_cluster(Some(last))?;
-            }
+            let ext = self.extend_chain(Some(last), need_clusters - have, true)?;
             stream.len = u64::MAX;
-            // A directory's own entry set records the length of its chain.
-            self.set_dir_length(dir, need_clusters * cb)?;
+            if let Err(e) = self.set_dir_length(dir, need_clusters * cb) {
+                self.undo_extension(ext)?;
+                return Err(e);
+            }
+            if let Err(e) = self.write_set(&stream, pos, set) {
+                self.set_dir_length(dir, have * cb)?;
+                self.undo_extension(ext)?;
+                return Err(e);
+            }
+            return Ok(pos);
         }
         self.write_set(&stream, pos, set)?;
         Ok(pos)

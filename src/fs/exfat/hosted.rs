@@ -45,7 +45,7 @@ pub(super) use super::layout;
 pub(super) use super::upcase_table;
 
 use boot::BootSector;
-use dir::{ENTRY_FILE, ENTRY_INUSE, ENTRY_SIZE, FileEntrySet, RawSlot};
+use dir::{ENTRY_SIZE, FileEntrySet, RawSlot};
 use fat::Fat;
 use upcase::Upcase;
 
@@ -137,6 +137,12 @@ pub struct Exfat {
 /// first in directory order wins, as an on-disk scan would find it.
 #[derive(Debug, Default)]
 struct DirIndex {
+    /// Unused bytes after the end-of-directory slot, including pending
+    /// entries and the clusters reserved for them.
+    room: usize,
+    /// Clusters reserved for pending entries, linked into this directory
+    /// only after serialization succeeds.
+    growth: Vec<u32>,
     names: BTreeMap<Vec<u16>, (u32, bool)>,
 }
 
@@ -579,7 +585,10 @@ impl Exfat {
     fn dir_index_of(&mut self, dev: &mut dyn BlockDevice, dir_cluster: u32) -> Result<&DirIndex> {
         if !self.dir_index.contains_key(&dir_cluster) {
             let bytes = self.read_dir_bytes(dev, dir_cluster)?;
-            let mut ix = DirIndex::default();
+            let mut ix = DirIndex {
+                room: bytes.len() - directory_end(&bytes),
+                ..Default::default()
+            };
             for e in iter_file_sets(&bytes)? {
                 ix.insert(
                     self.upcase.up_slice(&e.name_utf16),
@@ -896,7 +905,9 @@ impl Exfat {
     /// clusters a NoFatChain file owns, so without it the allocator cannot
     /// tell free space from live data and `free_*` cannot release anything.
     pub(super) fn require_allocation_bitmap(&self) -> Result<()> {
-        if self.bitmap_first_cluster < 2 || self.bitmap.is_empty() {
+        if self.bitmap_first_cluster < 2
+            || self.bitmap.len() < (self.boot.cluster_count as usize).div_ceil(8)
+        {
             return Err(crate::Error::InvalidImage(
                 "exfat: volume has no allocation bitmap; refusing to modify it".into(),
             ));
@@ -931,23 +942,31 @@ impl Exfat {
         ))
     }
 
-    /// Allocate `n` clusters and link them into a single FAT chain
-    /// (terminated with EOC). Returns the first cluster of the chain.
-    fn alloc_chain(&mut self, n: u32) -> Result<u32> {
-        if n == 0 {
+    /// Reserve a complete, detached chain or leave the allocation state
+    /// unchanged. Keep the requested count wide until it has been checked.
+    fn alloc_chain(&mut self, n: u64) -> Result<Vec<u32>> {
+        if n > u64::from(self.boot.cluster_count) {
             return Err(crate::Error::InvalidArgument(
-                "exfat: alloc_chain(0)".into(),
+                "exfat: allocation exceeds volume capacity".into(),
             ));
         }
-        let first = self.alloc_cluster()?;
-        let mut prev = first;
-        for _ in 1..n {
-            let next = self.alloc_cluster()?;
-            self.fat.set_raw(prev, next);
-            prev = next;
+        let mut chain = Vec::new();
+        for _ in 0..n {
+            let next = match self.alloc_cluster() {
+                Ok(c) => c,
+                Err(e) => {
+                    if let Some(&first) = chain.first() {
+                        self.free_chain(first)?;
+                    }
+                    return Err(e);
+                }
+            };
+            if let Some(&tail) = chain.last() {
+                self.fat.set_raw(tail, next);
+            }
+            chain.push(next);
         }
-        // Last cluster stays EOC.
-        Ok(first)
+        Ok(chain)
     }
 
     /// Free the FAT chain starting at `first_cluster` (no-op if already
@@ -1065,24 +1084,56 @@ impl Exfat {
         dir_cluster: u32,
         entry: PendingEntry,
     ) -> Result<()> {
-        if self.dir_index.contains_key(&dir_cluster) {
-            let key = self.upcase.up_str(&entry.name);
-            if let Some(ix) = self.dir_index.get_mut(&dir_cluster) {
-                ix.insert(key, entry.first_cluster, entry.is_dir);
+        // Reserve the directory's space now. Otherwise a successful file
+        // creation could consume the very last cluster and be impossible
+        // to publish at flush time.
+        let cb = self.boot.bytes_per_cluster() as usize;
+        let room = self.dir_index_of(dev, dir_cluster)?.room;
+        let bytes = entry.bytes.len();
+        let growth = self.alloc_chain(bytes.saturating_sub(room).div_ceil(cb) as u64)?;
+        let key = self.upcase.up_str(&entry.name);
+        let first = entry.first_cluster;
+        let is_dir = entry.is_dir;
+        if let Some((victim, entries)) = self.dir_batch.stage(dir_cluster, entry)
+            && let Err(e) = self.serialize_one_dir(dev, victim, &entries)
+        {
+            // Eviction only happens when adding a new key. Remove this
+            // single entry and restore the victim in the vacated slot.
+            self.dir_batch.take(&dir_cluster);
+            self.restore_batch(victim, entries);
+            if let Some(&c) = growth.first() {
+                self.free_chain(c)?;
             }
+            return Err(e);
         }
-        if let Some((victim, entries)) = self.dir_batch.stage(dir_cluster, entry) {
-            self.serialize_one_dir(dev, victim, entries)?;
-        }
+        let ix = self.dir_index.get_mut(&dir_cluster).unwrap();
+        ix.room = room + growth.len() * cb - bytes;
+        ix.growth.extend(growth);
+        ix.insert(key, first, is_dir);
         Ok(())
+    }
+
+    /// Restore a batch removed by eviction or drain. Its slot is vacant.
+    fn restore_batch(&mut self, cluster: u32, entries: Vec<PendingEntry>) {
+        for entry in entries {
+            let evicted = self.dir_batch.stage(cluster, entry);
+            debug_assert!(evicted.is_none());
+        }
     }
 
     /// Serialize every pending directory batch (at flush, or before a
     /// read path that consumes on-disk directory entries), then bring the
     /// DataLength of every directory that grew up to date in its parent.
     fn flush_dir_batches(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
-        for (dir_cluster, entries) in self.dir_batch.drain_all() {
-            self.serialize_one_dir(dev, dir_cluster, entries)?;
+        let mut pending = self.dir_batch.drain_all().into_iter();
+        while let Some((dir_cluster, entries)) = pending.next() {
+            if let Err(e) = self.serialize_one_dir(dev, dir_cluster, &entries) {
+                self.restore_batch(dir_cluster, entries);
+                for (dir, rest) in pending {
+                    self.restore_batch(dir, rest);
+                }
+                return Err(e);
+            }
         }
         self.apply_dir_len_patches(dev)
     }
@@ -1092,16 +1143,17 @@ impl Exfat {
     /// chain's byte length. Runs once all batches are on disk, so the
     /// parent's entry set can be found and patched in place.
     fn apply_dir_len_patches(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
-        let patches = core::mem::take(&mut self.dir_len_patches);
-        for (dir, len) in patches {
+        while let Some((&dir, &len)) = self.dir_len_patches.first_key_value() {
             let parent = match self.dir_parents.get(&dir) {
                 Some(&p) => Some(p),
                 None => self.find_parent_of_dir(dev, dir)?,
             };
             // No entry anywhere refers to it (an orphan): nothing to patch.
-            let Some(parent) = parent else { continue };
-            self.dir_parents.insert(dir, parent);
-            self.patch_dir_entry_length(dev, parent, dir, len)?;
+            if let Some(parent) = parent {
+                self.dir_parents.insert(dir, parent);
+                self.patch_dir_entry_length(dev, parent, dir, len)?;
+            }
+            self.dir_len_patches.remove(&dir);
         }
         Ok(())
     }
@@ -1143,7 +1195,17 @@ impl Exfat {
                         for k in 0..2 {
                             let pos = (i + k * ENTRY_SIZE) as u64;
                             let off = self.dir_pos_to_disk_offset(parent, pos)?;
-                            dev.write_at(off, &set_bytes[k * ENTRY_SIZE..(k + 1) * ENTRY_SIZE])?;
+                            if let Err(e) =
+                                dev.write_at(off, &set_bytes[k * ENTRY_SIZE..(k + 1) * ENTRY_SIZE])
+                            {
+                                // Keep the previous checksummed pair readable for a retry.
+                                for j in 0..=k {
+                                    let pos = i + j * ENTRY_SIZE;
+                                    let disk = self.dir_pos_to_disk_offset(parent, pos as u64)?;
+                                    dev.write_at(disk, &bytes[pos..pos + ENTRY_SIZE])?;
+                                }
+                                return Err(e);
+                            }
                         }
                         return Ok(true);
                     }
@@ -1191,13 +1253,13 @@ impl Exfat {
         &mut self,
         dev: &mut dyn BlockDevice,
         first_cluster: u32,
-        entries: Vec<PendingEntry>,
+        entries: &[PendingEntry],
     ) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
         let mut combined = Vec::new();
-        for e in &entries {
+        for e in entries {
             combined.extend_from_slice(&e.bytes);
         }
         let cb = self.boot.bytes_per_cluster() as usize;
@@ -1212,57 +1274,57 @@ impl Exfat {
             dev.read_at(off, &mut buf[at..at + n])?;
             at += n;
         }
-        // Find the end-of-directory point: the first slot whose type byte
-        // is 0x00 (never-used). Skip past in-use file sets so we don't
-        // mistake a set's secondary slot for the end.
-        let mut end_pos = buf.len();
-        let mut i = 0;
-        while i + ENTRY_SIZE <= buf.len() {
-            let t = buf[i];
-            if t == 0x00 {
-                end_pos = i;
-                break;
-            } else if t & ENTRY_INUSE != 0 && t == ENTRY_FILE {
-                let sec = buf[i + 1] as usize;
-                i += (1 + sec) * ENTRY_SIZE;
-            } else {
-                i += ENTRY_SIZE;
-            }
+        let end_pos = directory_end(&buf);
+        let old_len = chain.len();
+        let growth = &self.dir_index[&first_cluster].growth;
+        if old_len == 0
+            || (combined.len().saturating_sub(buf.len() - end_pos)).div_ceil(cb) != growth.len()
+        {
+            return Err(crate::Error::InvalidImage(
+                "exfat: directory changed during batch".into(),
+            ));
         }
-        let need = combined.len();
-        let avail = buf.len() - end_pos;
-        if avail < need {
-            // Grow the chain by enough clusters to hold the overflow.
-            let extra = (need - avail).div_ceil(cb);
-            let mut last = *chain.last().unwrap();
-            for _ in 0..extra {
-                let nc = self.alloc_cluster()?;
-                self.fat.set_raw(last, nc);
-                self.fat_dirty = true;
-                chain.push(nc);
-                last = nc;
+        chain.extend_from_slice(growth);
+        buf.resize(chain.len() * cb, 0);
+        let end = end_pos + combined.len();
+        buf[end_pos..end].copy_from_slice(&combined);
+        if end < buf.len() {
+            buf[end] = 0;
+        }
+
+        // Publish the old end-of-directory slot last. Until it changes a
+        // failed write can be retried with the same batch and reservation.
+        let lo = end_pos / cb * cb;
+        let hi = end.div_ceil(cb) * cb;
+        let mut at = hi;
+        let ranges: Vec<_> =
+            extents(&chain, cb as u64, heap, lo as u64, (hi - lo) as u64).collect();
+        for (off, n) in ranges.into_iter().rev() {
+            let start = at - n as usize;
+            if let Err(e) = dev.write_at(off, &buf[start..at]) {
+                if start == lo && end_pos < old_len * cb {
+                    // Also handle a backend that wrote part of this extent.
+                    dev.write_at(off + (end_pos - lo) as u64, &[0])?;
+                }
+                return Err(e);
             }
-            buf.resize(chain.len() * cb, 0);
-            // The directory's own entry set (in its parent) records the
-            // chain's byte length; it is patched once every batch is on
-            // disk. The root has no entry set.
+            at = start;
+        }
+        if !growth.is_empty() {
+            // Each stage may have reserved a separate chain.
+            for i in old_len..chain.len() {
+                self.fat.set_raw(chain[i - 1], chain[i]);
+            }
+            self.fat_dirty = true;
+            self.dir_index
+                .get_mut(&first_cluster)
+                .unwrap()
+                .growth
+                .clear();
             if first_cluster != self.boot.first_cluster_of_root_directory {
                 self.dir_len_patches
                     .insert(first_cluster, chain.len() as u64 * cb as u64);
             }
-        }
-        buf[end_pos..end_pos + need].copy_from_slice(&combined);
-        // Write back only the clusters the new entries touched, one
-        // transfer per physically contiguous run.
-        let first_ci = end_pos / cb;
-        let last_ci = (end_pos + need - 1) / cb;
-        let lo = first_ci * cb;
-        let hi = (last_ci + 1) * cb;
-        let mut at = lo;
-        for (off, n) in extents(&chain, cb as u64, heap, lo as u64, (hi - lo) as u64) {
-            let n = n as usize;
-            dev.write_at(off, &buf[at..at + n])?;
-            at += n;
         }
         Ok(())
     }
@@ -1448,11 +1510,8 @@ impl Exfat {
         Ok(())
     }
 
-    /// Create a new empty regular file under `dir_cluster` named `name`.
-    /// Returns the new entry's first cluster (or 0 if the file is empty).
-    /// `data_length` clusters are allocated up-front; bytes are then
-    /// streamed through `reader`. If `data_length == 0` no clusters are
-    /// allocated and the entry's `first_cluster` is left zero.
+    /// Create a regular file by streaming exactly `data_length` bytes from
+    /// `reader`. Return the first allocated cluster, or 0 for an empty file.
     pub fn create_file_in(
         &mut self,
         dev: &mut dyn BlockDevice,
@@ -1462,48 +1521,66 @@ impl Exfat {
         data_length: u64,
         timestamp: u32,
     ) -> Result<u32> {
+        self.create_entry(dev, dir_cluster, name, Some(reader), data_length, timestamp)
+    }
+
+    /// Stage a new file or a zeroed directory. Its chain stays private
+    /// until both the contents and the directory reservation succeed.
+    fn create_entry(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        dir_cluster: u32,
+        name: &str,
+        reader: Option<&mut dyn crate::io::Read>,
+        len: u64,
+        timestamp: u32,
+    ) -> Result<u32> {
         validate_name(name)?;
         self.ensure_name_free(dev, dir_cluster, name)?;
-        let cb = self.boot.bytes_per_cluster() as u64;
-        let (first_cluster, chain) = if data_length > 0 {
-            let n_clusters = data_length.div_ceil(cb) as u32;
-            let first = self.alloc_chain(n_clusters)?;
-            let chain = self.dir_chain(first)?;
-            (first, chain)
-        } else {
-            (0, Vec::new())
-        };
-        if data_length > 0 {
-            self.stream_into_chain(dev, &chain, reader, data_length)?;
-        }
-
-        // Per the spec, when DataLength == 0 the FirstCluster must be 0
-        // and the AllocationPossible flag must be clear.
-        let secondary_flags = if data_length == 0 {
-            0
-        } else {
-            dir::SECFLAG_ALLOC_POSSIBLE
-        };
-        let entry = format::make_file_entry_set(
-            name,
-            /* is_directory */ false,
-            secondary_flags,
-            first_cluster,
-            data_length,
-            data_length,
-            timestamp,
-            self.name_hash_for(name),
-        )?;
-        self.stage_dir_entry(
-            dev,
-            dir_cluster,
-            PendingEntry {
-                bytes: entry,
-                name: name.to_string(),
+        let chain = self.alloc_chain(len.div_ceil(u64::from(self.cluster_size())))?;
+        let first_cluster = chain.first().copied().unwrap_or(0);
+        let is_dir = reader.is_none();
+        let result = (|| {
+            if let Some(reader) = reader {
+                if len != 0 {
+                    self.stream_into_chain(dev, &chain, reader, len)?;
+                }
+            } else {
+                dev.zero_range(self.boot.cluster_byte_offset(first_cluster), len)?;
+            }
+            let flags = if len == 0 {
+                0
+            } else {
+                dir::SECFLAG_ALLOC_POSSIBLE
+            };
+            let bytes = format::make_file_entry_set(
+                name,
+                is_dir,
+                flags,
                 first_cluster,
-                is_dir: false,
-            },
-        )?;
+                len,
+                len,
+                timestamp,
+                self.name_hash_for(name),
+            )?;
+            self.stage_dir_entry(
+                dev,
+                dir_cluster,
+                PendingEntry {
+                    bytes,
+                    name: name.to_string(),
+                    first_cluster,
+                    is_dir,
+                },
+            )
+        })();
+        if let Err(e) = result {
+            self.free_chain(first_cluster)?;
+            return Err(e);
+        }
+        if is_dir {
+            self.note_parent(first_cluster, dir_cluster);
+        }
         Ok(first_cluster)
     }
 
@@ -1535,36 +1612,14 @@ impl Exfat {
         name: &str,
         timestamp: u32,
     ) -> Result<u32> {
-        validate_name(name)?;
-        self.ensure_name_free(dev, dir_cluster, name)?;
-        let cb = self.boot.bytes_per_cluster();
-        let new_cluster = self.alloc_cluster()?;
-        // Zero the new directory cluster.
-        let zeros = vec![0u8; cb as usize];
-        dev.write_at(self.boot.cluster_byte_offset(new_cluster), &zeros)?;
-
-        let entry = format::make_file_entry_set(
-            name,
-            /* is_directory */ true,
-            dir::SECFLAG_ALLOC_POSSIBLE,
-            new_cluster,
-            cb as u64,
-            cb as u64,
-            timestamp,
-            self.name_hash_for(name),
-        )?;
-        self.note_parent(new_cluster, dir_cluster);
-        self.stage_dir_entry(
+        self.create_entry(
             dev,
             dir_cluster,
-            PendingEntry {
-                bytes: entry,
-                name: name.to_string(),
-                first_cluster: new_cluster,
-                is_dir: true,
-            },
-        )?;
-        Ok(new_cluster)
+            name,
+            None,
+            u64::from(self.cluster_size()),
+            timestamp,
+        )
     }
 
     /// Public helper: create a directory at `path`.
@@ -1785,6 +1840,29 @@ impl Exfat {
 /// `Unsupported`. The caller must call `flush` to persist FAT + bitmap
 /// changes before dropping the volume.
 impl crate::fs::Filesystem for Exfat {
+    fn statfs(&mut self, _dev: &mut dyn BlockDevice) -> Result<crate::fs::StatFs> {
+        self.require_allocation_bitmap()?;
+        let count = self.boot.cluster_count;
+        let whole = (count / 8) as usize;
+        let mut used: u32 = self.bitmap[..whole]
+            .iter()
+            .map(|byte| byte.count_ones())
+            .sum();
+        if !count.is_multiple_of(8) {
+            used += (self.bitmap[whole] & ((1 << (count % 8)) - 1)).count_ones();
+        }
+        let free = u64::from(count - used);
+        Ok(crate::fs::StatFs {
+            block_size: self.cluster_size(),
+            blocks: u64::from(count),
+            blocks_free: free,
+            blocks_avail: free,
+            inodes: 0,
+            inodes_free: 0,
+            name_max: super::MAX_NAME_LEN as u32,
+        })
+    }
+
     fn straighten_with(
         &mut self,
         dev: &mut dyn BlockDevice,
@@ -2169,6 +2247,17 @@ fn set_bitmap_bit(bitmap: &mut [u8], cluster: u32, used: bool) {
     } else {
         bitmap[byte] &= !mask;
     }
+}
+
+/// Byte offset of the first never-used directory slot. Valid secondary
+/// entries have nonzero type bytes as well.
+fn directory_end(bytes: &[u8]) -> usize {
+    bytes
+        .as_chunks::<ENTRY_SIZE>()
+        .0
+        .iter()
+        .position(|slot| slot[0] == 0)
+        .map_or(bytes.len(), |i| i * ENTRY_SIZE)
 }
 
 /// Walk `bytes` slot-by-slot and assemble every file entry set found.

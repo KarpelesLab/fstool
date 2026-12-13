@@ -259,6 +259,14 @@ impl<E: core::fmt::Display> core::fmt::Display for Error<E> {
 #[cfg(feature = "std")]
 impl<E: core::fmt::Debug + core::fmt::Display> std::error::Error for Error<E> {}
 
+/// Newly appended clusters, sufficient to undo a failed extension
+/// without holding a list of runs in memory.
+#[derive(Clone, Copy)]
+struct Extension {
+    prev: Option<u32>,
+    first: u32,
+}
+
 /// A volume's validated layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Geometry {
@@ -1072,13 +1080,50 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
         }
     }
 
-    /// Claim one free cluster, marking it allocated in the bitmap and ending
-    /// its chain in the FAT. Linked after `prev` when given.
-    ///
-    /// The cluster's contents are left as they were.
-    fn alloc_cluster(&mut self, prev: Option<u32>) -> Result<u32, Error<D::Error>> {
-        let (first, _) = self.alloc_run(prev, 1)?;
-        Ok(first)
+    /// Extend an existing chain or build a new one. If the space runs
+    /// out after one or more runs, undo just those runs.
+    fn extend_chain(
+        &mut self,
+        prev: Option<u32>,
+        count: u64,
+        zero: bool,
+    ) -> Result<Extension, Error<D::Error>> {
+        if count == 0 || count > u64::from(self.geom.cluster_count) {
+            return Err(Error::NoSpace);
+        }
+        let mut left = count;
+        let mut tail = prev;
+        let mut extension = None;
+        let result = (|| {
+            while left > 0 {
+                let (first, n) = self.alloc_run(tail, left)?;
+                extension.get_or_insert(Extension { prev, first });
+                if zero {
+                    for i in 0..n {
+                        self.zero_cluster(first + i as u32)?;
+                    }
+                    self.flush_cache()?;
+                }
+                left -= n;
+                tail = Some(first + (n - 1) as u32);
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            if let Some(ext) = extension {
+                self.undo_extension(ext)?;
+            }
+            return Err(e);
+        }
+        extension.ok_or(Error::NoSpace)
+    }
+
+    fn undo_extension(&mut self, ext: Extension) -> Result<(), Error<D::Error>> {
+        if let Some(last) = ext.prev {
+            self.set_fat_entry(last, layout::FAT_EOC)?;
+        }
+        self.free_chain(ext.first)?;
+        self.flush_cache()
     }
 
     /// Claim up to `want` *consecutive* free clusters in one go, and return
@@ -1144,19 +1189,36 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
                 let first = cursor;
                 // Link the run in the FAT — every entry in one place — then
                 // mark the bitmap, which is a different sector entirely.
-                for i in 0..usable {
-                    let c = first + i as u32;
-                    let value = if i + 1 == usable {
-                        layout::FAT_EOC
-                    } else {
-                        c + 1
-                    };
-                    self.set_fat_entry(c, value)?;
+                let result = (|| {
+                    for i in 0..usable {
+                        let c = first + i as u32;
+                        let value = if i + 1 == usable {
+                            layout::FAT_EOC
+                        } else {
+                            c + 1
+                        };
+                        self.set_fat_entry(c, value)?;
+                    }
+                    if let Some(prev) = prev {
+                        self.set_fat_entry(prev, first)?;
+                    }
+                    self.mark_run(first, usable, true)?;
+                    self.flush_cache()
+                })();
+                if let Err(e) = result {
+                    // A write may have failed halfway through the FAT. We
+                    // know this entire run was free. Do not walk an
+                    // incomplete chain to recover it.
+                    if let Some(prev) = prev {
+                        self.set_fat_entry(prev, layout::FAT_EOC)?;
+                    }
+                    for i in 0..usable {
+                        self.set_fat_entry(first + i as u32, layout::FAT_FREE)?;
+                    }
+                    self.mark_run(first, usable, false)?;
+                    self.flush_cache()?;
+                    return Err(e);
                 }
-                if let Some(prev) = prev {
-                    self.set_fat_entry(prev, first)?;
-                }
-                self.mark_run(first, usable, true)?;
                 self.next_free = if first as u64 + usable > last_cluster as u64 {
                     2
                 } else {
@@ -1202,14 +1264,6 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
             self.next_free = self.next_free.min(first);
         }
         Ok(())
-    }
-
-    /// Allocate a cluster and zero every byte of it — what a new directory
-    /// needs, since a directory's end is marked by a zeroed entry.
-    fn alloc_zeroed_cluster(&mut self, prev: Option<u32>) -> Result<u32, Error<D::Error>> {
-        let cluster = self.alloc_cluster(prev)?;
-        self.zero_cluster(cluster)?;
-        Ok(cluster)
     }
 
     /// Zero a whole cluster, through the sector cache.
@@ -1304,8 +1358,12 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
             }
             off += n as u64;
         }
-        // The last byte may cover clusters past the end of the volume.
-        Ok(used.min(count))
+        // Padding bits past the final cluster can be set on disk.
+        if !count.is_multiple_of(8) {
+            let (lba, at) = self.stream_pos(&bm, bytes - 1)?;
+            used -= (self.sector(lba)?[at] >> (count % 8)).count_ones();
+        }
+        Ok(used)
     }
 
     /// Clusters the volume has left.

@@ -728,6 +728,7 @@ fn running_out_of_space_is_reported() {
     // A card with room for a handful of clusters.
     let mut vol = fresh_sized(1024, 1);
     let mut f = vol.create_file("/hog.bin").unwrap();
+    let available = vol.free_clusters().unwrap();
     let chunk = vec![3u8; 4096];
     let mut err = None;
     for _ in 0..4096 {
@@ -743,8 +744,12 @@ fn running_out_of_space_is_reported() {
     let _ = f.flush(&mut vol);
     // The volume is still usable afterwards.
     let mut vol = remount(vol);
-    assert!(vol.exists("/hog.bin").unwrap());
-    assert_eq!(vol.free_clusters().unwrap(), 0);
+    let written = vol.open_file("/hog.bin").unwrap().len();
+    assert_eq!(written, f.len());
+    assert_eq!(
+        vol.free_clusters().unwrap(),
+        available - (written / u64::from(vol.cluster_bytes())) as u32
+    );
 }
 
 #[test]

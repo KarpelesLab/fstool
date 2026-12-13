@@ -15,10 +15,9 @@
 //! entry-set bytes are flushed on `ExfatFileHandle::sync` (or
 //! when the handle is dropped).
 //!
-//! exFAT has no journal — partial writes are safe at single-sector
-//! granularity (each FAT, bitmap, and entry-set update is itself a
-//! small atomic store). A crash mid-grow leaves at most an orphan
-//! cluster, recoverable by `fsck.exfat`.
+//! Growth reserves a separate chain until data writes succeed. This
+//! prevents leaks on allocation and write errors. exFAT has no journal,
+//! so interrupted metadata writes can still require filesystem repair.
 
 use crate::io::{Read, Seek, SeekFrom, Write};
 use alloc::boxed::Box;
@@ -182,35 +181,6 @@ impl<'a> ExfatFileHandle<'a> {
         self.no_fat_chain = false;
     }
 
-    /// Allocate `n` additional clusters and append them to this file's
-    /// chain. The first appended cluster is linked from the previous
-    /// tail's FAT entry (when there is a previous tail).
-    ///
-    /// On NoFatChain runs: first promotes the chain to a real FAT
-    /// chain (so we can grow non-contiguously), then appends.
-    fn grow_chain(&mut self, n: u32) -> Result<()> {
-        if n == 0 {
-            return Ok(());
-        }
-        self.materialise_fat_chain();
-        let prev_tail = self.chain.last().copied();
-        for i in 0..n {
-            let c = self.fs.alloc_cluster()?;
-            if i == 0 {
-                if let Some(prev) = prev_tail {
-                    self.fs.fat.set_raw(prev, c);
-                }
-            } else {
-                let prev = *self.chain.last().unwrap();
-                self.fs.fat.set_raw(prev, c);
-            }
-            // The new tail stays as EOC (alloc_cluster already wrote EOC).
-            self.chain.push(c);
-        }
-        self.fs.fat_dirty = true;
-        Ok(())
-    }
-
     /// Free clusters from the tail until the chain holds exactly
     /// `keep` clusters. No-op when `keep >= chain.len()`.
     fn shrink_chain(&mut self, keep: usize) -> Result<()> {
@@ -241,25 +211,38 @@ impl<'a> ExfatFileHandle<'a> {
         Ok(())
     }
 
-    /// Ensure the chain is large enough to cover at least `target_len`
-    /// bytes. Grows the chain (allocating new clusters) when it isn't.
-    fn ensure_capacity(&mut self, target_len: u64) -> Result<()> {
-        let cb = self.cluster_size();
-        let have = self.chain.len() as u64 * cb;
-        if target_len <= have {
-            return Ok(());
+    /// Make space for a write without modifying the old FAT chain or
+    /// publishing a length change until all initialization succeeds.
+    fn with_capacity(
+        &mut self,
+        end: u64,
+        write: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let old = self.chain.len();
+        let need = end.div_ceil(self.cluster_size());
+        if need <= old as u64 {
+            return write(self);
         }
-        // Stay in u64: a `target_len` near the top of the range would
-        // otherwise wrap the cluster count and under-allocate.
-        let need_clusters = target_len.div_ceil(cb);
-        if need_clusters > u64::from(self.fs.boot.cluster_count) {
+        if need > u64::from(self.fs.boot.cluster_count) {
             return Err(crate::Error::InvalidArgument(format!(
-                "exfat: {target_len} bytes needs {need_clusters} clusters, volume has {}",
+                "exfat: {end} bytes needs {need} clusters, volume has {}",
                 self.fs.boot.cluster_count
             )));
         }
-        let extra = (need_clusters - self.chain.len() as u64) as u32;
-        self.grow_chain(extra)
+        let extra = self.fs.alloc_chain(need - old as u64)?;
+        let first = extra[0];
+        self.chain.extend(extra);
+        if let Err(e) = write(self) {
+            self.chain.truncate(old);
+            self.fs.free_chain(first)?;
+            return Err(e);
+        }
+        if self.no_fat_chain {
+            self.materialise_fat_chain();
+        } else if old > 0 {
+            self.fs.fat.set_raw(self.chain[old - 1], first);
+        }
+        Ok(())
     }
 
     /// Zero the byte range `[from, to)` on disk by writing through to the
@@ -344,47 +327,34 @@ impl<'a> ExfatFileHandle<'a> {
         if buf.is_empty() {
             return Ok(0);
         }
-        // Phase 0: close any ValidDataLength gap so the bytes we leave
-        // untouched below stay zero on disk.
-        self.materialise_valid_gap(self.len)?;
-        // Phase 1: if `pos > len`, the range [len, pos) becomes a sparse
-        // gap. Allocate clusters covering it and zero those bytes.
-        if self.pos > self.len {
-            self.ensure_capacity(self.pos)?;
-            let gap_lo = self.len;
-            let gap_hi = self.pos;
-            self.zero_range(gap_lo, gap_hi)?;
-            self.len = self.pos;
-            self.valid_len = self.pos;
-            self.refresh_entry_bytes();
-        }
-
-        // Phase 2: ensure capacity for the new bytes.
-        let new_end = self.pos + buf.len() as u64;
-        self.ensure_capacity(new_end)?;
-
-        // Phase 3: write the buffer, one transfer per physically
-        // contiguous run of the chain.
-        let mut written: usize = 0;
-        for (disk_off, n) in self.extents(self.pos, buf.len() as u64) {
-            let n = n as usize;
-            self.dev.write_at(disk_off, &buf[written..written + n])?;
-            written += n;
-        }
-        if written != buf.len() {
-            return Err(crate::Error::InvalidImage(
-                "exfat: write past the cluster chain".into(),
-            ));
-        }
-
-        // Phase 4: update length + entry bytes if we extended past EOF.
-        self.pos += buf.len() as u64;
+        let end = self
+            .pos
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| crate::Error::InvalidArgument("exfat: file offset overflow".into()))?;
+        self.with_capacity(end, |file| {
+            // Initialize both an old ValidDataLength gap and any new
+            // sparse gap. Neither may become visible on a failed write.
+            file.zero_range(file.valid_len, file.len.max(file.pos))?;
+            let mut written = 0;
+            for (disk_off, n) in file.extents(file.pos, buf.len() as u64) {
+                let n = n as usize;
+                file.dev.write_at(disk_off, &buf[written..written + n])?;
+                written += n;
+            }
+            if written != buf.len() {
+                return Err(crate::Error::InvalidImage(
+                    "exfat: write past the cluster chain".into(),
+                ));
+            }
+            Ok(())
+        })?;
+        self.pos = end;
         if self.pos > self.len {
             self.len = self.pos;
         }
         self.valid_len = self.len;
         self.refresh_entry_bytes();
-        Ok(written)
+        Ok(buf.len())
     }
 }
 
@@ -414,10 +384,10 @@ impl<'a> Seek for ExfatFileHandle<'a> {
             SeekFrom::Current(n) => self.pos as i128 + n as i128,
             SeekFrom::End(n) => self.len as i128 + n as i128,
         };
-        if new < 0 {
+        if !(0..=u64::MAX as i128).contains(&new) {
             return Err(crate::io::Error::new(
                 crate::io::ErrorKind::InvalidInput,
-                "exfat: seek to negative offset",
+                "exfat: seek offset out of range",
             ));
         }
         self.pos = new as u64;
@@ -437,19 +407,15 @@ impl<'a> FileHandle for ExfatFileHandle<'a> {
         }
         // Zero whatever part of the ValidDataLength gap survives the
         // resize; the rest is either freed or was never written.
-        self.materialise_valid_gap(new_len)?;
         if new_len < self.len {
+            self.materialise_valid_gap(new_len)?;
             let keep_clusters = new_len.div_ceil(cb) as usize;
             self.shrink_chain(keep_clusters)?;
             self.len = new_len;
             // If pos is past new end, leave it — the next read will
             // return 0; the next write will reopen the sparse-fill path.
         } else {
-            self.ensure_capacity(new_len)?;
-            // Zero the freshly-exposed bytes (everything from old `len`
-            // up to `new_len`).
-            let old_len = self.len;
-            self.zero_range(old_len, new_len)?;
+            self.with_capacity(new_len, |file| file.zero_range(file.valid_len, new_len))?;
             self.len = new_len;
         }
         self.valid_len = self.len;

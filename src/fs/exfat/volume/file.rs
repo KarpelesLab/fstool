@@ -240,6 +240,14 @@ impl File {
             .pos
             .checked_add(buf.len() as u64)
             .ok_or(Error::FileTooLarge)?;
+        self.with_capacity(vol, end, |file, vol| file.write_reserved(vol, buf))
+    }
+
+    fn write_reserved<D: SectorDriver, const S: usize>(
+        &mut self,
+        vol: &mut Volume<D, S>,
+        buf: &[u8],
+    ) -> Result<usize, Error<D::Error>> {
         // Writing past ValidDataLength leaves a gap that has to read as
         // zeros, and the rule only covers a trailing region — so the gap is
         // written out before the bytes that follow it.
@@ -248,7 +256,6 @@ impl File {
             self.zero_range(vol, self.valid, gap_to)?;
             self.valid = gap_to;
         }
-        self.reserve(vol, end)?;
 
         let bps = vol.geom.bytes_per_sector as u64;
         let spc = vol.geom.sectors_per_cluster as u64;
@@ -291,10 +298,10 @@ impl File {
             }
         }
 
-        if end > self.len {
-            self.len = end;
+        if self.pos > self.len {
+            self.len = self.pos;
         }
-        self.valid = self.valid.max(end);
+        self.valid = self.valid.max(self.pos);
         self.dirty = true;
         Ok(done)
     }
@@ -328,11 +335,13 @@ impl File {
         }
         vol.require_bitmap()?;
         if new_len > self.len {
-            self.reserve(vol, new_len)?;
-            self.len = new_len;
-            // ValidDataLength stays where it was: the gap reads as zeros.
-            self.dirty = true;
-            return self.flush(vol);
+            self.with_capacity(vol, new_len, |file, vol| {
+                file.len = new_len;
+                // ValidDataLength stays where it was: the gap reads as zeros.
+                file.dirty = true;
+                file.flush_entry(vol)
+            })?;
+            return vol.flush();
         }
 
         let cb = vol.geom.cluster_bytes() as u64;
@@ -377,6 +386,14 @@ impl File {
         &mut self,
         vol: &mut Volume<D, S>,
     ) -> Result<(), Error<D::Error>> {
+        self.flush_entry(vol)?;
+        vol.flush()
+    }
+
+    fn flush_entry<D: SectorDriver, const S: usize>(
+        &mut self,
+        vol: &mut Volume<D, S>,
+    ) -> Result<(), Error<D::Error>> {
         if self.dirty {
             let parent = self.parent;
             let Some(set) = vol.read_set(&parent, self.set_pos)? else {
@@ -401,7 +418,7 @@ impl File {
             self.flags = flags;
             self.dirty = false;
         }
-        vol.flush()
+        Ok(())
     }
 
     /// Make sure the file owns enough clusters to hold `bytes`.
@@ -410,60 +427,85 @@ impl File {
     /// and one to the FAT, where a cluster at a time would cost two each —
     /// the two tables live in different sectors, and there is one sector of
     /// scratch to hold them in.
-    fn reserve<D: SectorDriver, const S: usize>(
+    fn with_capacity<D: SectorDriver, const S: usize, T>(
         &mut self,
         vol: &mut Volume<D, S>,
         bytes: u64,
-    ) -> Result<(), Error<D::Error>> {
-        let cb = vol.geom.cluster_bytes() as u64;
+        operation: impl FnOnce(&mut Self, &mut Volume<D, S>) -> Result<T, Error<D::Error>>,
+    ) -> Result<T, Error<D::Error>> {
+        let before = *self;
+        let cb = u64::from(vol.cluster_bytes());
         let need = bytes.div_ceil(cb);
-        if need == 0 {
-            return Ok(());
+        if need > u64::from(vol.geom.cluster_count) {
+            return Err(Error::NoSpace);
         }
-        // The bytes already stored occupy this many clusters, so that is
-        // a free lower bound on what is allocated.
-        self.capacity = self.capacity.max(self.len.div_ceil(cb));
-        if need <= self.capacity {
-            return Ok(());
-        }
-        if self.first_cluster < 2 {
-            let (first, count) = vol.alloc_run(None, need)?;
-            self.first_cluster = first;
-            self.contiguous = false;
-            self.flags = layout::SECFLAG_ALLOC_POSSIBLE;
-            self.dirty = true;
-            self.capacity = count;
-            if count >= need {
-                return Ok(());
-            }
-        }
-        // Only now is the chain worth walking, and only when the handle
-        // has not already learnt how long it is.
-        let mut have = self.capacity.max(1);
+        let mut have = self.capacity.max(self.len.div_ceil(cb));
+        let mut extension = None;
         if need > have {
             have = vol.chain_len(&self.stream())?;
-        }
-        if need <= have {
-            self.capacity = have;
-            return Ok(());
-        }
-        if self.contiguous {
-            // Growing means the run can no longer stand on its own: write
-            // the chain it implies, then continue as a chained file.
-            self.materialise_chain(vol, have)?;
-        }
-        let stream = self.stream();
-        let mut last = vol
-            .stream_cluster(&stream, (have - 1) as u32)?
-            .ok_or(Error::CorruptChain)?;
-        while have < need {
-            let (first, count) = vol.alloc_run(Some(last), need - have)?;
-            have += count;
-            last = first + (count - 1) as u32;
+            if need > have {
+                let prev = if have == 0 {
+                    None
+                } else {
+                    Some(
+                        vol.stream_cluster(&self.stream(), (have - 1) as u32)?
+                            .ok_or(Error::CorruptChain)?,
+                    )
+                };
+                let grow = (|| {
+                    if self.contiguous {
+                        self.materialise_chain(vol, have)?;
+                    }
+                    vol.extend_chain(prev, need - have, false)
+                })();
+                let ext = match grow {
+                    Ok(ext) => ext,
+                    Err(e) => {
+                        *self = before;
+                        if before.contiguous {
+                            before.clear_materialised_chain(vol)?;
+                        }
+                        return Err(e);
+                    }
+                };
+                extension = Some(ext);
+                if prev.is_none() {
+                    self.first_cluster = ext.first;
+                    self.flags = layout::SECFLAG_ALLOC_POSSIBLE;
+                }
+                have = need;
+                self.dirty = true;
+            }
         }
         self.capacity = have;
-        self.dirty = true;
-        Ok(())
+        let result = operation(self, vol);
+        if result.is_err() {
+            *self = before;
+            if let Some(ext) = extension {
+                vol.undo_extension(ext)?;
+                if before.contiguous {
+                    before.clear_materialised_chain(vol)?;
+                }
+            }
+        }
+        result
+    }
+
+    // A failed promotion leaves the directory entry in NoFatChain mode.
+    // Its release will clear only bitmap bits, so discard temporary FAT
+    // links now or those clusters will remain unavailable after removal.
+    fn clear_materialised_chain<D: SectorDriver, const S: usize>(
+        &self,
+        vol: &mut Volume<D, S>,
+    ) -> Result<(), Error<D::Error>> {
+        for i in 0..self.len.div_ceil(u64::from(vol.cluster_bytes())) {
+            let c = u64::from(self.first_cluster) + i;
+            vol.set_fat_entry(
+                c.try_into().map_err(|_| Error::CorruptChain)?,
+                layout::FAT_FREE,
+            )?;
+        }
+        vol.flush_cache()
     }
 
     /// Write the FAT chain a `NoFatChain` run implies, and clear the flag.
@@ -501,7 +543,6 @@ impl File {
         if to <= from {
             return Ok(());
         }
-        self.reserve(vol, to)?;
         let bps = vol.geom.bytes_per_sector as u64;
         let cb = vol.geom.cluster_bytes() as u64;
         let stream = self.stream();
@@ -514,7 +555,7 @@ impl File {
                 .ok_or(Error::CorruptChain)?;
             let lba = vol.geom.cluster_first_sector(cluster) + in_cluster / bps;
             let in_sector = (in_cluster % bps) as usize;
-            let n = ((to - at) as usize).min(bps as usize - in_sector);
+            let n = (to - at).min(bps - in_sector as u64) as usize;
             let sector = vol.sector_mut(lba)?;
             sector[in_sector..in_sector + n].fill(0);
             at += n as u64;

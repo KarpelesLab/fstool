@@ -360,13 +360,34 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
         pos: u64,
         set: &SetBuilder<'_>,
     ) -> Result<(), Error<D::Error>> {
-        let checksum = set.checksum();
-        for i in 0..set.count() as usize {
-            let mut e = set.entry(i);
-            if i == 0 {
-                e[2..4].copy_from_slice(&checksum.to_le_bytes());
+        // A new set can span sectors. Publish its primary slot last,
+        // and on a failed write restore the type bytes of the unused
+        // slots so a retry cannot encounter a partial entry.
+        const MAX_SLOTS: usize = 2 + layout::MAX_NAME_UNITS.div_ceil(layout::NAME_UNITS_PER_ENTRY);
+        let count = set.count() as usize;
+        let mut types = [0; MAX_SLOTS];
+        for (i, t) in types[..count].iter_mut().enumerate() {
+            let off = pos + (i * ENTRY_SIZE) as u64;
+            *t = self.read_slot(dir, off)?.ok_or(Error::CorruptEntry)?[0];
+        }
+        let result = (|| {
+            for i in (0..count).rev() {
+                let mut e = set.entry(i);
+                if i == 0 {
+                    e[2..4].copy_from_slice(&set.checksum().to_le_bytes());
+                }
+                self.write_slot(dir, pos + (i * ENTRY_SIZE) as u64, &e)?;
             }
-            self.write_slot(dir, pos + (i * ENTRY_SIZE) as u64, &e)?;
+            self.flush_cache()
+        })();
+        if let Err(e) = result {
+            for (i, &t) in types[..count].iter().enumerate() {
+                let off = pos + (i * ENTRY_SIZE) as u64;
+                let (lba, at) = self.stream_pos(dir, off)?;
+                self.sector_mut(lba)?[at] = t;
+            }
+            self.flush_cache()?;
+            return Err(e);
         }
         Ok(())
     }
@@ -394,6 +415,8 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
         let Some(mut stream) = self.read_slot(dir, set.pos + ENTRY_SIZE as u64)? else {
             return Err(Error::CorruptEntry);
         };
+        let old_primary = primary;
+        let old_stream = stream;
         stream[1] = flags;
         stream[8..16].copy_from_slice(&valid_data_length.to_le_bytes());
         stream[20..24].copy_from_slice(&first_cluster.to_le_bytes());
@@ -415,8 +438,17 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
             sum = layout::set_checksum_step(sum, i, &slot);
         }
         primary[2..4].copy_from_slice(&sum.to_le_bytes());
-        self.write_slot(dir, set.pos, &primary)?;
-        self.write_slot(dir, set.pos + ENTRY_SIZE as u64, &stream)?;
+        let result = (|| {
+            self.write_slot(dir, set.pos, &primary)?;
+            self.write_slot(dir, set.pos + ENTRY_SIZE as u64, &stream)?;
+            self.flush_cache()
+        })();
+        if let Err(e) = result {
+            self.write_slot(dir, set.pos, &old_primary)?;
+            self.write_slot(dir, set.pos + ENTRY_SIZE as u64, &old_stream)?;
+            self.flush_cache()?;
+            return Err(e);
+        }
         Ok(())
     }
 
