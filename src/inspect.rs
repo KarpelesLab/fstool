@@ -1985,7 +1985,7 @@ where
     F: FnOnce(&mut dyn BlockDevice, bool) -> Result<R>,
 {
     #[cfg(feature = "ext")]
-    if ext_needs_external_recovery(dev) {
+    if ext_journal_state(dev).is_ok_and(|s| s.external && s.needs_recovery) {
         let mut view = CowOverlay::new(OverlayBase::Borrowed(dev));
         let mut ext = Ext::open(&mut view)?;
         if !journal_path.exists() {
@@ -2045,27 +2045,36 @@ pub(crate) fn require_settled_ext(
     Ok(())
 }
 
-/// Whether `dev` holds an ext superblock that names an external journal
-/// and says `needs_recovery`. Reads the primary superblock's raw fields
-/// rather than opening the filesystem, so the common case costs one
-/// small read.
-#[cfg(feature = "ext")]
-fn ext_needs_external_recovery(dev: &mut dyn BlockDevice) -> bool {
-    use crate::fs::ext::constants::feature;
+#[cfg(any(feature = "ext", feature = "qcow2"))]
+#[derive(Default)]
+pub(crate) struct ExtJournalState {
+    pub external: bool,
+    pub needs_recovery: bool,
+}
+
+/// Probe just the primary superblock. Even a build without `ext` needs to
+/// know when an image cannot be snapshotted without a separate journal.
+#[cfg(any(feature = "ext", feature = "qcow2"))]
+pub(crate) fn ext_journal_state(dev: &mut dyn BlockDevice) -> Result<ExtJournalState> {
     let mut sb = [0u8; 1024];
-    if dev.total_size() < 2048 || dev.read_at(1024, &mut sb).is_err() {
-        return false;
+    if dev.total_size() < 2048 {
+        return Ok(ExtJournalState::default());
+    }
+    dev.read_at(1024, &mut sb)?;
+    if u16::from_le_bytes([sb[0x38], sb[0x39]]) != 0xEF53 {
+        return Ok(ExtJournalState::default());
     }
     let le32 = |o: usize| u32::from_le_bytes([sb[o], sb[o + 1], sb[o + 2], sb[o + 3]]);
-    let magic = u16::from_le_bytes([sb[0x38], sb[0x39]]);
     let compat = le32(0x5C);
     let incompat = le32(0x60);
     let journal_inum = le32(0xE0);
-    magic == 0xEF53
-        && compat & feature::COMPAT_HAS_JOURNAL != 0
-        && incompat & feature::INCOMPAT_RECOVER != 0
-        && incompat & feature::INCOMPAT_JOURNAL_DEV == 0
-        && journal_inum == 0
+    const HAS_JOURNAL: u32 = 0x0004;
+    const RECOVER: u32 = 0x0004;
+    const JOURNAL_DEV: u32 = 0x0008;
+    Ok(ExtJournalState {
+        external: compat & HAS_JOURNAL != 0 && incompat & JOURNAL_DEV == 0 && journal_inum == 0,
+        needs_recovery: incompat & RECOVER != 0,
+    })
 }
 
 /// What a [`CowOverlay`] reads through to.

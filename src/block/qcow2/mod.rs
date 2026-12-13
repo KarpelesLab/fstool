@@ -51,6 +51,7 @@ pub mod crypto;
 pub mod header;
 pub mod l1l2;
 pub mod refcount;
+mod snapshot;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -420,7 +421,7 @@ impl Qcow2Backend {
     /// empty refcount table + refcount block, and an L1 table. All
     /// data clusters are allocate-on-write.
     pub fn create<P: AsRef<Path>>(path: P, virtual_size: u64, cluster_size: u32) -> Result<Self> {
-        Self::create_full(path.as_ref(), virtual_size, cluster_size, None, None)
+        Self::create_full(path.as_ref(), virtual_size, cluster_size, None, None, None)
     }
 
     /// Format a fresh qcow2 v3 image that reads through to `backing`.
@@ -435,14 +436,23 @@ impl Qcow2Backend {
     /// is better, and is why `qemu-img` warns when you don't.
     ///
     /// `virtual_size` of 0 means "same as the backing file", matching
-    /// `qemu-img create -b`'s default.
+    /// `qemu-img create -b`'s default. This low-level constructor truncates
+    /// `path`. Use [`Self::create_snapshot`] to branch an existing image
+    /// with journal checks and protection against overwriting a file.
     pub fn create_with_backing<P: AsRef<Path>>(
         path: P,
         virtual_size: u64,
         cluster_size: u32,
         backing: Option<(&Path, Option<&str>)>,
     ) -> Result<Self> {
-        Self::create_full(path.as_ref(), virtual_size, cluster_size, backing, None)
+        Self::create_full(
+            path.as_ref(),
+            virtual_size,
+            cluster_size,
+            backing,
+            None,
+            None,
+        )
     }
 
     /// Format a fresh **encrypted** qcow2 v3 image (`crypt_method = 2`).
@@ -471,6 +481,7 @@ impl Qcow2Backend {
             cluster_size,
             None,
             Some((password, opts)),
+            None,
         )
     }
 
@@ -482,6 +493,7 @@ impl Qcow2Backend {
         backing: Option<(&Path, Option<&str>)>,
         #[cfg(feature = "qcow2-crypto")] encrypt: Option<(&str, &crate::block::luks::FormatOpts)>,
         #[cfg(not(feature = "qcow2-crypto"))] encrypt: Option<()>,
+        snapshot_base: Option<&Path>,
     ) -> Result<Self> {
         // Resolve the backing file first: it settles the virtual size when
         // the caller left that to us, and a broken reference should fail
@@ -499,7 +511,10 @@ impl Qcow2Backend {
                         "qcow2: backing filename exceeds the format's 1023-byte limit".into(),
                     ));
                 }
-                let dev = Self::open_backing(path, name_str, format, 0)?;
+                let mut dev = Self::open_backing(path, name_str, format, 0)?;
+                if let Some(base) = snapshot_base {
+                    snapshot::check_source(dev.as_mut(), base)?;
+                }
                 Some((name_str.to_owned(), format.map(str::to_owned), dev))
             }
             None => None,
@@ -653,12 +668,16 @@ impl Qcow2Backend {
 
         // Create the image file at exactly `file_len` bytes,
         // zero-filled by `set_len` (sparse).
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)?;
+        let mut pending = snapshot::Pending(None);
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        let mut file = if snapshot_base.is_some() {
+            let file = options.create_new(true).open(path)?;
+            pending.0 = Some(path);
+            file
+        } else {
+            options.create(true).truncate(true).open(path)?
+        };
         file.set_len(file_len)?;
 
         // Write the header at byte 0, padded to the cluster.
@@ -708,6 +727,7 @@ impl Qcow2Backend {
             None => None,
         };
         file.sync_data()?;
+        pending.0 = None;
 
         let (backing_file, backing_format, backing) = match backing_info {
             Some((name, fmt, dev)) => (Some(name), fmt, Some(dev)),
