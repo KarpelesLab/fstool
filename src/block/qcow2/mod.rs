@@ -67,6 +67,7 @@ pub mod header;
 pub mod l1l2;
 pub mod reclaim;
 pub mod refcount;
+mod resize;
 mod snapshot;
 
 pub use reclaim::{ReclaimOpts, ReclaimReport, ReclaimStats, reclaim};
@@ -1531,6 +1532,7 @@ impl BlockDevice for Qcow2Backend {
                  reach at cluster size {cs}"
             )));
         }
+        self.check_growth_tail(new_size)?;
         let needed = new_size.div_ceil((cs / 8) * cs);
         if needed > self.l1l2.l1.len() as u64 {
             // Whole clusters, as `create` sizes it: the rounding is free

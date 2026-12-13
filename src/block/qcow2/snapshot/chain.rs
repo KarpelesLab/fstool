@@ -232,7 +232,7 @@ pub(in crate::block::qcow2) fn verified_chain(
 impl Qcow2Backend {
     /// Validate every referenced cluster and collect the guest ranges
     /// this layer can override. Skip absent L2 tables, even on huge disks.
-    fn verify_mappings(&mut self) -> Result<Vec<Range<u64>>> {
+    pub(in crate::block::qcow2) fn verify_mappings(&mut self) -> Result<Vec<Range<u64>>> {
         if self.header.nb_snapshots != 0 {
             return Err(Error::Unsupported(
                 "qcow2: verification requires external snapshots only".into(),

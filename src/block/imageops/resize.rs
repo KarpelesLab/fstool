@@ -60,7 +60,7 @@ pub struct ContainerResizeReport {
 }
 
 /// Resize the **container** at `path` to `new_size` bytes (a non-zero
-/// multiple of 512) — raw file, `.sparseimage`, `.sparsebundle` or a
+/// multiple of 512) — raw file, qcow2, `.sparseimage`, `.sparsebundle` or a
 /// single-file UDIF image. The filesystem and the partition table inside
 /// are *not* changed (see the module docs).
 ///
@@ -68,9 +68,12 @@ pub struct ContainerResizeReport {
 /// - **Shrink** drops the tail; it is refused when the tail holds
 ///   non-zero data unless `opts.shrink` is [`ShrinkData::Discard`].
 ///
-/// A raw or sparse image is resized in place, after every check passes; a
-/// UDIF image is re-encoded beside itself and renamed over the original
-/// on success. Either way a failure leaves the image as it was.
+/// Raw, sparse and qcow2 images are resized in place after preflight.
+/// qcow2 needs an unencrypted image without internal snapshots or
+/// persistent bitmaps. An overlay cannot shrink below its backing size.
+/// A qcow2 shrink releases full data clusters for reuse without truncating
+/// the host file. Check the image after any interrupted in-place resize.
+/// UDIF is re-encoded beside the original and renamed on success.
 pub fn resize_container(
     path: &Path,
     new_size: u64,
@@ -84,6 +87,19 @@ pub fn resize_container(
     let kind = super::ImageKind::detect(path)?;
     match kind {
         super::ImageKind::Raw => resize_raw(path, new_size, opts.shrink),
+        #[cfg(feature = "qcow2")]
+        super::ImageKind::Qcow2 => {
+            use crate::block::{BlockDevice, Qcow2Backend};
+            let mut dev = Qcow2Backend::open(path)?;
+            let old_size = dev.total_size();
+            let discarded_data = dev.resize_virtual(new_size, opts.shrink)?;
+            Ok(ContainerResizeReport {
+                kind,
+                old_size,
+                new_size,
+                discarded_data,
+            })
+        }
         #[cfg(feature = "sparse-image")]
         super::ImageKind::SparseImage | super::ImageKind::SparseBundle => {
             let mut dev = crate::block::sparse::SparseBackend::open(path)?;

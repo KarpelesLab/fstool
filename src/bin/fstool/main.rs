@@ -644,7 +644,7 @@ enum Command {
         dry_run: bool,
     },
 
-    /// Change the virtual size of an image *container* — a raw file, an
+    /// Change the virtual size of a raw file, qcow2 image,
     /// Apple `.sparseimage` / `.sparsebundle` or a single-file UDIF
     /// `.dmg`. Container only: the filesystem and the partition table on
     /// it are NOT resized (grow them afterwards with their own tools).
