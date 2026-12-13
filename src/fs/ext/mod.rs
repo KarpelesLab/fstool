@@ -3248,8 +3248,14 @@ impl Ext {
         let allocated_meta_blocks = self.fill_block_pointers(ino, &mut inode, &data_blocks)?;
         inode.blocks_512 = (allocated_data + allocated_meta_blocks) * (bs / 512);
 
+        if let Err(e) =
+            self.add_entry_to_dir_block_for(dev, parent_ino, name, ino, constants::DENT_REG)
+        {
+            self.free_inode_blocks(dev, &inode)?;
+            self.free_inode(ino);
+            return Err(e);
+        }
         self.push_new_inode(ino, inode);
-        self.add_entry_to_dir_block_for(dev, parent_ino, name, ino, constants::DENT_REG)?;
         Ok(ino)
     }
 
@@ -3264,7 +3270,13 @@ impl Ext {
     ) -> Result<u32> {
         let bs = self.layout.block_size;
         let ino = self.alloc_inode()?;
-        let blk = self.alloc_data_block()?;
+        let blk = match self.alloc_data_block() {
+            Ok(b) => b,
+            Err(e) => {
+                self.free_inode(ino);
+                return Err(e);
+            }
+        };
         let mut inode = Inode::directory(bs, meta.mode & 0o7777, meta.uid, meta.gid, meta.mtime);
         // For ext4, encode the single data block as an inline extent tree;
         // for ext2/3, store the block number directly in i_block[0].
@@ -3274,6 +3286,15 @@ impl Ext {
             inode.block[0] = blk;
         }
         inode.blocks_512 = bs / 512;
+        // Growing the parent may need a second block. Only stage the
+        // child once the parent has room for its name.
+        if let Err(e) =
+            self.add_entry_to_dir_block_for(dev, parent_ino, name, ino, constants::DENT_DIR)
+        {
+            self.free_block(blk);
+            self.free_inode(ino);
+            return Err(e);
+        }
         let csum_tail = self.has_metadata_csum();
         let with_filetype = self.has_filetype();
         let block_bytes =
@@ -3283,7 +3304,6 @@ impl Ext {
         self.push_new_inode(ino, inode);
         self.bump_used_dirs(ino);
 
-        self.add_entry_to_dir_block_for(dev, parent_ino, name, ino, constants::DENT_DIR)?;
         self.patch_inode(dev, parent_ino, |i| i.links_count += 1)?;
         Ok(ino)
     }
@@ -4363,6 +4383,17 @@ impl Ext {
 
     /// Clear the block-bitmap bit for an absolute block number.
     pub(crate) fn free_block(&mut self, blk: u32) {
+        // File data goes straight to the device. A stale staged image
+        // (e.g. a removed directory's "." and "..") would overwrite the
+        // next owner's data at flush. Drop its checksum tags too.
+        if self.data_block_idx.contains_key(&blk) {
+            self.remove_data_block(blk);
+            if self.dir_block_set.remove(&blk) {
+                self.dir_blocks.retain(|&(block, _)| block != blk);
+            }
+            self.dx_root_blocks.retain(|&(block, _, _)| block != blk);
+            self.dx_node_blocks.retain(|&(block, _, _)| block != blk);
+        }
         for (gi, g) in self.layout.groups.iter().enumerate() {
             if blk >= g.start_block && blk <= g.end_block {
                 let bit = blk - g.start_block;

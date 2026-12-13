@@ -1166,6 +1166,13 @@ impl<'a> Ext2FileHandle<'a> {
             return Ok(0);
         }
         let bs = self.ext.layout.block_size as u64;
+        // Logical block indexes and the file length in blocks are u32.
+        // Check before casting and touching an existing block.
+        if data.len() as u64 > (u64::from(u32::MAX) * bs).saturating_sub(pos) {
+            return Err(crate::Error::Unsupported(
+                "ext: write exceeds maximum file length".into(),
+            ));
+        }
         let mut written = 0u64;
         let mut cur_pos = pos;
         // Whole blocks landing on consecutive physical blocks are merged
@@ -1181,17 +1188,16 @@ impl<'a> Ext2FileHandle<'a> {
             let whole = off_in_block == 0 && to_write == bs as usize;
 
             // A block about to be overwritten whole needn't be zeroed
-            // first. On failure, land what is already gathered before
-            // reporting the error, as the block-at-a-time loop did.
+            // first. If allocation stops partway through (e.g. ENOSPC),
+            // land the successful prefix and advance i_size below. Write
+            // reports a short count and write_all retries the remainder.
             self.skip_data_zero = whole;
             let alloc = self.get_or_alloc_block(n);
             self.skip_data_zero = false;
             let blk = match alloc {
                 Ok(b) => b,
-                Err(e) => {
-                    self.write_pending(data, &mut pending)?;
-                    return Err(e);
-                }
+                Err(_) if written > 0 => break,
+                Err(e) => return Err(e),
             };
             let abs = blk as u64 * bs;
 
@@ -1285,6 +1291,11 @@ impl<'a> Ext2FileHandle<'a> {
         if new_len <= old_len {
             return Ok(());
         }
+        if new_len > u64::from(u32::MAX) * bs {
+            return Err(crate::Error::Unsupported(
+                "ext: resize exceeds maximum file length".into(),
+            ));
+        }
         // If the old length didn't fill its last block, the trailing
         // bytes of that block must read as zero. The freshly-allocated
         // tail blocks are already zeroed by `zero_block_on_disk`, but
@@ -1312,7 +1323,12 @@ impl<'a> Ext2FileHandle<'a> {
         for n in first_to_alloc..=last_needed {
             // Allocate (and zero) the block. We don't care about its
             // physical number — the indirect tree records it.
-            let _ = self.get_or_alloc_block(n)?;
+            if let Err(e) = self.get_or_alloc_block(n) {
+                // A failed set_len leaves i_size unchanged. Undo the
+                // partial extension so no allocated tail remains past EOF.
+                self.free_blocks_from(first_to_alloc)?;
+                return Err(e);
+            }
         }
         self.set_inode_size(new_len)?;
         Ok(())
@@ -1363,13 +1379,8 @@ impl<'a> Seek for Ext2FileHandle<'a> {
             SeekFrom::Current(d) => self.pos as i128 + d as i128,
             SeekFrom::End(d) => self.len as i128 + d as i128,
         };
-        if new_pos < 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "seek to negative offset",
-            ));
-        }
-        self.pos = new_pos as u64;
+        self.pos = u64::try_from(new_pos)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "seek outside u64 range"))?;
         Ok(self.pos)
     }
 }
@@ -1438,19 +1449,17 @@ pub(crate) fn open_file_rw_ext<'a>(
         .to_str()
         .ok_or_else(|| crate::Error::InvalidArgument(format!("ext: non-UTF-8 path {path:?}")))?;
 
-    // Resolve or create.
-    let ino = match ext.path_to_inode(dev, path_str) {
-        Ok(ino) => {
-            // Existing file — verify it's a regular file.
-            let inode = ext.read_inode(dev, ino)?;
-            if inode.mode & S_IFMT != S_IFREG {
-                return Err(crate::Error::InvalidArgument(format!(
-                    "ext: {path_str} is not a regular file"
-                )));
-            }
+    // Only a missing leaf is creatable. A failed lookup (including a
+    // non-directory parent) must never be treated as an empty slot.
+    let ino = if flags.create {
+        let (parent, name) = super::split_path(path)?;
+        let parent_str = parent
+            .to_str()
+            .ok_or_else(|| crate::Error::InvalidArgument("ext: non-UTF-8 parent path".into()))?;
+        let parent_ino = ext.path_to_inode(dev, parent_str)?;
+        if let Some(ino) = ext.lookup_dir_entry(dev, parent_ino, name.as_bytes())? {
             ino
-        }
-        Err(_) if flags.create => {
+        } else {
             let meta = meta.ok_or_else(|| {
                 crate::Error::InvalidArgument(
                     "ext: open_file_rw with create=true requires meta".into(),
@@ -1458,18 +1467,19 @@ pub(crate) fn open_file_rw_ext<'a>(
             })?;
             // Create an empty file via add_file_to_streaming, which
             // wires up the dir entry and stages the inode.
-            let (parent, name) = super::split_path(path)?;
-            let parent_str = parent.to_str().ok_or_else(|| {
-                crate::Error::InvalidArgument("ext: non-UTF-8 parent path".into())
-            })?;
-            let parent_ino = ext.path_to_inode(dev, parent_str)?;
-            let mut empty = std::io::Cursor::new(Vec::<u8>::new());
+            let mut empty = std::io::empty();
             ext.add_file_to_streaming(dev, parent_ino, name.as_bytes(), &mut empty, 0, meta)?
         }
-        Err(e) => return Err(e),
+    } else {
+        ext.path_to_inode(dev, path_str)?
     };
 
     let inode = ext.read_inode(dev, ino)?;
+    if inode.mode & S_IFMT != S_IFREG {
+        return Err(crate::Error::InvalidArgument(format!(
+            "ext: {path_str} is not a regular file"
+        )));
+    }
     reject_inline_data(&inode, ino)?;
     let mut len = inode.file_size();
 

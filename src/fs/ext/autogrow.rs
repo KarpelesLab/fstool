@@ -245,6 +245,17 @@ impl Ext {
         self.autogrow.is_some()
     }
 
+    /// Further restrict this session's allocation ceiling. Apply it to
+    /// the allocator so the last growth step can stop at the requested
+    /// block, before any new blocks have been promised to a caller.
+    pub(crate) fn limit_autogrow(&mut self, max_bytes: u64) {
+        if let Some(ag) = &mut self.autogrow {
+            ag.limit_blocks = ag
+                .limit_blocks
+                .min(max_bytes / u64::from(self.layout.block_size));
+        }
+    }
+
     /// Turn growing on demand on or off for this open volume.
     ///
     /// [`Ext::open`] turns it on by itself for a volume laid out the way

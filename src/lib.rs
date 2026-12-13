@@ -15,7 +15,8 @@
 //!   FAT12/16/32, exFAT, XFS, HFS+, HFS, AFFS, APFS, NTFS, F2FS, littlefs,
 //!   SquashFS, cramfs, ISO 9660, GRF, tar and the archive formats.
 //!
-//! High-level entry points: [`spec::build`] builds an image from a TOML
+//! High-level entry points: [`Image`] creates and edits file-backed ext
+//! images, [`spec::build`] builds an image from a TOML
 //! spec, [`inspect`] opens and walks an existing one, [`repack`] converts
 //! between formats, and [`memconv`] / [`memedit`] do both in memory.
 //!
@@ -114,6 +115,8 @@ pub mod fs;
 pub mod fuse_adapter;
 #[cfg(feature = "std")]
 pub(crate) mod guid;
+#[cfg(feature = "ext")]
+pub mod image;
 #[cfg(feature = "std")]
 pub mod inspect;
 #[cfg(feature = "alloc")]
@@ -169,3 +172,5 @@ macro_rules! fstool_log {
 
 #[cfg(feature = "alloc")]
 pub use error::{Error, Result};
+#[cfg(feature = "ext")]
+pub use image::{Image, ImageBuilder};

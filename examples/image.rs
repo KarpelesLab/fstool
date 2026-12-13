@@ -1,0 +1,33 @@
+//! Run with `cargo run --example image --no-default-features --features ext,qcow2`.
+
+use fstool::{Image, Result};
+
+fn main() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().join("base.qcow2");
+    let work = dir.path().join("work.qcow2");
+    let mut image = Image::builder()
+        .ext4()
+        .autogrow(true)
+        .max_size(64 << 20)
+        .qcow2()
+        .create(&base)?;
+    image.mkdir("/etc")?;
+    image.write("/etc/hostname", b"base\n")?;
+
+    // Close the parent's journal and continue in a writable child.
+    let mut child = image.snapshot(&work)?;
+    child.write("/etc/hostname", b"work\n")?;
+    child.write("/payload", vec![42; 4 << 20])?;
+    child.close()?;
+
+    assert_eq!(
+        Image::open_read_only(base)?.read("/etc/hostname")?,
+        b"base\n"
+    );
+    assert_eq!(
+        Image::open_read_only(work)?.read("/etc/hostname")?,
+        b"work\n"
+    );
+    Ok(())
+}
