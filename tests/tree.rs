@@ -6,6 +6,227 @@ use fstool::{
     tree::{self, Difference},
 };
 use std::path::Path;
+
+fn floppy(path: &Path, entries: &[(&str, &[u8])]) -> Result<Target> {
+    use fstool::block::MemoryBackend;
+    use fstool::fs::fat::{Fat32, FatFormatOpts, FatKind};
+    let mut disk = MemoryBackend::new(1440 * 1024);
+    let mut opts = FatFormatOpts::default();
+    opts.kind = FatKind::Fat12;
+    opts.total_sectors = 2880;
+    let mut fs = Fat32::format(&mut disk, &opts)?;
+    for &(path, mut body) in entries {
+        if let Some(dir) = path.strip_suffix('/') {
+            fs.add_dir(&mut disk, dir, 0)?;
+        } else {
+            let len = body.len() as u64;
+            fs.add_file_from_reader(&mut disk, path, &mut body, len, 0)?;
+        }
+        fs.flush(&mut disk)?;
+    }
+    std::fs::write(path, disk.as_slice())?;
+    Ok(Target::parse(path.to_str().unwrap()))
+}
+
+#[test]
+fn case_aliases_and_type_conflicts_are_not_overwrites() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (source, destination) in [
+        ("/version", "/VERSION"),
+        ("/résumé", "/RÉSUMÉ"),
+        ("/folder/", "/FOLDER/"),
+        ("/item/", "/item"),
+        ("/item", "/item/"),
+    ] {
+        let src = floppy(&dir.path().join("src.img"), &[(source, b"new")])?;
+        let dst = floppy(&dir.path().join("dst.img"), &[(destination, b"old")])?;
+        let original = std::fs::read(&dst.path)?;
+        let changes = tree::diff(&src, &dst, &mut |_| true)?;
+        if source.ends_with('/') != destination.ends_with('/') {
+            assert_eq!(changes[0].difference, Difference::Type);
+        } else {
+            assert_eq!(changes.len(), 2);
+        }
+        assert!(tree::sync(&src, &dst, &mut |_| true).is_err(), "{source}");
+        assert!(std::fs::read(&dst.path)? == original);
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn truncated_cluster_chain_cannot_be_synced_or_extracted() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let damaged = floppy(&dir.path().join("damaged.img"), &[("/BROKEN.BIN", b"bad")])?;
+    // The directory advertises two clusters but the file owns only one.
+    let mut bytes = std::fs::read(&damaged.path)?;
+    let size = u32::from(bytes[13]) * 512 * 2;
+    let short = bytes
+        .as_chunks_mut::<32>()
+        .0
+        .iter_mut()
+        .find(|e| &e[..11] == b"BROKEN  BIN")
+        .unwrap();
+    short[28..32].copy_from_slice(&size.to_le_bytes());
+    std::fs::write(&damaged.path, &bytes)?;
+    let healthy = floppy(&dir.path().join("healthy.img"), &[("/BROKEN.BIN", b"good")])?;
+    let original = std::fs::read(&healthy.path)?;
+    for (src, dst) in [(&damaged, &healthy), (&healthy, &damaged)] {
+        assert!(matches!(
+            tree::diff(src, dst, &mut |_| true),
+            Err(Error::InvalidImage(_))
+        ));
+        assert!(matches!(
+            tree::sync(src, dst, &mut |_| true),
+            Err(Error::InvalidImage(_))
+        ));
+        assert!(std::fs::read(&healthy.path)? == original);
+        assert!(std::fs::read(&damaged.path)? == bytes);
+    }
+    assert!(tree::extract(&damaged, "/", &dir.path().join("files"), &mut |_| true).is_err());
+    Ok(())
+}
+
+#[test]
+fn missing_destination_only_entry_aborts_publication() -> Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let dir = tempfile::tempdir()?;
+    let src = floppy(&dir.path().join("src.img"), &[("/version", b"new")])?;
+    let dst = floppy(&dir.path().join("dst.img"), &[("/KEEP.BIN", b"keep")])?;
+    let original = std::fs::read(&dst.path)?;
+    let offset = original
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .position(|e| &e[..11] == b"KEEP    BIN")
+        .unwrap()
+        * 32;
+    // Simulate a failed directory update on the temporary image. The source
+    // files still match, but the destination-only name has vanished.
+    let mut applied = false;
+    let mut injected = false;
+    let result = tree::sync(&src, &dst, &mut |p| {
+        applied |= p.operation == "sync" && p.bytes > 0;
+        if applied && !injected && p.operation == "scan" {
+            let temp = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|path| path != &src.path && path != &dst.path)
+                .unwrap();
+            let mut disk = std::fs::File::options().write(true).open(temp).unwrap();
+            disk.seek(SeekFrom::Start(offset as u64)).unwrap();
+            disk.write_all(&[0xe5]).unwrap();
+            injected = true;
+        }
+        true
+    });
+    assert!(injected);
+    assert!(matches!(result, Err(Error::InvalidImage(_))));
+    assert!(std::fs::read(&dst.path)? == original);
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+    Ok(())
+}
+
+#[test]
+fn cancellation_through_final_verification_and_late_journal_preserve_image() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let src = floppy(&dir.path().join("src.img"), &[("/version", b"new")])?;
+    let dst = floppy(&dir.path().join("dst.img"), &[("/version", b"old")])?;
+    let original = std::fs::read(&dst.path)?;
+    for phase in ["scan", "stage", "compare", "sync"] {
+        let err = tree::sync(&src, &dst, &mut |p| {
+            p.operation != phase || (phase == "sync" && p.path != "/")
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Cancelled { operation } if operation == phase));
+        assert!(std::fs::read(&dst.path)? == original);
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+    }
+    let journal = fstool::inspect::ext_journal_path(&dst);
+    let result = tree::sync(&src, &dst, &mut |p| {
+        if p.operation == "sync" && p.path == "/" {
+            std::fs::write(&journal, b"pending").unwrap();
+        }
+        true
+    });
+    assert!(matches!(result, Err(Error::InvalidArgument(_))));
+    assert!(std::fs::read(&dst.path)? == original);
+    assert_eq!(std::fs::read(journal)?, b"pending");
+    Ok(())
+}
+
+#[cfg(feature = "ext")]
+#[test]
+fn sync_case_distinct_names_only_to_a_capable_destination() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let target = |name| Target::parse(dir.path().join(name).to_str().unwrap());
+    let src = target("src.img");
+    let mut image = Image::builder().ext4().create(&src.path)?;
+    image.write("/É", b"upper")?;
+    image.write("/é", b"lower")?;
+    image.close()?;
+    let dst = target("dest.img");
+    Image::builder().ext4().create(&dst.path)?.close()?;
+    tree::sync(&src, &dst, &mut |_| true)?;
+    let mut image = Image::open_read_only(&dst.path)?;
+    assert_eq!(image.read("/É")?, b"upper");
+    assert_eq!(image.read("/é")?, b"lower");
+
+    #[cfg(feature = "exfat")]
+    {
+        let dst = target("card.img");
+        Image::builder()
+            .exfat()
+            .max_size(4 << 20)
+            .create(&dst.path)?
+            .close()?;
+        let original = std::fs::read(&dst.path)?;
+        assert!(matches!(
+            tree::sync(&src, &dst, &mut |_| true),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(std::fs::read(&dst.path)? == original);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "ext")]
+#[test]
+fn symlinks_and_hard_links_are_not_replaced() -> Result<()> {
+    use fstool::fs::{Filesystem, ext::Ext};
+    let dir = tempfile::tempdir()?;
+    let src = floppy(&dir.path().join("src.img"), &[("/name", b"new")])?;
+    let dst = Target::parse(dir.path().join("dst.img").to_str().unwrap());
+    let mut img = Image::builder().ext4().create(&dst.path)?;
+    img.write("/name", b"old")?;
+    img.close()?;
+    fstool::inspect::with_target_device(&dst, |dev| {
+        let mut ext = Ext::open(dev)?;
+        ext.hardlink(dev, Path::new("/name"), Path::new("/alias"))?;
+        ext.create_symlink(
+            dev,
+            Path::new("/link"),
+            Path::new("/name"),
+            Default::default(),
+        )?;
+        ext.flush(dev)
+    })?;
+    let original = std::fs::read(&dst.path)?;
+    let err = tree::sync(&src, &dst, &mut |_| true).unwrap_err();
+    assert!(matches!(err, Error::Unsupported(s) if s.contains("hard-linked")));
+    assert!(std::fs::read(&dst.path)? == original);
+    let original = std::fs::read(&src.path)?;
+    assert!(matches!(
+        tree::sync(&dst, &src, &mut |_| true),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(std::fs::read(&src.path)? == original);
+    let out = dir.path().join("files");
+    assert!(tree::extract(&dst, "/", &out, &mut |_| true).is_err());
+    assert!(!out.exists());
+    Ok(())
+}
+
 fn card(path: &Path, source: bool) -> Result<Target> {
     let mut image = Image::builder().fat32().max_size(40 << 20).create(path)?;
     image.write("/version", if source { b"new" } else { b"old" })?;

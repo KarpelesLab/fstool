@@ -79,6 +79,35 @@ pub struct Change {
 
 type Entries = BTreeMap<String, Entry>;
 
+impl Entry {
+    fn check_len(&self, bytes: u64) -> Result<()> {
+        // A missing size is allowed. Some readers also signal the end of
+        // a short cluster chain with EOF, so check a known length explicitly.
+        if self.size != 0 && bytes != self.size {
+            return Err(Error::InvalidImage(format!(
+                "{} lists {} bytes but read {bytes}",
+                self.path, self.size
+            )));
+        }
+        Ok(())
+    }
+}
+
+// Readers can return short chunks at extent boundaries. Only Ok(0) marks
+// EOF. In particular an UnexpectedEof *error* from the underlying image
+// must stop sync, even if it came from the file we intended to replace.
+fn read_chunk(input: &mut dyn Read, buf: &mut [u8]) -> Result<usize> {
+    let mut used = 0;
+    while used < buf.len() {
+        let n = input.read(&mut buf[used..])?;
+        if n == 0 {
+            break;
+        }
+        used += n;
+    }
+    Ok(used)
+}
+
 struct View<'a> {
     dev: &'a mut dyn BlockDevice,
     fs: AnyFs,
@@ -135,6 +164,7 @@ impl View<'_> {
         &mut self,
         other: &mut View<'_>,
         entry: &Entry,
+        destination: &Entry,
         cb: &mut Observer<'_>,
     ) -> Result<bool> {
         let path = &entry.path;
@@ -152,19 +182,19 @@ impl View<'_> {
                 let mut n = 0;
                 loop {
                     tick(cb, "compare", path, n)?;
-                    let count = left.read(&mut a)?;
-                    if count == 0 {
-                        return Ok(right.read(&mut b[..1])? == 0);
+                    let count = read_chunk(&mut left, &mut a)?;
+                    let other_count = read_chunk(&mut right, &mut b)?;
+                    if count < CHUNK {
+                        entry.check_len(n + count as u64)?;
                     }
-                    match right.read_exact(&mut b[..count]) {
-                        Ok(()) => (),
-                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                            return Ok(false);
-                        }
-                        Err(e) => return Err(e.into()),
+                    if other_count < CHUNK {
+                        destination.check_len(n + other_count as u64)?;
                     }
-                    if a[..count] != b[..count] {
+                    if a[..count] != b[..other_count] {
                         return Ok(false);
+                    }
+                    if count < CHUNK {
+                        return Ok(true);
                     }
                     n += count as u64;
                 }
@@ -175,23 +205,53 @@ impl View<'_> {
         }
     }
 
-    fn diff(&mut self, dst: &mut View<'_>, cb: &mut Observer<'_>) -> Result<Vec<Change>> {
+    fn diff(
+        &mut self,
+        dst: &mut View<'_>,
+        cb: &mut Observer<'_>,
+        for_sync: bool,
+    ) -> Result<Vec<Change>> {
         let left = self.collect("/", true, cb)?;
         let mut right = dst.collect("/", true, cb)?;
+        // FAT's own name index folds ASCII only. A Unicode case pair can
+        // otherwise become two aliases when the volume is mounted elsewhere.
+        #[cfg(feature = "fat")]
+        if for_sync && dst.fs.kind() == inspect::FsKind::Fat32 {
+            let mut names = BTreeMap::new();
+            for path in left.keys().chain(right.keys()) {
+                if let Some(alias) = names.insert(path.to_uppercase(), path)
+                    && alias != path
+                {
+                    return Err(Error::InvalidArgument(format!(
+                        "FAT name collision between {alias} and {path}"
+                    )));
+                }
+            }
+        }
         let mut result = Vec::new();
         for (path, entry) in left {
-            let destination = right.remove(&path).map(|e| e.kind);
-            let difference = match destination {
+            let destination = right.remove(&path);
+            let difference = match &destination {
                 None => Difference::SourceOnly,
-                Some(kind) if kind != entry.kind => Difference::Type,
-                Some(_) if self.contents_equal(dst, &entry, cb)? => continue,
+                Some(other) if other.kind != entry.kind => Difference::Type,
+                Some(other) if self.contents_equal(dst, &entry, other, cb)? => continue,
                 _ => Difference::Content,
             };
+            if for_sync
+                && (difference == Difference::Type
+                    || !matches!(entry.kind, EntryKind::Regular | EntryKind::Dir)
+                    || path.contains('\\'))
+            {
+                return Err(Error::Unsupported(format!(
+                    "cannot sync {path} ({:?})",
+                    entry.kind
+                )));
+            }
             result.push(Change {
                 path,
                 difference,
                 source: Some(entry.kind),
-                destination,
+                destination: destination.map(|e| e.kind),
             });
         }
         result.extend(right.into_iter().map(|(path, e)| Change {
@@ -214,11 +274,21 @@ impl View<'_> {
             let Some(kind) = change.source else { continue };
             let path = &change.path;
             tick(cb, "sync", path, 0)?;
-            if change.difference == Difference::Type
-                || !matches!(kind, EntryKind::Regular | EntryKind::Dir)
-                || path.contains('\\')
-            {
-                return Err(Error::Unsupported(format!("cannot sync {path} ({kind:?})")));
+            // Consult the destination's own lookup rules as well as the
+            // literal tree listing. This covers directory aliases and files
+            // created earlier in this pass, including exFAT upcase mappings.
+            let f = dst.fs.as_filesystem_mut();
+            if change.destination.is_none() {
+                match f.getattr(dst.dev, Path::new(path)) {
+                    Ok(_) => {
+                        return Err(Error::InvalidArgument(format!(
+                            "{path} aliases an existing destination path"
+                        )));
+                    }
+                    Err(Error::InvalidArgument(_)) => (), // no such entry
+                    Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e),
+                }
             }
             if kind == EntryKind::Dir {
                 dst.fs.mkdir(dst.dev, path)?;
@@ -226,7 +296,6 @@ impl View<'_> {
                 continue;
             }
             let mut reader = self.fs.open_body_reader(self.dev, path)?;
-            let f = dst.fs.as_filesystem_mut();
             // Create missing entries exclusively. In particular a case-insensitive
             // alias must never turn a new file into an implicit overwrite.
             if change.destination.is_none() {
@@ -238,10 +307,13 @@ impl View<'_> {
                     FileMeta::default(),
                 )?;
                 f.flush(dst.dev)?;
-            } else if f.getattr(dst.dev, Path::new(path))?.nlink > 1 {
-                return Err(Error::Unsupported(format!(
-                    "refusing to overwrite hard-linked file {path}"
-                )));
+            } else {
+                let attrs = f.getattr(dst.dev, Path::new(path))?;
+                if attrs.kind != EntryKind::Regular || attrs.nlink > 1 {
+                    return Err(Error::Unsupported(format!(
+                        "refusing to overwrite non-regular or hard-linked file {path}"
+                    )));
+                }
             }
             let mut file = f.open_file_rw(
                 dst.dev,
@@ -267,14 +339,14 @@ fn transfer(
     operation: &'static str,
     path: &str,
     cb: &mut Observer<'_>,
-) -> Result<()> {
+) -> Result<u64> {
     let mut buf = vec![0; CHUNK];
     let mut total = 0;
     loop {
         tick(cb, operation, path, total)?;
         let n = input.read(&mut buf)?;
         if n == 0 {
-            return Ok(());
+            return Ok(total);
         }
         output.write_all(&buf[..n])?;
         total += n as u64;
@@ -294,7 +366,7 @@ pub fn list(target: &Target, root: &str, recursive: bool) -> Result<Vec<Entry>> 
 /// Compare two image trees, including contents of same-size files.
 pub fn diff(source: &Target, destination: &Target, cb: &mut Observer<'_>) -> Result<Vec<Change>> {
     read_view(source, |src| {
-        read_view(destination, |dst| src.diff(dst, cb))
+        read_view(destination, |dst| src.diff(dst, cb, false))
     })
 }
 
@@ -316,35 +388,56 @@ pub fn sync(source: &Target, destination: &Target, cb: &mut Observer<'_>) -> Res
     }
     read_view(source, |src| {
         crate::block::imageops::write_regular(&destination.path, |tmp| {
-            transfer(
-                &mut fs::File::open(&destination.path)?,
+            let mut original = fs::File::open(&destination.path)?;
+            let size = original.metadata()?.len();
+            let copied = transfer(
+                &mut original,
                 &mut fs::File::options().write(true).open(tmp)?,
                 "stage",
                 "/",
                 cb,
             )?;
+            if copied != size {
+                return Err(Error::InvalidImage(
+                    "destination changed while staging".into(),
+                ));
+            }
             let staged = Target {
                 path: tmp.to_owned(),
                 ..destination.clone()
             };
-            inspect::with_target_device(&staged, |dev| {
+            let changes = inspect::with_target_device(&staged, |dev| {
                 let fs = AnyFs::open_writable_target(dev, &staged)?;
                 if !fs.supports_mutation() {
                     return Err(Error::Unsupported("sync destination is read-only".into()));
                 }
                 let mut dst = View { dev, fs };
-                let changes = src.diff(&mut dst, cb)?;
-                src.apply(&mut dst, &changes, cb)?;
-                // Catch collisions from filesystem-specific name folding.
-                if src
-                    .diff(&mut dst, cb)?
-                    .iter()
-                    .any(|change| change.source.is_some())
+                #[cfg(feature = "ext")]
+                if let AnyFs::Ext(ext) = &mut dst.fs
+                    && ext.replay_pending_journal(dst.dev)?
                 {
-                    return Err(Error::InvalidImage("sync verification failed".into()));
+                    ext.flush(dst.dev)?;
                 }
+                let changes = src.diff(&mut dst, cb, true)?;
+                src.apply(&mut dst, &changes, cb)?;
                 Ok(changes)
-            })
+            })?;
+            // Reopen the persisted image independently of the writer's
+            // caches. All destination-only names and kinds must survive too.
+            let remaining = read_view(&staged, |dst| src.diff(dst, cb, false))?;
+            if remaining
+                .iter()
+                .ne(changes.iter().filter(|change| change.source.is_none()))
+            {
+                return Err(Error::InvalidImage("sync verification failed".into()));
+            }
+            tick(cb, "sync", "/", 0)?;
+            if inspect::ext_journal_path(destination).try_exists()? {
+                return Err(Error::InvalidArgument(
+                    "destination journal appeared during sync".into(),
+                ));
+            }
+            Ok(changes)
         })
     })
 }
@@ -415,7 +508,7 @@ pub fn extract(
             } else {
                 let mut reader = src.fs.open_body_reader(src.dev, &path)?;
                 let mut out = fs::File::create_new(dst)?;
-                transfer(&mut *reader, &mut out, "extract", &path, cb)?;
+                entry.check_len(transfer(&mut *reader, &mut out, "extract", &path, cb)?)?;
                 out.sync_all()?;
             }
         }
