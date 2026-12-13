@@ -266,7 +266,7 @@ enum Command {
         force: bool,
         /// qcow2 cluster size (only honoured when OUTPUT ends in
         /// `.qcow2` / `.qcow` / `.q2`). Accepts `64KiB`, `1MiB`, or a
-        /// bare byte count; must be a power of two ≥ 512. Default 64 KiB.
+        /// bare byte count. Use a power of two from 512 B to 2 MiB. Default 64 KiB.
         #[cfg(feature = "qcow2")]
         #[arg(long, value_name = "SIZE", default_value = "64KiB")]
         cluster_size: String,
@@ -368,8 +368,7 @@ enum Command {
         json: bool,
     },
 
-    /// Build an image from a TOML spec file. Bare-filesystem specs are
-    /// supported today; partitioned-disk specs land in a follow-up.
+    /// Build a bare filesystem or a partitioned disk from a TOML spec.
     Build {
         /// Path to the TOML spec file.
         #[arg(value_name = "SPEC")]
@@ -381,6 +380,10 @@ enum Command {
         /// real device without an explicit opt-in.
         #[arg(long)]
         force: bool,
+        /// qcow2 cluster size, a power of two from 512 B to 2 MiB.
+        #[cfg(feature = "qcow2")]
+        #[arg(long, value_name = "SIZE", default_value = "64KiB")]
+        cluster_size: String,
         /// Compress the qcow2 output. `--compress` = zlib level 6;
         /// also `--compress=zstd`, `--compress=9`, or `--compress=zstd:9`.
         #[cfg(feature = "qcow2")]
@@ -561,33 +564,26 @@ enum Command {
         compress: Option<String>,
     },
 
-    /// Drop the bands of an Apple `.sparseimage` / `.sparsebundle` whose
-    /// contents are entirely zero, giving their space back to the host.
-    /// Not filesystem-aware: a deleted file's bytes are still there, so
-    /// use `reclaim` to free space a filesystem no longer uses.
-    #[cfg(feature = "sparse-image")]
+    /// Release all-zero data clusters or bands in a qcow2, sparseimage
+    /// or sparsebundle. Use reclaim to find deleted files' space too.
+    #[cfg(any(feature = "sparse-image", feature = "qcow2"))]
     Compact {
-        /// The `.sparseimage` file or `.sparsebundle` directory.
+        /// Image file or sparsebundle directory.
         #[arg(value_name = "IMAGE")]
         image: PathBuf,
     },
 
-    /// Give back the space of every band of an Apple `.sparseimage` /
-    /// `.sparsebundle` that holds only free space, as the filesystems in
-    /// it report it (HFS+, HFS, FAT12/16/32, exFAT, ext2/3/4) — what
-    /// `hdiutil compact` does, without attaching the image. Each
-    /// filesystem must be cleanly unmounted (the image detached); a dirty
-    /// or journal-pending volume is refused. Partitions are honoured:
-    /// `IMAGE:N` limits it to partition N, otherwise every partition with
-    /// a supported filesystem is used and the rest left alone.
-    #[cfg(feature = "sparse-image")]
+    /// Release unused space in a qcow2, sparseimage or sparsebundle.
+    /// Maps free space on clean, detached ext2/3/4, FAT, exFAT, HFS and HFS+
+    /// volumes. IMAGE:N selects one partition. Otherwise all supported
+    /// volumes are mapped and unsupported partitions are skipped.
+    #[cfg(any(feature = "sparse-image", feature = "qcow2"))]
     Reclaim {
         /// The image, optionally with `:N` to select partition N.
         #[arg(value_name = "IMAGE[:N]")]
         image: String,
-        /// Also overwrite with zeros the free bytes inside bands that
-        /// stay allocated (live data in them is not touched). Off by
-        /// default: only whole free bands are released.
+        /// Also zero the free bytes inside bands that stay allocated
+        /// (sparseimage and sparsebundle only).
         #[arg(long)]
         zero_free: bool,
         /// Report what would be released, changing nothing.
@@ -1116,11 +1112,11 @@ fn run(cli: Cli) -> fstool::Result<()> {
             compress,
         } => {
             #[cfg(feature = "qcow2")]
-            let comp = parse_compress(compress.as_deref())?;
-            #[cfg(feature = "qcow2")]
             let create_opts = container.create_opts(&cluster_size)?;
             #[cfg(not(feature = "qcow2"))]
             let create_opts = container.create_opts()?;
+            #[cfg(feature = "qcow2")]
+            let comp = parse_compress(compress.as_deref(), &create_opts, &output)?;
             create_cmd(CreateArgs {
                 fs_type: &fs_type,
                 src_dir: src_dir.as_deref(),
@@ -1185,16 +1181,22 @@ fn run(cli: Cli) -> fstool::Result<()> {
             output,
             force,
             #[cfg(feature = "qcow2")]
+            cluster_size,
+            #[cfg(feature = "qcow2")]
             compress,
         } => {
             #[cfg(feature = "qcow2")]
-            let comp = parse_compress(compress.as_deref())?;
+            let create_opts = container.create_opts(&cluster_size)?;
+            #[cfg(not(feature = "qcow2"))]
+            let create_opts = container.create_opts()?;
+            #[cfg(feature = "qcow2")]
+            let comp = parse_compress(compress.as_deref(), &create_opts, &output)?;
             require_force_for_device(
                 &output,
                 fstool::block::file::is_block_device(&output),
                 force,
             )?;
-            build(&spec, &output)?;
+            build(&spec, &output, &create_opts)?;
             #[cfg(feature = "qcow2")]
             if let Some((ctype, level)) = comp {
                 finalize_compress_qcow2(&output, ctype, level)?;
@@ -1368,11 +1370,11 @@ fn run(cli: Cli) -> fstool::Result<()> {
                 }
             }
             #[cfg(feature = "qcow2")]
-            let comp = parse_compress(compress.as_deref())?;
-            #[cfg(feature = "qcow2")]
             let create_opts = container.create_opts(&cluster_size)?;
             #[cfg(not(feature = "qcow2"))]
             let create_opts = container.create_opts()?;
+            #[cfg(feature = "qcow2")]
+            let comp = parse_compress(compress.as_deref(), &create_opts, &dst)?;
             convert_cmd(
                 &src,
                 &dst,
@@ -1401,13 +1403,13 @@ fn run(cli: Cli) -> fstool::Result<()> {
             compress,
         } => {
             #[cfg(feature = "qcow2")]
-            let comp = parse_compress(compress.as_deref())?;
-            #[cfg(feature = "qcow2")]
             let create_opts = container.create_opts(&cluster_size)?;
             #[cfg(not(feature = "qcow2"))]
             let create_opts = container.create_opts()?;
             let dst_str = paths.pop().expect("clap enforces num_args >= 2");
             let dst = PathBuf::from(dst_str);
+            #[cfg(feature = "qcow2")]
+            let comp = parse_compress(compress.as_deref(), &create_opts, &dst)?;
             let srcs = paths;
             // Install a progress sink for the duration of the repack;
             // it emits a refreshing status line in TTY mode and stays
@@ -1446,14 +1448,14 @@ fn run(cli: Cli) -> fstool::Result<()> {
             }
             Ok(())
         }
-        #[cfg(feature = "sparse-image")]
-        Command::Compact { image } => sparse_compact_cmd(&image),
-        #[cfg(feature = "sparse-image")]
+        #[cfg(any(feature = "sparse-image", feature = "qcow2"))]
+        Command::Compact { image } => compact_cmd(&image),
+        #[cfg(any(feature = "sparse-image", feature = "qcow2"))]
         Command::Reclaim {
             image,
             zero_free,
             dry_run,
-        } => sparse_reclaim_cmd(&image, zero_free, dry_run),
+        } => reclaim_cmd(&image, zero_free, dry_run),
         Command::Resize {
             image,
             size,
@@ -1783,10 +1785,24 @@ fn mount_cmd(
 /// (`9` → zlib/9), or `codec:level` (`zstd:19`-style, clamped to deflate's
 /// 1..=9 for zlib). Returns `Ok(None)` when the flag wasn't given.
 #[cfg(feature = "qcow2")]
-fn parse_compress(spec: Option<&str>) -> fstool::Result<Option<(u8, u8)>> {
+fn parse_compress(
+    spec: Option<&str>,
+    opts: &fstool::block::CreateOpts,
+    path: &std::path::Path,
+) -> fstool::Result<Option<(u8, u8)>> {
     let Some(s) = spec else {
         return Ok(None);
     };
+    if !fstool::block::is_qcow2_path(path) {
+        return Err(fstool::Error::InvalidArgument(
+            "--compress requires a qcow2 output (e.g. -o out.qcow2)".into(),
+        ));
+    }
+    if opts.backing.is_some() || opts.encrypt.is_some() {
+        return Err(fstool::Error::InvalidArgument(
+            "--compress cannot preserve --backing or --encrypt".into(),
+        ));
+    }
     let s = s.trim();
     let (codec, level_str) = match s.split_once(':') {
         Some((c, l)) => (c, Some(l)),
@@ -1818,11 +1834,6 @@ fn parse_compress(spec: Option<&str>) -> fstool::Result<Option<(u8, u8)>> {
 #[cfg(feature = "qcow2")]
 fn finalize_compress_qcow2(path: &std::path::Path, ctype: u8, level: u8) -> fstool::Result<()> {
     use fstool::block::BlockDevice;
-    if !fstool::block::is_qcow2_path(path) {
-        return Err(fstool::Error::InvalidArgument(
-            "--compress requires a qcow2 output (e.g. -o out.qcow2)".into(),
-        ));
-    }
     let mut src = fstool::block::Qcow2Backend::open_read_only(path)?;
     let cluster_size = src.header().cluster_size() as u32;
     let before = std::fs::metadata(path)?.len();
@@ -1851,37 +1862,68 @@ fn finalize_compress_qcow2(path: &std::path::Path, ctype: u8, level: u8) -> fsto
     Ok(())
 }
 
-/// `fstool compact`: drop all-zero bands of a sparse image.
-#[cfg(feature = "sparse-image")]
-fn sparse_compact_cmd(image: &std::path::Path) -> fstool::Result<()> {
-    let mut dev = fstool::block::sparse::SparseBackend::open(image)?;
-    let before = dev.allocated_bands();
-    let dropped = dev.compact()?;
-    dev.as_block_device().sync()?;
+#[cfg(feature = "qcow2")]
+fn print_qcow2_reclaim(
+    path: &std::path::Path,
+    st: &fstool::block::qcow2::ReclaimStats,
+    dry_run: bool,
+) {
+    let verb = if dry_run { "would release" } else { "released" };
     println!(
-        "{}: {} bands → {} ({dropped} all-zero band{} dropped, {} each)",
-        image.display(),
-        before,
-        dev.allocated_bands(),
-        if dropped == 1 { "" } else { "s" },
-        human_size(dev.band_size()),
+        "{}: {} data clusters → {} ({verb} {} of {} each)",
+        path.display(),
+        st.clusters_before,
+        st.clusters_after(),
+        st.clusters_released,
+        human_size(st.cluster_size),
     );
-    Ok(())
+    if !dry_run {
+        println!(
+            "Host hole punching succeeded for {}",
+            human_size(st.bytes_punched)
+        );
+    }
 }
 
-/// `fstool reclaim`: release bands holding only filesystem free space.
-#[cfg(feature = "sparse-image")]
-fn sparse_reclaim_cmd(image: &str, zero_free: bool, dry_run: bool) -> fstool::Result<()> {
-    use fstool::block::sparse::{PartialBandPolicy, ReclaimOpts};
-    let target = fstool::inspect::Target::parse(image);
-    let mut opts = ReclaimOpts::default();
-    opts.partition = target.partition;
-    opts.dry_run = dry_run;
-    if zero_free {
-        opts.partial = PartialBandPolicy::ZeroFree;
+#[cfg(any(feature = "sparse-image", feature = "qcow2"))]
+fn compact_cmd(image: &std::path::Path) -> fstool::Result<()> {
+    #[cfg(feature = "qcow2")]
+    if image.is_file() && fstool::block::Qcow2Backend::probe(image)? {
+        use fstool::block::BlockDevice;
+        let mut dev = fstool::block::Qcow2Backend::open(image)?;
+        let stats = dev.compact()?;
+        dev.sync()?;
+        print_qcow2_reclaim(image, &stats, false);
+        return Ok(());
     }
-    let report = fstool::block::sparse::reclaim(&target.path, &opts)?;
-    for v in &report.volumes {
+    #[cfg(not(feature = "sparse-image"))]
+    return Err(fstool::Error::Unsupported(
+        "compact requires a qcow2 image in this build".into(),
+    ));
+    #[cfg(feature = "sparse-image")]
+    {
+        let mut dev = fstool::block::sparse::SparseBackend::open(image)?;
+        let before = dev.allocated_bands();
+        let dropped = dev.compact()?;
+        dev.as_block_device().sync()?;
+        println!(
+            "{}: {} bands → {} ({dropped} all-zero band{} dropped, {} each)",
+            image.display(),
+            before,
+            dev.allocated_bands(),
+            if dropped == 1 { "" } else { "s" },
+            human_size(dev.band_size()),
+        );
+        Ok(())
+    }
+}
+
+#[cfg(any(feature = "sparse-image", feature = "qcow2"))]
+fn print_reclaim_volumes(
+    volumes: &[fstool::block::reclaim::MappedVolume],
+    skipped: &[fstool::block::reclaim::SkippedVolume],
+) {
+    for v in volumes {
         let part = v.partition.map_or_else(
             || "whole image".to_string(),
             |i| format!("partition {}", i + 1),
@@ -1893,29 +1935,65 @@ fn sparse_reclaim_cmd(image: &str, zero_free: bool, dry_run: bool) -> fstool::Re
             human_size(v.free_bytes)
         );
     }
-    for s in &report.skipped {
+    for s in skipped {
         println!("partition {}: skipped ({})", s.partition + 1, s.reason);
     }
-    let st = &report.stats;
-    let verb = if dry_run { "would release" } else { "released" };
-    println!(
-        "{}: {} bands → {} ({verb} {}{})",
-        target.path.display(),
-        st.bands_before,
-        st.bands_after(),
-        st.bands_released,
-        if st.bands_zeroed > 0 {
-            format!(
-                "; zeroed {} free in {} kept band{}",
-                human_size(st.bytes_zeroed),
-                st.bands_zeroed,
-                if st.bands_zeroed == 1 { "" } else { "s" }
-            )
-        } else {
-            String::new()
-        },
-    );
-    Ok(())
+}
+
+#[cfg(any(feature = "sparse-image", feature = "qcow2"))]
+fn reclaim_cmd(image: &str, zero_free: bool, dry_run: bool) -> fstool::Result<()> {
+    let target = fstool::inspect::Target::parse(image);
+    #[cfg(feature = "qcow2")]
+    if target.path.is_file() && fstool::block::Qcow2Backend::probe(&target.path)? {
+        if zero_free {
+            return Err(fstool::Error::InvalidArgument(
+                "--zero-free is only supported for Apple sparse images".into(),
+            ));
+        }
+        let mut opts = fstool::block::qcow2::ReclaimOpts::default();
+        opts.partition = target.partition;
+        opts.dry_run = dry_run;
+        let report = fstool::block::qcow2::reclaim(&target.path, &opts)?;
+        print_reclaim_volumes(&report.volumes, &report.skipped);
+        print_qcow2_reclaim(&target.path, &report.stats, dry_run);
+        return Ok(());
+    }
+    #[cfg(not(feature = "sparse-image"))]
+    return Err(fstool::Error::Unsupported(
+        "reclaim requires a qcow2 image in this build".into(),
+    ));
+    #[cfg(feature = "sparse-image")]
+    {
+        use fstool::block::sparse::{PartialBandPolicy, ReclaimOpts};
+        let mut opts = ReclaimOpts::default();
+        opts.partition = target.partition;
+        opts.dry_run = dry_run;
+        if zero_free {
+            opts.partial = PartialBandPolicy::ZeroFree;
+        }
+        let report = fstool::block::sparse::reclaim(&target.path, &opts)?;
+        print_reclaim_volumes(&report.volumes, &report.skipped);
+        let st = &report.stats;
+        let verb = if dry_run { "would release" } else { "released" };
+        println!(
+            "{}: {} bands → {} ({verb} {}{})",
+            target.path.display(),
+            st.bands_before,
+            st.bands_after(),
+            st.bands_released,
+            if st.bands_zeroed > 0 {
+                format!(
+                    "; zeroed {} free in {} kept band{}",
+                    human_size(st.bytes_zeroed),
+                    st.bands_zeroed,
+                    if st.bands_zeroed == 1 { "" } else { "s" }
+                )
+            } else {
+                String::new()
+            },
+        );
+        Ok(())
+    }
 }
 
 fn convert_cmd(
@@ -1943,18 +2021,23 @@ fn convert_cmd(
         }
     };
     let mut dst_dev = fstool::block::create_image(dst, dst_size, create_opts)?;
-    // 1 MiB copy buffer. Reads from sparse regions return zeros; on the
-    // qcow2 side those become unallocated clusters (no on-disk cost).
+    // Holes on an overlay inherit bytes from its parent. Raw LUKS and
+    // block devices also need explicit zero writes.
+    let prezeroed = create_opts.is_prezeroed(dst);
     let mut buf = vec![0u8; 1024 * 1024];
     let mut copied = 0u64;
     while copied < src_size {
         let n = (src_size - copied).min(buf.len() as u64) as usize;
         src_dev.read_at(copied, &mut buf[..n])?;
-        // Skip all-zero chunks on the write side so sparse output stays sparse.
         if !buf[..n].iter().all(|&b| b == 0) {
             dst_dev.write_at(copied, &buf[..n])?;
+        } else if !prezeroed {
+            dst_dev.zero_range(copied, n as u64)?;
         }
         copied += n as u64;
+    }
+    if !prezeroed && dst_size > src_size {
+        dst_dev.zero_range(src_size, dst_size - src_size)?;
     }
     dst_dev.sync()?;
     eprintln!(
@@ -2410,11 +2493,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
                 // round-trip.
                 opts.sparse = true;
                 let mut opts = ext_format_opts_with(&lower, opts, bag.clone())?;
-                // dst_dev came from `block::create_image` above — a
-                // fresh sparse file or qcow2, already all-zero. Tell
-                // the formatter so it skips its upfront full-device
-                // zero pass.
-                opts.prezeroed = true;
+                opts.prezeroed = create_opts.is_prezeroed(dst);
                 let plan_size = opts.blocks_count as u64 * opts.block_size as u64;
                 if dst_size > plan_size {
                     let max = u32::try_from(dst_size / opts.block_size as u64).unwrap_or(u32::MAX);
@@ -2589,7 +2668,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
         let report_size = match archive_len {
             Some(len) => {
                 drop(dst_dev);
-                truncate_output_file(dst, len)?;
+                truncate_output_file(dst, len, create_opts)?;
                 len
             }
             None => dst_size,
@@ -2869,8 +2948,7 @@ fn repack_layered_to_dst(
             let mut opts = analysis.ext_format_opts(kind);
             opts.sparse = true;
             let mut opts = ext_format_opts_with(&lower, opts, bag.clone())?;
-            // dst_dev is a fresh image from `create_image` above.
-            opts.prezeroed = true;
+            opts.prezeroed = create_opts.is_prezeroed(dst);
             let plan_size = opts.blocks_count as u64 * opts.block_size as u64;
             if dst_size > plan_size {
                 let max = u32::try_from(dst_size / opts.block_size as u64).unwrap_or(u32::MAX);
@@ -3033,7 +3111,7 @@ fn repack_layered_to_dst(
     let report_size = match archive_len {
         Some(len) => {
             drop(dst_dev);
-            truncate_output_file(dst, len)?;
+            truncate_output_file(dst, len, create_opts)?;
             len
         }
         None => {
@@ -3131,9 +3209,7 @@ fn repack_tar_stream_to_fs(
             let mut opts = analysis.ext_format_opts(kind);
             opts.sparse = true;
             let mut opts = ext_format_opts_with(lower, opts, bag.clone())?;
-            // dst_dev is created fresh below via `create_image`, so the
-            // formatter can skip its full-device zero pass.
-            opts.prezeroed = true;
+            opts.prezeroed = create_opts.is_prezeroed(dst);
             Some(opts)
         }
         _ => None,
@@ -3351,7 +3427,7 @@ fn repack_tar_stream_to_fs(
     let report_size = match archive_len {
         Some(len) => {
             drop(dst_dev);
-            truncate_output_file(dst, len)?;
+            truncate_output_file(dst, len, create_opts)?;
             len
         }
         None => {
@@ -4202,9 +4278,13 @@ fn add(
     })
 }
 
-fn build(spec_path: &std::path::Path, output: &std::path::Path) -> fstool::Result<()> {
+fn build(
+    spec_path: &std::path::Path,
+    output: &std::path::Path,
+    opts: &fstool::block::CreateOpts,
+) -> fstool::Result<()> {
     let spec = fstool::spec::Spec::parse_file(spec_path)?;
-    fstool::spec::build(&spec, output)?;
+    fstool::spec::build_with_options(&spec, output, opts)?;
     eprintln!("built {} from {}", output.display(), spec_path.display());
     Ok(())
 }
@@ -4754,10 +4834,7 @@ fn create_ext(
     }
     let final_size = format_opts.blocks_count as u64 * format_opts.block_size as u64;
 
-    // `dev` was just created by `create_image` — a freshly-`set_len`'d
-    // sparse raw file or a fresh qcow2 — so it reads back as zero. Skip
-    // the formatter's full-device zero pass.
-    format_opts.prezeroed = true;
+    format_opts.prezeroed = create_opts.is_prezeroed(output);
     let mut ext = Ext::format_with(dev.as_mut(), &format_opts)?;
     if let Some(src) = source {
         fstool::repack::populate_ext_from_source(dev.as_mut(), &mut ext, src)?;
@@ -4839,7 +4916,7 @@ struct AutogrowDone {
 /// result is about as large as its contents. `size` (`--size`) instead
 /// creates the image with that much room up front, which the volume
 /// grows into before extending the file; a block device, or an
-/// encrypted container (which cannot grow), is grown into up to its
+/// raw LUKS container (which cannot grow), is grown into up to its
 /// capacity.
 #[cfg(feature = "ext")]
 fn write_ext_autogrow(
@@ -4858,9 +4935,11 @@ fn write_ext_autogrow(
         // request against it, and 0 always passes.
         _ if is_device => 0,
         Some(s) => s,
-        None if create_opts.encrypt.is_some() => {
+        // A zero request inherits the backing image's full virtual size.
+        None if create_opts.backing.is_some() => 0,
+        None if create_opts.encrypt.is_some() && !fstool::block::is_qcow2_path(output) => {
             return Err(fstool::Error::InvalidArgument(format!(
-                "{cmd}: an encrypted image cannot grow; give autogrow room to grow \
+                "{cmd}: a raw LUKS image cannot grow; give autogrow room to grow \
                  into with --size"
             )));
         }
@@ -4869,9 +4948,7 @@ fn write_ext_autogrow(
         None => format_opts.block_size as u64,
     };
     let mut dev = fstool::block::create_image(output, want_size, create_opts)?;
-    // Freshly created, so it reads as zeros: skip the formatter's
-    // zeroing pass.
-    format_opts.prezeroed = true;
+    format_opts.prezeroed = create_opts.is_prezeroed(output);
     let mut ext = Ext::format_with(dev.as_mut(), &format_opts)?;
     populate(dev.as_mut(), &mut ext)?;
     ext.flush(dev.as_mut())?;
@@ -5088,7 +5165,7 @@ where
     drop(dev);
     let final_len = match archive_len {
         Some(len) if !is_device => {
-            truncate_output_file(output, len)?;
+            truncate_output_file(output, len, create_opts)?;
             len
         }
         _ => bytes,
@@ -5181,11 +5258,15 @@ fn cut_volumes(output: &std::path::Path, ranges: &[(u64, u64)]) -> fstool::Resul
 }
 
 /// Truncate an over-provisioned archive output file to its true length.
-/// No-op for block devices and qcow2 containers — archives target plain
-/// files, and the provisioned sparse tail is only zeros.
-fn truncate_output_file(output: &std::path::Path, len: u64) -> fstool::Result<()> {
+/// Only plain files can be truncated to a logical byte count.
+fn truncate_output_file(
+    output: &std::path::Path,
+    len: u64,
+    opts: &fstool::block::CreateOpts,
+) -> fstool::Result<()> {
     use fstool::block::file::is_block_device;
-    if is_block_device(output)
+    if opts.encrypt.is_some()
+        || is_block_device(output)
         || fstool::block::is_qcow2_path(output)
         || fstool::block::is_sparse_image_path(output)
     {
@@ -5251,21 +5332,14 @@ fn fat32_label_bytes(label: &str) -> [u8; 11] {
 }
 
 /// Parse the `--cluster-size` flag's value into a u32 byte count.
-/// Errors if not a power of two or below the 512-byte minimum.
 #[cfg(feature = "qcow2")]
 fn parse_cluster_size(s: &str) -> fstool::Result<u32> {
     let bytes = fstool::spec::parse_size(s)?;
-    if !bytes.is_power_of_two() {
-        return Err(fstool::Error::InvalidArgument(format!(
-            "--cluster-size {s} must be a power of two"
-        )));
-    }
-    if bytes < 512 || bytes > u32::MAX as u64 {
-        return Err(fstool::Error::InvalidArgument(format!(
-            "--cluster-size {s} out of range (512..=u32::MAX)"
-        )));
-    }
-    Ok(bytes as u32)
+    let size = u32::try_from(bytes)
+        .map_err(|_| fstool::Error::InvalidArgument(format!("--cluster-size {s} exceeds 2 MiB")))?;
+    fstool::block::qcow2::header::cluster_bits_for_size(size)
+        .map_err(|e| fstool::Error::InvalidArgument(format!("--cluster-size {s}: {e}")))?;
+    Ok(size)
 }
 
 /// Refuse to format a block device without --force; emit a clear message

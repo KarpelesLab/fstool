@@ -196,18 +196,45 @@ impl Spec {
 /// Build the image described by `spec` into the file at `output`.
 #[cfg(feature = "spec")]
 pub fn build(spec: &Spec, output: &Path) -> Result<()> {
-    if let Some(fs) = &spec.filesystem {
-        build_bare_fs(fs, output)
-    } else if let Some(image) = &spec.image {
-        build_partitioned(image, &spec.partitions, output)
-    } else {
-        // validate() guarantees one of the two is set.
-        unreachable!("Spec::validate ensures filesystem xor image")
+    build_with_options(spec, output, &crate::block::CreateOpts::default())
+}
+
+/// Build a bare or partitioned image with explicit container options.
+/// Encryption keys and backing paths can be supplied at runtime without
+/// storing them in the TOML spec. See [`crate::block::create_image`].
+#[cfg(feature = "spec")]
+pub fn build_with_options(
+    spec: &Spec,
+    output: &Path,
+    options: &crate::block::CreateOpts,
+) -> Result<()> {
+    spec.validate()?;
+    let target = BuildTarget {
+        path: output,
+        options,
+    };
+    match (&spec.filesystem, &spec.image) {
+        (Some(fs), None) => build_bare_fs(fs, target),
+        (None, Some(image)) => build_partitioned(image, &spec.partitions, target),
+        _ => unreachable!("Spec::validate ensures filesystem xor image"),
     }
 }
 
 #[cfg(feature = "spec")]
-fn build_bare_fs(fs: &FilesystemSpec, output: &Path) -> Result<()> {
+struct BuildTarget<'a> {
+    path: &'a Path,
+    options: &'a crate::block::CreateOpts,
+}
+
+#[cfg(feature = "spec")]
+impl BuildTarget<'_> {
+    fn create(&self, bytes: u64) -> Result<Box<dyn crate::block::BlockDevice>> {
+        crate::block::create_image(self.path, bytes, self.options)
+    }
+}
+
+#[cfg(feature = "spec")]
+fn build_bare_fs(fs: &FilesystemSpec, output: BuildTarget<'_>) -> Result<()> {
     // With no filesystem compiled in, every arm below is gone and only the
     // error path remains, which never touches the output path.
     #[cfg(not(any(
@@ -497,14 +524,14 @@ fn udf_format_opts(fs: &FilesystemSpec) -> Result<crate::fs::udf::FormatOpts> {
 ))]
 fn build_bare_via_trait<F: crate::fs::FilesystemFactory>(
     fs: &FilesystemSpec,
-    output: &Path,
+    output: BuildTarget<'_>,
     opts: F::FormatOpts,
 ) -> Result<()> {
     let bytes = match fs.size.as_deref() {
         Some(s) => parse_size(s)?,
         None => 256 * 1024 * 1024,
     };
-    let mut dev = crate::block::create_image(output, bytes, &crate::block::CreateOpts::default())?;
+    let mut dev = output.create(bytes)?;
     let mut fs_obj = F::format(dev.as_mut(), &opts)?;
     if let Some(src) = &fs.source {
         let source = source_from_spec(src)?;
@@ -525,7 +552,7 @@ fn build_bare_via_trait<F: crate::fs::FilesystemFactory>(
 }
 
 /// Shrink an over-provisioned archive output file to its true length.
-/// No-op for block devices and qcow2 containers.
+/// Only a plain file can be truncated to the logical archive length.
 #[cfg(all(
     feature = "spec",
     any(
@@ -544,16 +571,15 @@ fn build_bare_via_trait<F: crate::fs::FilesystemFactory>(
         feature = "archive"
     )
 ))]
-fn truncate_archive_file(output: &Path, len: u64) -> Result<()> {
-    if crate::block::file::is_block_device(output)
-        || output
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("qcow2"))
+fn truncate_archive_file(output: BuildTarget<'_>, len: u64) -> Result<()> {
+    if output.options.encrypt.is_some()
+        || crate::block::file::is_block_device(output.path)
+        || crate::block::is_qcow2_path(output.path)
+        || crate::block::is_sparse_image_path(output.path)
     {
         return Ok(());
     }
-    let f = std::fs::OpenOptions::new().write(true).open(output)?;
+    let f = std::fs::OpenOptions::new().write(true).open(output.path)?;
     f.set_len(len)?;
     Ok(())
 }
@@ -749,10 +775,11 @@ fn xfs_format_opts(fs: &FilesystemSpec) -> Result<crate::fs::xfs::format::Format
 }
 
 #[cfg(all(feature = "spec", feature = "ext"))]
-fn build_bare_ext(fs: &FilesystemSpec, output: &Path) -> Result<()> {
+fn build_bare_ext(fs: &FilesystemSpec, output: BuildTarget<'_>) -> Result<()> {
     let kind = parse_fs_kind(&fs.fs_type)?;
     let block_size = ext_block_size(fs)?;
-    let opts = ext_format_opts(fs, kind, block_size, None)?;
+    let mut opts = ext_format_opts(fs, kind, block_size, None)?;
+    opts.prezeroed = output.options.is_prezeroed(output.path);
     let size = if opts.autogrow {
         // A volume that grows on demand ignores the planned size: the
         // image starts as small as the formatter's layout (it grows the
@@ -760,19 +787,27 @@ fn build_bare_ext(fs: &FilesystemSpec, output: &Path) -> Result<()> {
         // in. An explicit `size` is room to start with.
         match fs.size.as_deref() {
             Some(s) => parse_size(s)?,
+            None if output.options.backing.is_some() => 0, // inherit the parent capacity
+            None if output.options.encrypt.is_some()
+                && !crate::block::is_qcow2_path(output.path) =>
+            {
+                return Err(crate::Error::InvalidArgument(
+                    "spec: raw LUKS autogrow requires a filesystem size".into(),
+                ));
+            }
             None => opts.block_size as u64,
         }
     } else {
         opts.blocks_count as u64 * opts.block_size as u64
     };
-    let mut dev = crate::block::create_image(output, size, &crate::block::CreateOpts::default())?;
+    let mut dev = output.create(size)?;
     format_ext_into(dev.as_mut(), fs, &opts)?;
     dev.sync()?;
     Ok(())
 }
 
 #[cfg(all(feature = "spec", feature = "fat"))]
-fn build_bare_fat(fs: &FilesystemSpec, output: &Path) -> Result<()> {
+fn build_bare_fat(fs: &FilesystemSpec, output: BuildTarget<'_>) -> Result<()> {
     let lower = fs.fs_type.to_ascii_lowercase();
     // Sizing precedence: explicit `size` → use as-is. Otherwise size
     // from the source (directory / tar archive / image walk). Each FAT
@@ -797,7 +832,7 @@ fn build_bare_fat(fs: &FilesystemSpec, output: &Path) -> Result<()> {
     })?;
     let label = fat32_volume_label(fs.volume_label.as_deref());
     let volume_id = fs.volume_id.unwrap_or(0);
-    let mut dev = crate::block::create_image(output, bytes, &crate::block::CreateOpts::default())?;
+    let mut dev = output.create(bytes)?;
     format_fat_into(dev.as_mut(), fs, total_sectors, volume_id, label)?;
     dev.sync()?;
     Ok(())
@@ -996,14 +1031,7 @@ fn format_ext_into(
     opts: &crate::fs::ext::FormatOpts,
 ) -> Result<()> {
     let rootdevs = parse_rootdevs(fs.rootdevs.as_deref())?;
-    // Spec builds always run on a device that was just created (raw
-    // file / qcow2 / sliced partition of one), which reads back as
-    // zero — skip `format_with`'s full-device zero pass.
-    let opts = crate::fs::ext::FormatOpts {
-        prezeroed: true,
-        ..opts.clone()
-    };
-    let mut ext = Ext::format_with(dev, &opts)?;
+    let mut ext = Ext::format_with(dev, opts)?;
     if let Some(src) = &fs.source {
         let source = source_from_spec(src)?;
         crate::repack::populate_ext_from_source(dev, &mut ext, &source)?;
@@ -1024,7 +1052,11 @@ const SECTOR: u64 = 512;
 const ALIGN_LBA: u64 = 2048;
 
 #[cfg(feature = "spec")]
-fn build_partitioned(image: &ImageSpec, partitions: &[PartitionSpec], output: &Path) -> Result<()> {
+fn build_partitioned(
+    image: &ImageSpec,
+    partitions: &[PartitionSpec],
+    output: BuildTarget<'_>,
+) -> Result<()> {
     #[cfg(any(
         feature = "ext",
         feature = "fat",
@@ -1114,8 +1146,7 @@ fn build_partitioned(image: &ImageSpec, partitions: &[PartitionSpec], output: &P
     }
 
     // Create the backing file and write the partition table.
-    let mut dev =
-        crate::block::create_image(output, total_bytes, &crate::block::CreateOpts::default())?;
+    let mut dev = output.create(total_bytes)?;
     match table.as_str() {
         "gpt" => {
             let gpt = Gpt::build(placed.clone())?;
@@ -1185,7 +1216,8 @@ fn build_partitioned(image: &ImageSpec, partitions: &[PartitionSpec], output: &P
                              block_size {block_size}"
                         ))
                     })?;
-                let opts = ext_format_opts(fs, kind, block_size, Some(blocks))?;
+                let mut opts = ext_format_opts(fs, kind, block_size, Some(blocks))?;
+                opts.prezeroed = output.options.is_prezeroed(output.path);
                 format_ext_into(&mut slice, fs, &opts)?;
             }
             #[cfg(feature = "fat")]
