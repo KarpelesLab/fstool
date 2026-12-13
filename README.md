@@ -58,6 +58,25 @@ CLI over an in-memory block device.
 
 See [web/README.md](web/README.md) for the build and local-dev steps.
 
+## Working with images
+
+For the APIs introduced on `master` since the last release, use a checkout
+of this repository. Run `cargo run --example placement -- card.img` with
+a new path to try the FAT32 example. These guides cover both Rust and the
+CLI.
+
+- [Create, inspect and edit FAT and exFAT images](docs/image-fat.md),
+  [control file placement](#file-placement-and-capacity) or
+  [grow ext filesystems on demand](#growing-ext-images-autogrow).
+- [Compare and sync images or extract a directory](docs/tree.md).
+- [Check and shrink an ext filesystem](docs/ext-resize.md) or
+  [resize the containing qcow2 disk](docs/qcow2-resize.md).
+- [Branch a disk](#qcow2-snapshots-with-growing-ext4),
+  [inspect internal snapshots](docs/qcow2-internal.md) or
+  [verify a backup's parent](docs/qcow2-backup-digests.md).
+- [Pack and expand Android sparse images](docs/android-sparse.md) or
+  [convert VMDK and VHDX disks](docs/virtual-disks.md).
+
 ## Filesystem support
 
 | Filesystem | Read | Write | In-place edits | Notes                                                                                                              |
@@ -65,6 +84,8 @@ See [web/README.md](web/README.md) for the build and local-dev steps.
 | ext2       | ✅    | ✅     | ✅              | byte-exact with `genext2fs` on the same input                                                                      |
 | ext3       | ✅    | ✅     | ✅              | + JBD2 journal — real transactions on `open_file_rw` (Path A)                                                      |
 | ext4       | ✅    | ✅     | ✅              | extents (read + write: any depth), FILETYPE, `metadata_csum`, xattrs, JBD2; images that **grow on demand** (`-O autogrow=true`) and an **external journal** file (`-O external_journal=true`) — see [Growing ext images](#growing-ext-images-autogrow) |
+| [EROFS](docs/erofs.md) | ✅ | — | — | Single-device, uncompressed flat and inline data |
+| [Btrfs](docs/btrfs.md) | ✅ | — | — | Top-level filesystem on one device, uncompressed files |
 | FAT12/16/32 | ✅    | ✅     | ✅              | one backend for all three widths; the flavour follows the data-cluster count, not the `fs_type` string. VFAT LFN entries, 8.3 short-name aliases. FAT12/16 use the fixed root region (sized by `-O root_entries=`, default 224 on floppy-sized media / 512 otherwise) and so cannot grow the root; validated against `fsck.vfat` + `mtools` both ways |
 | exFAT      | ✅    | ✅     | ✅              | format + create + remove + flush + `open_file_rw`                                                                  |
 | tar        | ✅    | ✅     | —              | ustar + PAX, `SCHILY.xattr.*` for xattrs; streaming-only                                                           |
@@ -135,20 +156,28 @@ through xattrs under `user.ntfs.*` and `system.ntfs_security`.
 | `create`      | Build a bare image of any supported FS (`-t ext4` / `fat12` / `fat16` / `fat32` / `xfs` / `hfs+` / `ntfs` / `f2fs` / `littlefs` / `squashfs` / `cramfs` / `iso` / `apfs` / `exfat` / `grf` / `zip` / `7z` / `cpio` / `ar`) from a host directory tree. FS-specific knobs go through `-O key=val,key=val`; ext's `-O autogrow=true` starts minimal and grows the image as the tree is copied in. |
 | `build`       | Build a bare filesystem or partitioned disk from TOML with optional encryption or qcow2 backing. |
 | `info`        | Print partition table (whole-disk) or FS summary + root listing. Use `--json` for [storage statistics](#storage-statistics) and the backing chain. |
-| `ls`          | List a directory inside an image; `-R` walks subdirectories recursively. |
+| `ls`          | List a directory inside an image; `-R` walks subdirectories recursively. [`--json` emits structured entries](docs/tree.md). |
+| `extract` | Copy regular files and directories from an image to a new host directory. |
+| `diff` | [Compare two image trees](docs/tree.md) by path, type, file contents and symlink targets. Use `--json` in scripts. |
+| `sync` | Apply file and directory changes to a staged copy of an offline image. Keep destination-only entries. Preview with `--dry-run`. |
 | `cat`         | Stream a file's bytes out of an image to stdout. `--rsrc` streams the resource fork (HFS / HFS+). |
 | `resources`   | Inventory an HFS / HFS+ file's resource fork (ResEdit-style: `vers`/`ICN#`/`DITL`/… with decoded summaries); `--extract TYPE:ID` dumps one resource. |
 | `add`         | Copy a host file / tree into an existing image (any mutable FS). An ext autogrow image grows to fit; an ext4 image without a journal of its own is protected by a temporary `IMAGE.journal` while fstool writes (`--no-journal` to skip); an ext image a crashed write session left attached to its journal file is recovered first. |
 | `rm`          | Unlink a file, symlink, device, or empty directory.                     |
+| `layout` | [List the runs of a FAT or exFAT file](#file-placement-and-capacity) in logical file order. |
+| `free-space` | Report free bytes, the largest available run and a histogram of run sizes. |
+| `create-contiguous` | Create a zero-filled FAT or exFAT file in a single run with optional alignment and bounds. |
+| `preallocate` | Grow an existing FAT or exFAT file to at least the requested size. |
 | `straighten`  | [Place a FAT or exFAT file in one contiguous run](#straightening-a-file-on-fat-or-exfat). Preview with `--dry-run` and get byte offsets with `--json`. |
 | `settle`      | Make an ext image standalone again after an interrupted write: apply what its leftover `IMAGE.journal` holds, drop the image's reference to it and delete the file. Prints what it did; a no-op on a clean image. See [External journal](#external-journal-imagejournal). |
 | `snapshot`    | Branch, inspect, verify, rebase, merge, export or back up a raw or qcow2 chain. See [qcow2 snapshots with growing ext4](#qcow2-snapshots-with-growing-ext4). |
 | `shell`       | SFTP-style REPL — `ls cd pwd cat put get rm mkdir info` (`get` copies a file/dir out of the image to the host — the inverse of `put`), plus `find` (name/type/mtime filters, `-sort`/`-limit` for e.g. the N newest files) and `grep` (`-i`/`-n`/`-r`/`-v`/`-l`/`-c`; binary matches print as `hexdump -C`). Ctrl-C cancels a running `find`/`grep` without leaving the shell. `--with-cache` preloads all inodes into RAM so `find`/`ls` are instant; `--ro` browses read-only (incl. tar/ISO/SquashFS). On a TTY it has line editing + ↑/↓ command history (rustyline). |
-| `convert`     | Byte-level raw ↔ qcow2 conversion with optional growth. Flattens a qcow2 backing chain into an independent image by default. |
+| `android-sparse` | [Pack or unpack Android sparse v1](docs/android-sparse.md) at a new path. The `.img` suffix alone selects raw output in `convert`. |
+| `convert`     | Copy logical disk bytes across supported containers including [VMDK and VHDX](docs/virtual-disks.md). Flattens a qcow2 backing chain into an independent image by default. |
 | `compact`     | Release all-zero qcow2 clusters or Apple sparse image bands. |
 | `reclaim`     | Find unused space on clean filesystems inside qcow2 and Apple sparse images. Use `-n` for a preview. See [Reclaiming qcow2 space](#reclaiming-qcow2-space). |
-| `check`       | Read-only filesystem check (`fsck -n`) with structured, bounded diagnostics; exits nonzero on errors. ext2/3/4, HFS+ / HFSX and FAT12/16/32. |
-| `resize-fs`   | Grow or shrink an ext or HFS+ / HFSX filesystem — and with `IMG:N` its GPT / MBR / APM partition, keeping neighbours and GUIDs. Plans first (typed refusal reasons), `--dry-run` stops there. |
+| `check`       | Read-only filesystem check (`fsck -n`) with structured, bounded diagnostics; exits nonzero on errors. ext2/3/4, HFS+ / HFSX, FAT12/16/32 and exFAT. |
+| `resize-fs`   | Grow or shrink an ext or HFS+ / HFSX filesystem — and with `IMG:N` its GPT / MBR / APM partition, keeping neighbours and GUIDs. Preview with `--dry-run`. Use [`--relocate`](docs/ext-resize.md) to move eligible ext4 data. |
 | `repack`      | Walk one or more source FSes, merge bottom→top with whiteouts, rebuild into a fresh image. Use `-O autogrow=true` for growing ext2 or ext4 destinations. |
 | `mount`       | Mount an image at a host directory through FUSE (`fuse` feature). An ext4 image without a journal of its own journals its metadata into `IMAGE.journal` while mounted and is settled on unmount (`--ext-journal` does this for ext2 too, `--no-journal` turns it off); `df` on a growing ext image counts the host's free space. |
 | `dd`          | Resilient raw block copy (file/device → file/device), `ddrescue`-style: reads in 1 MiB blocks that halve on error down to the source sector and skip unreadable spots. Threaded reader/writer pipeline with a live progress bar (%, ETA, separate read/write speed, buffer occupancy, current block, bytes skipped). Ctrl-C cancels cleanly. |
@@ -323,9 +352,9 @@ signature, resources a target can't hold) are explicit options.
 |---|---|---|
 | Convert raw / UDIF (any format, segmented too) / sparse / qcow2 / encrypted `.dmg` → raw / UDIF / sparse / qcow2, logical sectors exact; a partitioned `.dmg` keeps its `blkx` map, other resources (SLA…) carried | `imageops::convert_image` | `fstool convert` |
 | Branch an image and inspect its dependencies | `Qcow2Backend::create_snapshot`, `Qcow2Backend::backing_chain` | `fstool snapshot`, `fstool info` |
-| CRC-32 / MD5 over logical sectors (= `hdiutil checksum`) or stored bytes; others are `Unsupported` | `imageops::image_checksum` | `fstool checksum` |
+| CRC-32 / MD5 over logical sectors (= `hdiutil checksum`) or stored bytes; others are `Unsupported` | `imageops::image_checksum`, `image_checksum_with_progress` | `fstool checksum [--progress]` |
 | Verify embedded partition, data-fork (per segment) and master checksums (= `hdiutil verify`) | `dmg::verify_udif` | `fstool verify` |
-| Resize the **container only** (raw, sparse, UDIF): grow with zeros, shrink only over zeros unless `ShrinkData::Discard`; filesystem and partition table untouched | `imageops::resize_container` | `fstool resize` |
+| Resize the **container only** (raw, sparse, UDIF, [qcow2](docs/qcow2-resize.md)): grow with zeros, shrink only over zeros unless `ShrinkData::Discard`; filesystem and partition table untouched | `imageops::resize_container` | `fstool resize` |
 | Segment (`out.dmg`, `out.002.dmgpart`, …) / join, validating segment IDs, numbers, ranges and checksums; segmented images also open directly | `dmg::segment_udif`, `dmg::join_udif` | `fstool segment`, `fstool join` |
 | Export / import resources (`udifderez -xml` form); `blkx` is protected | `dmg::UdifResources`, `dmg::edit_udif_resources` | `fstool udif-derez`, `fstool udif-rez` |
 | Code-signed images: rewrites refuse unless `SignaturePolicy::Remove` (re-signing is out of scope — use `codesign`) | `dmg::UdifRewritePolicy`, `dmg::remove_code_signature` | `--remove-signature`, `fstool unsign` |
@@ -384,6 +413,15 @@ shadows the base all-or-nothing — and zeroing a range over a base sets the
 v3 ZERO flag rather than leaving the base showing through. Chains nest
 (`MAX_BACKING_DEPTH` = 32) and a cycle is refused rather than followed.
 Cross-checked against `qemu-img check` and `qemu-io` in both directions.
+
+### Monitoring long reads
+
+`imageops::image_checksum_with_progress(path, algorithm, &options, callback)`
+passes the bytes hashed and total bytes to the callback before reading and
+after each chunk. Return `false` to receive `Error::Cancelled` without a
+partial digest. `fstool checksum disk.img --progress` writes progress to
+stderr and keeps the checksum on stdout. [Tree operations](docs/tree.md)
+also support progress and cancellation.
 
 ### Container options for TOML builds
 
@@ -747,9 +785,9 @@ fstool resize-fs disk.img:1 512MiB --dry-run
 `fstool check` reads ext2/3/4 superblock and group metadata, allocation
 bitmaps, inodes, file block mappings and directory entries, including
 supported checksums. Errors and incomplete checks return a nonzero
-status. It leaves the disk untouched. Use `e2fsck` for a full offline
-check or repairs, including backup metadata, reachability, exact link
-counts, xattrs and journal contents.
+status. It leaves the disk untouched. [Native ext checks](docs/ext-resize.md)
+include directory reachability, link counts, supported extended attributes
+and backup metadata. Use `e2fsck` for a full offline check and repairs.
 
 On an `Image`, call `verify()` or `verify_with(&VerifyOpts)` for a report.
 Verification reads committed metadata. Finish writes and close the
@@ -774,9 +812,12 @@ fn extend(path: &std::path::Path) -> fstool::Result<()> {
 
 Growing ext layouts can add groups and drop empty trailing groups.
 Classic layouts with local group metadata can change size within the
-last group. Shrinking preserves every occupied block and inode in place,
-so free space scattered throughout the volume may be insufficient.
-Use `repack` into a new file to move data. A bare ext filesystem can
+last group. The default shrink keeps occupied blocks in place. Run
+`fstool resize-fs work.qcow2 3GiB --relocate --dry-run` to see whether
+moving ext4 data and extent tree blocks makes a smaller size possible.
+Review [the relocation limits](docs/ext-resize.md) first. Inode tables,
+hidden system files, indirect blocks and external xattr blocks cannot be
+moved. Use `repack` for a fresh layout. A bare ext filesystem can
 extend a growable qcow2 disk. Shrinking it leaves qcow2 virtual capacity
 unchanged. The CLI truncates a bare raw file after a successful shrink.
 For partitioned disks use `plan_resize_in_partition` and
@@ -1180,6 +1221,24 @@ and preserve the backing paths. Retain separate trusted checksums for
 the checkpoint and its parents. `restore` combines them into an independent
 image. For one self-contained backup use `snapshot export`.
 
+To detect a replaced checkpoint, use `snapshot backup --parent-sha256`
+with `qcow2-crypto`. This reads the full logical checkpoint, including
+inherited bytes. `snapshot verify` and `snapshot restore` check recorded
+digests automatically. Pass `--require-parent-sha256` to require a record
+or `--expected-parent-sha256 HEX` to supply a separately trusted value.
+The digest covers the parent only. See [backup verification in Rust and
+the CLI](docs/qcow2-backup-digests.md).
+
+### Internal disk snapshots
+
+`fstool snapshot internal list vm.qcow2 --json` lists disk states saved
+inside one file. `fstool snapshot internal export vm.qcow2 before -o saved.raw`
+extracts one by name or ID. To create the first on a supported standalone,
+unencrypted disk, run `fstool snapshot internal create vm.qcow2 before`.
+This makes the image read-only in fstool. Use external snapshots for
+continued editing. See [internal snapshots](docs/qcow2-internal.md) for
+the API, image restrictions and QEMU interoperability.
+
 ### Growth and limits
 
 An autogrowing ext4 filesystem asks its writable device for more blocks
@@ -1493,7 +1552,7 @@ keeps the binary itself out of a library build. Depend on it like this:
 
 ```toml
 [dependencies]
-fstool = { version = "0.5", default-features = false,
+fstool = { version = "0.6", default-features = false,
            features = ["filesystems", "containers", "codecs"] }
 ```
 
@@ -1516,6 +1575,7 @@ none of the other 130 000 lines.
 | `exfat` | exFAT | needs neither `std` nor `alloc`: on its own it is the heapless driver ([below](#no-allocator-at-all)), and `alloc` adds the hosted one beside it. Implies `fat`, whose `SectorDriver` it shares |
 | `littlefs` | littlefs 2.0 / 2.1 | needs neither `std` nor `alloc`: on its own it is the heapless flash driver ([below](#no-allocator-at-all)), and `alloc` adds the hosted one beside it |
 | `ext` | ext2 / ext3 / ext4 | |
+| `erofs`, `btrfs` | EROFS, Btrfs | Read-only, included in `filesystems` |
 | `xfs`, `ntfs`, `f2fs`, `affs`, `iso9660`, `udf`, `squashfs` | as named | |
 | `cramfs` | cramfs | implies `gzip` (every block is zlib-compressed) |
 | `hfs` | classic HFS | |
@@ -1526,6 +1586,8 @@ none of the other 130 000 lines.
 | `tar` | tar (streaming reader / writer, tar-as-filesystem) | |
 | `archive` | zip / cpio / ar, plus the per-format readers | pulls `charcode`; `cab`, `lha`, `arc`, `sit`, `sevenz`, `rar`, `amiga-lzx` each imply it. On its own zip handles Stored members (and PKWARE-encrypted ones, and split sets); each compression method is a codec feature (`gzip` for Deflate, then `deflate64`, `bzip2`, `lzma`, `xz`, `zstd`, `zip-legacy`) and WinZip AES is `zip-aes` (pulls `purecrypto`), so `--features archive,gzip` is the slim everyday zip build |
 | `ramfs` | the in-memory scratch filesystem `repack` / `merge` / FUSE build on | |
+| `vmdk`, `vhdx` | Standalone virtual disks | Read and convert, included in `containers` |
+| `std` | Android sparse | Includes the v1 reader, encoder and pack/unpack operations |
 | `qcow2`, `dmg`, `diskcopy` | disk-image containers | `qcow2-crypto` implies `qcow2`; `dmg-encrypted` / `dmg-bzip2` / `dmg-lzfse` / `dmg-write` imply `dmg`; `dmg-write-zlib` / `-bzip2` / `-lzma` / `-lzfse` add one write codec each to `dmg-write`; `dmg-encrypted-write` and `dmg-encrypted-recovery` imply `dmg-encrypted` |
 | `sparse-image` | Apple `.sparseimage` / `.sparsebundle` | |
 | `luks` | LUKS1 / LUKS2 | pulls `purecrypto`; implies `json` (LUKS2 metadata is JSON) |
@@ -1574,6 +1636,73 @@ The default feature set adds `cli` + `readline` on top, so `cargo install
 fstool` and `cargo build` still produce a working command with no extra
 flags. CI asserts the library-only resolve contains neither `clap` nor
 `rustyline`.
+
+## File placement and capacity
+
+Use `create_contiguous` for a new file that needs one run of clusters,
+or `straighten` for an existing file. The `_in` variants accept limits in
+**bytes from the start of the logical volume**. Alignment must be a power
+of two. The entire allocation including cluster padding must fit between
+`min_offset` and the exclusive `end`. Even an already contiguous file
+can move if its current location fails those constraints.
+
+```rust
+use fstool::{Image, Result, fs::Placement};
+
+fn reserve() -> Result<()> {
+    let mut card = Image::builder().fat32().max_size(64 << 20).create("card.img")?;
+    let limits = Placement {
+        alignment: 1 << 20,
+        min_offset: 8 << 20,
+        end: Some(16 << 20),
+    };
+    card.create_contiguous_in("/boot.bin", 2 << 20, limits)?;
+    card.flush()?;
+    let layout = card.file_layout("/boot.bin")?;
+    assert_eq!(layout.summary.fragments, 1);
+    println!("boot starts at byte {}", layout.extents[0].offset);
+    let space = card.free_space_stats()?;
+    println!("largest free run has {} bytes", space.largest_bytes);
+    card.close()
+}
+```
+
+```sh
+fstool free-space card.img --json
+fstool create-contiguous card.img /second.bin 2MiB --align 1MiB --min-offset 8MiB --end 16MiB
+fstool layout card.img /second.bin --json
+fstool straighten card.img /second.bin --align 1MiB --dry-run
+fstool preallocate card.img /second.bin 4MiB
+```
+
+Creation requires an unused name and zeroes the allocation. Write through
+`open_file_rw` without truncating to keep the reservation. `preallocate`
+extends an existing file with zeros and can add fragments. It never
+shortens a file. Close file handles before changing placement, then flush
+edits before querying the layout. Check again after any extension.
+Insufficient space for a new allocation gives `Error::NoSpace`. An
+unsatisfied move returns `StraightenStatus::NoSpace`.
+
+`file_layout` returns runs in file order. Each `FileExtent` gives
+`file_offset`, volume `offset`, `length` and `valid_bytes`. For exFAT,
+read only the first `valid_bytes` from the device and supply zeros for
+the rest of the run. For raw partitions add the partition start to the
+volume offset. Never treat these offsets as host positions in qcow2 or
+encrypted files.
+
+On embedded FAT and exFAT volumes use `fs::volume::FilePlacement`.
+`visit_extents(path, &mut |run| { /* use run */ })` streams runs without
+allocating and returns a `LayoutSummary`. Discard partial results on
+error. `free_space_stats` reports total and largest free ranges.
+`fragmentation_percent()` measures the share of free bytes outside the
+largest run. The six histogram buckets count runs starting at 0, 4 KiB,
+64 KiB, 1 MiB, 16 MiB and 256 MiB. These measurements do not reserve space.
+
+See the [placement example](examples/placement.rs) and
+[FAT and exFAT image guide](docs/image-fat.md). Run `fstool check card.img`
+after an interrupted write. The native exFAT checker tests checksums,
+directory entries, chains, allocation bitmap consistency, lost allocations
+and cross-links. It diagnoses problems without repairing them.
 
 ## Straightening a file on FAT or exFAT
 
@@ -1718,7 +1847,7 @@ What remains is the core an SD-card or flash reader needs:
 
 ```toml
 [dependencies]
-fstool = { version = "0.5", default-features = false,
+fstool = { version = "0.6", default-features = false,
            features = ["fat", "exfat"] }
 ```
 
@@ -1779,7 +1908,7 @@ storage actually needs — **FAT** and **exFAT** for memory cards, and
 
 ```toml
 [dependencies]
-fstool = { version = "0.5", default-features = false,
+fstool = { version = "0.6", default-features = false,
            features = ["fat", "exfat", "littlefs"] }
 ```
 

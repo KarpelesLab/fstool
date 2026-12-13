@@ -83,5 +83,6 @@ fn copy(stop: &AtomicBool) -> Result<()> {
 File and directory callbacks run on the caller's thread. `bytes` starts
 at zero for each file and phase. Return `false` to stop at a cancellation
 point and receive `Error::Cancelled { operation }`. The CLI checks for
-Ctrl-C at the same boundaries. Keep callback work short and avoid
+Ctrl-C at the same boundaries when built with `unix-host` and a signal
+subscription is available. Other builds use the default signal action. Keep callback work short and avoid
 reopening the locked images.

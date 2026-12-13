@@ -28,6 +28,14 @@ feature sets, and a CLI equivalent where it makes sense.
 - [x] Preserve a valid ext file prefix on a short write, roll back failed
   extensions and directory allocations, and reject oversized writes.
 - [x] Drop stale staged directory blocks before ext reuses their storage.
+- [x] Roll back failed allocation in FAT and exFAT creation, directory
+  extension and streaming writes. Check free space after reopen in
+  [FAT](tests/fat_failures.rs) and [exFAT](tests/exfat_failures.rs) tests.
+- [x] Simulate power cuts at every write and flush in representative
+  [FAT32 and exFAT placement operations](tests/placement_power.rs) under
+  ordered persistence with atomic sectors.
+- [ ] Extend fault injection to torn and reordered writes, host disk
+  exhaustion, and recovery of orphaned allocations after interruption.
 
 Regression coverage lives in [container output tests](tests/container_outputs.rs),
 [qcow2 growth tests](tests/qcow2_grow_external.rs) and the backend unit tests.
@@ -55,13 +63,15 @@ filesystem with e2fsprogs.
   growth ceiling with `Image::stats` and `fstool info --json`.
 - [x] Stream growing ext destinations in `repack` for images, tar streams
   and merged layers. Replay source journals in a private view.
-- [ ] Extend the high-level API to other writable filesystems and expose
-  supported operations per volume.
-- [ ] Add structured errors, progress and cancellation for long jobs.
-- [ ] Resize a qcow2 container explicitly without changing any filesystem.
-  A growing ext volume can already extend its qcow2 device.
-- [ ] Add native publication on filesystems without hard-link support and
-  additional fault injection for power loss and full host filesystems.
+- [x] Expose [FAT32 and exFAT through Image](docs/image-fat.md) and
+  report per-handle capabilities. See the [example](examples/image_fat.rs).
+- [x] Report structured no-space and cancellation errors. Support progress
+  and cancellation during [tree operations](docs/tree.md) and checksums.
+- [x] [Resize qcow2 virtual capacity](docs/qcow2-resize.md) independently
+  of the partition table and filesystems.
+- [ ] Extend callbacks to conversion, reclamation and backup streaming.
+- [ ] Add native publication on filesystems without hard-link support.
+- [ ] Support additional writable filesystems through `Image`.
 
 See the [API example](examples/image.rs), [image lifecycle tests](tests/image_api.rs),
 [reclamation tests](tests/qcow2_reclaim.rs) and
@@ -77,14 +87,20 @@ See the [API example](examples/image.rs), [image lifecycle tests](tests/image_ap
 - [x] Check committed ext metadata with bounded diagnostics and plan
   offline filesystem and partition resizing. See the [verification
   tests](tests/ext_verify.rs) and [resize tests](tests/ext_resize.rs).
-- [ ] Verify backup contents against trusted parent digests.
-- [ ] Extend native ext verification to reachability, exact link counts,
-  xattrs and backup metadata. Move occupied extents during shrink.
-- [ ] Evaluate internal qcow2 snapshots and coordinated live snapshots.
-  The current external snapshot workflow requires a quiescent image.
-- [ ] Extend ext writes beyond the 32-bit block count.
-- [ ] Add noninteractive tree extraction, image diff and sync, and
-  machine-readable directory listings.
+- [x] Check incremental backups against a [trusted SHA-256 digest of the
+  logical parent](docs/qcow2-backup-digests.md).
+- [x] [Check ext reachability, link counts, xattrs and backup metadata](docs/ext-resize.md)
+  and opt into relocation of eligible ext4 extents during shrink.
+- [x] List and export [internal qcow2 snapshots](docs/qcow2-internal.md).
+  Create a first snapshot on a standalone unencrypted disk.
+- [x] [Extract, diff and sync trees](docs/tree.md) and list directories
+  as JSON. Verify the staged destination before publication.
+- [ ] Add writable internal snapshot chains, deletion and rollback.
+  Design coordinated live snapshots separately from the offline workflow.
+- [ ] Extend ext writes beyond the 32-bit block count and support more
+  shrink layouts, including relocating inode tables.
+- [ ] Preserve permissions, timestamps, xattrs and link identity in tree
+  transfers. Evaluate an explicit deletion mode for sync.
 - [ ] Test reproducible builds and expand cross-tool round trips in CI.
 
 ## Filesystem coverage
@@ -92,8 +108,12 @@ See the [API example](examples/image.rs), [image lifecycle tests](tests/image_ap
 - [x] Straighten individual FAT12/16/32 and exFAT files with a dry run,
   byte offsets and a no-space report. Cover hosted and heapless drivers,
   [the CLI](tests/straighten_cli.rs) and [raw card reads](examples/straighten.rs).
-- [ ] Offer alignment and placement constraints for contiguous allocations.
-
+- [x] [Map file extents, preallocate and create contiguous files](README.md#file-placement-and-capacity)
+  with alignment and byte bounds for placement. Include free-run statistics,
+  heapless drivers and [a runnable example](examples/placement.rs).
+- [x] [Check exFAT](tests/exfat_verify.rs) entry sets, chains, cross-links,
+  allocation bitmap mismatches, lost clusters and metadata checksums.
+- [ ] Plan and preview repairs for lost FAT and exFAT allocations.
 - [ ] APFS — decode decmpfs, walk multilevel snapshot trees, support
   partial-extent copy-on-write and validate checkpoints with `fsck_apfs`.
 - [ ] NTFS — handle compressed streams and `$ATTRIBUTE_LIST`, then
@@ -106,8 +126,15 @@ See the [API example](examples/image.rs), [image lifecycle tests](tests/image_ap
 
 ## Candidate formats and API stability
 
-- [ ] Prioritize EROFS and Android sparse images for system image builds.
-- [ ] Evaluate Btrfs, VMDK and VHD/VHDX interoperability. Scope ZFS
-  independently given its storage pool and dataset model.
+- [x] Read uncompressed single-device [EROFS](docs/erofs.md) and
+  [Btrfs](docs/btrfs.md) images within the documented limits.
+- [x] Read, pack and expand [Android sparse v1](docs/android-sparse.md)
+  images, including checksum verification.
+- [x] Read and convert [standalone VMDK and VHDX](docs/virtual-disks.md)
+  images. Compare generated images against QEMU.
+- [ ] Support compressed EROFS, Btrfs compression and subvolumes, and
+  system image creation with an EROFS formatter.
+- [ ] Evaluate split and stream-optimized VMDK, VHDX differencing disks
+  and legacy VHD. Scope ZFS independently given its pool and dataset model.
 - [ ] Before 1.0, document API compatibility, error guarantees, feature
   combinations and recovery semantics for each writable backend.
