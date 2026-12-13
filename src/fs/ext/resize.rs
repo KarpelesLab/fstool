@@ -70,10 +70,10 @@ impl ExtResizePlan {
 /// journal. A refused request returns a plan listing the reasons.
 ///
 /// ```no_run
-/// use fstool::block::Qcow2Backend;
+/// use fstool::block::FileBackend;
 /// use fstool::fs::ext::resize::{plan_resize, apply_resize};
 /// # fn main() -> fstool::Result<()> {
-/// let mut disk = Qcow2Backend::open("work.qcow2")?;
+/// let mut disk = FileBackend::open("work.img")?;
 /// let plan = plan_resize(&mut disk, 64 << 20, &Default::default())?;
 /// if plan.is_feasible() {
 ///     apply_resize(&mut disk, &plan)?;
