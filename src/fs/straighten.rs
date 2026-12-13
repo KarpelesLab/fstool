@@ -67,6 +67,36 @@ pub struct StraightenReport {
 }
 
 impl StraightenReport {
+    #[cfg(feature = "fat")]
+    pub(crate) fn from_layout(layout: super::LayoutSummary, original_offset: Option<u64>) -> Self {
+        Self {
+            status: StraightenStatus::Empty,
+            file_size: layout.file_size,
+            valid_data_length: layout.valid_data_length,
+            cluster_size: layout.cluster_size,
+            fragments: layout.fragments,
+            clusters: layout.file_size.div_ceil(u64::from(layout.cluster_size)) as u32,
+            original_offset,
+            offset: None,
+        }
+    }
+    #[cfg(feature = "fat")]
+    pub(crate) fn fits(&mut self, placement: super::Placement) -> bool {
+        if self.fragments == 1
+            && self.original_offset.is_some_and(|offset| {
+                placement.accepts(
+                    offset,
+                    u64::from(self.clusters) * u64::from(self.cluster_size),
+                )
+            })
+        {
+            self.status = StraightenStatus::AlreadyContiguous;
+            self.offset = self.original_offset;
+            return true;
+        }
+        false
+    }
+
     /// Actual contiguous logical file data, excluding tail padding. Returns
     /// `None` for an empty file, a proposed move, or a failed space search.
     /// Also returns `None` if an already-contiguous exFAT file has an

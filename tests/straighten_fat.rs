@@ -380,3 +380,51 @@ fn active_fat_survives_relocation_and_hosted_reopen() -> fstool::Result<()> {
     assert_eq!(contents, data);
     Ok(())
 }
+
+#[test]
+fn extents_free_stats_and_placement_limits() {
+    use fstool::fs::Placement;
+    let (mut vol, data) = fragmented(FatKind::Fat32, 512);
+    let stats = vol.free_space_stats().unwrap();
+    assert_eq!(stats.runs, stats.histogram.iter().sum::<u64>());
+    assert_eq!(stats.free_bytes, vol.free_bytes().unwrap());
+    let mut extents = Vec::new();
+    let layout = vol.visit_extents(FILE, &mut |r| extents.push(r)).unwrap();
+    assert_eq!(layout.fragments, 2);
+    assert_eq!(layout.file_size, data.len() as u64);
+    for extent in extents {
+        let start = (START * 512 + extent.offset) as usize;
+        let logical = extent.file_offset as usize;
+        assert_eq!(
+            &vol.driver().bytes[start..start + extent.length as usize],
+            &data[logical..logical + extent.length as usize]
+        );
+    }
+    let mut p = Placement {
+        alignment: 4096,
+        min_offset: 1 << 20,
+        end: Some((1 << 20) + 1535),
+    };
+    assert_eq!(
+        vol.straighten_in(FILE, p, &Default::default())
+            .unwrap()
+            .status,
+        StraightenStatus::NoSpace
+    );
+    p.alignment = 3;
+    assert!(vol.straighten_in(FILE, p, &DRY).is_err());
+    assert!(vol.driver().writes.is_empty());
+    p.alignment = 4096;
+    p.end = Some((1 << 20) + 1536);
+    assert_eq!(
+        vol.straighten_in(FILE, p, &Default::default())
+            .unwrap()
+            .offset,
+        Some(1 << 20)
+    );
+    assert_eq!(
+        vol.straighten_in(FILE, p, &DRY).unwrap().status,
+        StraightenStatus::AlreadyContiguous
+    );
+    assert_eq!(vol.free_space_stats().unwrap().free_bytes, stats.free_bytes);
+}

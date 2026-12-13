@@ -302,3 +302,38 @@ fn hosted_move_refreshes_allocator_and_passes_fsck() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn aligned_relocation_preserves_no_fat_chain_and_initialized_prefix() {
+    use fstool::fs::Placement;
+    let mut vol = fragmented(7);
+    vol.flush().unwrap();
+    let before = vol.free_space_stats().unwrap();
+    let mut extents = Vec::new();
+    let layout = vol.visit_extents(PATH, &mut |r| extents.push(r)).unwrap();
+    assert_eq!(layout.fragments, 2);
+    assert_eq!(extents[1].file_offset, CLUSTER as u64);
+    assert_eq!(extents[1].valid_bytes, (VALID - CLUSTER) as u64);
+    assert_eq!(extents[1].length, (LENGTH - CLUSTER) as u64);
+    // The second move must copy and free a NoFatChain source.
+    for min_offset in [256 << 10, 512 << 10] {
+        let p = Placement {
+            alignment: 65536,
+            min_offset,
+            end: Some(min_offset + 65536),
+        };
+        let plan = vol.straighten_in(PATH, p, &PLAN).unwrap();
+        assert_eq!(plan.status, StraightenStatus::WouldMove);
+        assert_eq!(plan.offset, Some(min_offset));
+        let moved = vol.straighten_in(PATH, p, &Default::default()).unwrap();
+        assert_eq!(moved.status, StraightenStatus::Moved);
+        assert_eq!(moved.offset, plan.offset);
+        assert_eq!(
+            vol.free_space_stats().unwrap().free_bytes,
+            before.free_bytes
+        );
+        assert_eq!(read(&mut vol, PATH), expected());
+        let start = 7 * SECTOR + min_offset as usize;
+        assert_eq!(&vol.driver().bytes[start..start + LENGTH], expected());
+    }
+}

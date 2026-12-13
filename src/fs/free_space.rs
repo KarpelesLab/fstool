@@ -50,6 +50,15 @@ pub struct FreeSpace {
 }
 
 impl FreeSpace {
+    /// Report fragmentation and the size distribution of free runs.
+    pub fn stats(&self) -> super::FreeSpaceStats {
+        let mut stats = super::FreeSpaceStats::default();
+        for range in &self.ranges {
+            stats.record(range.start, range.end - range.start);
+        }
+        stats
+    }
+
     /// Total free bytes.
     pub fn free_bytes(&self) -> u64 {
         self.ranges.iter().map(|r| r.end - r.start).sum()

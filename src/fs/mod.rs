@@ -25,6 +25,10 @@ pub use api::*;
 // configuration.
 mod statfs;
 pub use statfs::StatFs;
+mod placement;
+#[cfg(feature = "alloc")]
+pub use placement::FileLayout;
+pub use placement::{FileExtent, FreeSpaceStats, LayoutSummary, Placement};
 mod straighten;
 pub use straighten::{StraightenOpts, StraightenReport, StraightenStatus};
 
