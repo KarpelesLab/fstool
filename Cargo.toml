@@ -61,6 +61,10 @@ required-features = ["std"]
 name = "memconv_smoke"
 required-features = ["std"]
 
+[[example]]
+name = "straighten"
+required-features = ["fat"]
+
 [features]
 # Compression codecs for SquashFS reads and `.tar.<algo>` streaming I/O.
 # Enabled by default; disable with `default-features = false` and pick

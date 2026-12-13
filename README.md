@@ -140,6 +140,7 @@ through xattrs under `user.ntfs.*` and `system.ntfs_security`.
 | `resources`   | Inventory an HFS / HFS+ file's resource fork (ResEdit-style: `vers`/`ICN#`/`DITL`/… with decoded summaries); `--extract TYPE:ID` dumps one resource. |
 | `add`         | Copy a host file / tree into an existing image (any mutable FS). An ext autogrow image grows to fit; an ext4 image without a journal of its own is protected by a temporary `IMAGE.journal` while fstool writes (`--no-journal` to skip); an ext image a crashed write session left attached to its journal file is recovered first. |
 | `rm`          | Unlink a file, symlink, device, or empty directory.                     |
+| `straighten`  | [Place a FAT or exFAT file in one contiguous run](#straightening-a-file-on-fat-or-exfat). Preview with `--dry-run` and get byte offsets with `--json`. |
 | `settle`      | Make an ext image standalone again after an interrupted write: apply what its leftover `IMAGE.journal` holds, drop the image's reference to it and delete the file. Prints what it did; a no-op on a clean image. See [External journal](#external-journal-imagejournal). |
 | `snapshot`    | Branch, inspect, verify, rebase, merge, export or back up a raw or qcow2 chain. See [qcow2 snapshots with growing ext4](#qcow2-snapshots-with-growing-ext4). |
 | `shell`       | SFTP-style REPL — `ls cd pwd cat put get rm mkdir info` (`get` copies a file/dir out of the image to the host — the inverse of `put`), plus `find` (name/type/mtime filters, `-sort`/`-limit` for e.g. the N newest files) and `grep` (`-i`/`-n`/`-r`/`-v`/`-l`/`-c`; binary matches print as `hexdump -C`). Ctrl-C cancels a running `find`/`grep` without leaving the shell. `--with-cache` preloads all inodes into RAM so `find`/`ls` are instant; `--ro` browses read-only (incl. tar/ISO/SquashFS). On a TTY it has line editing + ↑/↓ command history (rustyline). |
@@ -1573,6 +1574,115 @@ The default feature set adds `cli` + `readline` on top, so `cargo install
 fstool` and `cargo build` still produce a working command with no extra
 flags. CI asserts the library-only resolve contains neither `clap` nor
 `rustyline`.
+
+## Straightening a file on FAT or exFAT
+
+Some embedded readers load a file by its starting sector and length.
+`straighten` makes **one regular file** occupy consecutive clusters on
+FAT12, FAT16, FAT32 or exFAT. It can also check the existing layout without
+writing. The drivers work without an allocator and use one additional
+sector of scratch space for the move.
+
+### Embedded driver API
+
+With `default-features = false`, enable `fat` for FAT or `exfat` for both
+drivers. Use `vol.straighten("/boot.bin")` directly on a FAT or exFAT
+`Volume`, or on the `AnyVolume` returned by `fs::mount`. Generic code can
+use the `fs::volume::Straighten` trait.
+
+```rust
+use fstool::fs::{StraightenOpts, StraightenReport, StraightenStatus};
+use fstool::fs::volume::Straighten;
+
+fn prepare<V: Straighten>(vol: &mut V) -> Result<StraightenReport, V::Error> {
+    let path = "/boot.bin";
+    let plan = vol.straighten_with(path, &StraightenOpts { dry_run: true })?;
+    if plan.status == StraightenStatus::WouldMove {
+        vol.straighten(path)
+    } else {
+        Ok(plan)
+    }
+}
+```
+
+The [runnable example](examples/straighten.rs) fragments a file on two
+simulated memory cards, straightens it, unmounts the volume and verifies
+the bytes with one direct read. Run it with
+`cargo run --example straighten --no-default-features --features exfat`.
+
+### Hosted API and CLI
+
+For a disk image or card, `inspect::Target` opens the selected volume
+and holds the device for the operation. A preview opens it read-only.
+
+```rust
+use fstool::fs::{StraightenOpts, StraightenStatus};
+use fstool::inspect::Target;
+
+fn prepare_card() -> fstool::Result<()> {
+    let card = Target::parse("card.img:1");
+    let plan = card.straighten_with("/boot.bin", &StraightenOpts { dry_run: true })?;
+    println!("{} fragments, proposed offset {:?}", plan.fragments, plan.offset);
+    let result = card.straighten("/boot.bin")?;
+    if result.status == StraightenStatus::NoSpace {
+        println!("Need a run of {} free clusters", result.clusters);
+    } else if let Some(bytes) = result.contiguous_range() {
+        println!("Read {} bytes at offset {}", result.file_size, bytes.start);
+    }
+    Ok(())
+}
+```
+
+On an already-open `Fat32`, `Exfat`, or `dyn Filesystem`, import
+`fstool::fs::Filesystem` and call `fs.straighten(&mut dev, path)` or
+`fs.straighten_with(&mut dev, path, &opts)` with a `&Path`. `AnyFs` has
+the same methods. Flush pending edits before a preview.
+
+```sh
+fstool straighten card.img:1 /boot.bin --dry-run --json
+fstool straighten card.img:1 /boot.bin --json
+fstool straighten card.img:1 /boot.bin --dry-run
+```
+
+The last command should report one fragment. Omit `:1` for a bare
+filesystem. A dry run reserves nothing, so use the **final** report to
+configure the reader. The API returns `Err` for an invalid file, unsupported
+filesystem, corrupt chain or I/O failure. Inspect `StraightenReport.status`
+even on `Ok`.
+
+| Rust status | JSON status | Meaning |
+|---|---|---|
+| `Empty` | `empty` | No clusters or start offset |
+| `AlreadyContiguous` | `already_contiguous` | The existing run was left alone |
+| `WouldMove` | `would_move` | Preview only, `offset` is a candidate |
+| `Moved` | `moved` | The new run is in use and the original clusters were released |
+| `NoSpace` | `no_space` | No separate free run fits. Nothing moved and the CLI exits nonzero |
+
+`fragments` counts the **original** runs. `clusters` and `cluster_size`
+describe the allocation and `file_size` excludes tail padding.
+`original_offset` and `offset` are **byte offsets from the start of the
+volume**. To locate a file on a partitioned card, add the partition start
+LBA times the sector size. For a sector address divide that sum by the
+sector size. A file inside qcow2 is contiguous in the guest filesystem.
+The report cannot locate its bytes in the host container or guarantee
+physical flash placement.
+
+Use `contiguous_range()` for a directly readable half-open byte range.
+On exFAT the initialized prefix (`valid_data_length`) can be shorter than
+the file. An existing contiguous file can still contain stale bytes in
+the uninitialized tail. In that case `contiguous_range()` returns `None`.
+Read only `valid_data_range()` and supply zeros for the remaining bytes.
+A move explicitly zeroes the tail while preserving the valid data length.
+
+**Use exclusive access on a clean volume.** Unmount it from other systems,
+flush and retire all file handles, then reopen handles after the move.
+The search needs enough consecutive free clusters for the entire file.
+The driver copies the data and flushes the new allocation before switching
+the directory entry, then releases the old chain. Other files stay in
+place. Neither filesystem journals these changes. Keep a backup and run
+`fsck.fat` or `fsck.exfat` after an interrupted write. The operation assumes
+files do not share clusters and does not support two-table TexFAT volumes.
+Recheck the range after modifying or replacing the file.
 
 ## Embedded targets (`no_std`)
 

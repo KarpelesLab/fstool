@@ -445,6 +445,27 @@ enum Command {
         fs_path: String,
     },
 
+    /// Move one fragmented FAT or exFAT file into a single free run.
+    ///
+    /// Unmount the volume and close all file handles before moving data.
+    /// The old allocation stays in use during the copy. Offsets are bytes
+    /// from the selected volume's start. Exit nonzero if no run fits.
+    #[cfg(feature = "fat")]
+    Straighten {
+        /// Image or block device, optionally with a one-based partition.
+        #[arg(value_name = "IMAGE[:N]")]
+        image: String,
+        /// Absolute path inside the filesystem.
+        #[arg(value_name = "FILE")]
+        path: String,
+        /// Show a possible move without writing or reserving space.
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+        /// Print the relocation report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Make an ext image standalone again after an interrupted write.
     ///
     /// While fstool writes to an ext4 image that has no journal of its
@@ -1294,6 +1315,20 @@ fn run(cli: Cli) -> fstool::Result<()> {
             password.as_deref(),
             session,
         ),
+        #[cfg(feature = "fat")]
+        Command::Straighten {
+            image,
+            path,
+            dry_run,
+            json,
+        } => {
+            let target = fstool::inspect::Target::parse(&image).with_password(password);
+            // FAT and exFAT share the native backslash separator.
+            let path =
+                path_style::to_canonical(&path, fstool::inspect::FsKind::Fat32, cli.path_style);
+            let report = target.straighten_with(&path, &fstool::fs::StraightenOpts { dry_run })?;
+            print_straighten(&report, json)
+        }
         #[cfg(feature = "ext")]
         Command::Settle { image } => settle(&image, password.as_deref()),
         #[cfg(feature = "qcow2")]
@@ -1916,6 +1951,55 @@ fn parse_compress(
         None => 6,
     };
     Ok(Some((ctype, level)))
+}
+
+#[cfg(feature = "fat")]
+fn print_straighten(report: &fstool::fs::StraightenReport, json: bool) -> fstool::Result<()> {
+    use fstool::fs::StraightenStatus;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(report)
+                .map_err(|e| fstool::Error::Io(std::io::Error::other(e)))?
+        );
+    } else {
+        let message = match report.status {
+            StraightenStatus::Empty => "empty file, nothing to move",
+            StraightenStatus::AlreadyContiguous => "already contiguous",
+            StraightenStatus::WouldMove => "would move",
+            StraightenStatus::Moved => "moved",
+            StraightenStatus::NoSpace => "no contiguous space, unchanged",
+            _ => "unknown result",
+        };
+        println!(
+            "{message} ({} bytes, {} original fragments, {} clusters of {} bytes)",
+            report.file_size, report.fragments, report.clusters, report.cluster_size
+        );
+        if report.valid_data_length < report.file_size {
+            println!(
+                "valid data  {} bytes, treat the remainder as zero",
+                report.valid_data_length
+            );
+        }
+        if let Some(start) = report.original_offset {
+            println!("original offset  {start} bytes from volume start");
+        }
+        if let Some(start) = report.offset {
+            let label = if report.status == StraightenStatus::WouldMove {
+                "proposed"
+            } else {
+                "final"
+            };
+            println!("{label} offset  {start} bytes from volume start");
+        }
+    }
+    if report.status == StraightenStatus::NoSpace {
+        return Err(fstool::Error::InvalidArgument(format!(
+            "straighten requires {} consecutive free clusters",
+            report.clusters
+        )));
+    }
+    Ok(())
 }
 
 fn report_output(

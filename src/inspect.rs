@@ -88,7 +88,7 @@ pub enum FsKind {
     /// XFS — read-only (shortform dirs + extent files).
     #[cfg(feature = "xfs")]
     Xfs,
-    /// exFAT — read-only.
+    /// exFAT — read and write.
     #[cfg(feature = "exfat")]
     Exfat,
     /// HFS+ — read-only.
@@ -456,7 +456,7 @@ pub enum AnyFs {
     /// XFS — read-only (shortform dirs + extent-format files).
     #[cfg(feature = "xfs")]
     Xfs(Box<Xfs>),
-    /// exFAT — read-only.
+    /// exFAT — read and write.
     #[cfg(feature = "exfat")]
     Exfat(Box<Exfat>),
     /// HFS+. Opened by [`AnyFs::open`] with [`HfsPlus::open_lazy`]: call
@@ -839,6 +839,27 @@ impl AnyFs {
     /// which itself is a [`Self::list`]-driven walk.
     pub fn total_file_bytes(&mut self, dev: &mut dyn BlockDevice) -> Result<u64> {
         self.as_filesystem_dyn(|fs| fs.total_file_bytes(dev))
+    }
+
+    /// Make a FAT or exFAT file contiguous. The result reports the
+    /// original fragmentation and the final volume-relative byte range.
+    pub fn straighten(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &Path,
+    ) -> Result<crate::fs::StraightenReport> {
+        self.as_filesystem_dyn(|fs| fs.straighten(dev, path))
+    }
+
+    /// Preview or perform a single-file move. See
+    /// [`crate::fs::Filesystem::straighten_with`] for the caller's obligations.
+    pub fn straighten_with(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &Path,
+        opts: &crate::fs::StraightenOpts,
+    ) -> Result<crate::fs::StraightenReport> {
+        self.as_filesystem_dyn(|fs| fs.straighten_with(dev, path, opts))
     }
 
     /// Filesystem-level capacity stats — delegates to the inner backend's
@@ -1609,7 +1630,7 @@ pub fn open_image_file(path: &Path) -> Result<(Box<dyn BlockDevice>, AnyFs)> {
 /// [`crate::fs::Filesystem`] trait (`list`, `read_file`, `create_*`,
 /// `remove`, `flush`, `supports_mutation`).
 ///
-/// Read-only filesystems (tar, APFS, exFAT, SquashFS, ISO 9660, etc.)
+/// Read-only filesystems (tar, SquashFS, ISO 9660, etc.)
 /// still parse and walk; their write methods return
 /// [`crate::Error::Unsupported`] and `supports_mutation()` returns
 /// `false`.
@@ -1730,6 +1751,44 @@ impl Target {
             path: PathBuf::from(s),
             partition: None,
             password: None,
+        }
+    }
+
+    /// Straighten a single FAT or exFAT file. The image must be unmounted.
+    /// Check the report even on success. A full or fragmented volume can
+    /// return [`crate::fs::StraightenStatus::NoSpace`] without changing it.
+    /// Offsets start at the beginning of the selected partition or volume.
+    ///
+    /// ```no_run
+    /// use fstool::inspect::Target;
+    /// # fn main() -> fstool::Result<()> {
+    /// let target = Target::parse("card.img:1");
+    /// let report = target.straighten("/boot/kernel.bin")?;
+    /// if let Some(range) = report.contiguous_range() {
+    ///     println!("file starts at byte {} of partition 1", range.start);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn straighten(&self, path: impl AsRef<Path>) -> Result<crate::fs::StraightenReport> {
+        self.straighten_with(path, &Default::default())
+    }
+
+    /// Preview or perform a move. Dry runs open the image read-only.
+    /// A preview reserves no space. Use the final report for actual offsets.
+    pub fn straighten_with(
+        &self,
+        path: impl AsRef<Path>,
+        opts: &crate::fs::StraightenOpts,
+    ) -> Result<crate::fs::StraightenReport> {
+        let run = |dev: &mut dyn BlockDevice| {
+            let mut fs = AnyFs::open(dev)?;
+            fs.straighten_with(dev, path.as_ref(), opts)
+        };
+        if opts.dry_run {
+            with_target_device_read_only(self, run)
+        } else {
+            reject_compressed_for_mutation(self)?;
+            with_target_device(self, run)
         }
     }
 

@@ -89,6 +89,11 @@ See the [API example](examples/image.rs), [image lifecycle tests](tests/image_ap
 
 ## Filesystem coverage
 
+- [x] Straighten individual FAT12/16/32 and exFAT files with a dry run,
+  byte offsets and a no-space report. Cover hosted and heapless drivers,
+  [the CLI](tests/straighten_cli.rs) and [raw card reads](examples/straighten.rs).
+- [ ] Offer alignment and placement constraints for contiguous allocations.
+
 - [ ] APFS — decode decmpfs, walk multilevel snapshot trees, support
   partial-extent copy-on-write and validate checkpoints with `fsck_apfs`.
 - [ ] NTFS — handle compressed streams and `$ATTRIBUTE_LIST`, then
