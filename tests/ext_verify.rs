@@ -201,3 +201,146 @@ fn cli_check_is_read_only_and_returns_failure_for_corruption() -> Result<()> {
     assert_eq!(std::fs::read(&path)?, bytes);
     Ok(())
 }
+
+#[test]
+fn links_and_reachability_follow_directories_and_count_hard_links() -> Result<()> {
+    let (mut dev, mut ext) = volume(FsKind::Ext2)?;
+    let child = ext.path_to_inode(&mut dev, "/dir")?;
+    let file = ext.path_to_inode(&mut dev, "/dir/file")?;
+    ext.add_link_to(&mut dev, 2, b"alias", file)?;
+    ext.flush(&mut dev)?;
+    clean(&verify_volume(&mut dev, &VerifyOpts::default())?);
+
+    let table = u64::from(ext.layout.groups[0].inode_table) * 1024;
+    let off = table + u64::from(file - 1) * 256 + 26;
+    dev.write_at(off, &1u16.to_le_bytes())?;
+    let bad_count = verify_volume(&mut dev, &VerifyOpts::default())?;
+    assert!(bad_count.has(DiagCode::LinkCountMismatch), "{bad_count:#?}");
+    dev.write_at(off, &2u16.to_le_bytes())?;
+
+    let directory = ext.read_inode(&mut dev, child)?;
+    let dotdot = u64::from(directory.block[0]) * 1024 + 12;
+    dev.write_at(dotdot, &child.to_le_bytes())?;
+    let bad_parent = verify_volume(&mut dev, &VerifyOpts::default())?;
+    assert!(bad_parent.has(DiagCode::RecordInvalid), "{bad_parent:#?}");
+    dev.write_at(dotdot, &2u32.to_le_bytes())?;
+
+    // Remove only the parent's directory reference. The inode still
+    // claims itself through "." and its link count remains nonzero.
+    let root = ext.read_inode(&mut dev, 2)?;
+    let pos = u64::from(root.block[0]) * 1024;
+    let mut root_entries = [0; 1024];
+    dev.read_at(pos, &mut root_entries)?;
+    let mut off = 0;
+    loop {
+        let entry = fstool::fs::ext::dir::decode_entry(&root_entries[off..], false).unwrap();
+        if entry.inode == child {
+            dev.write_at(pos + off as u64, &0u32.to_le_bytes())?;
+            break;
+        }
+        off += entry.rec_len;
+    }
+    let detached = verify_volume(&mut dev, &VerifyOpts::default())?;
+    assert!(detached.has(DiagCode::OrphanRecord), "{detached:#?}");
+    Ok(())
+}
+
+#[test]
+fn xattr_checksum_reference_count_and_value_bounds_are_checked() -> Result<()> {
+    use fstool::fs::ext::xattr::Xattr;
+    let (mut dev, mut ext) = volume(FsKind::Ext4)?;
+    let ino = ext.add_file_to_streaming(
+        &mut dev,
+        2,
+        b"attributes",
+        &mut std::io::empty(),
+        0,
+        FileMeta::with_mode(0o644),
+    )?;
+    ext.set_xattrs(
+        &mut dev,
+        ino,
+        &[Xattr::new("user.mime", b"text/plain".to_vec())],
+    )?;
+    ext.flush(&mut dev)?;
+    let inode = ext.read_inode(&mut dev, ino)?;
+    let start = u64::from(inode.file_acl) * 1024;
+    clean(&verify_volume(&mut dev, &VerifyOpts::default())?);
+    for (offset, bytes, code) in [
+        (16, 0u32.to_le_bytes(), DiagCode::ChecksumMismatch),
+        (4, 2u32.to_le_bytes(), DiagCode::LinkCountMismatch),
+        (40, u32::MAX.to_le_bytes(), DiagCode::RecordInvalid),
+        (0, 0u32.to_le_bytes(), DiagCode::RecordInvalid),
+    ] {
+        let mut copy = MemoryBackend::from_bytes(dev.as_slice().to_vec());
+        copy.write_at(start + offset, &bytes)?;
+        let report = verify_volume(&mut copy, &VerifyOpts::default())?;
+        assert!(
+            report
+                .errors()
+                .any(|e| e.location.structure == Some("xattrs") && e.code == code),
+            "{report:#?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn corrupt_backup_geometry_and_descriptor_pointers_are_reported() -> Result<()> {
+    let mut dev = MemoryBackend::new(16 << 20);
+    let mut opts = FormatOpts::default();
+    opts.kind = FsKind::Ext4;
+    opts.block_size = 1024;
+    opts.blocks_count = 16384;
+    opts.inodes_count = 512;
+    opts.use_64bit = true;
+    opts.metadata_csum_seed = true;
+    let mut ext = Ext::format_with(&mut dev, &opts)?;
+    ext.flush(&mut dev)?;
+    let backup = u64::from(ext.layout.groups[1].start_block) * 1024;
+    let descriptor = u64::from(ext.layout.gdt_block_locations(0)[1]) * 1024;
+    clean(&verify_volume(&mut dev, &VerifyOpts::default())?);
+    for (offset, code) in [
+        (backup + 56, DiagCode::AlternateHeaderMissing),
+        (backup + 104, DiagCode::AlternateHeaderMismatch),
+        (backup + 1020, DiagCode::ChecksumMismatch),
+        (descriptor, DiagCode::AlternateHeaderMismatch),
+        (descriptor + 30, DiagCode::ChecksumMismatch),
+    ] {
+        let mut copy = MemoryBackend::from_bytes(dev.as_slice().to_vec());
+        copy.write_at(offset, &[dev.as_slice()[offset as usize] ^ 1])?;
+        let report = verify_volume(&mut copy, &VerifyOpts::default())?;
+        assert!(report.has(code), "{offset} {report:#?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn two_kib_extent_tail_checksum_follows_the_last_possible_entry() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("2k.raw");
+    let mut dev = FileBackend::create(&path, 2048)?;
+    let mut opts = FormatOpts::default();
+    opts.kind = FsKind::Ext4;
+    opts.autogrow = true;
+    opts.block_size = 2048;
+    opts.blocks_per_group = 256;
+    opts.use_64bit = true;
+    opts.metadata_csum_seed = true;
+    let mut ext = Ext::format_with(&mut dev, &opts)?;
+    ext.add_file_to_streaming(
+        &mut dev,
+        2,
+        b"many",
+        &mut std::io::repeat(7),
+        3 << 20,
+        FileMeta::with_mode(0o644),
+    )?;
+    ext.flush(&mut dev)?;
+    clean(&verify_volume(&mut dev, &VerifyOpts::default())?);
+    drop(dev);
+    if let Ok(out) = Command::new("e2fsck").arg("-fn").arg(&path).output() {
+        assert!(out.status.success(), "{out:?}");
+    }
+    Ok(())
+}

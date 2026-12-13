@@ -783,6 +783,9 @@ enum Command {
         /// end right after it (moving a GPT's backup header).
         #[arg(long)]
         shrink_disk: bool,
+        /// Allow relocation of supported ext data blocks when shrinking.
+        #[arg(long)]
+        relocate: bool,
     },
 
     /// Repack an image into a fresh filesystem at a (possibly different)
@@ -1684,7 +1687,15 @@ fn run(cli: Cli) -> fstool::Result<()> {
             size,
             dry_run,
             shrink_disk,
-        } => fscheck::resize_fs_cmd(&image, &size, dry_run, shrink_disk, password.as_deref()),
+            relocate,
+        } => fscheck::resize_fs_cmd(
+            &image,
+            &size,
+            dry_run,
+            shrink_disk,
+            password.as_deref(),
+            relocate,
+        ),
         Command::Dd {
             src,
             dst,

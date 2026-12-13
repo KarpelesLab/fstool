@@ -2492,7 +2492,7 @@ impl Ext {
         // Stamp dir-block checksum tails into `data_blocks` before we
         // serialise the metadata image set; the journal must carry the
         // checksum-stamped versions.
-        self.stamp_dir_block_checksums();
+        self.stamp_dir_block_checksums()?;
         self.prepare_group_descs();
 
         // Build the block-aligned metadata image set: every full-block
@@ -2596,9 +2596,9 @@ impl Ext {
     /// `metadata_csum` is off. Called by [`flush_metadata`] before the
     /// journal commit so the journaled image matches what the checkpoint
     /// phase writes to each block's home location.
-    fn stamp_dir_block_checksums(&mut self) {
+    fn stamp_dir_block_checksums(&mut self) -> Result<()> {
         if !self.has_metadata_csum() {
-            return;
+            return Ok(());
         }
         let seed = self.csum_seed();
         // Index every tag list by block number once. Looking each staged
@@ -2669,12 +2669,21 @@ impl Ext {
                 continue;
             }
             if let Some(&owner_ino) = leaves.get(blk) {
-                let n = bytes.len();
+                // The checksum immediately follows eh_max records.
+                // A 2 KiB block has another four bytes after the CRC.
+                let header = extent::decode_header(bytes)?;
+                let tail = 12 + 12 * usize::from(header.max);
+                if tail + 4 > bytes.len() {
+                    return Err(crate::Error::InvalidImage(
+                        "ext: extent header leaves no room for checksum".into(),
+                    ));
+                }
                 let c =
-                    csum::extent_tail(seed, owner_ino, generation_of(owner_ino), &bytes[..n - 4]);
-                bytes[n - 4..].copy_from_slice(&c.to_le_bytes());
+                    csum::extent_tail(seed, owner_ino, generation_of(owner_ino), &bytes[..tail]);
+                bytes[tail..tail + 4].copy_from_slice(&c.to_le_bytes());
             }
         }
+        Ok(())
     }
 
     /// Register `blk` as an extent-tree leaf block owned by `inode_no`.
@@ -4200,6 +4209,7 @@ impl Ext {
         let max_entries = (bs.saturating_sub(12) / 12) as u16;
         let mut runs = Vec::new();
         let mut nodes: Vec<u32> = Vec::new();
+        let mut visited = std::collections::HashSet::new();
         let mut stack: Vec<(u32, u16)> = indices
             .iter()
             .rev()
@@ -4207,7 +4217,7 @@ impl Ext {
             .collect();
         let mut buf = vec![0u8; bs];
         while let Some((blk, depth)) = stack.pop() {
-            if nodes.contains(&blk) {
+            if !visited.insert(blk) {
                 return Err(crate::Error::InvalidImage(format!(
                     "ext4: extent tree cycle through physical block {blk}"
                 )));

@@ -266,3 +266,153 @@ fn cli_resizes_an_overlay_without_truncating_the_container() -> Result<()> {
     }
     Ok(())
 }
+
+fn occupied_tail(dev: &mut dyn BlockDevice) -> Result<Vec<u8>> {
+    growing(dev)?;
+    resize(dev, 8 << 20)?;
+    let mut ext = Ext::open(dev)?;
+    ext.add_file_to_streaming(
+        dev,
+        2,
+        b"padding",
+        &mut std::io::repeat(0x55),
+        4 << 20,
+        FileMeta::with_mode(0o600),
+    )?;
+    let dir = ext.add_dir_to(dev, 2, b"tail", FileMeta::with_mode(0o750))?;
+    // Multiple small block groups require a non-inline extent tree.
+    let bytes: Vec<u8> = (0..(1600 * 1024 + 27)).map(|i| (i % 251) as u8).collect();
+    let ino = ext.add_file_to_streaming(
+        dev,
+        dir,
+        b"data",
+        &mut &bytes[..],
+        bytes.len() as u64,
+        FileMeta::with_mode(0o644),
+    )?;
+    ext.add_link_to(dev, 2, b"alias", ino)?;
+    ext.flush(dev)?;
+    ext.remove_path(dev, "/padding")?;
+    ext.flush(dev)?;
+    Ok(bytes)
+}
+
+fn check_moved(dev: &mut dyn BlockDevice, expected: &[u8]) -> Result<()> {
+    use std::io::Read;
+    let report = fstool::fs::ext::verify::verify(dev, &Default::default())?;
+    assert!(report.is_clean(), "{report:#?}");
+    let ext = Ext::open(dev)?;
+    let ino = ext.path_to_inode(dev, "/tail/data")?;
+    assert_eq!(ext.path_to_inode(dev, "/alias")?, ino);
+    let inode = ext.read_inode(dev, ino)?;
+    assert_eq!(inode.links_count, 2);
+    let mut data = Vec::new();
+    ext.open_file_reader(dev, ino)?.read_to_end(&mut data)?;
+    assert_eq!(data, expected);
+    Ok(())
+}
+
+#[test]
+fn relocate_extents_and_tree_nodes_before_dropping_meta_groups() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("extents.raw");
+    let mut dev = FileBackend::create(&path, 1024)?;
+    let data = occupied_tail(&mut dev)?;
+    let original = std::fs::read(&path)?;
+    let cut = 3 << 20;
+    let mut opts = ResizeOpts::default();
+    assert!(!plan_resize(&mut dev, cut, &opts)?.is_feasible());
+    opts.relocate = true;
+    let too_small = plan_resize(&mut dev, 1 << 20, &opts)?;
+    assert!(!too_small.is_feasible());
+    assert!(apply_resize(&mut dev, &too_small).is_err());
+    let plan = plan_resize(&mut dev, cut, &opts)?;
+    assert!(plan.is_feasible(), "{plan:?}");
+    assert!(plan.moved_blocks > data.len().div_ceil(1024) as u64);
+    let mut altered = plan.clone();
+    altered.moved_blocks = 0;
+    assert!(apply_resize(&mut dev, &altered).is_err());
+    assert_eq!(original, std::fs::read(&path)?);
+    apply_resize(&mut dev, &plan)?;
+    assert_eq!(dev.total_size(), 8 << 20);
+    assert_eq!(u64::from(Ext::open(&mut dev)?.sb.blocks_count) * 1024, cut);
+    check_moved(&mut dev, &data)?;
+    drop(dev);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)?
+        .set_len(cut)?;
+    check(&path);
+    Ok(())
+}
+
+#[test]
+fn relocating_refuses_an_unmovable_tail_without_mutation() -> Result<()> {
+    use fstool::fs::ext::xattr::Xattr;
+    let mut dev = MemoryBackend::new(8 << 20);
+    growing(&mut dev)?;
+    resize(&mut dev, 8 << 20)?;
+    let mut ext = Ext::open(&mut dev)?;
+    let meta = FileMeta::with_mode(0o600);
+    ext.add_file_to_streaming(
+        &mut dev,
+        2,
+        b"padding",
+        &mut std::io::repeat(8),
+        4 << 20,
+        meta,
+    )?;
+    let ino = ext.add_file_to_streaming(
+        &mut dev,
+        2,
+        b"withattr",
+        &mut std::io::repeat(6),
+        1025,
+        meta,
+    )?;
+    ext.set_xattrs(&mut dev, ino, &[Xattr::new("user.keep", b"value".to_vec())])?;
+    ext.flush(&mut dev)?;
+    ext.remove_path(&mut dev, "/padding")?;
+    ext.flush(&mut dev)?;
+    let before = dev.as_slice().to_owned();
+    let mut opts = ResizeOpts::default();
+    opts.relocate = true;
+    let plan = plan_resize(&mut dev, 3 << 20, &opts)?;
+    assert!(plan.refusals.iter().any(|r|matches!(r, ResizeRefusal::Unsupported{reason} if reason.contains("outside relocatable"))),"{plan:?}");
+    assert!(apply_resize(&mut dev, &plan).is_err());
+    assert_eq!(before, dev.as_slice());
+    Ok(())
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn cli_relocates_only_when_requested() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("work.img");
+    let mut dev = FileBackend::create(&path, 1024)?;
+    let data = occupied_tail(&mut dev)?;
+    drop(dev);
+    let before = std::fs::read(&path)?;
+    for (args, ok) in [
+        (&[][..], false),
+        (&["--relocate", "--dry-run"][..], true),
+        (&["--relocate"][..], true),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_fstool"))
+            .arg("resize-fs")
+            .arg(&path)
+            .arg("3MiB")
+            .args(args)
+            .output()?;
+        assert_eq!(out.status.success(), ok, "{out:?}");
+        if ok {
+            assert!(String::from_utf8_lossy(&out.stdout).contains("relocating"));
+        }
+        if !ok || args.contains(&"--dry-run") {
+            assert_eq!(before, std::fs::read(&path)?);
+        }
+    }
+    assert_eq!(path.metadata()?.len(), 3 << 20);
+    check(&path);
+    check_moved(&mut FileBackend::open_read_only(&path)?, &data)
+}

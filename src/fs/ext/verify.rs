@@ -2,11 +2,15 @@
 //!
 //! Checks the primary superblock, group descriptors, block and inode
 //! allocation bitmaps, allocated inodes, file block maps and directory
-//! entries. Verifies checksums on those structures where present.
-//! Reserved implementation inodes (except the root and journal), backups,
-//! inline directory entries, xattrs, journal contents, reachability and exact
-//! link counts are outside this pass. It never repairs or replays a journal.
-//! Use e2fsck for a full offline check.
+//! entries. Checks backup geometry and descriptor locations, xattr storage,
+//! link counts and directory reachability. Checksums are verified where
+//! present. Reserved implementation inodes (except root and journal)
+//! and journal contents are outside this pass. It never repairs or replays
+//! a journal. Use e2fsck for a full offline check.
+
+mod attrs;
+mod backup;
+mod links;
 
 use super::constants::{self as k, feature as f};
 use super::{
@@ -31,6 +35,21 @@ fn le32(b: &[u8], at: usize) -> u32 {
 /// diagnostics. Device I/O errors are returned directly. Check
 /// [`VerifyReport::is_clean`] as a truncated report is inconclusive.
 pub fn verify(dev: &mut dyn BlockDevice, opts: &VerifyOpts) -> Result<VerifyReport> {
+    verify_inner(dev, opts, None)
+}
+
+/// Extent-mapped inodes affected by a requested shrink. Collect during
+/// the bounded verification walk instead of rescanning all inodes.
+pub(super) struct Tail {
+    pub cut: u64,
+    pub inodes: Vec<(u32, u32, u32)>,
+}
+
+pub(super) fn verify_inner(
+    dev: &mut dyn BlockDevice,
+    opts: &VerifyOpts,
+    tail: Option<&mut Tail>,
+) -> Result<VerifyReport> {
     let mut c = Collector::new("ext", opts);
     let sb_loc = Location::structure("superblock").at_byte(k::SUPERBLOCK_OFFSET);
     if dev.total_size() < 2048 {
@@ -111,6 +130,8 @@ pub fn verify(dev: &mut dyn BlockDevice, opts: &VerifyOpts) -> Result<VerifyRepo
         );
     }
     if sb.log_block_size > 6
+        || sb.first_ino < k::FIRST_INO_DYNAMIC
+        || sb.first_ino > sb.inodes_count.saturating_add(1)
         || sb.blocks_per_group == 0
         || sb.first_data_block != u32::from(sb.block_size() == 1024)
         || sb.first_data_block >= sb.blocks_count
@@ -253,10 +274,35 @@ pub fn verify(dev: &mut dyn BlockDevice, opts: &VerifyOpts) -> Result<VerifyRepo
         groups,
         seed: checksums.then_some(seed),
         seen: vec![0; map_bytes as usize],
+        links: links::Links::default(),
+        shared_attrs: std::collections::BTreeMap::new(),
+        budget: 0,
+        tail,
     };
     walk.bitmaps(&gdt);
     if walk.c.report.error_count == 0 {
+        walk.backups(&gdt, seed)?;
+    }
+    if walk.c.report.is_complete()
+        && walk.c.report.error_count == 0
+        && walk.prepare_links(opts.max_bitmap_bytes - memory, opts.max_records)
+    {
         walk.inodes(&gdt)?;
+        if walk.c.report.is_complete() {
+            walk.links.check(
+                &mut walk.c,
+                walk.sb.feature_ro_compat & f::RO_COMPAT_DIR_NLINK != 0,
+            );
+            for (block, remaining) in walk.shared_attrs {
+                if remaining != 0 {
+                    walk.c.error(
+                        Code::LinkCountMismatch,
+                        Location::structure("xattrs").blocks(block, 1),
+                        "fewer references to xattr block than its header records",
+                    );
+                }
+            }
+        }
     }
     Ok(walk.c.finish())
 }
@@ -269,6 +315,10 @@ struct Walk<'a> {
     groups: Vec<GroupState>,
     seed: Option<u32>,
     seen: Vec<u8>,
+    links: links::Links,
+    shared_attrs: std::collections::BTreeMap<u64, u32>,
+    budget: u64,
+    tail: Option<&'a mut Tail>,
 }
 
 fn free_bits(map: &[u8], count: u32) -> u64 {
@@ -535,6 +585,11 @@ impl Walk<'_> {
                     }
                 }
                 let kind = item.mode & k::S_IFMT;
+                self.links.inode(ino, item.links_count, kind == k::S_IFDIR);
+                let inline = self.attributes(ino, &item, slot)?;
+                if !self.c.report.is_complete() {
+                    return Ok(());
+                }
                 if ino == k::INO_ROOT_DIR && (kind != k::S_IFDIR || item.file_size() == 0) {
                     self.c
                         .error(Code::RootMissing, loc.clone(), "invalid root directory");
@@ -569,11 +624,21 @@ impl Walk<'_> {
                         self.c
                             .error(Code::RecordInvalid, loc, "invalid inline data flags");
                     } else if kind == k::S_IFDIR {
-                        self.c.info(
-                            Code::Unsupported,
-                            loc,
-                            "inline directory entries not checked",
-                        );
+                        let body = extent::iblock_to_bytes(&item.block);
+                        let parent = le32(&body, 0);
+                        if !self.allocated(parent) || (ino == k::INO_ROOT_DIR && parent != ino) {
+                            self.c.error(
+                                Code::RecordInvalid,
+                                loc.clone(),
+                                "invalid inline directory parent",
+                            );
+                        }
+                        self.links.entry(ino, ino, b".");
+                        self.links.entry(ino, parent, b"..");
+                        self.directory_entries(ino, loc.clone(), &body[4..], false);
+                        if let Some(extra) = inline {
+                            self.directory_entries(ino, loc, extra, false);
+                        }
                     }
                     continue;
                 }
@@ -614,9 +679,24 @@ impl Walk<'_> {
             item,
             end: 0,
             mapped: 0,
+            highest: 0,
+            runs: 0,
+            nodes: 0,
         };
         if item.flags & k::EXT4_EXTENTS_FL != 0 {
             self.extents(&mut owner, &extent::iblock_to_bytes(&item.block), None)?;
+            if let Some(tail) = &mut self.tail
+                && owner.highest > tail.cut
+                && ino != self.sb.journal_inum
+                && (ino == k::INO_ROOT_DIR || ino >= self.sb.first_ino)
+            {
+                if self.budget < 32 {
+                    self.c.report.truncate(Truncation::Memory);
+                    return Ok(());
+                }
+                self.budget -= 32;
+                tail.inodes.push((ino, owner.runs, owner.nodes));
+            }
         } else {
             let mut logical = 0;
             for (i, &block) in item.block.iter().enumerate() {
@@ -737,6 +817,10 @@ impl Walk<'_> {
             last_key = Some(key);
             if h.depth == 0 {
                 let run = extent::decode_leaf(entry);
+                owner.highest = owner
+                    .highest
+                    .max(run.physical + u64::from(run.actual_len()));
+                owner.runs += 1;
                 self.data(
                     owner,
                     run.logical.into(),
@@ -745,6 +829,8 @@ impl Walk<'_> {
                 )?;
             } else {
                 let child = extent::decode_idx(entry).leaf;
+                owner.highest = owner.highest.max(child + 1);
+                owner.nodes += 1;
                 if self.claim(child, 1, loc.clone(), false) && self.c.take_node() {
                     let bytes = self.read_node(child)?;
                     self.extents(owner, &bytes, Some(h.depth - 1))?;
@@ -785,7 +871,6 @@ impl Walk<'_> {
     fn directory(&mut self, owner: &Owner<'_>, logical: u64, block: u64, buf: &[u8]) {
         let loc = owner.loc("directory").blocks(block, 1);
         let mut entries = buf;
-        let mut dots = [false; 2];
         let indexed = owner.item.flags & k::EXT4_INDEX_FL != 0;
         // HTree roots hide the index in "..". Interior index nodes
         // look like one unused directory entry spanning the entire block.
@@ -840,6 +925,11 @@ impl Walk<'_> {
                 );
             }
         }
+        self.directory_entries(owner.ino, loc, entries, logical == 0);
+    }
+
+    fn directory_entries(&mut self, ino: u32, loc: Location, mut entries: &[u8], first: bool) {
+        let mut dots = [false; 2];
         let typed = self.sb.feature_incompat & f::INCOMPAT_FILETYPE != 0;
         while !entries.is_empty() {
             if !self.c.take_record() {
@@ -874,13 +964,24 @@ impl Walk<'_> {
                 self.c
                     .error(Code::RecordInvalid, loc.clone(), "invalid entry name");
             }
-            match entry.name {
-                b"." => dots[0] = entry.inode == owner.ino,
-                b".." => dots[1] = owner.ino != k::INO_ROOT_DIR || entry.inode == owner.ino,
-                _ => {}
+            if matches!(entry.name, b"." | b"..") {
+                let index = entry.name.len() - 1;
+                if !first || dots[index] {
+                    self.c.error(
+                        Code::RecordInvalid,
+                        loc.clone(),
+                        "duplicate or misplaced dot entry",
+                    );
+                }
+                dots[index] = if index == 0 {
+                    entry.inode == ino
+                } else {
+                    ino != k::INO_ROOT_DIR || entry.inode == ino
+                };
             }
+            self.links.entry(ino, entry.inode, entry.name);
         }
-        if logical == 0 && dots != [true, true] {
+        if first && dots != [true, true] {
             self.c.error(
                 Code::RecordInvalid,
                 loc,
@@ -895,6 +996,9 @@ struct Owner<'a> {
     item: &'a Inode,
     end: u64,
     mapped: u64,
+    highest: u64,
+    runs: u32,
+    nodes: u32,
 }
 
 impl Owner<'_> {

@@ -1,4 +1,4 @@
-//! Offline ext filesystem resizing without moving files.
+//! Offline ext filesystem resizing with optional ext4 extent relocation.
 //!
 //! [`plan_resize`] checks a clean, unmounted volume and reports whether
 //! the exact byte size is reachable. [`apply_resize`] rechecks the plan
@@ -7,11 +7,20 @@
 //!
 //! The autogrow layout can add groups and drop empty trailing groups.
 //! A classic layout with local group metadata can change the length of
-//! its last group. A smaller size never moves allocated data or inodes.
+//! its last group. By default shrinking requires free trailing blocks.
+//! To move live ext4 extents into retained groups, set
+//! [`ResizeOpts::relocate`]. Inode numbers and tables never move.
 //! A grow can extend a growable device. Shrink leaves the device size
 //! alone, so a caller can truncate a raw file after a successful apply.
 
+mod relocate;
+
 use std::hash::{DefaultHasher, Hash, Hasher};
+
+struct Prepared {
+    ext: Ext,
+    moves: relocate::Moves,
+}
 
 use super::constants::{self, feature};
 use super::{Ext, autogrow, group, jbd2, last_set_bit, popcount_bits};
@@ -28,6 +37,10 @@ pub struct ResizeOpts {
     /// Verification limits. The bitmap memory budget also bounds the
     /// block and inode bitmaps needed to represent the resized volume.
     pub verify_opts: VerifyOpts,
+    /// Permit relocating ext4 file, symlink and directory extents during
+    /// shrink. Requires sufficient space below the cut for the data and
+    /// any new extent tree nodes. Defaults to false.
+    pub relocate: bool,
 }
 
 /// Plan for one ext filesystem. Sizes are in bytes.
@@ -48,10 +61,13 @@ pub struct ExtResizePlan {
     pub old_groups: u32,
     /// Number of groups at the requested size, when feasible.
     pub new_groups: u32,
-    /// Smallest size retaining allocated blocks and occupied inode tables.
+    /// Lower bound retaining this plan's chosen destinations, existing
+    /// allocations below the cut and occupied inode tables.
     pub min_size: u64,
     /// Largest size allowed by the layout and bitmap memory budget.
     pub max_size: u64,
+    /// Allocated data and extent tree blocks to evacuate above the new end.
+    pub moved_blocks: u64,
     /// Reasons the request cannot be applied.
     pub refusals: Vec<ResizeRefusal>,
     opts: ResizeOpts,
@@ -92,7 +108,7 @@ fn inspect(
     dev: &mut dyn BlockDevice,
     new_size: u64,
     opts: &ResizeOpts,
-) -> Result<(ExtResizePlan, Option<Ext>)> {
+) -> Result<(ExtResizePlan, Option<Prepared>)> {
     // Verify geometry, memory bounds and metadata before the writer
     // allocates its own bitmap cache or trusts any group pointers.
     let mut raw = [0; constants::SUPERBLOCK_SIZE];
@@ -142,8 +158,13 @@ fn inspect(
             reason: "settle the external journal first".into(),
         });
     }
+    let mut tail =
+        (opts.relocate && direction == ResizeDirection::Shrink).then(|| super::verify::Tail {
+            cut: target,
+            inodes: Vec::new(),
+        });
     if refusals.is_empty() {
-        let report = super::verify::verify(dev, &opts.verify_opts)?;
+        let report = super::verify::verify_inner(dev, &opts.verify_opts, tail.as_mut())?;
         if report.error_count > 0 {
             refusals.push(ResizeRefusal::VerificationFailed {
                 errors: report.error_count,
@@ -164,6 +185,7 @@ fn inspect(
         new_groups,
         min_size: old_size,
         max_size: old_size,
+        moved_blocks: 0,
         refusals,
         opts: opts.clone(),
         fingerprint: 0,
@@ -171,7 +193,7 @@ fn inspect(
     if !plan.is_feasible() {
         return Ok((plan, None));
     }
-    let ext = Ext::open(dev)?;
+    let mut ext = Ext::open(dev)?;
     let layout = &ext.layout;
     let refusals = &mut plan.refusals;
     if let Err(e) = ext.check_writable() {
@@ -238,8 +260,15 @@ fn inspect(
         if let Some(last) = last_set_bit(&state.block_bitmap, len)
             && last >= meta
         {
-            min_blocks = min_blocks.max(start + u64::from(last) + 1);
             let cut = target.saturating_sub(start).max(u64::from(meta));
+            let retained = if tail.is_some() && cut <= u64::from(last) {
+                last_set_bit(&state.block_bitmap, cut as u32).filter(|&n| n >= meta)
+            } else {
+                Some(last)
+            };
+            if let Some(high) = retained {
+                min_blocks = min_blocks.max(start + u64::from(high) + 1);
+            }
             if cut <= u64::from(last) {
                 let cut = cut as u32;
                 lost += u64::from(popcount_bits(&state.block_bitmap, cut, len));
@@ -251,7 +280,9 @@ fn inspect(
             }
         }
     }
-    if let Some(first_block) = first_lost {
+    if let Some(first_block) = first_lost
+        && tail.is_none()
+    {
         refusals.push(ResizeRefusal::AllocatedBeyondEnd {
             first_block,
             blocks: lost,
@@ -277,10 +308,29 @@ fn inspect(
             });
         }
     }
+    let mut moves = relocate::Moves::default();
+    if let Some(tail) = tail
+        && lost > 0
+        && refusals.is_empty()
+    {
+        let budget = opts
+            .verify_opts
+            .max_bitmap_bytes
+            .saturating_sub(u64::from(old_groups) * (2 * bs + 512));
+        match relocate::Moves::prepare(dev, &mut ext, tail, lost, budget, &mut hash) {
+            Ok(actions) => {
+                min_blocks = min_blocks.max(actions.end);
+                plan.moved_blocks = lost;
+                moves = actions;
+            }
+            Err(Error::Unsupported(reason)) => refusals.push(ResizeRefusal::Unsupported { reason }),
+            Err(err) => return Err(err),
+        }
+    }
     plan.min_size = min_blocks * bs;
     plan.max_size = max_blocks * bs;
     plan.fingerprint = hash.finish();
-    Ok((plan, Some(ext)))
+    Ok((plan, Some(Prepared { ext, moves })))
 }
 
 /// Recheck the metadata and apply a plan. Grows the device if necessary
@@ -290,13 +340,14 @@ pub fn apply_resize(dev: &mut dyn BlockDevice, plan: &ExtResizePlan) -> Result<(
     resize_checked(dev, ext, plan.new_size)
 }
 
-fn checked_volume(dev: &mut dyn BlockDevice, plan: &ExtResizePlan) -> Result<Ext> {
+fn checked_volume(dev: &mut dyn BlockDevice, plan: &ExtResizePlan) -> Result<Prepared> {
     if !plan.is_feasible() {
         return Err(refusal_error("ext", &plan.refusals));
     }
     let (now, ext) = inspect(dev, plan.new_size, &plan.opts)?;
     if !now.is_feasible()
         || now.fingerprint != plan.fingerprint
+        || now.moved_blocks != plan.moved_blocks
         || (dev.total_size() != plan.device_size
             && !(plan.new_size > plan.device_size && dev.total_size() >= plan.new_size))
     {
@@ -305,7 +356,8 @@ fn checked_volume(dev: &mut dyn BlockDevice, plan: &ExtResizePlan) -> Result<Ext
     ext.ok_or_else(|| Error::InvalidArgument("ext: volume verification failed".into()))
 }
 
-fn resize_checked(dev: &mut dyn BlockDevice, mut ext: Ext, new_size: u64) -> Result<()> {
+fn resize_checked(dev: &mut dyn BlockDevice, prepared: Prepared, new_size: u64) -> Result<()> {
+    let Prepared { mut ext, moves } = prepared;
     let blocks = (new_size / u64::from(ext.layout.block_size)) as u32;
     let old = ext.layout.blocks_count;
     if blocks == old {
@@ -319,6 +371,7 @@ fn resize_checked(dev: &mut dyn BlockDevice, mut ext: Ext, new_size: u64) -> Res
         }
         ext.grow_exact(dev, blocks)?;
     } else {
+        moves.copy_data(dev, ext.layout.block_size)?;
         let layout = &mut ext.layout;
         let groups = (blocks - layout.first_data_block).div_ceil(layout.blocks_per_group);
         layout.groups.truncate(groups as usize);

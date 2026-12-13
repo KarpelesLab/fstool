@@ -114,6 +114,7 @@ pub fn resize_fs_cmd(
     dry_run: bool,
     shrink_disk: bool,
     password: Option<&str>,
+    relocate: bool,
 ) -> fstool::Result<()> {
     let target = Target::parse(image).with_password(password.map(str::to_owned));
     fstool::inspect::reject_compressed_for_mutation(&target)?;
@@ -134,7 +135,7 @@ pub fn resize_fs_cmd(
         let (apply, dev_size) = {
             let mut dev = fstool::block::open_image_read_only_with_password(&path, password)?;
             (
-                prepare_resize(dev.as_mut(), new_size, is_ext, None)?,
+                prepare_resize(dev.as_mut(), new_size, is_ext, None, relocate)?,
                 dev.total_size(),
             )
         };
@@ -221,7 +222,13 @@ pub fn resize_fs_cmd(
     }
     let apply = {
         let mut disk = fstool::block::open_image_read_only_with_password(&path, password)?;
-        prepare_resize(disk.as_mut(), new_size, is_ext, Some((index, disk_new)))?
+        prepare_resize(
+            disk.as_mut(),
+            new_size,
+            is_ext,
+            Some((index, disk_new)),
+            relocate,
+        )?
     };
     if dry_run {
         println!("dry run: nothing changed");
@@ -267,11 +274,18 @@ fn prepare_resize(
     new_size: u64,
     is_ext: bool,
     partition: Option<(usize, Option<u64>)>,
+    relocate: bool,
 ) -> fstool::Result<ApplyResize> {
+    if relocate && !is_ext {
+        return Err(fstool::Error::Unsupported(
+            "--relocate requires an ext filesystem".into(),
+        ));
+    }
     #[cfg(feature = "ext")]
     if is_ext {
         use fstool::fs::ext::resize as r;
-        let opts = r::ResizeOpts::default();
+        let mut opts = r::ResizeOpts::default();
+        opts.relocate = relocate;
         if let Some((index, disk_new)) = partition {
             let p = r::plan_resize_in_partition(dev, index, new_size, disk_new, &opts)?;
             print_part_plan(&p.partition);
@@ -338,6 +352,9 @@ fn print_ext_plan(p: &fstool::fs::ext::resize::ExtResizePlan) {
         p.new_groups,
         p.block_size,
     );
+    if p.moved_blocks != 0 {
+        println!("  relocating {} allocated blocks", p.moved_blocks);
+    }
     println!(
         "  minimum {}, maximum {}",
         human(p.min_size),

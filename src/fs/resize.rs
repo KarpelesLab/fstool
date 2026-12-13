@@ -72,7 +72,7 @@ pub enum ResizeRefusal {
         max_size: u64,
     },
     /// Allocated blocks lie at or past the new end. Shrinking past them
-    /// would mean moving data, which is not supported.
+    /// requires moving allocated blocks.
     AllocatedBeyondEnd {
         /// First allocated block in the region that would be cut off.
         first_block: u64,
@@ -143,7 +143,7 @@ impl fmt::Display for ResizeRefusal {
             } => write!(
                 f,
                 "{blocks} allocated block(s) from block {first_block} lie past the new end \
-                 (moving data is not supported)"
+                 (requires block relocation)"
             ),
             ResizeRefusal::BitmapRelocationRequired => {
                 f.write_str("the allocation bitmap lies past the new end and would have to move")
