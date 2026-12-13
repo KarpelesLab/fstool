@@ -1176,7 +1176,9 @@ fn run(cli: Cli) -> fstool::Result<()> {
                     bag.merge_cli(option)?;
                 }
                 if bag.take_str("split").is_some() {
-                    return make(&output);
+                    make(&output)?;
+                    report_output(&output, None);
+                    return Ok(());
                 }
             }
             let report = fstool::block::imageops::write_image(&output, &create_opts, comp, make)?;
@@ -2110,9 +2112,8 @@ fn convert_cmd(
     }
     dst_dev.sync()?;
     eprintln!(
-        "converted {} → {} ({} → {} bytes)",
+        "converted {} ({} → {} bytes)",
         src.display(),
-        dst.display(),
         src_size,
         dst_size
     );
@@ -2224,7 +2225,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
             if let Some(algo) = tar_input_codec(raw_src) {
                 Some(Some(algo))
             } else {
-                let bare = raw_src.split(':').next().unwrap_or(raw_src);
+                let bare = safety::strip_partition_selector(raw_src);
                 let p = std::path::Path::new(bare);
                 if p.extension()
                     .and_then(|s| s.to_str())
@@ -2237,7 +2238,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
             };
         if let Some(codec) = codec_opt {
             let raw = srcs[0].as_str();
-            let tar_path = std::path::PathBuf::from(raw.split(':').next().unwrap_or(raw));
+            let tar_path = std::path::PathBuf::from(safety::strip_partition_selector(raw));
             // Resolve the destination FS the same way the main path does;
             // a tar source defaults to ext4 when nothing else specifies one.
             let target_fs = fs_type_override
@@ -2284,7 +2285,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
     // other image. Announce the decompress, which is the dominant cost.
     let src = srcs[0].as_str();
     if let Some(algo) = tar_input_codec(src) {
-        let raw = src.split(':').next().unwrap_or(src);
+        let raw = safety::strip_partition_selector(src);
         let name = std::path::Path::new(raw)
             .file_name()
             .and_then(|n| n.to_str())
@@ -2507,14 +2508,10 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
             let written = sink.bytes_written();
             match dst_tar_codec {
                 Some(algo) => eprintln!(
-                    "repacked {src} → {} (fs: {source_kind} → tar.{}, {written} bytes plain)",
-                    dst.display(),
+                    "repacked {src} (fs: {source_kind} → tar.{}, {written} bytes plain)",
                     algo.name()
                 ),
-                None => eprintln!(
-                    "repacked {src} → {} (fs: {source_kind} → tar, {written} bytes)",
-                    dst.display()
-                ),
+                None => eprintln!("repacked {src} (fs: {source_kind} → tar, {written} bytes)"),
             }
             return Ok(());
         }
@@ -2728,10 +2725,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
             }
             None => dst_size,
         };
-        eprintln!(
-            "repacked {src} → {} (fs: {source_kind} → {target_fs_str}, {report_size} bytes)",
-            dst.display()
-        );
+        eprintln!("repacked {src} (fs: {source_kind} → {target_fs_str}, {report_size} bytes)");
         Ok(())
     })
 }
@@ -2918,15 +2912,13 @@ fn repack_tar_stream_to_tar(
     let written = sink.bytes_written();
     match dst_tar_codec {
         Some(algo) => eprintln!(
-            "repacked {} → {} (fs: tar → tar.{}, {written} bytes plain)",
+            "repacked {} (fs: tar → tar.{}, {written} bytes plain)",
             tar_path.display(),
-            dst.display(),
             algo.name()
         ),
         None => eprintln!(
-            "repacked {} → {} (fs: tar → tar, {written} bytes)",
+            "repacked {} (fs: tar → tar, {written} bytes)",
             tar_path.display(),
-            dst.display()
         ),
     }
     Ok(())
@@ -3027,14 +3019,10 @@ fn repack_layered_to_dst(
         let written = sink.bytes_written();
         match dst_tar_codec {
             Some(algo) => eprintln!(
-                "repacked layered → {} (fs: layered → tar.{}, {written} bytes plain)",
-                dst.display(),
+                "repacked layered (fs: layered → tar.{}, {written} bytes plain)",
                 algo.name()
             ),
-            None => eprintln!(
-                "repacked layered → {} (fs: layered → tar, {written} bytes)",
-                dst.display()
-            ),
+            None => eprintln!("repacked layered (fs: layered → tar, {written} bytes)"),
         }
         return Ok(());
     }
@@ -3231,10 +3219,7 @@ fn repack_layered_to_dst(
             dst_size
         }
     };
-    eprintln!(
-        "repacked layered → {} (fs: layered → {lower}, {report_size} bytes)",
-        dst.display()
-    );
+    eprintln!("repacked layered (fs: layered → {lower}, {report_size} bytes)");
     Ok(())
 }
 
@@ -3557,9 +3542,8 @@ fn repack_tar_stream_to_fs(
     };
 
     eprintln!(
-        "repacked {} → {} (fs: tar → {lower}, {report_size} bytes)",
+        "repacked {} (fs: tar → {lower}, {report_size} bytes)",
         tar_path.display(),
-        dst.display()
     );
     Ok(())
 }
@@ -3657,7 +3641,7 @@ fn open_decoded_stream(
     src: &str,
     algo: fstool::compression::Algo,
 ) -> fstool::Result<Box<dyn std::io::Read>> {
-    let p = std::path::Path::new(src.split(':').next().unwrap_or(src));
+    let p = std::path::Path::new(safety::strip_partition_selector(src));
     let file = std::fs::File::open(p)?;
     let buffered: Box<dyn std::io::Read> =
         Box::new(std::io::BufReader::with_capacity(64 * 1024, file));
@@ -3670,14 +3654,7 @@ fn open_tar_stream_reader(
     path: &str,
     algo: Option<fstool::compression::Algo>,
 ) -> fstool::Result<fstool::fs::tar::TarStreamReader<Box<dyn std::io::Read>>> {
-    // Only strip a `:N` partition suffix where N is purely numeric — a
-    // Windows path like `C:\foo\src.tar` must keep its drive-letter colon.
-    let p = match path.rsplit_once(':') {
-        Some((head, tail)) if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) => {
-            std::path::Path::new(head)
-        }
-        _ => std::path::Path::new(path),
-    };
+    let p = std::path::Path::new(safety::strip_partition_selector(path));
     let file = std::fs::File::open(p)?;
     let buffered: Box<dyn std::io::Read> =
         Box::new(std::io::BufReader::with_capacity(64 * 1024, file));
@@ -3949,7 +3926,7 @@ fn open_tar_stream_index(
 /// when the source isn't codec-wrapped.
 #[cfg(feature = "tar")]
 fn open_decoded_stream_plain(image: &str) -> fstool::Result<Box<dyn std::io::Read>> {
-    let p = std::path::Path::new(image.split(':').next().unwrap_or(image));
+    let p = std::path::Path::new(safety::strip_partition_selector(image));
     let file = std::fs::File::open(p)?;
     Ok(Box::new(std::io::BufReader::with_capacity(64 * 1024, file)))
 }
@@ -4915,8 +4892,7 @@ fn create_ext(
             populate,
         )?;
         eprintln!(
-            "wrote {} ({} bytes, {fs_kind}, grows on demand{}{}, {} inodes, {} blocks)",
-            output.display(),
+            "formatted {} bytes ({fs_kind}, grows on demand{}{}, {} inodes, {} blocks)",
             done.bytes,
             if done.sparse { ", sparse" } else { "" },
             if is_device { ", block device" } else { "" },
@@ -4966,8 +4942,7 @@ fn create_ext(
     ext.flush(dev.as_mut())?;
     dev.sync()?;
     eprintln!(
-        "wrote {} ({} bytes, {fs_kind}{}{}, {} inodes, {} blocks)",
-        output.display(),
+        "formatted {} bytes ({fs_kind}{}{}, {} inodes, {} blocks)",
         final_size,
         if format_opts.sparse { ", sparse" } else { "" },
         if is_device { ", block device" } else { "" },
@@ -5151,8 +5126,7 @@ fn create_fat(
     fat.flush(dev.as_mut())?;
     dev.sync()?;
     eprintln!(
-        "wrote {} ({} bytes, {name}{}, label {:?})",
-        output.display(),
+        "formatted {} bytes ({name}{}, label {:?})",
         bytes,
         if is_device { ", block device" } else { "" },
         label_str
@@ -5186,8 +5160,7 @@ fn create_exfat(
     exfat.flush(dev.as_mut())?;
     dev.sync()?;
     eprintln!(
-        "wrote {} ({} bytes, exfat{})",
-        output.display(),
+        "formatted {} bytes (exfat{})",
         bytes,
         if is_device { ", block device" } else { "" }
     );
@@ -5305,16 +5278,14 @@ where
         }
         cut_volumes(output, &vols)?;
         eprintln!(
-            "wrote {} ({} bytes, {label}, {} volumes)",
-            output.display(),
+            "formatted {} bytes ({label}, {} volumes)",
             final_len,
             vols.len()
         );
         return Ok(());
     }
     eprintln!(
-        "wrote {} ({} bytes, {label}{})",
-        output.display(),
+        "formatted {} bytes ({label}{})",
         final_len,
         if is_device { ", block device" } else { "" }
     );
@@ -5344,7 +5315,7 @@ where
 fn cut_volumes(output: &std::path::Path, ranges: &[(u64, u64)]) -> fstool::Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
     let volume_path = |n: usize| output.with_extension(format!("z{n:02}"));
-    let mut src = std::fs::File::open(output)?;
+    let mut src = fstool::block::LockedFile::open(output, false)?;
     let mut buf = vec![0u8; 1 << 20];
     let mut copy_range =
         |dst: &mut std::fs::File, (start, end): (u64, u64)| -> fstool::Result<()> {
@@ -5359,7 +5330,7 @@ fn cut_volumes(output: &std::path::Path, ranges: &[(u64, u64)]) -> fstool::Resul
             Ok(())
         };
     for (i, &range) in ranges[..ranges.len() - 1].iter().enumerate() {
-        let mut f = std::fs::File::create(volume_path(i + 1))?;
+        let mut f = fstool::block::LockedFile::create(volume_path(i + 1))?;
         copy_range(&mut f, range)?;
         f.sync_all()?;
     }
@@ -5367,14 +5338,15 @@ fn cut_volumes(output: &std::path::Path, ranges: &[(u64, u64)]) -> fstool::Resul
     // rename over.
     let tmp = output.with_extension("zip.part");
     {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = fstool::block::LockedFile::create_new(&tmp)?;
         copy_range(&mut f, ranges[ranges.len() - 1])?;
         f.sync_all()?;
     }
-    drop(src);
     std::fs::rename(&tmp, output)?;
+    drop(src);
     let mut n = ranges.len();
     while volume_path(n).exists() {
+        let _old = fstool::block::LockedFile::open(volume_path(n), false)?;
         std::fs::remove_file(volume_path(n))?;
         n += 1;
     }
@@ -5396,7 +5368,7 @@ fn truncate_output_file(
     {
         return Ok(());
     }
-    let f = std::fs::OpenOptions::new().write(true).open(output)?;
+    let f = fstool::block::LockedFile::open(output, false)?;
     f.set_len(len)?;
     Ok(())
 }

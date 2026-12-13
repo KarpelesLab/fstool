@@ -1558,8 +1558,15 @@ mod tests {
             size = "16MiB"
         "#;
         let spec = Spec::parse(toml).unwrap();
-        let err = build(&spec, std::path::Path::new("/tmp/fstool-test-unused.img")).unwrap_err();
-        assert!(matches!(err, crate::Error::InvalidArgument(_)));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unused.img");
+        let err = build(&spec, &path).unwrap_err();
+        assert!(
+            matches!(&err, crate::Error::InvalidArgument(msg) if msg.contains("last partition")),
+            "{err}"
+        );
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

@@ -538,7 +538,12 @@ fn repack_autogrow_and_ext_options() {
     assert_eq!(cat(&dst, "/layer"), b"top");
     #[cfg(feature = "tar")]
     if have("tar") {
-        let tarball = tmp.path().join("src.tar");
+        // Keep embedded colons, including Windows drive letters, intact.
+        let tarball = tmp.path().join(if cfg!(windows) {
+            "src.tar"
+        } else {
+            "src:01.tar"
+        });
         let st = Command::new("tar")
             .arg("-cf")
             .arg(&tarball)
