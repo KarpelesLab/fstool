@@ -2,8 +2,9 @@
 //!
 //! Supports reading and writing v2 and v3 images, including compressed
 //! clusters, backing files, and (behind the `qcow2-crypto` feature)
-//! encrypted images. Snapshots, external data files and extended L2
-//! entries error with [`crate::Error::Unsupported`] on open.
+//! encrypted images. Internal snapshots permit only a read-only open of
+//! the active image. External data files and extended L2 entries are
+//! unsupported.
 //!
 //! ## Layout
 //!
@@ -407,6 +408,11 @@ impl Qcow2Backend {
     /// The backing file's declared format, if the header said.
     pub fn backing_format(&self) -> Option<&str> {
         self.backing_format.as_deref()
+    }
+
+    /// An unmapped byte at or beyond this offset always reads as zero.
+    fn backing_size(&self) -> u64 {
+        self.backing.as_ref().map_or(0, |base| base.total_size())
     }
 
     /// Format a fresh qcow2 v3 image at `path`. The file is created
@@ -866,12 +872,10 @@ impl Qcow2Backend {
             // 8 GiB on disk: `Ext::format_with` calls `dev.zero_range`
             // across the whole image before formatting.
             //
-            // With a backing file an unallocated cluster does NOT read as
-            // zero — it reads through — so the shortcut would silently
-            // fail to erase what the backing file holds. The ZERO-flagged
-            // case is the same shortcut, already recorded on disk.
+            // Below the backing file's end the shortcut would silently
+            // fail to erase what the backing file holds.
             let reads_as_zero = match mapping {
-                Mapping::Unallocated => self.backing.is_none(),
+                Mapping::Unallocated => offset >= self.backing_size(),
                 Mapping::Zero { .. } => true,
                 _ => false,
             };
@@ -1326,7 +1330,9 @@ impl Qcow2Backend {
                         // The overlay may be larger than its base; past the
                         // base's end there is nothing to read, so zeros.
                         let avail = backing_size.saturating_sub(at).min(take as u64) as usize;
-                        backing.read_at(at, &mut chunk[..avail])?;
+                        if avail != 0 {
+                            backing.read_at(at, &mut chunk[..avail])?;
+                        }
                         chunk[avail..].fill(0);
                     }
                     None => chunk.fill(0),
@@ -1451,11 +1457,11 @@ impl BlockDevice for Qcow2Backend {
         self.write_virtual(offset, buf)
     }
 
-    /// Growable when writable, free of internal snapshots (those already
-    /// refuse a writable open) and without a backing file: over one, the
-    /// added range would read through to the base instead of as zeros.
+    /// Only grow an overlay that already covers its entire backing image.
+    /// A shorter overlay could expose hidden backing bytes in the new
+    /// range, violating the zero-fill guarantee of `grow_to`.
     fn can_grow(&self) -> bool {
-        !self.read_only && self.backing.is_none()
+        !self.read_only && self.header.size >= self.backing_size()
     }
 
     /// The format's limit, for a growable image: the most a maximal L1
@@ -1474,7 +1480,8 @@ impl BlockDevice for Qcow2Backend {
         }
         if !self.can_grow() {
             return Err(crate::Error::Unsupported(
-                "qcow2: only a writable image without a backing file can grow".into(),
+                "qcow2: growth requires a writable image at least as large as its backing file"
+                    .into(),
             ));
         }
         let cs = self.cluster_size;
@@ -1556,9 +1563,8 @@ impl BlockDevice for Qcow2Backend {
             let phys = match mapping {
                 // Already reads as zeros — the flag says so.
                 Mapping::Zero { .. } => None,
-                // No backing file: an unallocated cluster already reads as
-                // zeros, so there is nothing to do and nothing to allocate.
-                Mapping::Unallocated if self.backing.is_none() => None,
+                // Includes the partial cluster at the old end on growth.
+                Mapping::Unallocated if cur >= self.backing_size() => None,
                 // Over a backing file it has to be shadowed.
                 Mapping::Unallocated if in_cluster == 0 && take == cs => {
                     self.mark_zero_cluster(cluster_start)?;
@@ -1824,6 +1830,69 @@ mod tests {
         drop(q);
         let ro = Qcow2Backend::open_read_only(tmp.path()).unwrap();
         assert!(!ro.can_grow());
+    }
+
+    #[test]
+    fn grow_overlay_past_raw_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base.raw");
+        let path = dir.path().join("child.qcow2");
+        // EOF inside a cluster. Growing across it should need no copy,
+        // but a later partial write must preserve the inherited prefix.
+        let old = 4608;
+        let data = vec![0x44; old];
+        std::fs::write(&base, &data).unwrap();
+        let mut q = Qcow2Backend::create_with_backing(
+            &path,
+            0,
+            4096,
+            Some((Path::new("base.raw"), Some("raw"))),
+        )
+        .unwrap();
+        assert!(q.can_grow());
+        assert!(q.max_size().is_some());
+        let initial = q.file_len;
+        q.grow_to(16384).unwrap();
+        q.zero_range(old as u64, 8192).unwrap();
+        q.write_at(8192, &[0; 4096]).unwrap();
+        assert_eq!(q.file_len, initial);
+        let mut buf = vec![0xff; 16384];
+        q.read_at(0, &mut buf).unwrap();
+        assert_eq!(&buf[..old], &data);
+        assert!(buf[old..].iter().all(|&b| b == 0));
+        q.write_at(5000, b"after").unwrap();
+        q.sync().unwrap();
+        drop(q);
+        let mut q = Qcow2Backend::open(&path).unwrap();
+        q.grow_to(32768).unwrap();
+        let mut expected = data.clone();
+        expected.resize(32768, 0);
+        expected[5000..5005].copy_from_slice(b"after");
+        buf.resize(32768, 0xff);
+        q.read_at(0, &mut buf).unwrap();
+        assert_eq!(buf, expected);
+        assert_eq!(std::fs::read(base).unwrap(), data);
+    }
+
+    #[test]
+    fn short_overlay_cannot_grow_into_hidden_backing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("child.qcow2");
+        std::fs::write(dir.path().join("base"), [0x55; 16384]).unwrap();
+        let mut q = Qcow2Backend::create_with_backing(
+            &path,
+            4096,
+            4096,
+            Some((Path::new("base"), Some("raw"))),
+        )
+        .unwrap();
+        assert!(!q.can_grow());
+        assert_eq!(q.max_size(), None);
+        assert!(matches!(
+            q.grow_to(32768),
+            Err(crate::Error::Unsupported(_))
+        ));
+        assert_eq!(q.total_size(), 4096);
     }
 
     /// A small `qemu-img check` over the raw file: every cluster the
