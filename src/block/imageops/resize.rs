@@ -147,25 +147,19 @@ fn resize_raw(path: &Path, new_size: u64, shrink: ShrinkData) -> Result<Containe
             "resize: a block device's size is not the container's to change".into(),
         ));
     }
-    let old_size = std::fs::metadata(path)?.len();
-    let mut discarded = false;
-    if new_size < old_size {
-        let mut dev = crate::block::FileBackend::open_read_only(path)?;
-        if tail_has_data(&mut dev, new_size, old_size)? {
-            if shrink == ShrinkData::RequireZero {
-                return Err(crate::Error::InvalidArgument(format!(
-                    "resize: {} holds nonzero data past {new_size} bytes; refusing to drop it \
-                     (ShrinkData::Discard / --discard drops it — and truncates any filesystem \
-                     or partition table living there)",
-                    path.display()
-                )));
-            }
-            discarded = true;
-        }
+    use crate::block::BlockDevice;
+    let mut dev = crate::block::FileBackend::open(path)?;
+    let old_size = dev.total_size();
+    let discarded = new_size < old_size && tail_has_data(&mut dev, new_size, old_size)?;
+    if discarded && shrink == ShrinkData::RequireZero {
+        return Err(crate::Error::InvalidArgument(format!(
+            "resize: {} holds nonzero data past {new_size} bytes; refusing to drop it \
+             (ShrinkData::Discard / --discard drops it — and truncates any filesystem \
+             or partition table living there)",
+            path.display()
+        )));
     }
-    let f = std::fs::OpenOptions::new().write(true).open(path)?;
-    f.set_len(new_size)?;
-    f.sync_all()?;
+    dev.finish_resize(new_size)?;
     Ok(ContainerResizeReport {
         kind: super::ImageKind::Raw,
         old_size,

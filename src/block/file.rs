@@ -289,6 +289,19 @@ impl FileBackend {
         })
     }
 
+    /// Resize a regular file under the same exclusive lock used for the
+    /// tail scan. Consume the handle so no cached geometry survives.
+    pub(crate) fn finish_resize(self, new_size: u64) -> Result<()> {
+        if !self.can_grow() {
+            return Err(crate::Error::Unsupported(
+                "resize: expected a writable regular file".into(),
+            ));
+        }
+        self.file.set_len(new_size)?;
+        self.file.sync_all()?;
+        Ok(())
+    }
+
     /// Whether this backend was opened read-only.
     pub fn is_read_only(&self) -> bool {
         self.read_only

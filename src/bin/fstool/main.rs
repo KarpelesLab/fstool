@@ -2296,9 +2296,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
     // Open the source once and walk it; the source FS stays open across
     // the destination build so we stream each file straight through
     // without ever touching the host filesystem.
-    // Repack can replay an internal ext journal onto the source, so it
-    // needs the writable variant even though the file walk only reads.
-    fstool::inspect::with_target_device_read_only_recovered(&src_target, |src_dev, replayed| {
+    fstool::inspect::with_repack_source(&src_target, |src_dev, replayed| {
         if replayed {
             note_recovered_view(&src_target);
         }
@@ -2306,17 +2304,6 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
             src_dev,
             src_target.password.as_deref(),
         )?;
-        // For ext sources with INCOMPAT_RECOVER / s_start != 0,
-        // replay the journal onto the source so we read the
-        // post-recovery state (anything still pending in the log
-        // would otherwise be lost from the repack output).
-        // (Irrefutable when ext is the only filesystem compiled in — the
-        // `if let` is still the right shape for every other build.)
-        #[cfg(feature = "ext")]
-        #[allow(irrefutable_let_patterns)]
-        if let fstool::inspect::AnyFs::Ext(ext) = src_fs {
-            let _ = ext.replay_pending_journal(src_dev)?;
-        }
         let source_kind = src_fs.kind_string();
         let src_total = src_dev.total_size();
 

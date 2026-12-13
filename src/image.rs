@@ -315,7 +315,7 @@ fn check_journal_path(journal: &Path) -> Result<()> {
 /// Drop attempts to close on a normal return, skipping it on panic.
 ///
 /// Keep the path stable and exclude other writers, including mounts and
-/// CLI tools. On Unix, handles take nonblocking advisory file locks, shared
+/// CLI tools. On Unix and Windows, handles take nonblocking advisory file locks, shared
 /// for readers and qcow2 backing files, exclusive for the writer. Other
 /// platforms rely on the caller for exclusion. Backing files must remain
 /// unchanged and available even after a child closes.

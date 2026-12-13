@@ -810,7 +810,6 @@ fn detect_fs_recognises_every_flavour() {
             kind.as_str()
         );
         // And the opened volume reports the real flavour.
-        let mut dev = FileBackend::open(img.path()).unwrap();
         assert_eq!(
             fstool::inspect::AnyFs::open(&mut dev)
                 .unwrap()

@@ -1959,6 +1959,28 @@ where
     })
 }
 
+/// Open a repack source with shared locks. Committed ext journal
+/// transactions are applied to a private view so repacking an ancestor
+/// cannot modify a live descendant. The boolean reports whether the
+/// sibling external journal was needed, as in
+/// [`with_target_device_read_only_recovered`].
+pub fn with_repack_source<F, R>(target: &Target, op: F) -> Result<R>
+where
+    F: FnOnce(&mut dyn BlockDevice, bool) -> Result<R>,
+{
+    with_target_device_read_only_recovered(target, |dev, external| {
+        #[cfg(feature = "ext")]
+        if !external && ext_journal_state(dev).is_ok_and(|state| state.internal) {
+            let mut view = CowOverlay::new(OverlayBase::Borrowed(dev));
+            let mut ext = Ext::open(&mut view)?;
+            if ext.replay_pending_journal(&mut view)? {
+                return op(&mut view, false);
+            }
+        }
+        op(dev, external)
+    })
+}
+
 /// Run `op` on a read view of `dev` in which committed transactions of an
 /// external ext journal have been replayed.
 ///
@@ -2048,6 +2070,8 @@ pub(crate) fn require_settled_ext(
 #[cfg(any(feature = "ext", feature = "qcow2"))]
 #[derive(Default)]
 pub(crate) struct ExtJournalState {
+    #[cfg(feature = "ext")]
+    internal: bool,
     pub external: bool,
     pub needs_recovery: bool,
 }
@@ -2072,6 +2096,8 @@ pub(crate) fn ext_journal_state(dev: &mut dyn BlockDevice) -> Result<ExtJournalS
     const RECOVER: u32 = 0x0004;
     const JOURNAL_DEV: u32 = 0x0008;
     Ok(ExtJournalState {
+        #[cfg(feature = "ext")]
+        internal: compat & HAS_JOURNAL != 0 && incompat & JOURNAL_DEV == 0 && journal_inum != 0,
         external: compat & HAS_JOURNAL != 0 && incompat & JOURNAL_DEV == 0 && journal_inum == 0,
         needs_recovery: incompat & RECOVER != 0,
     })

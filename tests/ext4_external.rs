@@ -1341,8 +1341,9 @@ fn ext4_repack_replays_pending_journal() {
         assert_eq!(&buf[..4], b"OLD\n");
     }
 
-    // ── Repack via the CLI; the source-open path now triggers
-    //    replay_pending_journal before walking the source.
+    // Repack may share a read lock with a live snapshot. Replay must
+    // affect the destination without changing the source.
+    let mut ancestor = FileBackend::open_read_only(src_tmp.path()).unwrap();
     let dst = NamedTempFile::new().unwrap();
     let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_fstool"));
     let out = Command::new(&bin)
@@ -1358,7 +1359,12 @@ fn ext4_repack_replays_pending_journal() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // ── Destination's marker.txt must reflect the replayed value.
+    let mut original = [0; 4];
+    ancestor
+        .read_at(marker_phys as u64 * bs as u64, &mut original)
+        .unwrap();
+    assert_eq!(&original, b"OLD\n");
+    // Destination contains the replayed value.
     use std::io::Read;
     let mut dst_dev = FileBackend::open(dst.path()).unwrap();
     let dst_ext = Ext::open(&mut dst_dev).unwrap();

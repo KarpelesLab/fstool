@@ -33,6 +33,13 @@ fn regular_file_aliases_are_locked_before_truncation() -> Result<()> {
 
     let mut reader = FileBackend::open_read_only(&path)?;
     let other = FileBackend::open_read_only(&alias)?;
+    for size in [2048, 8192] {
+        assert_locked(fstool::block::imageops::resize_container(
+            &path,
+            size,
+            &Default::default(),
+        ));
+    }
     assert_locked(FileBackend::create(&path, 1));
     drop(other);
     assert_locked(FileBackend::open(&alias));
