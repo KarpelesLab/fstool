@@ -2,9 +2,10 @@
 //!
 //! Supports reading and writing v2 and v3 images, including compressed
 //! clusters, backing files, and (behind the `qcow2-crypto` feature)
-//! encrypted images. Internal snapshots permit only a read-only open of
-//! the active image. External data files and extended L2 entries are
-//! unsupported.
+//! encrypted images. Images with internal snapshots support read-only
+//! access to the active disk and individual saved disks. See
+//! [`Qcow2Backend::internal_snapshots`] and [`Qcow2Backend::open_internal_snapshot`].
+//! External data files and extended L2 entries are unsupported.
 //!
 //! ## Layout
 //!
@@ -65,6 +66,7 @@ pub mod compress;
 pub mod crypto;
 mod digest;
 pub mod header;
+mod internal;
 pub mod l1l2;
 pub mod reclaim;
 pub mod refcount;
@@ -72,6 +74,7 @@ mod resize;
 mod snapshot;
 
 pub use digest::ParentDigest;
+pub use internal::InternalSnapshot;
 pub use reclaim::{ReclaimOpts, ReclaimReport, ReclaimStats, reclaim};
 pub use snapshot::{ChangeSet, LayerInfo};
 
@@ -914,18 +917,7 @@ impl Qcow2Backend {
         // first, `refcount_table_offset` and `refcount_table_clusters` in
         // one write (header offsets 48 and 56), as qemu does.
         if let Some(old) = moved {
-            let mut fields = [0u8; 12];
-            fields[..8].copy_from_slice(&self.refcount.table_offset.to_be_bytes());
-            fields[8..].copy_from_slice(&self.refcount.table_clusters.to_be_bytes());
-            crate::block::file::pwrite_all(&self.file, &fields, 48)?;
-            self.file.sync_data()?;
-            self.header.refcount_table_offset = self.refcount.table_offset;
-            self.header.refcount_table_clusters = self.refcount.table_clusters;
-            self.refcount.release_range(
-                &mut self.file,
-                old.old_offset,
-                u64::from(old.old_clusters) * cs,
-            )?;
+            self.commit_refcount_move(old)?;
         }
 
         // Then `l1_size` and `l1_table_offset`, adjacent at offsets 36 and
@@ -947,6 +939,24 @@ impl Qcow2Backend {
                 .release_range(&mut self.file, old_offset, u64::from(old_size) * 8)?;
         }
         self.refcount.flush(&mut self.file)?;
+        Ok(())
+    }
+
+    // Requires the new table and its blocks to have been flushed and synced.
+    fn commit_refcount_move(&mut self, old: refcount::TableMove) -> Result<()> {
+        let cs = self.cluster_size;
+        let mut fields = [0u8; 12];
+        fields[..8].copy_from_slice(&self.refcount.table_offset.to_be_bytes());
+        fields[8..].copy_from_slice(&self.refcount.table_clusters.to_be_bytes());
+        crate::block::file::pwrite_all(&self.file, &fields, 48)?;
+        self.file.sync_data()?;
+        self.header.refcount_table_offset = self.refcount.table_offset;
+        self.header.refcount_table_clusters = self.refcount.table_clusters;
+        self.refcount.release_range(
+            &mut self.file,
+            old.old_offset,
+            u64::from(old.old_clusters) * cs,
+        )?;
         Ok(())
     }
 

@@ -27,7 +27,32 @@ impl DigestArgs {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum InternalAction {
+    /// List saved disks without opening backing files.
+    List {
+        image: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Save the first disk-only snapshot. fstool then opens the image read-only.
+    Create { image: PathBuf, name: String },
+    /// Extract a saved disk to a new standalone raw or qcow2 image.
+    Export {
+        image: PathBuf,
+        #[arg(value_name = "NAME_OR_ID")]
+        selector: String,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum Action {
+    /// Manage internal snapshots stored inside a qcow2 image.
+    Internal {
+        #[command(subcommand)]
+        action: InternalAction,
+    },
     /// Show the current image, its parent and each older ancestor in order.
     List {
         image: PathBuf,
@@ -100,6 +125,41 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
 
 pub fn run(action: Action) -> Result<()> {
     match action {
+        Action::Internal { action } => match action {
+            InternalAction::List { image, json } => {
+                let snapshots = Qcow2Backend::internal_snapshots(image)?;
+                if json {
+                    return print_json(&snapshots);
+                }
+                for saved in snapshots {
+                    println!(
+                        "ID {:?}  {:?}  {} bytes  created {}.{:09}  VM state {} bytes",
+                        saved.id,
+                        saved.name,
+                        saved.virtual_size,
+                        saved.date_sec,
+                        saved.date_nsec,
+                        saved.vm_state_size
+                    );
+                }
+            }
+            InternalAction::Create { image, name } => {
+                let saved = Qcow2Backend::create_internal_snapshot(&image, &name)?;
+                println!(
+                    "Saved {:?} (ID {:?}). fstool now opens {} read-only.",
+                    saved.name,
+                    saved.id,
+                    image.display()
+                );
+            }
+            InternalAction::Export {
+                image,
+                selector,
+                output,
+            } => {
+                Qcow2Backend::export_internal_snapshot(image, &selector, output)?;
+            }
+        },
         Action::List { image, json } => {
             let chain = Qcow2Backend::inspect_chain(image)?;
             if json {
