@@ -12,7 +12,8 @@ and round-tripping between formats — all from a TOML spec or directly from
 the command line.
 
 fstool ships as a Rust library (`fstool`) plus a thin CLI binary (`fstool`).
-Public API is **unstable** until v0.5.
+The Rust API is pre-1.0. See the [roadmap](ROADMAP.md) for current work
+and the [image API](#rust-api) for growing ext4 images and snapshots.
 
 ```sh
 cargo install fstool
@@ -132,7 +133,7 @@ through xattrs under `user.ntfs.*` and `system.ntfs_security`.
 | Command       | What it does                                                            |
 |---------------|-------------------------------------------------------------------------|
 | `create`      | Build a bare image of any supported FS (`-t ext4` / `fat12` / `fat16` / `fat32` / `xfs` / `hfs+` / `ntfs` / `f2fs` / `littlefs` / `squashfs` / `cramfs` / `iso` / `apfs` / `exfat` / `grf` / `zip` / `7z` / `cpio` / `ar`) from a host directory tree. FS-specific knobs go through `-O key=val,key=val`; ext's `-O autogrow=true` starts minimal and grows the image as the tree is copied in. |
-| `build`       | Build from a TOML spec — bare FS or a partitioned disk image.           |
+| `build`       | Build a bare filesystem or partitioned disk from TOML with optional encryption or qcow2 backing. |
 | `info`        | Print partition table (whole-disk) or FS summary + root listing. For ext, also says whether the image grows on demand and whether it still references an external journal. |
 | `ls`          | List a directory inside an image; `-R` walks subdirectories recursively. |
 | `cat`         | Stream a file's bytes out of an image to stdout. `--rsrc` streams the resource fork (HFS / HFS+). |
@@ -143,6 +144,8 @@ through xattrs under `user.ntfs.*` and `system.ntfs_security`.
 | `snapshot`    | Preserve a closed raw or qcow2 image as the parent of a new writable qcow2 overlay. See [qcow2 snapshots with growing ext4](#qcow2-snapshots-with-growing-ext4). |
 | `shell`       | SFTP-style REPL — `ls cd pwd cat put get rm mkdir info` (`get` copies a file/dir out of the image to the host — the inverse of `put`), plus `find` (name/type/mtime filters, `-sort`/`-limit` for e.g. the N newest files) and `grep` (`-i`/`-n`/`-r`/`-v`/`-l`/`-c`; binary matches print as `hexdump -C`). Ctrl-C cancels a running `find`/`grep` without leaving the shell. `--with-cache` preloads all inodes into RAM so `find`/`ls` are instant; `--ro` browses read-only (incl. tar/ISO/SquashFS). On a TTY it has line editing + ↑/↓ command history (rustyline). |
 | `convert`     | Byte-level raw ↔ qcow2 conversion with optional growth. Flattens a qcow2 backing chain into an independent image by default. |
+| `compact`     | Release all-zero qcow2 clusters or Apple sparse image bands. |
+| `reclaim`     | Find unused space on clean filesystems inside qcow2 and Apple sparse images. Use `-n` for a preview. See [Reclaiming qcow2 space](#reclaiming-qcow2-space). |
 | `check`       | Read-only filesystem check (`fsck -n`) with structured, bounded diagnostics; exits nonzero on errors. HFS+ / HFSX / FAT12/16/32. |
 | `resize-fs`   | Grow or shrink an HFS+ / HFSX filesystem — and with `IMG:N` its GPT / MBR / APM partition, keeping neighbours and GUIDs. Plans first (typed refusal reasons), `--dry-run` stops there. |
 | `repack`      | Walk one or more source FSes, merge bottom→top with whiteouts, rebuild into a fresh image. `-O key=val` passes ext format options to an ext destination (an image that grows on demand is refused: make it with `create`). |
@@ -354,6 +357,34 @@ shadows the base all-or-nothing — and zeroing a range over a base sets the
 v3 ZERO flag rather than leaving the base showing through. Chains nest
 (`MAX_BACKING_DEPTH` = 32) and a cycle is refused rather than followed.
 Cross-checked against `qemu-img check` and `qemu-io` in both directions.
+
+### Container options for TOML builds
+
+`fstool build` accepts the same container options for a bare filesystem
+and for a partitioned disk. Pass them at runtime to keep secrets out of
+the spec. The equivalent Rust function is
+`fstool::spec::build_with_options(&spec, path, &create_opts)`.
+`spec::build` uses the default `block::CreateOpts`.
+
+```sh
+fstool build root.toml -o secret.qcow2 --encrypt --password-file pw
+fstool build root.toml -o overlay.qcow2 --cluster-size 32KiB \
+    --backing base.raw --backing-format raw
+```
+
+Use a power of two from 512 bytes to 2 MiB for qcow2 clusters. The default
+is 64 KiB. A growing filesystem with a backing file and no initial size
+inherits the parent's virtual capacity. Formatting an overlay writes new
+filesystem metadata. To preserve the existing tree, use `snapshot`.
+A byte-for-byte `convert` explicitly masks zero regions and any extension
+requested with `--size`, even when the parent has nonzero data there.
+
+Encryption and backing files are mutually exclusive. The qcow2
+`--compress` writer produces a standalone plaintext image, so combining
+it with `--encrypt` or `--backing` fails before the output is created.
+Streaming tar output and split ZIP volumes require plain file destinations.
+When rebuilding from an image, choose a fresh path outside the source
+and its backing chain. A parent has no record of its children.
 
 ### Encryption
 
@@ -619,9 +650,9 @@ fstool create -t ext4 -O autogrow=true,blocks_per_group=256,inodes_per_group=16 
 | `inodes_per_group` | Inodes per group (default one per 16 KiB of group, mke2fs's ratio). |
 
 In a TOML spec put the same keys in `[filesystem.options]`. `--size` (or
-a spec `size`) is room the image *starts* with, not a cap. On a block
-device, a partition, or an encrypted (LUKS) container — none of which can
-grow — the volume grows inside the space it has.
+a spec `size`) reserves initial room. On a block device, a partition,
+or a raw LUKS volume, growth stops at the container boundary. Supply an
+initial size for raw LUKS. An encrypted qcow2 can extend as it grows.
 
 The result is a standard ext2 / ext4 that the Linux kernel and e2fsprogs
 accept: `meta_bg` from the first descriptor block on (`s_first_meta_bg =
@@ -732,6 +763,59 @@ with the path adjusted to your project.
 [dependencies]
 fstool = { path = "../fstool", default-features = false, features = ["ext", "qcow2"] }
 ```
+
+For a whole ext filesystem, `fstool::Image` owns the device and the journal
+session. Creation defaults to a growing ext4 volume with 4 KiB blocks.
+`create` and `snapshot` require fresh output paths. The extension selects raw
+or qcow2 on creation, or you can specify `.raw()` or `.qcow2()` explicitly.
+
+```rust
+use fstool::{Image, Result};
+
+fn main() -> Result<()> {
+    let mut base = Image::builder()
+        .ext4()
+        .autogrow(true)
+        .max_size(512 << 20)
+        .qcow2()
+        .create("base.qcow2")?;
+    base.mkdir("/etc")?;
+    base.write("/etc/hostname", b"base\n")?;
+
+    // Settle the parent and continue writing through the returned child.
+    let mut work = base.snapshot("work.qcow2")?;
+    work.write("/etc/hostname", b"work\n")?;
+    work.close()?;
+
+    let mut saved = Image::open_read_only("base.qcow2")?;
+    assert_eq!(saved.read("/etc/hostname")?, b"base\n");
+    Ok(())
+}
+```
+
+Run [the complete example](examples/image.rs) in a temporary directory with
+`cargo run --example image --no-default-features --features ext,qcow2`.
+
+- `Image::open` edits an existing unencrypted raw or qcow2 ext2/3/4
+  image. `Image::open_read_only` refuses pending journal recovery. Keep
+  any `IMAGE.journal` beside its image and reopen for writing to recover.
+- For large files, use the seekable `open_file` and `open_file_rw` handles.
+  Flush and release a writer before calling `image.flush()` for durability.
+  `image.close()` also detaches the temporary journal and reports errors.
+  A failed in-place write may leave a partial file.
+- `max_size` caps virtual bytes, including filesystem metadata, for this
+  handle and children created through it. **Reapply the cap on reopen**
+  with `Image::builder().max_size(bytes).open(path)`. Use `statfs()`,
+  `virtual_size()` and `growth_limit()` to inspect capacity. Host usage
+  also includes qcow2 metadata and any external journal. For a fixed volume
+  use `.autogrow(false).max_size(bytes)` with at least 8 MiB.
+- `snapshot` consumes the handle even on failure. To branch again, open
+  the parent read-only. Keep every ancestor immutable while any child
+  depends on it. On Unix, advisory locks coordinate `Image` users. Keep
+  CLI tools, mounts and other writers away from open images. On other
+  platforms the caller coordinates all access.
+
+### Working directly with the block device
 
 This example starts with fresh names. `Qcow2Backend::create` truncates
 an existing file. `create_snapshot` refuses an existing destination.
@@ -880,7 +964,8 @@ size and leaves the new range sparse. Reads beyond the parent's end
 return zeros. Changes to inherited clusters copy data into the child at
 64 KiB granularity by default. Physical usage includes metadata and
 copied clusters. Removing files frees ext blocks for reuse and leaves the
-virtual size unchanged. qcow2 currently retains allocated host clusters.
+virtual size unchanged. Whole freed clusters can also be returned to
+the host as described below.
 
 The high-level constructor creates qcow2 v3 children. For custom cluster
 sizes or explicit backing formats, `Qcow2Backend::create_with_backing`
@@ -896,6 +981,60 @@ current size. This workflow supports unencrypted raw and qcow2 files
 and external disk snapshots. VM memory and live writers are outside its
 scope. An image with internal qcow2 snapshots opens read-only at its
 active state.
+
+### Reclaiming qcow2 space
+
+ext sends discard hints after a deletion or truncation is committed.
+The qcow2 backend can release whole private data clusters covered by
+those hints. A released cluster in a v3 overlay reads as zero, so bytes
+from a deleted file in a parent stay hidden. The parent is unchanged.
+
+For an offline pass, **close the image, detach any mounts and use only a
+leaf**. A leaf has no dependent images. Never reclaim or compact a
+snapshot parent. Finish interrupted ext sessions with `fstool settle`
+first. Keep exclusive access throughout the operation.
+
+```sh
+fstool reclaim -n work.qcow2       # preview, no changes
+fstool reclaim work.qcow2          # apply to all supported volumes
+fstool reclaim -n disk.qcow2:2     # preview only the second partition
+fstool compact work.qcow2          # independent scan for zero clusters
+```
+
+`reclaim` reads the allocation maps of clean ext2/3/4 (including growing
+ext4), FAT12/16/32, exFAT, HFS and HFS+ filesystems. It releases a cluster
+only when all its visible bytes are free or zero and the cluster is
+inside one mapped volume. Unsupported partitions are listed and skipped
+when scanning the whole disk. At least one volume must be supported.
+`--zero-free` applies only to Apple sparse images. `compact` works without
+a filesystem and releases only clusters already reading entirely as zero.
+
+```rust
+use fstool::block::qcow2::{reclaim, ReclaimOpts};
+use std::path::Path;
+
+fn preview(path: &Path) -> fstool::Result<u64> {
+    let mut options = ReclaimOpts::default();
+    options.dry_run = true;
+    let report = reclaim(path, &options)?;
+    Ok(report.stats.clusters_released * report.stats.cluster_size)
+}
+```
+
+Set `options.dry_run = false` to apply. `options.partition` is zero-based
+in Rust. `Qcow2Backend::reclaim` accepts a caller-supplied sorted map of
+free byte ranges, and `Qcow2Backend::compact` performs the zero-only pass.
+Use the [integration tests](tests/qcow2_reclaim.rs) for examples.
+
+Freed clusters are reusable within the image. With the `unix-host`
+feature, fstool also asks the host to punch holes where supported.
+`bytes_punched` counts successful requests. Actual disk savings vary.
+The virtual size and file length stay unchanged. Reclamation skips
+compressed mappings and refuses encrypted images, v2 overlays and images
+with internal snapshots. Automatic discard ignores unsupported cases.
+An interruption between unmapping and updating refcounts can leave
+leaked clusters. Check with `qemu-img check` before continuing.
+Reclamation does not securely erase data.
 
 ## ext-specific niceties
 
@@ -1130,7 +1269,7 @@ keeps the binary itself out of a library build. Depend on it like this:
 
 ```toml
 [dependencies]
-fstool = { version = "0.4", default-features = false,
+fstool = { version = "0.5", default-features = false,
            features = ["filesystems", "containers", "codecs"] }
 ```
 
@@ -1246,7 +1385,7 @@ What remains is the core an SD-card or flash reader needs:
 
 ```toml
 [dependencies]
-fstool = { version = "0.4", default-features = false,
+fstool = { version = "0.5", default-features = false,
            features = ["fat", "exfat"] }
 ```
 
@@ -1307,7 +1446,7 @@ storage actually needs — **FAT** and **exFAT** for memory cards, and
 
 ```toml
 [dependencies]
-fstool = { version = "0.4", default-features = false,
+fstool = { version = "0.5", default-features = false,
            features = ["fat", "exfat", "littlefs"] }
 ```
 
@@ -1638,7 +1777,7 @@ cargo install fstool --no-default-features --features gzip,lz4,xz,lzma
 
 Things explicitly out of scope today, in rough order of likely-to-change:
 
-- **ext4 write path**: `flex_bg` on the write path (reader is fine).
+- **ext4 growth** requires a layout without `flex_bg`. Fixed-size ext4 supports `flex_bg`.
 - **littlefs metadata**: the format stores no modes, owners, timestamps,
   symlinks or device nodes, so `create_symlink` / `create_device` return
   `Unsupported` (a repack sink skips those entries) and modes are
@@ -1654,9 +1793,9 @@ Things explicitly out of scope today, in rough order of likely-to-change:
   checkpoint. Multiple back-to-back commits are bounded by the
   `xp_desc` ring (the reader doesn't rotate it yet).
 - **APFS reader**: snapshots are read-only and single-leaf snap-meta only
-  (multi-level snap trees return `Unsupported`). `UF_COMPRESSED`/decmpfs file
-  contents read as empty (the data isn't decoded yet, though the HFS+ decmpfs
-  decoder could be reused). Encryption, sealed-volume integrity (hash/integrity
+  (multi-level snap trees return `Unsupported`). A `UF_COMPRESSED`/decmpfs
+  file reports its recorded uncompressed size. Accessing its contents
+  returns `Unsupported`. Encryption, sealed-volume integrity (hash/integrity
   tree), Fusion tiering, and dstream-backed (`XATTR_DATA_STREAM`) xattrs are out
   of scope.
 - **APFS / NTFS strict-checker pass**: the spaceman + `$Secure` /
