@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use super::{backing_path, check_source};
 use crate::block::imageops::{self, ImageKind};
 use crate::block::qcow2::l1l2::{COMPRESSED, COPIED, Mapping, OFFSET_MASK, ZERO};
-use crate::block::qcow2::{MAX_BACKING_DEPTH, Qcow2Backend};
+use crate::block::qcow2::{Creation, MAX_BACKING_DEPTH, ParentDigest, Qcow2Backend, digest};
 use crate::block::{BlockDevice, FileBackend, LockedFile, is_qcow2_path};
 use crate::{Error, Result};
 
@@ -29,6 +29,9 @@ pub struct LayerInfo {
     pub cluster_size: Option<u64>,
     /// Backing filename exactly as stored in this layer, if any.
     pub backing_file: Option<String>,
+    /// SHA-256 of the logical checkpoint, if recorded by the writer.
+    /// Inspection reads the expected value without verifying its contents.
+    pub parent_sha256: Option<String>,
 }
 
 struct Layer {
@@ -54,10 +57,19 @@ impl Qcow2Backend {
     /// Check every layer of a closed, unencrypted external chain.
     /// Validates metadata placement, active mappings, compressed data and
     /// refcounts, and refuses pending ext recovery or attached journals.
-    /// This does not check filesystem contents or identify a substituted
-    /// parent with the same geometry.
+    /// Any recorded parent SHA-256 digest is checked. Use
+    /// [`Self::verify_chain_with_digest`] to require one or provide your own.
     pub fn verify_chain(image: impl AsRef<Path>) -> Result<()> {
         super::verified_chain(image.as_ref()).map(|_| ())
+    }
+
+    /// Verify the entire chain and enforce a digest policy on the leaf's
+    /// immediate parent. Digest checks read the parent's entire logical disk.
+    pub fn verify_chain_with_digest(
+        image: impl AsRef<Path>,
+        policy: ParentDigest<'_>,
+    ) -> Result<()> {
+        Chain::open_checked(image.as_ref(), policy).map(|_| ())
     }
 
     /// Build a fresh qcow2 overlay of `new_base` with the same guest bytes
@@ -77,7 +89,7 @@ impl Qcow2Backend {
             &src.layers,
             &base.layers,
             output.as_ref(),
-            false,
+            Destination::Qcow2,
         )
     }
 
@@ -97,7 +109,7 @@ impl Qcow2Backend {
             &src.layers,
             &src.layers[2..],
             output.as_ref(),
-            false,
+            Destination::Qcow2,
         )
     }
 
@@ -107,7 +119,13 @@ impl Qcow2Backend {
     pub fn export(src: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<()> {
         let mut src = Chain::open(src.as_ref())?;
         let out = output.as_ref();
-        rebuild(&mut *src.device, &src.layers, &[], out, !is_qcow2_path(out))
+        rebuild(
+            &mut *src.device,
+            &src.layers,
+            &[],
+            out,
+            Destination::standalone(out),
+        )
     }
 }
 
@@ -175,6 +193,7 @@ fn inspect(image: &Path) -> Result<(Vec<LayerInfo>, Vec<LockedFile>)> {
                 virtual_size: header.size,
                 cluster_size: Some(header.cluster_size()),
                 backing_file: name,
+                parent_sha256: digest::expected(&header)?,
             }
         } else {
             LayerInfo {
@@ -183,6 +202,7 @@ fn inspect(image: &Path) -> Result<(Vec<LayerInfo>, Vec<LockedFile>)> {
                 virtual_size: file.metadata()?.len(),
                 cluster_size: None,
                 backing_file: None,
+                parent_sha256: None,
             }
         };
         let next = info
@@ -199,9 +219,35 @@ fn inspect(image: &Path) -> Result<(Vec<LayerInfo>, Vec<LockedFile>)> {
 
 impl Chain {
     fn open(src: &Path) -> Result<Self> {
+        Self::open_checked(src, ParentDigest::IfPresent)
+    }
+
+    fn open_checked(src: &Path, policy: ParentDigest<'_>) -> Result<Self> {
         let (infos, _locks) = inspect(src)?;
+        let stored = infos[0].parent_sha256.as_deref();
+        let expected = match policy {
+            ParentDigest::Required if stored.is_none() => {
+                return Err(Error::InvalidImage(
+                    "qcow2: parent SHA-256 is missing".into(),
+                ));
+            }
+            ParentDigest::Expected(hash) => {
+                if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(Error::InvalidArgument(
+                        "qcow2: expected 64 hexadecimal SHA-256 digits".into(),
+                    ));
+                }
+                if infos.len() < 2 || stored.is_some_and(|s| !s.eq_ignore_ascii_case(hash)) {
+                    return Err(Error::InvalidImage(
+                        "qcow2: missing checkpoint or conflicting parent SHA-256".into(),
+                    ));
+                }
+                Some(hash)
+            }
+            _ => None,
+        };
         let mut device = None;
-        let mut layers = Vec::new();
+        let mut layers: Vec<Layer> = Vec::new();
         for info in infos {
             let (mut dev, mapped): (Box<dyn BlockDevice>, _) = if info.format == "qcow2" {
                 let mut q = Qcow2Backend::open_read_only(&info.path)?;
@@ -211,6 +257,23 @@ impl Chain {
                 let ranges = std::iter::once(0..info.virtual_size).collect();
                 (Box::new(FileBackend::open_read_only(&info.path)?), ranges)
             };
+            if let Some(child) = layers.last() {
+                let embedded = child.info.parent_sha256.as_deref();
+                let wanted = if layers.len() == 1 {
+                    expected.or(embedded)
+                } else {
+                    embedded
+                };
+                if let Some(hash) = wanted {
+                    let actual = imageops::to_hex(&digest::compute(&mut *dev)?);
+                    if !hash.eq_ignore_ascii_case(&actual) {
+                        return Err(Error::InvalidImage(format!(
+                            "qcow2: parent SHA-256 mismatch for {}",
+                            info.path.display()
+                        )));
+                    }
+                }
+            }
             check_source(&mut *dev, &info.path)?;
             device.get_or_insert(dev);
             layers.push(Layer { info, mapped });
@@ -398,26 +461,48 @@ fn candidates(source: &[Layer], base: &[Layer], size: u64, cs: u64) -> Vec<Range
     merged
 }
 
+enum Destination {
+    Raw,
+    Qcow2,
+    DigestBackup,
+}
+
+impl Destination {
+    fn standalone(path: &Path) -> Self {
+        if is_qcow2_path(path) {
+            Self::Qcow2
+        } else {
+            Self::Raw
+        }
+    }
+}
+
 fn rebuild(
     source: &mut dyn BlockDevice,
     layers: &[Layer],
     base: &[Layer],
     output: &Path,
-    raw: bool,
+    destination: Destination,
 ) -> Result<()> {
     let size = source.total_size();
     let cs = layers[0].info.cluster_size.unwrap_or(65536);
     let ranges = candidates(layers, base, size, cs);
     imageops::write_new(output, |tmp| {
-        let mut out: Box<dyn BlockDevice> = if raw {
+        let mut out: Box<dyn BlockDevice> = if matches!(destination, Destination::Raw) {
             Box::new(FileBackend::create(tmp, size)?)
         } else if let Some(parent) = base.first() {
             let name = backing_path(&parent.info.path, output)?;
-            Box::new(Qcow2Backend::create_with_backing(
+            let mode = match destination {
+                Destination::DigestBackup => Creation::DigestBackup,
+                _ => Creation::Truncate,
+            };
+            Box::new(Qcow2Backend::create_full(
                 tmp,
                 size,
                 cs as u32,
                 Some((&name, Some(parent.info.format))),
+                None,
+                mode,
             )?)
         } else {
             Box::new(Qcow2Backend::create(tmp, size, cs as u32)?)

@@ -63,6 +63,7 @@
 pub mod compress;
 #[cfg(feature = "qcow2-crypto")]
 pub mod crypto;
+mod digest;
 pub mod header;
 pub mod l1l2;
 pub mod reclaim;
@@ -70,6 +71,7 @@ pub mod refcount;
 mod resize;
 mod snapshot;
 
+pub use digest::ParentDigest;
 pub use reclaim::{ReclaimOpts, ReclaimReport, ReclaimStats, reclaim};
 pub use snapshot::{ChangeSet, LayerInfo};
 
@@ -95,6 +97,7 @@ enum Creation<'a> {
     Truncate,
     New,
     Snapshot(&'a Path),
+    DigestBackup,
 }
 
 /// A [`BlockDevice`] backed by a qcow2 image.
@@ -592,7 +595,7 @@ impl Qcow2Backend {
         // Resolve the backing file first: it settles the virtual size when
         // the caller left that to us, and a broken reference should fail
         // before we truncate anything.
-        let backing_info = match backing {
+        let mut backing_info = match backing {
             Some((name, format)) => {
                 let name_str = name.to_str().ok_or_else(|| {
                     crate::Error::InvalidArgument(format!(
@@ -709,6 +712,15 @@ impl Qcow2Backend {
                 data: fmt.as_bytes().to_vec(),
             });
         }
+        if let Creation::DigestBackup = creation {
+            let (_, _, parent) = backing_info.as_mut().ok_or_else(|| {
+                crate::Error::InvalidArgument("qcow2: digest requires a backing file".into())
+            })?;
+            extensions.push(header::Extension {
+                kind: digest::PARENT_SHA256,
+                data: digest::compute(parent.as_mut())?.to_vec(),
+            });
+        }
         let ext_bytes = header::encode_extensions(&extensions);
         let name_offset = header::V3_HEADER_LEN + ext_bytes.len();
         let (backing_file_offset, backing_file_size) = match &backing_info {
@@ -756,7 +768,9 @@ impl Qcow2Backend {
         // zero-filled by `set_len` (sparse).
         let mut pending = snapshot::Pending(None);
         let mut file = match creation {
-            Creation::Truncate | Creation::Snapshot(_) => LockedFile::create(path)?,
+            Creation::Truncate | Creation::Snapshot(_) | Creation::DigestBackup => {
+                LockedFile::create(path)?
+            }
             Creation::New => {
                 let file = LockedFile::create_new(path)?;
                 pending.0 = Some(path);

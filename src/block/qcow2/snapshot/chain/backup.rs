@@ -1,8 +1,8 @@
 //! Incremental backups use immutable external snapshots as checkpoints.
 //! The L2 mappings in later layers are already a persistent change log.
 
-use super::{Chain, Qcow2Backend, candidates, rebuild};
-use crate::block::{imageops, is_qcow2_path};
+use super::{Chain, Destination, ParentDigest, Qcow2Backend, candidates, rebuild};
+use crate::block::imageops;
 use crate::{Error, Result};
 use std::ops::Range;
 use std::path::Path;
@@ -69,7 +69,8 @@ impl Qcow2Backend {
     /// `since`. Only changed ranges need data comparisons. Clusters that
     /// match the checkpoint are inherited. Intermediate overlays are no
     /// longer needed by the result. Keep the checkpoint and its ancestors
-    /// unchanged and available. This format does not authenticate their data.
+    /// unchanged and available. Use [`Self::backup_with_digest`] to detect
+    /// changes to the checkpoint.
     ///
     /// ```no_run
     /// use fstool::block::Qcow2Backend;
@@ -84,15 +85,46 @@ impl Qcow2Backend {
         since: impl AsRef<Path>,
         output: impl AsRef<Path>,
     ) -> Result<ChangeSet> {
-        let mut chain = Chain::open(src.as_ref())?;
-        let index = chain.checkpoint(since.as_ref())?;
+        Self::backup_impl(
+            src.as_ref(),
+            since.as_ref(),
+            output.as_ref(),
+            Destination::Qcow2,
+        )
+    }
+
+    /// Like [`Self::backup`], but store a SHA-256 digest of the entire logical
+    /// checkpoint in the delta's qcow2 header. Requires `qcow2-crypto`.
+    /// [`Self::restore`] verifies the recorded hash. For an untrusted delta
+    /// provide a separately obtained hash via [`ParentDigest::Expected`].
+    pub fn backup_with_digest(
+        src: impl AsRef<Path>,
+        since: impl AsRef<Path>,
+        output: impl AsRef<Path>,
+    ) -> Result<ChangeSet> {
+        Self::backup_impl(
+            src.as_ref(),
+            since.as_ref(),
+            output.as_ref(),
+            Destination::DigestBackup,
+        )
+    }
+
+    fn backup_impl(
+        src: &Path,
+        since: &Path,
+        output: &Path,
+        destination: Destination,
+    ) -> Result<ChangeSet> {
+        let mut chain = Chain::open(src)?;
+        let index = chain.checkpoint(since)?;
         let changes = chain.changes(index);
         rebuild(
             &mut *chain.device,
             &chain.layers,
             &chain.layers[index..],
-            output.as_ref(),
-            false,
+            output,
+            destination,
         )?;
         Ok(changes)
     }
@@ -101,7 +133,18 @@ impl Qcow2Backend {
     /// independent image. Validates chain metadata and checks for pending
     /// recovery before publication. Select qcow2 by extension, otherwise raw.
     pub fn restore(delta: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<()> {
-        let mut chain = Chain::open(delta.as_ref())?;
+        Self::restore_with_digest(delta, output, ParentDigest::IfPresent)
+    }
+
+    /// Restore an incremental backup after checking the logical parent
+    /// against the selected digest policy. Checking a trusted parent does
+    /// not authenticate the delta itself.
+    pub fn restore_with_digest(
+        delta: impl AsRef<Path>,
+        output: impl AsRef<Path>,
+        policy: ParentDigest<'_>,
+    ) -> Result<()> {
+        let mut chain = Chain::open_checked(delta.as_ref(), policy)?;
         if chain.layers.len() < 2 {
             return Err(Error::InvalidArgument(
                 "snapshot: restore needs an incremental overlay and its checkpoint".into(),
@@ -113,7 +156,7 @@ impl Qcow2Backend {
             &chain.layers,
             &[],
             out,
-            !is_qcow2_path(out),
+            Destination::standalone(out),
         )
     }
 }

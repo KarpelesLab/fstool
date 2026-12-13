@@ -3,7 +3,28 @@
 use clap::Subcommand;
 use fstool::Result;
 use fstool::block::Qcow2Backend;
+use fstool::block::qcow2::ParentDigest;
 use std::path::PathBuf;
+
+#[derive(Debug, clap::Args)]
+pub struct DigestArgs {
+    /// Require an embedded SHA-256 digest of the immediate parent.
+    #[arg(long, conflicts_with = "expected_parent_sha256")]
+    require_parent_sha256: bool,
+    /// Verify the logical parent against a separately trusted SHA-256.
+    #[arg(long, value_name = "HEX")]
+    expected_parent_sha256: Option<String>,
+}
+
+impl DigestArgs {
+    fn policy(&self) -> ParentDigest<'_> {
+        match self.expected_parent_sha256.as_deref() {
+            Some(expected) => ParentDigest::Expected(expected),
+            None if self.require_parent_sha256 => ParentDigest::Required,
+            None => ParentDigest::IfPresent,
+        }
+    }
+}
 
 #[derive(Debug, Subcommand)]
 pub enum Action {
@@ -14,7 +35,11 @@ pub enum Action {
         json: bool,
     },
     /// Check backing files, mappings, refcounts and pending recovery.
-    Verify { image: PathBuf },
+    Verify {
+        image: PathBuf,
+        #[command(flatten)]
+        digest: DigestArgs,
+    },
     /// Create an equivalent qcow2 overlay using a different parent.
     Rebase {
         image: PathBuf,
@@ -46,6 +71,9 @@ pub enum Action {
     /// Save a qcow2 delta that needs only the named checkpoint and its parents.
     Backup {
         image: PathBuf,
+        /// Read the entire checkpoint and embed its SHA-256 (qcow2-crypto).
+        #[arg(long)]
+        parent_sha256: bool,
         #[arg(long, value_name = "ANCESTOR")]
         since: PathBuf,
         #[arg(short, long)]
@@ -54,6 +82,8 @@ pub enum Action {
     /// Restore a backup and its checkpoint to an independent raw or qcow2 file.
     Restore {
         delta: PathBuf,
+        #[command(flatten)]
+        digest: DigestArgs,
         #[arg(short, long)]
         output: PathBuf,
     },
@@ -82,10 +112,13 @@ pub fn run(action: Action) -> Result<()> {
                     layer.virtual_size,
                     layer.path.display()
                 );
+                if let Some(hash) = &layer.parent_sha256 {
+                    println!("   parent SHA-256 {hash}");
+                }
             }
         }
-        Action::Verify { image } => {
-            Qcow2Backend::verify_chain(&image)?;
+        Action::Verify { image, digest } => {
+            Qcow2Backend::verify_chain_with_digest(&image, digest.policy())?;
             println!("{} and its backing chain verified", image.display());
         }
         Action::Rebase {
@@ -110,10 +143,15 @@ pub fn run(action: Action) -> Result<()> {
         }
         Action::Backup {
             image,
+            parent_sha256,
             since,
             output,
         } => {
-            let changes = Qcow2Backend::backup(image, &since, &output)?;
+            let changes = if parent_sha256 {
+                Qcow2Backend::backup_with_digest(image, &since, &output)?
+            } else {
+                Qcow2Backend::backup(image, &since, &output)?
+            };
             eprintln!(
                 "{} covers {} changed bytes. Keep {} and its parents unchanged.",
                 output.display(),
@@ -121,7 +159,11 @@ pub fn run(action: Action) -> Result<()> {
                 since.display()
             );
         }
-        Action::Restore { delta, output } => Qcow2Backend::restore(delta, output)?,
+        Action::Restore {
+            delta,
+            output,
+            digest,
+        } => Qcow2Backend::restore_with_digest(delta, output, digest.policy())?,
     }
     Ok(())
 }
