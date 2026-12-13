@@ -3574,7 +3574,10 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(apfs.getattr(&mut dev, path).unwrap().size, 1234);
+        let listing = apfs.list(&mut dev, Path::new("/")).unwrap();
+        let entry = listing.iter().find(|e| e.name == "compressed").unwrap();
+        assert_eq!(entry.size, 1234);
+        assert_eq!(apfs.getattr(&mut dev, path).unwrap().size, entry.size);
         assert!(matches!(
             apfs.read_file(&mut dev, path),
             Err(crate::Error::Unsupported(_))

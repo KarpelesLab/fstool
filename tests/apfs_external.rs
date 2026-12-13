@@ -2460,30 +2460,19 @@ fn apfs_open_writable_refuses_multi_volume_container() {
     assert!(err.contains("2-volume container"), "{err}");
 }
 
-/// Issue #58 — listings, `getattr` and the body reader agree on a
-/// natively-written image.
-///
-/// macOS stores an ordinary file's logical size only in the DSTREAM
-/// xfield and leaves the inode's fixed `uncompressed_size` at 0, so a
-/// listing that reported 0 (or `uncompressed_size`) disagreed with the
-/// bytes the reader returns. Build an APFS image with `hdiutil`, mount
-/// it, plant a 53-byte file, an empty file and a multi-MB file written
-/// in interleaved chunks (so it spans several extents), plus a
-/// decmpfs-compressed file when `ditto --hfsCompression` works; detach,
-/// then check through fstool that list size == getattr size == bytes
-/// read for each. The plain files must also match their real contents;
-/// the compressed one only has to be self-consistent (its decmpfs
-/// payload is not decoded, so it reads as empty).
+/// Issue #58 — verify native APFS file sizes in listings and `getattr`.
+/// Ordinary files store their size in DSTREAM and must read back byte
+/// for byte. A decmpfs file should report its uncompressed size and
+/// return `Unsupported` when opened for reading.
+#[cfg(target_os = "macos")]
 #[test]
 fn apfs_native_list_sizes_match_getattr_and_bytes() {
     use fstool::fs::Filesystem;
+    use fstool::fs::apfs::jrec::UF_COMPRESSED;
     use std::io::{Read, Write};
+    use std::os::darwin::fs::MetadataExt;
     use std::path::Path;
 
-    if !cfg!(target_os = "macos") {
-        eprintln!("skipping: native APFS image creation requires macOS (hdiutil)");
-        return;
-    }
     if which("hdiutil").is_none() || !hdiutil_usable() {
         eprintln!("skipping: hdiutil not usable");
         return;
@@ -2537,7 +2526,8 @@ fn apfs_native_list_sizes_match_getattr_and_bytes() {
     let chunk = 256 * 1024;
     let rounds = 12;
     let big_expected: Vec<u8> = (0..chunk * rounds).map(|i| (i % 251) as u8).collect();
-    let setup = (|| -> std::io::Result<bool> {
+    let ditto_expected = "compress me ".repeat(4096);
+    let setup = (|| -> std::io::Result<Option<bool>> {
         std::fs::write(mnt.join("small.txt"), &small)?;
         std::fs::write(mnt.join("empty"), b"")?;
         let mut big = std::fs::File::create(mnt.join("big.bin"))?;
@@ -2548,16 +2538,20 @@ fn apfs_native_list_sizes_match_getattr_and_bytes() {
             other.write_all(&vec![0x5a; chunk])?;
             other.sync_all()?;
         }
-        // Optional decmpfs-compressed file.
-        std::fs::write(dir.path().join("plain.txt"), "compress me ".repeat(4096))?;
-        let compressed = Command::new("ditto")
+        // ditto can succeed without compressing the copy. Check the
+        // native file flags while the volume is still mounted.
+        std::fs::write(dir.path().join("plain.txt"), &ditto_expected)?;
+        let copy = mnt.join("compressed.txt");
+        let copied = Command::new("ditto")
             .arg("--hfsCompression")
             .arg(dir.path().join("plain.txt"))
-            .arg(mnt.join("compressed.txt"))
+            .arg(&copy)
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        Ok(compressed)
+            .is_ok_and(|s| s.success());
+        if !copied {
+            return Ok(None);
+        }
+        Ok(Some(copy.metadata()?.st_flags() & UF_COMPRESSED != 0))
     })();
     // Flush and detach before reading the image file, whatever happened.
     let _ = Command::new("sync").status();
@@ -2565,41 +2559,39 @@ fn apfs_native_list_sizes_match_getattr_and_bytes() {
     if !detach.as_ref().is_ok_and(|o| o.status.success()) {
         hdiutil_detach(&whole);
     }
-    let have_compressed = setup.expect("populating the mounted volume failed");
+    let ditto_compressed = setup.expect("populating the mounted volume failed");
 
     let mut dev = FileBackend::open(&img).expect("FileBackend::open");
     let mut apfs = Apfs::open(&mut dev).expect("Apfs::open on native image");
     let listing = apfs.list(&mut dev, Path::new("/")).unwrap();
 
-    let mut check = |name: &str, expected: Option<&[u8]>| {
+    let mut check = |name: &str, expected: &[u8], compressed: bool| {
         let e = listing
             .iter()
             .find(|e| e.name == name)
             .unwrap_or_else(|| panic!("{name} missing from listing {listing:?}"));
         let path = format!("/{name}");
         let attrs = apfs.getattr(&mut dev, Path::new(&path)).unwrap();
-        let mut body = Vec::new();
-        apfs.read_file(&mut dev, Path::new(&path))
-            .unwrap()
-            .read_to_end(&mut body)
-            .unwrap();
         assert_eq!(e.size, attrs.size, "{name}: listed size vs getattr");
-        assert_eq!(
-            e.size,
-            body.len() as u64,
-            "{name}: listed size vs bytes read"
-        );
-        if let Some(want) = expected {
-            assert_eq!(body.len(), want.len(), "{name}: length");
-            assert!(body == want, "{name}: content differs");
+        assert_eq!(e.size, expected.len() as u64, "{name}: logical size");
+        let reader = apfs.read_file(&mut dev, Path::new(&path));
+        if compressed {
+            assert!(
+                matches!(reader, Err(fstool::Error::Unsupported(_))),
+                "{name}: expected Unsupported for a decmpfs file"
+            );
+            return;
         }
+        let mut body = Vec::new();
+        reader.unwrap().read_to_end(&mut body).unwrap();
+        assert!(body == expected, "{name}: content differs");
         eprintln!("{name}: list = getattr = read = {}", e.size);
     };
-    check("small.txt", Some(&small));
-    check("empty", Some(b""));
-    check("big.bin", Some(&big_expected));
-    if have_compressed {
-        check("compressed.txt", None);
+    check("small.txt", &small, false);
+    check("empty", b"", false);
+    check("big.bin", &big_expected, false);
+    if let Some(compressed) = ditto_compressed {
+        check("compressed.txt", ditto_expected.as_bytes(), compressed);
     } else {
         eprintln!("note: ditto --hfsCompression failed; compressed case not exercised");
     }
