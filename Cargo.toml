@@ -159,6 +159,7 @@ codecs = ["gzip", "xz", "lzma", "lz4", "zstd", "lzo", "bzip2", "deflate64", "zip
 # Unicode names take their table crate with them.
 # ---------------------------------------------------------------------
 filesystems = [
+    "btrfs",
     "erofs",
     "affs",
     "apfs",
@@ -224,6 +225,7 @@ exfat = ["fat"]
 # faster through exactly the same API.
 littlefs = []
 # ext2 / ext3 / ext4.
+btrfs = ["std"]
 erofs = ["std"]
 ext = ["std"]
 # XFS.

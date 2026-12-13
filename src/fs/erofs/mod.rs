@@ -11,7 +11,7 @@ use crate::fs::{DirEntry, EntryKind, FileAttrs, FileReadHandle};
 use crate::{Error, Result};
 use std::io::{self, Read, Seek, SeekFrom};
 
-mod api;
+readonly_filesystem!(Erofs, "erofs");
 
 const SUPER_OFFSET: u64 = 1024;
 const MAGIC: u32 = 0xe0f5_e1e2;
@@ -151,6 +151,18 @@ impl Erofs {
     /// Inode count recorded at image creation.
     pub fn inode_count(&self) -> u64 {
         self.inodes
+    }
+
+    fn stats(&self) -> crate::fs::StatFs {
+        crate::fs::StatFs {
+            block_size: self.block_size,
+            blocks: self.blocks,
+            blocks_free: 0,
+            blocks_avail: 0,
+            inodes: self.inodes,
+            inodes_free: 0,
+            name_max: 255,
+        }
     }
 
     fn check_range(&self, off: u64, len: u64) -> Result<()> {

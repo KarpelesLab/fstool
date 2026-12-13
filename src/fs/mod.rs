@@ -47,6 +47,11 @@ pub(crate) mod dir_batch;
 // Another backend that works with or without a heap.
 #[cfg(feature = "exfat")]
 pub mod exfat;
+#[cfg(any(feature = "btrfs", feature = "erofs"))]
+#[macro_use]
+mod readonly;
+#[cfg(feature = "btrfs")]
+pub mod btrfs;
 #[cfg(feature = "erofs")]
 pub mod erofs;
 #[cfg(all(feature = "alloc", feature = "ext"))]

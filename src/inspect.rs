@@ -36,6 +36,8 @@ use crate::fs::archive::sevenz::SevenZFs;
 use crate::fs::archive::sit::SitFs;
 #[cfg(feature = "archive")]
 use crate::fs::archive::zip::ZipFs;
+#[cfg(feature = "btrfs")]
+use crate::fs::btrfs::Btrfs;
 #[cfg(feature = "cramfs")]
 use crate::fs::cramfs::Cramfs;
 #[cfg(feature = "erofs")]
@@ -170,6 +172,9 @@ pub enum FsKind {
     /// EROFS, read-only uncompressed files.
     #[cfg(feature = "erofs")]
     Erofs,
+    /// Single-device, read-only Btrfs.
+    #[cfg(feature = "btrfs")]
+    Btrfs,
 }
 
 /// The error for a format whose on-disk signature was recognised (or whose
@@ -353,6 +358,15 @@ pub fn detect_fs(dev: &mut dyn BlockDevice) -> Result<FsKind> {
         detected!("apfs", Apfs, "APFS");
     }
 
+    // Btrfs stores the primary superblock at 64 KiB.
+    if dev.total_size() >= 65536 + 72 {
+        let mut magic = [0; 8];
+        dev.read_at(65536 + 64, &mut magic)?;
+        if &magic == b"_BHRfS_M" {
+            detected!("btrfs", Btrfs, "Btrfs");
+        }
+    }
+
     // EROFS starts at byte 1024. Check the full magic before the
     // two-byte ext signature, which overlaps its UUID.
     if dev.total_size() >= 1028 {
@@ -525,6 +539,9 @@ pub enum AnyFs {
     /// EROFS, read-only uncompressed files.
     #[cfg(feature = "erofs")]
     Erofs(Box<Erofs>),
+    /// Single-device, read-only Btrfs.
+    #[cfg(feature = "btrfs")]
+    Btrfs(Box<Btrfs>),
 }
 
 impl AnyFs {
@@ -584,6 +601,8 @@ impl AnyFs {
             FsKind::Fat32 => Ok(Self::Fat32(Box::new(Fat32::open(dev)?))),
             #[cfg(feature = "tar")]
             FsKind::Tar => Ok(Self::Tar(Box::new(Tar::open(dev)?))),
+            #[cfg(feature = "btrfs")]
+            FsKind::Btrfs => Ok(Self::Btrfs(Box::new(Btrfs::open(dev)?))),
             #[cfg(feature = "erofs")]
             FsKind::Erofs => Ok(Self::Erofs(Box::new(Erofs::open(dev)?))),
             #[cfg(feature = "xfs")]
@@ -748,6 +767,8 @@ impl AnyFs {
             Self::Fat32(_) => FsKind::Fat32,
             #[cfg(feature = "tar")]
             Self::Tar(_) => FsKind::Tar,
+            #[cfg(feature = "btrfs")]
+            Self::Btrfs(_) => FsKind::Btrfs,
             #[cfg(feature = "erofs")]
             Self::Erofs(_) => FsKind::Erofs,
             #[cfg(feature = "xfs")]
@@ -799,6 +820,8 @@ impl AnyFs {
             Self::Fat32(fat) => fat.list_path(dev, path),
             #[cfg(feature = "tar")]
             Self::Tar(tar) => tar.list_path(dev, path),
+            #[cfg(feature = "btrfs")]
+            Self::Btrfs(btrfs) => btrfs.list_path(dev, path),
             #[cfg(feature = "erofs")]
             Self::Erofs(erofs) => erofs.list_path(dev, path),
             #[cfg(feature = "xfs")]
@@ -971,6 +994,11 @@ impl AnyFs {
                 let mut r = tar.open_file_reader(dev, path)?;
                 pump(&mut r, out, &mut buf)
             }
+            #[cfg(feature = "btrfs")]
+            Self::Btrfs(btrfs) => {
+                let mut r = btrfs.open_file_reader(dev, path)?;
+                pump(&mut r, out, &mut buf)
+            }
             #[cfg(feature = "erofs")]
             Self::Erofs(erofs) => {
                 let mut r = erofs.open_file_reader(dev, path)?;
@@ -1093,6 +1121,8 @@ impl AnyFs {
             Self::Fat32(fat) => Ok(Box::new(fat.open_file_reader(dev, path)?)),
             #[cfg(feature = "tar")]
             Self::Tar(tar) => Ok(Box::new(tar.open_file_reader(dev, path)?)),
+            #[cfg(feature = "btrfs")]
+            Self::Btrfs(btrfs) => Ok(Box::new(btrfs.open_file_reader(dev, path)?)),
             #[cfg(feature = "erofs")]
             Self::Erofs(erofs) => Ok(Box::new(erofs.open_file_reader(dev, path)?)),
             #[cfg(feature = "xfs")]
@@ -1169,6 +1199,7 @@ impl AnyFs {
                 feature = "tar",
                 feature = "xfs",
                 feature = "erofs",
+                feature = "btrfs",
                 feature = "exfat",
                 feature = "affs",
                 feature = "littlefs",
@@ -1306,6 +1337,8 @@ impl AnyFs {
             Self::Cramfs(f) => crate::fs::Filesystem::access_mode(f.as_ref()),
             #[cfg(feature = "squashfs")]
             Self::Squashfs(f) => crate::fs::Filesystem::access_mode(f.as_ref()),
+            #[cfg(feature = "btrfs")]
+            Self::Btrfs(f) => crate::fs::Filesystem::access_mode(f.as_ref()),
             #[cfg(feature = "erofs")]
             Self::Erofs(f) => crate::fs::Filesystem::access_mode(f.as_ref()),
             #[cfg(feature = "xfs")]
@@ -1351,6 +1384,8 @@ impl AnyFs {
             Self::Cramfs(cr) => crate::fs::Filesystem::mutation_capability(cr.as_ref()),
             #[cfg(feature = "squashfs")]
             Self::Squashfs(sq) => crate::fs::Filesystem::mutation_capability(sq.as_ref()),
+            #[cfg(feature = "btrfs")]
+            Self::Btrfs(x) => crate::fs::Filesystem::mutation_capability(x.as_ref()),
             #[cfg(feature = "erofs")]
             Self::Erofs(x) => crate::fs::Filesystem::mutation_capability(x.as_ref()),
             #[cfg(feature = "xfs")]
@@ -1403,6 +1438,8 @@ impl AnyFs {
             Self::Cramfs(cr) => crate::fs::Filesystem::clone_capability(cr.as_ref()),
             #[cfg(feature = "squashfs")]
             Self::Squashfs(sq) => crate::fs::Filesystem::clone_capability(sq.as_ref()),
+            #[cfg(feature = "btrfs")]
+            Self::Btrfs(x) => crate::fs::Filesystem::clone_capability(x.as_ref()),
             #[cfg(feature = "erofs")]
             Self::Erofs(x) => crate::fs::Filesystem::clone_capability(x.as_ref()),
             #[cfg(feature = "xfs")]
@@ -1514,6 +1551,8 @@ impl AnyFs {
             Self::Cramfs(cr) => cr.as_mut(),
             #[cfg(feature = "squashfs")]
             Self::Squashfs(sq) => sq.as_mut(),
+            #[cfg(feature = "btrfs")]
+            Self::Btrfs(x) => x.as_mut(),
             #[cfg(feature = "erofs")]
             Self::Erofs(x) => x.as_mut(),
             #[cfg(feature = "xfs")]
@@ -1600,6 +1639,8 @@ impl AnyFs {
             Self::Fat32(fat) => fat.kind().as_str(),
             #[cfg(feature = "tar")]
             Self::Tar(_) => "tar",
+            #[cfg(feature = "btrfs")]
+            Self::Btrfs(_) => "btrfs",
             #[cfg(feature = "erofs")]
             Self::Erofs(_) => "erofs",
             #[cfg(feature = "xfs")]
@@ -1720,6 +1761,8 @@ impl AnyFs {
             Self::Fat32(b) => b,
             #[cfg(feature = "tar")]
             Self::Tar(b) => b,
+            #[cfg(feature = "btrfs")]
+            Self::Btrfs(b) => b,
             #[cfg(feature = "erofs")]
             Self::Erofs(b) => b,
             #[cfg(feature = "xfs")]

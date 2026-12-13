@@ -1928,6 +1928,11 @@ fn mount_cmd(
             Box::new(fstool::fs::exfat::Exfat::open(dev.as_mut())?),
             "exfat",
         ),
+        #[cfg(feature = "btrfs")]
+        fstool::inspect::FsKind::Btrfs => (
+            Box::new(fstool::fs::btrfs::Btrfs::open(dev.as_mut())?),
+            "btrfs",
+        ),
         #[cfg(feature = "erofs")]
         fstool::inspect::FsKind::Erofs => (
             Box::new(fstool::fs::erofs::Erofs::open(dev.as_mut())?),
@@ -6324,6 +6329,7 @@ fn human_size(b: u64) -> String {
 fn print_fs_info(dev: &mut dyn fstool::block::BlockDevice, fs: &mut fstool::inspect::AnyFs) {
     println!("fs kind:           {}", fs.kind_string());
     #[cfg(any(
+        feature = "btrfs",
         feature = "erofs",
         feature = "affs",
         feature = "apfs",
@@ -6352,6 +6358,15 @@ fn print_fs_info(dev: &mut dyn fstool::block::BlockDevice, fs: &mut fstool::insp
         fstool::inspect::AnyFs::Fat32(fat) => print_fat_info(fat),
         #[cfg(feature = "tar")]
         fstool::inspect::AnyFs::Tar(tar) => print_tar_info(dev, tar),
+        #[cfg(feature = "btrfs")]
+        fstool::inspect::AnyFs::Btrfs(btrfs) => {
+            println!(
+                "  volume name    {}",
+                safety::sanitize_name(btrfs.volume_name())
+            );
+            println!("  sector size    {}", btrfs.sector_size());
+            println!("  node size      {}", btrfs.node_size());
+        }
         #[cfg(feature = "erofs")]
         fstool::inspect::AnyFs::Erofs(erofs) => {
             println!(
