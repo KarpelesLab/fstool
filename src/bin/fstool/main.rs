@@ -24,6 +24,8 @@ mod imgops;
 mod interrupt;
 mod safety;
 mod shell;
+#[cfg(feature = "qcow2")]
+mod snapshot;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -465,7 +467,7 @@ enum Command {
         image: String,
     },
 
-    /// Create a writable qcow2 overlay of a closed raw or qcow2 image.
+    /// Branch a closed image, inspect its chain, or make an incremental backup.
     ///
     /// Unmount and close all writers first. An ext journal that is still
     /// attached or needs recovery must be settled before snapshotting.
@@ -473,13 +475,16 @@ enum Command {
     /// Roll back by branching from BASE again with a new output name.
     /// Use `fstool convert OUTPUT standalone.qcow2` to flatten the chain.
     #[cfg(feature = "qcow2")]
+    #[command(subcommand_negates_reqs = true, args_conflicts_with_subcommands = true)]
     Snapshot {
+        #[command(subcommand)]
+        action: Option<snapshot::Action>,
         /// Whole image to preserve as the snapshot point.
-        #[arg(value_name = "BASE")]
-        base: PathBuf,
+        #[arg(required = true, value_name = "BASE")]
+        base: Option<PathBuf>,
         /// New qcow2 file. An existing path is never overwritten.
-        #[arg(short, long, value_name = "OUTPUT")]
-        output: PathBuf,
+        #[arg(short, long, required = true, value_name = "OUTPUT")]
+        output: Option<PathBuf>,
     },
 
     /// Open an interactive shell over an image. Maintains a virtual cwd
@@ -1293,12 +1298,24 @@ fn run(cli: Cli) -> fstool::Result<()> {
         #[cfg(feature = "ext")]
         Command::Settle { image } => settle(&image, password.as_deref()),
         #[cfg(feature = "qcow2")]
-        Command::Snapshot { base, output } => {
+        Command::Snapshot {
+            action,
+            base,
+            output,
+        } => {
             if container.backing.is_some() || container.base_opts().encrypt.is_some() {
                 return Err(fstool::Error::InvalidArgument(
                     "snapshot: --backing and --encrypt are incompatible with snapshot".into(),
                 ));
             }
+            if let Some(action) = action {
+                return snapshot::run(action);
+            }
+            let (Some(base), Some(output)) = (base, output) else {
+                return Err(fstool::Error::InvalidArgument(
+                    "snapshot needs BASE and -o OUTPUT".into(),
+                ));
+            };
             let child = fstool::block::Qcow2Backend::create_snapshot(&base, &output)?;
             eprintln!(
                 "created {} (qcow2, {} virtual bytes). Keep {} unchanged and write to {}.",

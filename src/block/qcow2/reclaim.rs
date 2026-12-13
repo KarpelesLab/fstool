@@ -271,7 +271,7 @@ impl Qcow2Backend {
 
     /// Offsets of metadata clusters for a standalone image or external
     /// snapshot. No L1 or refcount tables move during a reclaim.
-    fn metadata_offsets(&self) -> Result<HashSet<u64>> {
+    pub(super) fn metadata_offsets(&self) -> Result<HashSet<u64>> {
         let cs = self.cluster_size;
         let l1 = (self.l1l2.l1.len() as u64 * 8).div_ceil(cs);
         let reftable = u64::from(self.refcount.table_clusters);

@@ -111,7 +111,7 @@ pub const DEFAULT_SECTOR: u32 = 512;
 /// A [`BlockDevice`] backed by `std::fs::File`. Opened read+write by
 /// [`Self::create`] / [`Self::open`]; opened read-only (and refusing
 /// writes early at the API surface) by [`Self::open_read_only`].
-/// On Unix regular files take [`LockedFile`] advisory locks for the
+/// On Unix and Windows regular files take [`LockedFile`] advisory locks for the
 /// handle's lifetime, shared for readers and exclusive for writers.
 #[derive(Debug)]
 pub struct FileBackend {

@@ -182,7 +182,7 @@ impl Refcount {
         })
     }
 
-    fn load_block<F: Read + Seek>(
+    pub(super) fn load_block<F: Read + Seek>(
         &mut self,
         file: &mut F,
         block_off: u64,

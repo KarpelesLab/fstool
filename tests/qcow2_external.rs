@@ -1198,6 +1198,7 @@ fn opens_a_qemu_encrypted_luks_image() {
     // Never-written clusters are unallocated: plaintext zeros.
     back.read_at(8 * 1024 * 1024, &mut buf).unwrap();
     assert!(buf.iter().all(|&b| b == 0));
+    drop(back);
 
     // A wrong passphrase must be refused, not silently yield garbage.
     let err = Qcow2Backend::open_encrypted(&img, "wrong").unwrap_err();

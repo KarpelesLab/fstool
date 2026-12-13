@@ -1,6 +1,10 @@
 //! Offline external snapshots. Keep all filesystem checks on the
 //! read-only logical device, before opening the destination.
 
+mod chain;
+pub(super) use chain::verified_chain;
+pub use chain::{ChangeSet, LayerInfo};
+
 use std::path::{Path, PathBuf};
 
 use super::Qcow2Backend;
@@ -64,6 +68,8 @@ impl Qcow2Backend {
     /// chain while open. Closing it releases those locks.
     ///
     /// An existing output (including a link to the source) is refused.
+    /// Publication creates a hard link to a complete temporary sibling,
+    /// so the host filesystem must support hard links.
     /// To roll back, create another child of the desired point. To make
     /// an independent copy, use [`crate::block::imageops::convert_image`].
     ///
@@ -84,6 +90,9 @@ impl Qcow2Backend {
                 "snapshot: the base must be a regular image file".into(),
             ));
         }
+        // Hold the parent stable between probing its format and opening
+        // the child, which then keeps its own backing handles locked.
+        let _parent = crate::block::LockedFile::open(base, true)?;
         let kind = ImageKind::detect(base)?;
         if !matches!(kind, ImageKind::Raw | ImageKind::Qcow2)
             || (kind == ImageKind::Raw && crate::compression::detect_path(base)?.is_some())
@@ -99,14 +108,16 @@ impl Qcow2Backend {
             ));
         }
         let name = backing_path(base, output)?;
-        Self::create_full(
-            output,
-            0,
-            65536,
-            Some((&name, Some(kind.name()))),
-            None,
-            super::Creation::Snapshot(base),
-        )
+        crate::block::imageops::write_new(output, |tmp| {
+            Self::create_full(
+                tmp,
+                0,
+                65536,
+                Some((&name, Some(kind.name()))),
+                None,
+                super::Creation::Snapshot(base),
+            )
+        })
     }
 }
 

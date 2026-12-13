@@ -70,6 +70,7 @@ pub mod refcount;
 mod snapshot;
 
 pub use reclaim::{ReclaimOpts, ReclaimReport, ReclaimStats, reclaim};
+pub use snapshot::{ChangeSet, LayerInfo};
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -188,12 +189,6 @@ impl Qcow2Backend {
         password: Option<&str>,
         output: Option<&Path>,
     ) -> Result<Self> {
-        if depth > MAX_BACKING_DEPTH {
-            return Err(crate::Error::InvalidImage(format!(
-                "qcow2: backing chain deeper than {MAX_BACKING_DEPTH} images \
-                 (a loop, or a chain that long)"
-            )));
-        }
         let mut file = LockedFile::open(path, read_only)?;
         let (header, head) = Self::read_header(&mut file)?;
         let cluster_size = header.cluster_size();
@@ -398,6 +393,12 @@ impl Qcow2Backend {
         depth: usize,
         output: Option<&Path>,
     ) -> Result<Box<dyn BlockDevice>> {
+        // Count raw parents too. Their opens do not recurse into open_inner.
+        if depth >= MAX_BACKING_DEPTH {
+            return Err(crate::Error::InvalidImage(format!(
+                "qcow2: backing chain deeper than {MAX_BACKING_DEPTH} images (possible loop)"
+            )));
+        }
         let path = Self::resolve_backing_path(image, name);
         if !path.exists() {
             return Err(crate::Error::InvalidImage(format!(
@@ -603,10 +604,7 @@ impl Qcow2Backend {
                         "qcow2: backing filename exceeds the format's 1023-byte limit".into(),
                     ));
                 }
-                // Snapshots use exclusive creation, which already refuses
-                // all existing outputs, including links to a parent.
-                let output = matches!(creation, Creation::Truncate).then_some(path);
-                let mut dev = Self::open_backing(path, name_str, format, 0, output)?;
+                let mut dev = Self::open_backing(path, name_str, format, 0, Some(path))?;
                 if let Creation::Snapshot(base) = creation {
                     snapshot::check_source(dev.as_mut(), base)?;
                 }
@@ -757,8 +755,8 @@ impl Qcow2Backend {
         // zero-filled by `set_len` (sparse).
         let mut pending = snapshot::Pending(None);
         let mut file = match creation {
-            Creation::Truncate => LockedFile::create(path)?,
-            Creation::New | Creation::Snapshot(_) => {
+            Creation::Truncate | Creation::Snapshot(_) => LockedFile::create(path)?,
+            Creation::New => {
                 let file = LockedFile::create_new(path)?;
                 pending.0 = Some(path);
                 file
