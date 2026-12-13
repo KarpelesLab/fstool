@@ -31,6 +31,7 @@
 
 mod checksum;
 mod convert;
+mod output;
 mod resize;
 #[cfg(all(test, feature = "dmg-write"))]
 mod tests;
@@ -42,6 +43,9 @@ pub use checksum::{
 pub use convert::{
     ConvertOptions, ConvertReport, ImageKind, ResourcePolicy, check_conversion_paths, convert_image,
 };
+#[cfg(any(feature = "ext", feature = "qcow2"))]
+pub(crate) use output::write_new;
+pub use output::{CompressionReport, write_image};
 pub use resize::{ContainerResizeOptions, ContainerResizeReport, ShrinkData, resize_container};
 
 use std::path::{Path, PathBuf};
@@ -173,8 +177,23 @@ pub(crate) fn publish(tmp: &Path, dst: &Path) -> Result<()> {
 /// Run `build` against a temp sibling of `dst`, then publish it; on any
 /// error the temp is removed and `dst` is untouched.
 pub(crate) fn write_beside<T>(dst: &Path, build: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    if ImageKind::from_extension(dst) != ImageKind::SparseBundle {
+        return output::write_regular(dst, build);
+    }
+    #[cfg(feature = "sparse-image")]
+    if dst.try_exists()? && (!crate::block::SparseBundleBackend::probe(dst)? || dst.is_symlink()) {
+        return Err(crate::Error::InvalidArgument(format!(
+            "{} is not a sparsebundle directory",
+            dst.display()
+        )));
+    }
     let tmp = temp_sibling(dst, "new")?;
-    let _ = remove_any(&tmp);
+    if tmp.symlink_metadata().is_ok() {
+        return Err(crate::Error::InvalidArgument(format!(
+            "temporary image path {} is already in use",
+            tmp.display()
+        )));
+    }
     let r = build(&tmp).and_then(|v| {
         publish(&tmp, dst)?;
         Ok(v)

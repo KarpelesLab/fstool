@@ -1117,21 +1117,36 @@ fn run(cli: Cli) -> fstool::Result<()> {
             let create_opts = container.create_opts()?;
             #[cfg(feature = "qcow2")]
             let comp = parse_compress(compress.as_deref(), &create_opts, &output)?;
-            create_cmd(CreateArgs {
-                fs_type: &fs_type,
-                src_dir: src_dir.as_deref(),
-                output: &output,
-                size: size.as_deref(),
-                label: label.as_deref(),
-                force,
-                create_opts: &create_opts,
-                options: &options,
-                password: password.as_deref(),
-            })?;
-            #[cfg(feature = "qcow2")]
-            if let Some((ctype, level)) = comp {
-                finalize_compress_qcow2(&output, ctype, level)?;
+            #[cfg(not(feature = "qcow2"))]
+            let comp = None;
+            if let Some(src) = &src_dir {
+                fstool::repack::Source::HostDir(src.clone()).check_destination(&output)?;
             }
+            let make = |path: &std::path::Path| {
+                create_cmd(CreateArgs {
+                    fs_type: &fs_type,
+                    src_dir: src_dir.as_deref(),
+                    output: path,
+                    size: size.as_deref(),
+                    label: label.as_deref(),
+                    force,
+                    create_opts: &create_opts,
+                    options: &options,
+                    password: password.as_deref(),
+                })
+            };
+            // Split ZIP publishes multiple named volumes directly.
+            if fs_type.eq_ignore_ascii_case("zip") {
+                let mut bag = fstool::format_opts::OptionMap::new();
+                for option in &options {
+                    bag.merge_cli(option)?;
+                }
+                if bag.take_str("split").is_some() {
+                    return make(&output);
+                }
+            }
+            let report = fstool::block::imageops::write_image(&output, &create_opts, comp, make)?;
+            report_output(&output, report);
             Ok(())
         }
         Command::Ls {
@@ -1196,11 +1211,12 @@ fn run(cli: Cli) -> fstool::Result<()> {
                 fstool::block::file::is_block_device(&output),
                 force,
             )?;
-            build(&spec, &output, &create_opts)?;
-            #[cfg(feature = "qcow2")]
-            if let Some((ctype, level)) = comp {
-                finalize_compress_qcow2(&output, ctype, level)?;
-            }
+            #[cfg(not(feature = "qcow2"))]
+            let comp = None;
+            fstool::block::imageops::check_conversion_paths(&spec, &output)?;
+            let spec = fstool::spec::Spec::parse_file(&spec)?;
+            let report = fstool::spec::build_with_compression(&spec, &output, &create_opts, comp)?;
+            report_output(&output, report);
             Ok(())
         }
         Command::Add {
@@ -1375,18 +1391,20 @@ fn run(cli: Cli) -> fstool::Result<()> {
             let create_opts = container.create_opts()?;
             #[cfg(feature = "qcow2")]
             let comp = parse_compress(compress.as_deref(), &create_opts, &dst)?;
-            convert_cmd(
-                &src,
-                &dst,
-                size.as_deref(),
-                password.as_deref(),
-                force,
-                &create_opts,
-            )?;
-            #[cfg(feature = "qcow2")]
-            if let Some((ctype, level)) = comp {
-                finalize_compress_qcow2(&dst, ctype, level)?;
-            }
+            #[cfg(not(feature = "qcow2"))]
+            let comp = None;
+            fstool::block::imageops::check_conversion_paths(&src, &dst)?;
+            let report = fstool::block::imageops::write_image(&dst, &create_opts, comp, |path| {
+                convert_cmd(
+                    &src,
+                    path,
+                    size.as_deref(),
+                    password.as_deref(),
+                    force,
+                    &create_opts,
+                )
+            })?;
+            report_output(&dst, report);
             Ok(())
         }
         Command::Repack {
@@ -1410,42 +1428,42 @@ fn run(cli: Cli) -> fstool::Result<()> {
             let dst = PathBuf::from(dst_str);
             #[cfg(feature = "qcow2")]
             let comp = parse_compress(compress.as_deref(), &create_opts, &dst)?;
+            #[cfg(not(feature = "qcow2"))]
+            let comp = None;
             let srcs = paths;
-            // Install a progress sink for the duration of the repack;
-            // it emits a refreshing status line in TTY mode and stays
-            // quiet for pipes/logs.
-            fstool::repack::enter(fstool::repack::Progress::auto());
-            let res = repack_cmd(RepackArgs {
-                srcs: &srcs,
-                dst: &dst,
-                size_arg: size.as_deref(),
-                shrink,
-                fs_type_override: fs_type.as_deref(),
-                block_size,
-                options: &options,
-                password: password.as_deref(),
-                force,
-                create_opts: &create_opts,
-            });
-            fstool::repack::leave();
-            res?;
-            #[cfg(feature = "qcow2")]
-            if let Some((ctype, level)) = comp {
-                finalize_compress_qcow2(&dst, ctype, level)?;
+            for src in &srcs {
+                fstool::repack::Source::detect(src)?.check_destination(&dst)?;
             }
-            // The walk carries on past source entries it cannot read, as
-            // an archiver does, and reports each as it goes. The output is
-            // finished by now; the exit status still says it is partial.
-            let unreadable = fstool::repack::take_unreadable();
-            if !unreadable.is_empty() {
-                return Err(fstool::Error::InvalidImage(format!(
-                    "{} source entr{} could not be read in full (reported above); \
-                     everything else was repacked into {}",
-                    unreadable.len(),
-                    if unreadable.len() == 1 { "y" } else { "ies" },
-                    dst.display(),
-                )));
-            }
+            let report = fstool::block::imageops::write_image(&dst, &create_opts, comp, |path| {
+                // Install a progress sink for the duration of the repack;
+                // it emits a refreshing status line in TTY mode and stays
+                // quiet for pipes/logs.
+                fstool::repack::enter(fstool::repack::Progress::auto());
+                let res = repack_cmd(RepackArgs {
+                    srcs: &srcs,
+                    dst: path,
+                    size_arg: size.as_deref(),
+                    shrink,
+                    fs_type_override: fs_type.as_deref(),
+                    block_size,
+                    options: &options,
+                    password: password.as_deref(),
+                    force,
+                    create_opts: &create_opts,
+                });
+                fstool::repack::leave();
+                let unreadable = fstool::repack::take_unreadable();
+                res?;
+                if !unreadable.is_empty() {
+                    return Err(fstool::Error::InvalidImage(format!(
+                        "{} source entr{} could not be read in full (reported above)",
+                        unreadable.len(),
+                        if unreadable.len() == 1 { "y" } else { "ies" },
+                    )));
+                }
+                Ok(())
+            })?;
+            report_output(&dst, report);
             Ok(())
         }
         #[cfg(any(feature = "sparse-image", feature = "qcow2"))]
@@ -1828,38 +1846,20 @@ fn parse_compress(
     Ok(Some((ctype, level)))
 }
 
-/// Recompress an already-produced qcow2 image in place: read its virtual
-/// content, serialise a fresh compressed qcow2 next to it, and rename over the
-/// original. The cluster size is taken from the produced image's header.
-#[cfg(feature = "qcow2")]
-fn finalize_compress_qcow2(path: &std::path::Path, ctype: u8, level: u8) -> fstool::Result<()> {
-    use fstool::block::BlockDevice;
-    let mut src = fstool::block::Qcow2Backend::open_read_only(path)?;
-    let cluster_size = src.header().cluster_size() as u32;
-    let before = std::fs::metadata(path)?.len();
-    let tmp = path.with_extension("qcow2.tmp");
-    let written = fstool::block::qcow2::compress::write_compressed_image(
-        &mut src as &mut dyn BlockDevice,
-        &tmp,
-        cluster_size,
-        ctype,
-        level,
-    )?;
-    drop(src);
-    std::fs::rename(&tmp, path)?;
-    let codec = if ctype == 1 { "zstd" } else { "zlib" };
-    eprintln!(
-        "compressed {} with {codec} ({} → {} bytes, {:.1}%)",
-        path.display(),
-        before,
-        written,
-        if before > 0 {
-            100.0 * written as f64 / before as f64
-        } else {
-            100.0
-        }
-    );
-    Ok(())
+fn report_output(
+    path: &std::path::Path,
+    compression: Option<fstool::block::imageops::CompressionReport>,
+) {
+    if let Some(report) = compression {
+        eprintln!(
+            "compressed {} ({} → {} bytes)",
+            path.display(),
+            report.before,
+            report.written
+        );
+    } else {
+        eprintln!("wrote {}", path.display());
+    }
 }
 
 #[cfg(feature = "qcow2")]
@@ -2004,7 +2004,6 @@ fn convert_cmd(
     force: bool,
     create_opts: &fstool::block::CreateOpts,
 ) -> fstool::Result<()> {
-    fstool::block::imageops::check_conversion_paths(src, dst)?;
     require_force_for_device(dst, fstool::block::file::is_block_device(dst), force)?;
     let mut src_dev = fstool::block::open_image_read_only_with_password(src, password)?;
     let src_size = src_dev.total_size();
@@ -2110,11 +2109,6 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
         return Err(fstool::Error::InvalidArgument(
             "repack: at least one source is required".into(),
         ));
-    }
-    if dst.try_exists()? {
-        for src in srcs {
-            fstool::repack::Source::detect(src)?.check_destination(dst)?;
-        }
     }
     require_force_for_device(dst, fstool::block::file::is_block_device(dst), force)?;
 
@@ -2234,7 +2228,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
     // without ever touching the host filesystem.
     // Repack can replay an internal ext journal onto the source, so it
     // needs the writable variant even though the file walk only reads.
-    fstool::inspect::with_target_device_recovered(&src_target, |src_dev, replayed| {
+    fstool::inspect::with_target_device_read_only_recovered(&src_target, |src_dev, replayed| {
         if replayed {
             note_recovered_view(&src_target);
         }
@@ -4287,18 +4281,6 @@ fn add(
     })
 }
 
-fn build(
-    spec_path: &std::path::Path,
-    output: &std::path::Path,
-    opts: &fstool::block::CreateOpts,
-) -> fstool::Result<()> {
-    let spec = fstool::spec::Spec::parse_file(spec_path)?;
-    fstool::block::imageops::check_conversion_paths(spec_path, output)?;
-    fstool::spec::build_with_options(&spec, output, opts)?;
-    eprintln!("built {} from {}", output.display(), spec_path.display());
-    Ok(())
-}
-
 /// Group of flag values plumbed into [`create_cmd`]. Keeps the
 /// callsite in `run` tidy and avoids a 10-parameter function signature.
 #[cfg(any(
@@ -5712,14 +5694,7 @@ fn info(image: &str, password: Option<&str>) -> fstool::Result<()> {
     // table, print the table instead of trying to open it as a single
     // filesystem (which would fail).
     if target.partition.is_none() {
-        // A writable open tells ext whether it could grow. A snapshot
-        // parent may be protected with read-only permissions.
-        let mut disk = match fstool::block::open_image_with_password(&target.path, password) {
-            Err(fstool::Error::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                fstool::block::open_image_read_only_with_password(&target.path, password)?
-            }
-            result => result?,
-        };
+        let mut disk = fstool::block::open_image_read_only_with_password(&target.path, password)?;
         if let Some(table) = fstool::inspect::detect_partition_table(disk.as_mut())? {
             print_partition_table(&target.path, disk.total_size(), &table);
             return Ok(());
@@ -6072,7 +6047,7 @@ fn print_ext_info(ext: &Ext) {
         sb.feature_compat, sb.feature_incompat, sb.feature_ro_compat
     );
     println!("uuid:              {}", format_uuid(&sb.uuid));
-    if ext.is_autogrow() {
+    if ext.is_autogrow() || ext.layout_growth_limit().is_some() {
         println!("grows on demand:   yes (extends the image as fstool adds data)");
     }
     if let Some(u) = ext.external_journal_uuid() {

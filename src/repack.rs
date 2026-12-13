@@ -588,13 +588,30 @@ impl Source {
         Ok(Self::Image(crate::inspect::Target::parse(spec)))
     }
 
-    /// Reject an output that would truncate a source file or one of
-    /// its qcow2 ancestors. Call before creating the output, even when
+    /// Reject an output inside a source tree, or one that would replace
+    /// a source file or its backing image. Call before creating the output, even when
     /// the source will only be opened during population.
     pub fn check_destination(&self, output: &Path) -> Result<()> {
         use crate::block::imageops::check_conversion_paths;
         match self {
-            Self::HostDir(_) => Ok(()),
+            Self::HostDir(root) => {
+                // A live walk can otherwise include the image being built,
+                // even when it is still under a temporary name.
+                let parent = output
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                if parent.canonicalize()?.starts_with(root.canonicalize()?)
+                    || crate::block::imageops::same_file(root, output)
+                {
+                    return Err(crate::Error::InvalidArgument(format!(
+                        "output {} is inside the source directory {}",
+                        output.display(),
+                        root.display()
+                    )));
+                }
+                Ok(())
+            }
             Self::TarArchive { path, .. } => check_conversion_paths(path, output),
             Self::Image(target) => check_conversion_paths(&target.path, output),
             Self::Layered(layers) => layers.iter().try_for_each(|s| s.check_destination(output)),

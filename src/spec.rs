@@ -208,24 +208,34 @@ pub fn build_with_options(
     output: &Path,
     options: &crate::block::CreateOpts,
 ) -> Result<()> {
+    build_with_compression(spec, output, options, None).map(|_| ())
+}
+
+/// Build an image with optional qcow2 compression, publishing the
+/// completed file only after formatting, population and compression all
+/// succeed. See [`crate::block::imageops::write_image`] for codec choices,
+/// replacement semantics and the block device and directory exceptions.
+#[cfg(feature = "spec")]
+pub fn build_with_compression(
+    spec: &Spec,
+    output: &Path,
+    options: &crate::block::CreateOpts,
+    compression: Option<(u8, u8)>,
+) -> Result<Option<crate::block::imageops::CompressionReport>> {
     spec.validate()?;
-    // Formatting the first partition must not truncate a later source.
-    if output.try_exists()? {
-        let bare = spec.filesystem.iter();
-        let nested = spec.partitions.iter().filter_map(|p| p.filesystem.as_ref());
-        for src in bare.chain(nested).filter_map(|fs| fs.source.as_deref()) {
-            source_from_spec(src)?.check_destination(output)?;
+    let bare = spec.filesystem.iter();
+    let nested = spec.partitions.iter().filter_map(|p| p.filesystem.as_ref());
+    for src in bare.chain(nested).filter_map(|fs| fs.source.as_deref()) {
+        source_from_spec(src)?.check_destination(output)?;
+    }
+    crate::block::imageops::write_image(output, options, compression, |path| {
+        let target = BuildTarget { path, options };
+        match (&spec.filesystem, &spec.image) {
+            (Some(fs), None) => build_bare_fs(fs, target),
+            (None, Some(image)) => build_partitioned(image, &spec.partitions, target),
+            _ => unreachable!("Spec::validate ensures filesystem xor image"),
         }
-    }
-    let target = BuildTarget {
-        path: output,
-        options,
-    };
-    match (&spec.filesystem, &spec.image) {
-        (Some(fs), None) => build_bare_fs(fs, target),
-        (None, Some(image)) => build_partitioned(image, &spec.partitions, target),
-        _ => unreachable!("Spec::validate ensures filesystem xor image"),
-    }
+    })
 }
 
 #[cfg(feature = "spec")]

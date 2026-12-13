@@ -1,6 +1,6 @@
 //! Sub-range view over a parent [`BlockDevice`].
 //!
-//! A `SlicedBackend` borrows a parent device and exposes only the byte range
+//! A `SlicedBackend` borrows or owns a parent device and exposes only the byte range
 //! `[start, start + len)` as its own device. Every read and write is bounds-
 //! checked against the slice; the parent never sees a byte outside the slice
 //! regardless of seek-cursor confusion in the parent.
@@ -10,16 +10,18 @@
 //! formats / mounts that slice as if it were the whole device.
 
 use crate::io::{self, Read, Seek, SeekFrom, Write};
+use alloc::boxed::Box;
+use core::ops::{Deref, DerefMut};
 
 use super::BlockDevice;
 use crate::Result;
 
 /// A bounded view into a region of `parent` starting at byte `start`, of
-/// length `len`. Holds an exclusive mutable borrow of the parent for the
-/// lifetime `'a` so the parent cannot be seeked or written behind our back.
+/// length `len`. Holds either an exclusive mutable borrow for the lifetime
+/// `'a` or an owned parent via [`Self::new_owned`].
 #[derive(Debug)]
 pub struct SlicedBackend<'a, B: BlockDevice + ?Sized> {
-    parent: &'a mut B,
+    parent: Parent<'a, B>,
     start: u64,
     len: u64,
     /// Position *within* the slice, in [0, len].
@@ -29,12 +31,47 @@ pub struct SlicedBackend<'a, B: BlockDevice + ?Sized> {
     block_size: u32,
 }
 
+#[derive(Debug)]
+enum Parent<'a, B: ?Sized> {
+    Borrowed(&'a mut B),
+    Owned(Box<B>),
+}
+
+impl<B: ?Sized> Deref for Parent<'_, B> {
+    type Target = B;
+    fn deref(&self) -> &B {
+        match self {
+            Self::Borrowed(b) => b,
+            Self::Owned(b) => b,
+        }
+    }
+}
+
+impl<B: ?Sized> DerefMut for Parent<'_, B> {
+    fn deref_mut(&mut self) -> &mut B {
+        match self {
+            Self::Borrowed(b) => b,
+            Self::Owned(b) => b,
+        }
+    }
+}
+
 impl<'a, B: BlockDevice + ?Sized> SlicedBackend<'a, B> {
     /// Construct a slice covering `[start, start + len)` of `parent`.
     ///
     /// Returns [`crate::Error::OutOfBounds`] if the slice extends past the parent's
     /// `total_size()` or if the arithmetic overflows.
     pub fn new(parent: &'a mut B, start: u64, len: u64) -> Result<Self> {
+        Self::from_parent(Parent::Borrowed(parent), start, len)
+    }
+
+    /// Like [`Self::new`], taking ownership of the parent. This allows a
+    /// file-backed image handle to own a partition view and its device.
+    pub fn new_owned(parent: Box<B>, start: u64, len: u64) -> Result<Self> {
+        Self::from_parent(Parent::Owned(parent), start, len)
+    }
+
+    fn from_parent(parent: Parent<'a, B>, start: u64, len: u64) -> Result<Self> {
         let parent_size = parent.total_size();
         let end = start.checked_add(len).ok_or(crate::Error::OutOfBounds {
             offset: start,

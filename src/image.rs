@@ -1,6 +1,6 @@
 //! File-backed ext images. This API owns the filesystem, block device and
-//! write session together. It works with a single filesystem at offset zero.
-//! For partitioned disks use [`crate::inspect`] and [`crate::part`].
+//! write session together. Open a partition with [`ImageBuilder::partition`]
+//! or unlock an encrypted raw or qcow2 image with [`ImageBuilder::password`].
 //!
 //! ```
 //! use fstool::{Image, Result};
@@ -21,7 +21,11 @@
 //! use a sparse container and call `image.snapshot(child_path)?` to
 //! continue writing in a new overlay. A raw image can also be a parent.
 
-use std::fs::File;
+mod device;
+mod stats;
+
+use device::{Disk, Source};
+pub use stats::{ImageStats, stats};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf, absolute};
 
@@ -35,18 +39,66 @@ use crate::fs::{
 use crate::{Error, Result};
 
 /// Options for [`Image::builder`]. Creation defaults to an auto-growing
-/// ext4 filesystem. Opening detects the filesystem and container unless
+/// ext4 filesystem, or fixed-size ext4 with an internal journal when encrypted. Opening detects the filesystem and container unless
 /// the caller requests a specific kind.
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Clone, Copy)]
 #[must_use]
-pub struct ImageBuilder {
+pub struct ImageBuilder<'a> {
+    partition: Option<usize>,
+    password: Option<&'a str>,
+    #[cfg(feature = "luks")]
+    luks_options: Option<&'a crate::block::luks::FormatOpts>,
     ext4: bool,
     container: Option<ImageKind>,
     autogrow: Option<bool>,
     max_size: Option<u64>,
 }
 
-impl ImageBuilder {
+impl std::fmt::Debug for ImageBuilder<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageBuilder")
+            .field("partition", &self.partition)
+            .field("has_password", &self.password.is_some())
+            .field("ext4", &self.ext4)
+            .field("container", &self.container)
+            .field("autogrow", &self.autogrow)
+            .field("max_size", &self.max_size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> ImageBuilder<'a> {
+    /// Open a **zero-based** partition, e.g. index 0 for CLI target
+    /// `disk.img:1`. Reads and writes stay inside this partition. The
+    /// partition table and its boundaries never change. Creation of a
+    /// new disk with a partition table goes through [`crate::spec`].
+    pub fn partition(mut self, index: usize) -> Self {
+        self.partition = Some(index);
+        self
+    }
+
+    /// Unlock an existing container or encrypt a new one. The passphrase
+    /// is borrowed until open/create and is never retained by [`Image`].
+    /// An existing plaintext volume ignores a supplied password.
+    ///
+    /// Creation uses LUKS2 on raw (feature `luks`) or embedded LUKS1 on
+    /// qcow2 (`qcow2-crypto`). Set [`Self::max_size`] for the plaintext
+    /// capacity. Encrypted volumes use an internal journal so no plaintext
+    /// metadata is written to a sibling file. Encrypted autogrow and
+    /// snapshots are unsupported.
+    pub fn password(mut self, password: &'a str) -> Self {
+        self.password = Some(password);
+        self
+    }
+
+    /// Customize encryption at creation. Requires [`Self::password`].
+    /// qcow2 requires LUKS1 with PBKDF2. The defaults match the CLI.
+    #[cfg(feature = "luks")]
+    pub fn luks_options(mut self, options: &'a crate::block::luks::FormatOpts) -> Self {
+        self.luks_options = Some(options);
+        self
+    }
+
     /// Create ext4 (the default) or require ext4 when opening.
     pub fn ext4(mut self) -> Self {
         self.ext4 = true;
@@ -92,6 +144,22 @@ impl ImageBuilder {
     /// The filesystem uses 4 KiB blocks and a fresh UUID. The initial
     /// autogrow layout needs slightly more than 1 MiB for its metadata.
     pub fn create(self, path: impl AsRef<Path>) -> Result<Image> {
+        if self.partition.is_some() {
+            return Err(Error::InvalidArgument(
+                "image: partition selection requires an existing disk".into(),
+            ));
+        }
+        #[cfg(feature = "luks")]
+        if self.luks_options.is_some() && self.password.is_none() {
+            return Err(Error::InvalidArgument(
+                "image: luks_options requires password".into(),
+            ));
+        }
+        if self.password.is_some() && self.autogrow == Some(true) {
+            return Err(Error::Unsupported(
+                "image: encrypted images require fixed-size ext4 with an internal journal".into(),
+            ));
+        }
         let path = absolute(path)?;
         let kind = self.container.unwrap_or_else(|| {
             if is_qcow2_path(&path) {
@@ -105,13 +173,13 @@ impl ImageBuilder {
             block_size: 4096,
             uuid: crate::guid::new_v4().into_bytes(),
             sparse_super: true,
-            prezeroed: true,
-            autogrow: self.autogrow.unwrap_or(true),
+            prezeroed: self.password.is_none() || kind == ImageKind::Qcow2,
+            autogrow: self.autogrow.unwrap_or(self.password.is_none()),
             ..Default::default()
         };
         let bs = u64::from(opts.block_size);
         let initial_size = if opts.autogrow {
-            check_journal_path(&path)?;
+            check_journal_path(&extjournal::journal_path_for(&path))?;
             bs
         } else {
             let blocks = self.max_size.unwrap_or_default() / bs;
@@ -125,28 +193,21 @@ impl ImageBuilder {
             blocks * bs
         };
 
-        // Reserve the name exclusively before any formatter can truncate it.
-        let file = File::create_new(&path)?;
-        let format = || -> Result<Image> {
-            let mut dev: Box<dyn BlockDevice> = match kind {
-                ImageKind::Raw => {
-                    file.set_len(initial_size)?;
-                    Box::new(FileBackend::open(&path)?)
-                }
-                #[cfg(feature = "qcow2")]
-                ImageKind::Qcow2 => Box::new(Qcow2Backend::create(&path, initial_size, 65536)?),
-                _ => return Err(Error::Unsupported("image: enable the qcow2 feature".into())),
-            };
-            let mut ext = Ext::format_with(&mut dev, &opts)?;
-            ext.flush(&mut dev)?;
-            dev.sync()?;
-            self.start(path.clone(), dev, ext, false)
-        };
-        let result = format();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&path);
-        }
-        result
+        // Keep the exclusive handle across publication. Readers can only
+        // see the final name after the entire filesystem is durable.
+        let (disk, ext) = crate::block::imageops::write_new(&path, |tmp| {
+            let mut disk = self.create_device(kind, tmp, initial_size)?;
+            let mut ext = Ext::format_with(&mut disk.dev, &opts)?;
+            if self.max_size.is_some_and(|max| max < disk.dev.total_size()) {
+                return Err(Error::InvalidArgument(
+                    "image: max_size is too small for the filesystem metadata".into(),
+                ));
+            }
+            ext.flush(&mut disk.dev)?;
+            disk.dev.sync()?;
+            Ok((disk, ext))
+        })?;
+        self.start(path, disk, ext, false)
     }
 
     /// Open an existing raw or qcow2 image for editing. The container is
@@ -155,39 +216,29 @@ impl ImageBuilder {
         self.open_inner(absolute(path)?, false)
     }
 
-    fn open_inner(self, path: PathBuf, read_only: bool) -> Result<Image> {
-        if !path.metadata()?.is_file() {
-            return Err(Error::InvalidArgument(
-                "image: expected a regular file".into(),
-            ));
-        }
-        let kind = ImageKind::detect(&path)?;
-        if self.container.is_some_and(|expected| expected != kind) {
-            return Err(Error::InvalidArgument(format!(
-                "image: unexpected container {}",
-                kind.name()
-            )));
-        }
-        let mut dev: Box<dyn BlockDevice> = match kind {
-            ImageKind::Raw if read_only => Box::new(FileBackend::open_read_only(&path)?),
-            ImageKind::Raw => Box::new(FileBackend::open(&path)?),
-            #[cfg(feature = "qcow2")]
-            ImageKind::Qcow2 if read_only => Box::new(Qcow2Backend::open_read_only(&path)?),
-            #[cfg(feature = "qcow2")]
-            ImageKind::Qcow2 => Box::new(Qcow2Backend::open(&path)?),
-            _ => return Err(Error::Unsupported("image: expected raw or qcow2".into())),
-        };
-        let ext = Ext::open(&mut dev)?;
-        self.start(path, dev, ext, read_only)
+    /// Open a selected partition or encrypted volume without modifying it.
+    /// See [`Image::open_read_only`] for journal handling.
+    pub fn open_read_only(self, path: impl AsRef<Path>) -> Result<Image> {
+        self.open_inner(absolute(path)?, true)
     }
 
-    fn start(
-        self,
-        path: PathBuf,
-        mut dev: Box<dyn BlockDevice>,
-        mut ext: Ext,
-        read_only: bool,
-    ) -> Result<Image> {
+    fn open_inner(self, path: PathBuf, read_only: bool) -> Result<Image> {
+        let mut disk = Disk::open(&path, self.partition, self.password, read_only)?;
+        if self
+            .container
+            .is_some_and(|expected| expected != disk.source.kind)
+        {
+            return Err(Error::InvalidArgument(format!(
+                "image: unexpected container {}",
+                disk.source.kind.name()
+            )));
+        }
+        let ext = Ext::open(&mut disk.dev)?;
+        self.start(path, disk, ext, read_only)
+    }
+
+    fn start(self, path: PathBuf, disk: Disk, mut ext: Ext, read_only: bool) -> Result<Image> {
+        let Disk { mut dev, source } = disk;
         if self.ext4 && ext.kind != FsKind::Ext4 {
             return Err(Error::InvalidArgument("image: expected ext4".into()));
         }
@@ -218,11 +269,10 @@ impl ImageBuilder {
                 ));
             }
             if ext.external_journal_uuid().is_some() || (ext.kind == FsKind::Ext4 && !journaled) {
-                extjournal::begin_session(
-                    &mut ext,
-                    &mut dev,
-                    &extjournal::journal_path_for(&path),
-                )?;
+                if source.encrypted {
+                    return Err(Error::Unsupported("image: editing this encrypted volume would require a plaintext external journal".into()));
+                }
+                extjournal::begin_session(&mut ext, &mut dev, &source.journal(&path))?;
             } else {
                 ext.replay_pending_journal(&mut dev)?;
             }
@@ -232,16 +282,22 @@ impl ImageBuilder {
             ext,
             dev,
             read_only,
+            source,
             #[cfg(feature = "qcow2")]
-            options: self,
+            options: ImageBuilder {
+                partition: self.partition,
+                max_size: self.max_size,
+                autogrow: self.autogrow,
+                ext4: self.ext4,
+                ..Default::default()
+            },
         })
     }
 }
 
 // A new child gets its parent's UUID. Never let a journal file left by
 // another branch at the destination be mistaken for a stale one.
-fn check_journal_path(path: &Path) -> Result<()> {
-    let journal = extjournal::journal_path_for(path);
+fn check_journal_path(journal: &Path) -> Result<()> {
     match journal.symlink_metadata() {
         Ok(_) => Err(Error::InvalidArgument(format!(
             "image: journal path {} already exists",
@@ -252,7 +308,7 @@ fn check_journal_path(path: &Path) -> Result<()> {
     }
 }
 
-/// An open whole-file ext2/3/4 volume, optionally inside qcow2.
+/// An open ext2/3/4 filesystem, on a whole image or one partition.
 ///
 /// In-image paths are absolute UTF-8 paths such as `/etc/hostname`. Symlinks
 /// are not followed. Finish edits with [`Self::close`] to report any errors.
@@ -269,12 +325,13 @@ pub struct Image {
     dev: Box<dyn BlockDevice>,
     read_only: bool,
     #[cfg(feature = "qcow2")]
-    options: ImageBuilder,
+    options: ImageBuilder<'static>,
+    source: Source,
 }
 
 impl Image {
     /// Options for creating or reopening a filesystem image.
-    pub fn builder() -> ImageBuilder {
+    pub fn builder<'a>() -> ImageBuilder<'a> {
         ImageBuilder::default()
     }
 
@@ -289,7 +346,7 @@ impl Image {
     /// Open without writing to the image or its journal. Pending recovery
     /// is refused. Open writable and close first, or run `fstool settle`.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
-        Self::builder().open_inner(absolute(path)?, true)
+        Self::builder().open_read_only(path)
     }
 
     /// The absolute host path of this image.
@@ -435,7 +492,7 @@ impl Image {
             extjournal::end_session(
                 &mut self.ext,
                 &mut self.dev,
-                &extjournal::journal_path_for(&self.path),
+                &self.source.journal(&self.path),
             )?;
         } else {
             self.ext.flush(&mut self.dev)?;
@@ -449,6 +506,8 @@ impl Image {
     }
 
     /// Settle this image and return a writable qcow2 child at a fresh path.
+    /// Snapshots branch the entire disk and reopen the selected partition.
+    /// Encrypted sources cannot serve as backing files.
     /// The parent handle is consumed, including on error. All further edits
     /// through the returned handle affect the child. Never modify, rename
     /// or delete any parent while a child depends on it. To branch again,
@@ -456,7 +515,12 @@ impl Image {
     #[cfg(feature = "qcow2")]
     pub fn snapshot(mut self, output: impl AsRef<Path>) -> Result<Self> {
         let output = absolute(output)?;
-        check_journal_path(&output)?;
+        if self.source.encrypted {
+            return Err(Error::Unsupported(
+                "image: encrypted snapshots are unsupported".into(),
+            ));
+        }
+        check_journal_path(&self.source.journal(&output))?;
         self.finish()?;
         let options = self.options.qcow2();
         let path = self.path.clone();

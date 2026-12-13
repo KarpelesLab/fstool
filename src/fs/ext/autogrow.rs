@@ -245,10 +245,19 @@ impl Ext {
         self.autogrow.is_some()
     }
 
+    /// A read-only inspector still needs to report what the layout
+    /// would allow on a growable backend reopened for writing.
+    pub fn layout_growth_limit(&self) -> Option<u64> {
+        layout_can_grow(&self.sb)
+            .then(|| format_limit_blocks(&self.sb) * u64::from(self.layout.block_size))
+    }
+
     /// Further restrict this session's allocation ceiling. Apply it to
     /// the allocator so the last growth step can stop at the requested
     /// block, before any new blocks have been promised to a caller.
-    pub(crate) fn limit_autogrow(&mut self, max_bytes: u64) {
+    /// The limit rounds down to whole filesystem blocks. It never
+    /// shrinks the volume and is forgotten when the volume is closed.
+    pub fn limit_autogrow(&mut self, max_bytes: u64) {
         if let Some(ag) = &mut self.autogrow {
             ag.limit_blocks = ag
                 .limit_blocks
