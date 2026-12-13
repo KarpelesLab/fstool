@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1](https://github.com/KarpelesLab/fstool/compare/v0.6.0...v0.6.1) - 2026-12-13
+
+### Added
+
+- *(imageops)* report checksum progress and allow cancellation between chunks
+- *(containers)* read and convert Android sparse, standalone VMDK and VHDX disks
+- *(btrfs)* read single-device trees, directories and uncompressed file extents
+- *(placement)* expose file runs, alignment, contiguous creation and preallocation in the API and CLI
+- *(qcow2)* create, list and export internal snapshots
+- *(ext)* check links, xattrs and backups and relocate extents during offline shrink
+- *(erofs)* read plain and inline files and walk directories
+- *(tree)* list JSON paths, extract, diff and sync images with progress and cancellation
+- *(image)* open, build, verify and snapshot FAT and exFAT images
+- *(qcow2)* verify logical parent digests on incremental backup and restore
+- *(exfat)* check entry sets and allocation ownership with bounded diagnostics
+- *(fat)* create contiguous files and preallocate existing files without a heap
+- *(qcow2)* resize virtual capacity independently of the filesystem
+- *(fat)* inspect file extents and free runs and relocate to aligned ranges
+- *(cli)* straighten FAT and exFAT files and report volume-relative byte ranges
+- *(fat)* straighten fragmented files on hosted and allocation-free FAT and exFAT volumes
+- *(ext)* verify metadata and plan offline filesystem and partition resizing
+- *(qcow2)* verify and rebuild chains, track changed ranges and restore incremental backups
+- *(cli)* cap growth, report image stats as JSON and stream autogrowing repacks
+- *(image)* publish complete outputs atomically and support partition, encryption and storage stats APIs
+
+### Fixed
+
+- *(api)* preserve 0.6 enum values and the lifetime-free ImageBuilder
+- *(ci)* build Windows tests and reader-only CLIs and exercise new formats
+- *(ext)* keep hidden system files out of shrink relocation
+- *(tree)* verify staged updates and reject short reads and colliding names
+- *(fat)* restore failed allocations, zero recycled clusters and retry metadata writes
+- *(exfat)* roll back failed allocations and make directory updates retryable
+- *(fat)* count each free cluster once when allocation wraps around
+- *(docs)* exercise ext resize without requiring the optional qcow2 backend
+- *(cli)* keep Windows tar paths intact and report only published output names
+- *(image)* hold locks through raw resize and replay repack journals in memory
+- *(block)* lock image handles and their backing chains across the API and CLI
+
+### Other
+
+- link image workflows and record implementation limits and follow-ups
+- *(qcow2)* release the image lock before qemu-img validation on macOS
+- cover image lifecycle, incremental backups, verification and resizing
+- *(ext)* close the writer before reopening a journalled image
+- Merge remote-tracking branch 'origin/master'
+
 ## [0.6.0](https://github.com/KarpelesLab/fstool/compare/v0.5.9...v0.6.0) - 2026-12-13
 
 ### Added
