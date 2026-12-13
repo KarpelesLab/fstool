@@ -318,3 +318,126 @@ mod hosted {
         assert_eq!(fs.statfs(&mut card).unwrap().blocks_free, 0);
     }
 }
+
+#[test]
+fn contiguous_creation_honors_exact_placement_without_overwriting() {
+    use fstool::fs::Placement;
+    let mut vol = Vol::format(Card::new(), &VolumeFormatOpts::default()).unwrap();
+    let first = 512 * 1024;
+    let place = Placement {
+        alignment: 65536,
+        min_offset: first - 2,
+        end: Some(first + 2 * CB),
+    };
+    let initial = vol.free_clusters().unwrap();
+    assert!(matches!(
+        vol.create_contiguous_in("/oversize", 2 * CB + 1, place),
+        Err(Error::NoSpace)
+    ));
+    assert!(matches!(
+        vol.create_contiguous_in(
+            "/bad",
+            CB,
+            Placement {
+                alignment: 3,
+                ..place
+            }
+        ),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        vol.create_contiguous_in("/huge", u64::MAX, place),
+        Err(Error::NoSpace)
+    ));
+    assert_eq!(vol.free_clusters().unwrap(), initial);
+    vol.create_contiguous_in("/new", CB + 1, place).unwrap();
+    assert!(matches!(
+        vol.create_contiguous_in("/NEW", 1, place),
+        Err(Error::AlreadyExists)
+    ));
+    assert!(matches!(
+        vol.create_contiguous_in("/other", 1, place),
+        Err(Error::NoSpace)
+    ));
+    vol.create_contiguous_in("/empty", 0, place).unwrap();
+    let mut vol = Vol::mount(vol.unmount().unwrap()).unwrap();
+    assert_eq!(vol.free_clusters().unwrap(), initial - 2);
+    assert!(vol.open_file("/new").unwrap().is_contiguous());
+    let report = vol.straighten("/new").unwrap();
+    assert_eq!(report.contiguous_range(), Some(first..first + CB + 1));
+    assert!(
+        vol.driver().bytes.get_ref()[first as usize..(first + 2 * CB) as usize]
+            .iter()
+            .all(|&b| b == 0)
+    );
+}
+
+#[test]
+fn preallocate_preserves_data_and_initializes_unwritten_tail() {
+    let mut vol = Vol::format(Card::new(), &VolumeFormatOpts::default()).unwrap();
+    let mut f = vol.create_file("/a").unwrap();
+    f.write_all(&mut vol, b"known").unwrap();
+    f.set_len(&mut vol, CB - 1).unwrap();
+    vol.create_contiguous_in("/blocker", CB, Default::default())
+        .unwrap();
+    vol.preallocate("/a", 3 * CB + 5).unwrap();
+    vol.preallocate("/a", 1).unwrap();
+    let mut vol = Vol::mount(vol.unmount().unwrap()).unwrap();
+    let mut runs = Vec::new();
+    let summary = vol.visit_extents("/a", &mut |e| runs.push(e)).unwrap();
+    assert_eq!(summary.file_size, 3 * CB + 5);
+    assert_eq!(summary.valid_data_length, summary.file_size);
+    assert_eq!(runs.len(), 2);
+    let bytes = vol.driver().bytes.get_ref();
+    let mut raw = Vec::new();
+    for r in runs {
+        raw.extend_from_slice(&bytes[r.offset as usize..(r.offset + r.length) as usize]);
+    }
+    assert_eq!(&raw[..5], b"known");
+    assert!(raw[5..].iter().all(|&b| b == 0));
+    assert!(matches!(
+        vol.preallocate("/missing", CB),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(vol.preallocate("/", CB), Err(Error::IsADirectory)));
+}
+
+#[test]
+fn preallocation_write_faults_restore_free_space() {
+    let mut vol = Vol::format(Card::new(), &VolumeFormatOpts::default()).unwrap();
+    vol.create_contiguous_in("/a", CB, Default::default())
+        .unwrap();
+    let free = vol.free_clusters().unwrap();
+    let original = vol.unmount().unwrap();
+    for create in [true, false] {
+        let mut succeeded = false;
+        for n in 0..32 {
+            let mut vol = Vol::mount(original.clone()).unwrap();
+            vol.driver_mut().fail_after = Some(n);
+            let r = if create {
+                vol.create_contiguous_in("/b", CB, Default::default())
+            } else {
+                vol.preallocate("/a", 2 * CB)
+            };
+            match r {
+                Ok(()) => {
+                    succeeded = true;
+                    break;
+                }
+                Err(Error::Io(_)) => {}
+                e => panic!("unexpected failure after {n} writes: {e:?}"),
+            }
+            let mut vol = Vol::mount(vol.unmount().unwrap()).unwrap();
+            assert_eq!(
+                vol.free_clusters().unwrap(),
+                free,
+                "create={create}, fault={n}"
+            );
+            assert!(!vol.exists("/b").unwrap());
+            let f = vol.open_file("/a").unwrap();
+            assert_eq!(f.len(), CB);
+            assert!(f.is_contiguous());
+        }
+        assert!(succeeded);
+    }
+}

@@ -859,7 +859,7 @@ impl<D: SectorDriver, const S: usize> Volume<D, S> {
 
     /// Write a new entry for `name` into `dir`, with the long-name run it
     /// needs, and return where the short entry landed.
-    fn add_entry(
+    pub(super) fn add_entry(
         &mut self,
         dir: &Dir,
         name: &str,
@@ -976,12 +976,22 @@ impl<D: SectorDriver, const S: usize> Volume<D, S> {
         self.set_entry_bytes(found.meta.loc, &raw)
     }
 
-    /// Create an empty file and return a handle to it.
-    pub fn create_file(&mut self, path: &str) -> Result<super::File, Error<D::Error>> {
+    /// Refuse invalid or occupied names before touching the free pool.
+    pub(super) fn vacant_name<'p>(
+        &mut self,
+        path: &'p str,
+    ) -> Result<(Dir, &'p str), Error<D::Error>> {
         let (dir, leaf) = self.split_path(path)?;
+        check_long_name(leaf).ok_or(Error::InvalidName)?;
         if self.scan(&dir, leaf)?.is_some() {
             return Err(Error::AlreadyExists);
         }
+        Ok((dir, leaf))
+    }
+
+    /// Create an empty file and return a handle to it.
+    pub fn create_file(&mut self, path: &str) -> Result<super::File, Error<D::Error>> {
+        let (dir, leaf) = self.vacant_name(path)?;
         let loc = self.add_entry(&dir, leaf, Attributes::ARCHIVE, 0, 0)?;
         Ok(super::File::new(0, 0, loc))
     }
@@ -1005,10 +1015,7 @@ impl<D: SectorDriver, const S: usize> Volume<D, S> {
 
     /// Create a directory, with the `.` and `..` entries FAT requires.
     pub fn create_dir(&mut self, path: &str) -> Result<Dir, Error<D::Error>> {
-        let (parent, leaf) = self.split_path(path)?;
-        if self.scan(&parent, leaf)?.is_some() {
-            return Err(Error::AlreadyExists);
-        }
+        let (parent, leaf) = self.vacant_name(path)?;
         let cluster = self.alloc_zeroed_cluster(None)?;
 
         // `..` must hold 0 when the parent is the root, even on FAT32.

@@ -320,6 +320,24 @@ impl File {
         }
     }
 
+    /// Like growing with `set_len`, but physically initialize the tail
+    /// and publish the full ValidDataLength only after the data is durable.
+    pub(super) fn grow_initialized<D: SectorDriver, const S: usize>(
+        &mut self,
+        vol: &mut Volume<D, S>,
+        size: u64,
+    ) -> Result<(), Error<D::Error>> {
+        self.with_capacity(vol, size, |file, vol| {
+            file.zero_range(vol, file.valid, size)?;
+            vol.flush()?;
+            file.len = size;
+            file.valid = size;
+            file.dirty = true;
+            file.flush_entry(vol)
+        })?;
+        vol.flush()
+    }
+
     /// Resize the file.
     ///
     /// Growing costs nothing but clusters: the new bytes sit past

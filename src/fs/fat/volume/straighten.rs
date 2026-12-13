@@ -284,3 +284,5 @@ impl<D: SectorDriver, const S: usize> Volume<D, S> {
         Ok(())
     }
 }
+
+mod allocate;
