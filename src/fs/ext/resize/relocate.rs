@@ -165,10 +165,11 @@ impl Moves {
         }
         // Every non-metadata block in the discarded region must belong
         // to a verified, unique extent or tree node. In particular never
-        // drop an indirect block, xattr block or journal by accident.
+        // drop an indirect block, xattr block or hidden system file.
         if moved != expected {
             return Err(unsupported(
-                "the tail includes blocks outside relocatable ext4 extent trees",
+                "the tail includes blocks outside relocatable ext4 extent trees \
+                 (such as indirect blocks, xattrs, journals or orphan files)",
             ));
         }
         for block in retired {

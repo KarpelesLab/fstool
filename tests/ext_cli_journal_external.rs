@@ -581,21 +581,25 @@ fn repack_autogrow_and_ext_options() {
     e2fsck_clean(&dst, None);
     assert_eq!(cat(&dst, "/orig"), orig);
 
-    // Non-ext destinations take no -O.
-    let tarout = tmp.path().join("out.tar");
-    let o = fstool_raw(&[
-        "repack".as_ref(),
-        a.as_os_str(),
-        tarout.as_os_str(),
-        "-O".as_ref(),
-        "volume_label=x".as_ref(),
-    ]);
-    assert!(!o.status.success(), "{}", show(&o));
-    assert!(
-        String::from_utf8_lossy(&o.stderr).contains("ext destinations only"),
-        "{}",
-        show(&o)
-    );
+    // Non-ext destinations take no -O. Builds without tar reject the
+    // destination before reaching filesystem-specific option checks.
+    #[cfg(feature = "tar")]
+    {
+        let tarout = tmp.path().join("out.tar");
+        let o = fstool_raw(&[
+            "repack".as_ref(),
+            a.as_os_str(),
+            tarout.as_os_str(),
+            "-O".as_ref(),
+            "volume_label=x".as_ref(),
+        ]);
+        assert!(!o.status.success(), "{}", show(&o));
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("ext destinations only"),
+            "{}",
+            show(&o)
+        );
+    }
 }
 
 /// A snapshot must wait for the source's journal to be detached. The

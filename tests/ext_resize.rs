@@ -347,6 +347,69 @@ fn relocate_extents_and_tree_nodes_before_dropping_meta_groups() -> Result<()> {
 }
 
 #[test]
+fn relocating_preserves_an_ext4_orphan_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("disk.ext4");
+    // Reserve space while tune2fs creates the orphan file so its checksummed
+    // blocks land above the cut. E2fsprogs before 1.47 lacks orphan_file.
+    let run = |tool: &str, args: &[&str]| {
+        Command::new(tool)
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+    };
+    let features = "^flex_bg,^resize_inode,^orphan_file";
+    let Ok(mk) = run(
+        "mke2fs",
+        &[
+            "-q",
+            "-F",
+            "-t",
+            "ext4",
+            "-b",
+            "4096",
+            "-O",
+            features,
+            "disk.ext4",
+            "32M",
+        ],
+    ) else {
+        return Ok(());
+    };
+    if !mk.status.success() && String::from_utf8_lossy(&mk.stderr).contains("orphan_file") {
+        return Ok(());
+    }
+    assert!(mk.status.success(), "{mk:?}");
+    std::fs::write(dir.path().join("pad"), vec![1u8; 8 << 20])?;
+    for (tool, args) in [
+        ("debugfs", &["-w", "-R", "write pad pad", "disk.ext4"][..]),
+        ("tune2fs", &["-O", "orphan_file", "disk.ext4"][..]),
+        ("debugfs", &["-w", "-R", "rm pad", "disk.ext4"][..]),
+    ] {
+        let Ok(out) = run(tool, args) else {
+            return Ok(());
+        };
+        assert!(out.status.success(), "{out:?}");
+    }
+    check(&path);
+    let before = std::fs::read(&path)?;
+    let mut dev = FileBackend::open(&path)?;
+    let mut opts = ResizeOpts::default();
+    opts.relocate = true;
+    let plan = plan_resize(&mut dev, 8 << 20, &opts)?;
+    assert!(
+        plan.refusals.iter().any(|r| matches!(r,
+            ResizeRefusal::Unsupported { reason } if reason.contains("orphan files")
+        )),
+        "{plan:?}"
+    );
+    assert!(apply_resize(&mut dev, &plan).is_err());
+    assert!(std::fs::read(&path)? == before);
+    check(&path);
+    Ok(())
+}
+
+#[test]
 fn relocating_refuses_an_unmovable_tail_without_mutation() -> Result<()> {
     use fstool::fs::ext::xattr::Xattr;
     let mut dev = MemoryBackend::new(8 << 20);

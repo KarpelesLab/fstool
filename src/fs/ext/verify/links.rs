@@ -35,6 +35,11 @@ impl Links {
         self.nodes.binary_search_by_key(&ino, |n| n.ino).ok()
     }
 
+    /// Only namespace inodes, excluding journal, quota and orphan files.
+    pub(super) fn contains(&self, ino: u32) -> bool {
+        self.index(ino).is_some()
+    }
+
     pub(super) fn inode(&mut self, ino: u32, links: u16, is_dir: bool) {
         if let Some(i) = self.index(ino) {
             self.nodes[i].links = links;

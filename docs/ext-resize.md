@@ -85,10 +85,21 @@ and partition changes have succeeded and been synchronized.
 ## Limits and recovery
 
 - A classic layout with local metadata can change the final group's
-  length. The autogrow layout can add groups or remove trailing groups.
-  A group with occupied inode slots must stay. Relocation cannot move
-  inode tables, indirect block maps, journal blocks or external xattr
-  blocks. Packed group metadata and unsupported write features are refused.
+  length. Adding or removing whole groups requires the autogrow layout
+  with `meta_bg` starting at group zero, no reserved descriptor blocks
+  and none of `resize_inode`, `flex_bg` or `sparse_super2`. Each added
+  group needs room for its metadata and at least 16 data blocks.
+  A group with occupied inode slots must stay.
+- Relocation moves extent-mapped files, directories and long symlinks.
+  It cannot move inode tables, indirect maps, journal blocks, external
+  xattr blocks or ext4's hidden orphan file. Orphan file checksums depend
+  on block addresses, so a shrink through that file is refused. Packed
+  group metadata and unsupported write features are also refused.
+- The implementation supports up to 4,294,967,295 filesystem blocks and
+  the same number of inodes, including on volumes with the `64bit` feature.
+  A relocated inode must fit the 32-bit count of 512-byte sectors and must
+  not use the huge-file flag. The volume-wide `huge_file` feature alone
+  does not prevent relocation.
 - Relocation requires enough free blocks below the new end for the data
   and any extra extent tree nodes. The planner checks that all occupied
   blocks in the removed region are accounted for. When a plan fails, try
@@ -101,8 +112,13 @@ and partition changes have succeeded and been synchronized.
   contents do not receive a complete offline check. External EA-inode
   values are unsupported.
 - Inspect `VerifyReport::is_clean()` and `truncated`. A run that reaches
-  a node, record, extent or memory limit cannot authorize a resize. Adjust
+  a node, record, extent or memory limit cannot authorize a resize.
+  The default API limits are 4,194,304 nodes, 33,554,432 records,
+  33,554,432 extents and a 256 MiB bitmap budget. That budget also
+  covers link tracking and bounds relocation planning. Adjust
   `ResizeOpts::verify_opts` for large images when resources permit.
+  The reported maximum size is a layout and bitmap bound. The actual
+  device or a session growth limit can impose a smaller ceiling.
 - A power loss or I/O error during metadata commit can require recovery.
   Stop writing, keep the original device length and check a copy with
   `e2fsck` on the logical ext device. Never pass a qcow2 container file

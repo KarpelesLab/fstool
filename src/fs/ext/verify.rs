@@ -687,8 +687,9 @@ impl Walk<'_> {
             self.extents(&mut owner, &extent::iblock_to_bytes(&item.block), None)?;
             if let Some(tail) = &mut self.tail
                 && owner.highest > tail.cut
-                && ino != self.sb.journal_inum
-                && (ino == k::INO_ROOT_DIR || ino >= self.sb.first_ino)
+                // Special files need format-specific updates when moved.
+                // For example, orphan file checksums include block addresses.
+                && self.links.contains(ino)
             {
                 if self.budget < 32 {
                     self.c.report.truncate(Truncation::Memory);
