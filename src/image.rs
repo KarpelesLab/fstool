@@ -128,10 +128,10 @@ impl ImageBuilder {
         // Reserve the name exclusively before any formatter can truncate it.
         let file = File::create_new(&path)?;
         let format = || -> Result<Image> {
-            lock(&file, false)?;
+            let lock = ImageLock::acquire(file, false)?;
             let mut dev: Box<dyn BlockDevice> = match kind {
                 ImageKind::Raw => {
-                    file.set_len(initial_size)?;
+                    lock.file.set_len(initial_size)?;
                     Box::new(FileBackend::open(&path)?)
                 }
                 #[cfg(feature = "qcow2")]
@@ -141,7 +141,7 @@ impl ImageBuilder {
             let mut ext = Ext::format_with(&mut dev, &opts)?;
             ext.flush(&mut dev)?;
             dev.sync()?;
-            self.start(path.clone(), dev, ext, vec![file], false)
+            self.start(path.clone(), dev, ext, vec![lock], false)
         };
         let result = format();
         if result.is_err() {
@@ -163,7 +163,7 @@ impl ImageBuilder {
             ));
         }
         let file = File::options().read(true).write(!read_only).open(&path)?;
-        lock(&file, read_only)?;
+        let lock = ImageLock::acquire(file, read_only)?;
         let kind = ImageKind::detect(&path)?;
         if self.container.is_some_and(|expected| expected != kind) {
             return Err(Error::InvalidArgument(format!(
@@ -172,13 +172,12 @@ impl ImageBuilder {
             )));
         }
         #[allow(unused_mut)]
-        let mut locks = vec![file];
+        let mut locks = vec![lock];
         #[cfg(all(unix, feature = "qcow2"))]
         if kind == ImageKind::Qcow2 {
             for parent in Qcow2Backend::backing_chain(&path)? {
                 let parent = File::open(parent)?;
-                lock(&parent, true)?;
-                locks.push(parent);
+                locks.push(ImageLock::acquire(parent, true)?);
             }
         }
         let mut dev: Box<dyn BlockDevice> = match kind {
@@ -199,7 +198,7 @@ impl ImageBuilder {
         path: PathBuf,
         mut dev: Box<dyn BlockDevice>,
         mut ext: Ext,
-        locks: Vec<File>,
+        locks: Vec<ImageLock>,
         read_only: bool,
     ) -> Result<Image> {
         if self.ext4 && ext.kind != FsKind::Ext4 {
@@ -267,16 +266,33 @@ fn check_journal_path(path: &Path) -> Result<()> {
     }
 }
 
-fn lock(_file: &File, _shared: bool) -> Result<()> {
-    // Windows byte-range locks would also block the backend's independent
-    // file descriptor. Unix flock locks coordinate cooperating Image users.
-    #[cfg(unix)]
-    if _shared {
-        _file.try_lock_shared().map_err(std::io::Error::from)?;
-    } else {
-        _file.try_lock().map_err(std::io::Error::from)?;
+// Keep the lock until the filesystem and backend have both been dropped.
+struct ImageLock {
+    file: File,
+}
+
+impl ImageLock {
+    fn acquire(file: File, _shared: bool) -> Result<Self> {
+        // Windows byte-range locks would also block the backend's independent
+        // file descriptor. Unix flock locks coordinate cooperating Image users.
+        #[cfg(unix)]
+        if _shared {
+            file.try_lock_shared().map_err(std::io::Error::from)?;
+        } else {
+            file.try_lock().map_err(std::io::Error::from)?;
+        }
+        Ok(Self { file })
     }
-    Ok(())
+}
+
+#[cfg(unix)]
+impl Drop for ImageLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep a copy of the open file description
+        // until exec. Explicitly release the lock so an immediate reopen
+        // (including the parent of a new snapshot) cannot race that exec.
+        let _ = self.file.unlock();
+    }
 }
 
 /// An open whole-file ext2/3/4 volume, optionally inside qcow2.
@@ -297,7 +313,7 @@ pub struct Image {
     read_only: bool,
     #[cfg(feature = "qcow2")]
     options: ImageBuilder,
-    _locks: Vec<File>,
+    _locks: Vec<ImageLock>,
 }
 
 impl Image {
@@ -543,5 +559,19 @@ fn replay_before_editing_but_never_on_read_only_open() -> Result<()> {
     recovered.close()?;
     assert!(!journal.exists());
     assert_eq!(Image::open_read_only(&path)?.read("/data")?, b"saved");
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn close_releases_lock_even_with_an_inherited_descriptor() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("vol.raw");
+    let image = Image::builder().create(&path)?;
+    // Simulate a concurrent fork before the child's close-on-exec.
+    let inherited = image._locks[0].file.try_clone()?;
+    image.close()?;
+    Image::open_read_only(&path)?.close()?;
+    drop(inherited);
     Ok(())
 }
