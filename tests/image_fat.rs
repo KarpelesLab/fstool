@@ -4,7 +4,7 @@ use fstool::fs::{OpenFlags, StraightenOpts, StraightenStatus};
 use fstool::{Image, ImageBuilder, Result};
 use std::io::{Read, Seek, SeekFrom, Write};
 
-fn formats() -> impl Iterator<Item = (&'static str, ImageBuilder<'static>)> {
+fn formats() -> impl Iterator<Item = (&'static str, ImageBuilder)> {
     [
         ("fat32", Image::builder().fat32()),
         #[cfg(feature = "exfat")]
@@ -160,7 +160,10 @@ fn encrypted_fixed_size_images() -> Result<()> {
     let opts = fstool::block::luks::FormatOpts::fast_for_tests();
     for (kind, builder) in formats() {
         let path = dir.path().join(format!("{kind}.luks"));
-        let encrypted = builder.password("test").luks_options(&opts).max_size(SIZE);
+        let configured = builder.luks_options(&opts).max_size(SIZE);
+        assert!(configured.create(&path).is_err());
+        assert!(!path.exists());
+        let encrypted = configured.password("test");
         let mut image = encrypted.create(&path)?;
         assert!(!image.capabilities().snapshot);
         image.write("/data", b"secret")?;

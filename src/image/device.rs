@@ -146,7 +146,7 @@ impl Disk {
     }
 }
 
-impl ImageBuilder<'_> {
+impl ImageBuilderWithCredentials<'_> {
     pub(super) fn create_device(&self, kind: ImageKind, path: &Path, size: u64) -> Result<Disk> {
         let encrypted = self.password.is_some();
         let dev: Box<dyn BlockDevice> = match (kind, self.password) {

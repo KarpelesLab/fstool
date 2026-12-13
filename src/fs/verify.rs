@@ -57,14 +57,13 @@ impl fmt::Display for Severity {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiagCode {
+    // Append new variants at the end to preserve public numeric discriminants.
     // --- superblock / volume header -----------------------------------
     /// The primary superblock / volume header could not be read or
     /// decoded at all.
     HeaderUnreadable,
     /// A header field holds an impossible value (block size, counts).
     HeaderFieldInvalid,
-    /// A checksummed metadata record differs from its stored checksum.
-    ChecksumMismatch,
     /// The volume claims more bytes than its device holds.
     VolumeLargerThanDevice,
     /// The alternate (backup) header is missing or undecodable.
@@ -160,6 +159,8 @@ pub enum DiagCode {
     /// A feature this verifier does not check; the report is complete
     /// for everything else.
     Unsupported,
+    /// A checksummed metadata record differs from its stored checksum.
+    ChecksumMismatch,
 }
 
 impl DiagCode {

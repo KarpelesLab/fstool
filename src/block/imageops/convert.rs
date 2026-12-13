@@ -11,8 +11,7 @@ use crate::block::BlockDevice;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ImageKind {
-    /// Android sparse image. An explicit target uses 4096-byte blocks.
-    AndroidSparse,
+    // Append new variants at the end to preserve public numeric discriminants.
     /// Bare sectors in a file.
     Raw,
     /// Apple UDIF (`.dmg`); the format is [`ConvertOptions::udif`]'s.
@@ -21,15 +20,17 @@ pub enum ImageKind {
     SparseImage,
     /// Apple `.sparsebundle` (a directory).
     SparseBundle,
-    /// Standalone VMware hosted sparse disk.
-    Vmdk,
-    /// Standalone Microsoft VHDX.
-    Vhdx,
     /// qcow2.
     Qcow2,
     /// Any other source container fstool reads (LUKS, DiskCopy, split
     /// archives, …). Not a valid target.
     Other,
+    /// Android sparse image. An explicit target uses 4096-byte blocks.
+    AndroidSparse,
+    /// Standalone VMware hosted sparse disk.
+    Vmdk,
+    /// Standalone Microsoft VHDX.
+    Vhdx,
 }
 
 impl ImageKind {

@@ -104,19 +104,19 @@ impl Volume {
 }
 
 #[cfg(feature = "fat")]
-impl ImageBuilder<'_> {
+impl ImageBuilderWithCredentials<'_> {
     pub(super) fn create_fat(
         self,
         path: PathBuf,
         kind: ImageKind,
         format: Format,
     ) -> Result<Image> {
-        if self.autogrow == Some(true) {
+        if self.options.autogrow == Some(true) {
             return Err(Error::Unsupported(
                 "image: FAT and exFAT are fixed-size".into(),
             ));
         }
-        let size = self.max_size.unwrap_or_default() / 512 * 512;
+        let size = self.options.max_size.unwrap_or_default() / 512 * 512;
         if size == 0 {
             return Err(Error::InvalidArgument(
                 "image: FAT and exFAT require max_size".into(),
@@ -152,6 +152,6 @@ impl ImageBuilder<'_> {
             disk.dev.sync()?;
             Ok((disk, volume))
         })?;
-        self.start(path, disk, volume, false)
+        self.options.start(path, disk, volume, false)
     }
 }

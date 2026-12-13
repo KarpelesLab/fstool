@@ -52,33 +52,26 @@ use crate::{Error, Result};
 /// encrypted. Builds without `ext` require an explicit filesystem on
 /// creation. Opening detects the filesystem and container unless the
 /// caller requests a specific kind.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Debug, Clone, Copy)]
 #[must_use]
-pub struct ImageBuilder<'a> {
+pub struct ImageBuilder {
     partition: Option<usize>,
-    password: Option<&'a str>,
-    #[cfg(feature = "luks")]
-    luks_options: Option<&'a crate::block::luks::FormatOpts>,
     format: Option<Format>,
     container: Option<ImageKind>,
     autogrow: Option<bool>,
     max_size: Option<u64>,
 }
 
-impl std::fmt::Debug for ImageBuilder<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ImageBuilder")
-            .field("partition", &self.partition)
-            .field("has_password", &self.password.is_some())
-            .field("format", &self.format)
-            .field("container", &self.container)
-            .field("autogrow", &self.autogrow)
-            .field("max_size", &self.max_size)
-            .finish_non_exhaustive()
+impl ImageBuilder {
+    fn with_credentials<'a>(self) -> ImageBuilderWithCredentials<'a> {
+        ImageBuilderWithCredentials {
+            options: self,
+            password: None,
+            #[cfg(feature = "luks")]
+            luks_options: None,
+        }
     }
-}
 
-impl<'a> ImageBuilder<'a> {
     /// Open a **zero-based** partition, e.g. index 0 for CLI target
     /// `disk.img:1`. Reads and writes stay inside this partition. The
     /// partition table and its boundaries never change. Creation of a
@@ -97,17 +90,18 @@ impl<'a> ImageBuilder<'a> {
     /// capacity. Encrypted ext4 creation uses an internal journal so no plaintext
     /// metadata is written to a sibling file. Encrypted autogrow and
     /// snapshots are unsupported.
-    pub fn password(mut self, password: &'a str) -> Self {
-        self.password = Some(password);
-        self
+    pub fn password(self, password: &str) -> ImageBuilderWithCredentials<'_> {
+        self.with_credentials().password(password)
     }
 
     /// Customize encryption at creation. Requires [`Self::password`].
     /// qcow2 requires LUKS1 with PBKDF2. The defaults match the CLI.
     #[cfg(feature = "luks")]
-    pub fn luks_options(mut self, options: &'a crate::block::luks::FormatOpts) -> Self {
-        self.luks_options = Some(options);
-        self
+    pub fn luks_options(
+        self,
+        options: &crate::block::luks::FormatOpts,
+    ) -> ImageBuilderWithCredentials<'_> {
+        self.with_credentials().luks_options(options)
     }
 
     /// Create ext4 (the default) or require ext4 when opening.
@@ -175,121 +169,19 @@ impl<'a> ImageBuilder<'a> {
     /// layout needs slightly more than 1 MiB for its metadata. FAT32 and
     /// exFAT use 512-byte sectors and require [`Self::max_size`].
     pub fn create(self, path: impl AsRef<Path>) -> Result<Image> {
-        if self.partition.is_some() {
-            return Err(Error::InvalidArgument(
-                "image: partition selection requires an existing disk".into(),
-            ));
-        }
-        #[cfg(feature = "luks")]
-        if self.luks_options.is_some() && self.password.is_none() {
-            return Err(Error::InvalidArgument(
-                "image: luks_options requires password".into(),
-            ));
-        }
-        if self.password.is_some() && self.autogrow == Some(true) {
-            return Err(Error::Unsupported(
-                "image: encrypted images require a fixed-size filesystem".into(),
-            ));
-        }
-        let path = absolute(path)?;
-        if self.container.is_none()
-            && matches!(
-                ImageKind::from_extension(&path),
-                ImageKind::Vmdk | ImageKind::Vhdx
-            )
-        {
-            return Err(Error::Unsupported(
-                "image: create a VMDK or VHDX with imageops::convert_image".into(),
-            ));
-        }
-        let kind = self.container.unwrap_or_else(|| {
-            if is_qcow2_path(&path) {
-                ImageKind::Qcow2
-            } else {
-                ImageKind::Raw
-            }
-        });
-        match self.format {
-            #[cfg(feature = "ext")]
-            Some(Format::Ext4) | None => self.create_ext(path, kind),
-            #[cfg(not(feature = "ext"))]
-            None => Err(Error::InvalidArgument(
-                "image: choose a filesystem explicitly or enable ext for the default".into(),
-            )),
-            #[cfg(feature = "fat")]
-            Some(format) => self.create_fat(path, kind, format),
-        }
-    }
-
-    #[cfg(feature = "ext")]
-    fn create_ext(self, path: PathBuf, kind: ImageKind) -> Result<Image> {
-        let mut opts = FormatOpts {
-            kind: FsKind::Ext4,
-            block_size: 4096,
-            uuid: crate::guid::new_v4().into_bytes(),
-            sparse_super: true,
-            prezeroed: self.password.is_none() || kind == ImageKind::Qcow2,
-            autogrow: self.autogrow.unwrap_or(self.password.is_none()),
-            ..Default::default()
-        };
-        let bs = u64::from(opts.block_size);
-        let initial_size = if opts.autogrow {
-            check_journal_path(&extjournal::journal_path_for(&path))?;
-            bs
-        } else {
-            let blocks = self.max_size.unwrap_or_default() / bs;
-            if !(2048..=u64::from(u32::MAX)).contains(&blocks) {
-                return Err(Error::InvalidArgument(
-                    "image: fixed ext4 needs max_size between 8 MiB and 2^32 - 1 blocks".into(),
-                ));
-            }
-            opts.blocks_count = blocks as u32;
-            opts.inodes_count = opts.blocks_count / 4;
-            blocks * bs
-        };
-
-        // Keep the exclusive handle across publication. Readers can only
-        // see the final name after the entire filesystem is durable.
-        let (disk, ext) = crate::block::imageops::write_new(&path, |tmp| {
-            let mut disk = self.create_device(kind, tmp, initial_size)?;
-            let mut ext = Ext::format_with(&mut disk.dev, &opts)?;
-            if self.max_size.is_some_and(|max| max < disk.dev.total_size()) {
-                return Err(Error::InvalidArgument(
-                    "image: max_size is too small for the filesystem metadata".into(),
-                ));
-            }
-            ext.flush(&mut disk.dev)?;
-            disk.dev.sync()?;
-            Ok((disk, ext))
-        })?;
-        self.start(path, disk, Volume::Ext(Box::new(ext)), false)
+        self.with_credentials().create(path)
     }
 
     /// Open an existing raw or qcow2 image for editing. The container is
     /// detected by content. See [`Image::open`] for recovery behavior.
     pub fn open(self, path: impl AsRef<Path>) -> Result<Image> {
-        self.open_inner(absolute(path)?, false)
+        self.with_credentials().open(path)
     }
 
     /// Open a selected partition or encrypted volume without modifying it.
     /// See [`Image::open_read_only`] for journal handling.
     pub fn open_read_only(self, path: impl AsRef<Path>) -> Result<Image> {
-        self.open_inner(absolute(path)?, true)
-    }
-
-    fn open_inner(self, path: PathBuf, read_only: bool) -> Result<Image> {
-        let mut disk = Disk::open(&path, self.partition, self.password, read_only)?;
-        if self
-            .container
-            .is_some_and(|expected| expected != disk.source.kind)
-        {
-            return Err(Error::InvalidArgument(format!(
-                "image: unexpected container {}",
-                disk.source.kind.name()
-            )));
-        }
-        let volume = Volume::open(&mut disk.dev)?;
-        self.start(path, disk, volume, read_only)
+        self.with_credentials().open_read_only(path)
     }
 
     #[cfg(feature = "ext")]
@@ -371,14 +263,221 @@ impl<'a> ImageBuilder<'a> {
             read_only,
             source,
             #[cfg(feature = "qcow2")]
-            options: ImageBuilder {
-                partition: self.partition,
-                max_size: self.max_size,
-                autogrow: self.autogrow,
-                format: self.format,
-                ..Default::default()
-            },
+            options: self,
         })
+    }
+}
+
+/// An [`ImageBuilder`] with borrowed encryption settings.
+///
+/// Returned by [`ImageBuilder::password`] or by setting LUKS options.
+/// All other builder methods remain available in either order. Opening
+/// an image never retains these references.
+#[derive(Clone, Copy)]
+#[must_use]
+pub struct ImageBuilderWithCredentials<'a> {
+    options: ImageBuilder,
+    password: Option<&'a str>,
+    #[cfg(feature = "luks")]
+    luks_options: Option<&'a crate::block::luks::FormatOpts>,
+}
+
+impl std::fmt::Debug for ImageBuilderWithCredentials<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageBuilderWithCredentials")
+            .field("options", &self.options)
+            .field("has_password", &self.password.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> ImageBuilderWithCredentials<'a> {
+    /// Set or replace the passphrase. See [`ImageBuilder::password`].
+    pub fn password(mut self, password: &'a str) -> Self {
+        self.password = Some(password);
+        self
+    }
+
+    /// Customize encryption at creation. See [`ImageBuilder::luks_options`].
+    #[cfg(feature = "luks")]
+    pub fn luks_options(mut self, options: &'a crate::block::luks::FormatOpts) -> Self {
+        self.luks_options = Some(options);
+        self
+    }
+
+    /// See [`ImageBuilder::partition`].
+    pub fn partition(mut self, index: usize) -> Self {
+        self.options = self.options.partition(index);
+        self
+    }
+
+    /// See [`ImageBuilder::ext4`].
+    #[cfg(feature = "ext")]
+    pub fn ext4(mut self) -> Self {
+        self.options = self.options.ext4();
+        self
+    }
+
+    /// See [`ImageBuilder::fat32`].
+    #[cfg(feature = "fat")]
+    pub fn fat32(mut self) -> Self {
+        self.options = self.options.fat32();
+        self
+    }
+
+    /// See [`ImageBuilder::exfat`].
+    #[cfg(feature = "exfat")]
+    pub fn exfat(mut self) -> Self {
+        self.options = self.options.exfat();
+        self
+    }
+
+    /// See [`ImageBuilder::raw`].
+    pub fn raw(mut self) -> Self {
+        self.options = self.options.raw();
+        self
+    }
+
+    /// See [`ImageBuilder::qcow2`].
+    #[cfg(feature = "qcow2")]
+    pub fn qcow2(mut self) -> Self {
+        self.options = self.options.qcow2();
+        self
+    }
+
+    /// See [`ImageBuilder::autogrow`].
+    pub fn autogrow(mut self, enabled: bool) -> Self {
+        self.options = self.options.autogrow(enabled);
+        self
+    }
+
+    /// See [`ImageBuilder::max_size`].
+    pub fn max_size(mut self, bytes: u64) -> Self {
+        self.options = self.options.max_size(bytes);
+        self
+    }
+
+    /// Create a new image. See [`ImageBuilder::create`].
+    pub fn create(self, path: impl AsRef<Path>) -> Result<Image> {
+        if self.options.partition.is_some() {
+            return Err(Error::InvalidArgument(
+                "image: partition selection requires an existing disk".into(),
+            ));
+        }
+        #[cfg(feature = "luks")]
+        if self.luks_options.is_some() && self.password.is_none() {
+            return Err(Error::InvalidArgument(
+                "image: luks_options requires password".into(),
+            ));
+        }
+        if self.password.is_some() && self.options.autogrow == Some(true) {
+            return Err(Error::Unsupported(
+                "image: encrypted images require a fixed-size filesystem".into(),
+            ));
+        }
+        let path = absolute(path)?;
+        if self.options.container.is_none()
+            && matches!(
+                ImageKind::from_extension(&path),
+                ImageKind::Vmdk | ImageKind::Vhdx
+            )
+        {
+            return Err(Error::Unsupported(
+                "image: create a VMDK or VHDX with imageops::convert_image".into(),
+            ));
+        }
+        let kind = self.options.container.unwrap_or_else(|| {
+            if is_qcow2_path(&path) {
+                ImageKind::Qcow2
+            } else {
+                ImageKind::Raw
+            }
+        });
+        match self.options.format {
+            #[cfg(feature = "ext")]
+            Some(Format::Ext4) | None => self.create_ext(path, kind),
+            #[cfg(not(feature = "ext"))]
+            None => Err(Error::InvalidArgument(
+                "image: choose a filesystem explicitly or enable ext for the default".into(),
+            )),
+            #[cfg(feature = "fat")]
+            Some(format) => self.create_fat(path, kind, format),
+        }
+    }
+
+    #[cfg(feature = "ext")]
+    fn create_ext(self, path: PathBuf, kind: ImageKind) -> Result<Image> {
+        let mut opts = FormatOpts {
+            kind: FsKind::Ext4,
+            block_size: 4096,
+            uuid: crate::guid::new_v4().into_bytes(),
+            sparse_super: true,
+            prezeroed: self.password.is_none() || kind == ImageKind::Qcow2,
+            autogrow: self.options.autogrow.unwrap_or(self.password.is_none()),
+            ..Default::default()
+        };
+        let bs = u64::from(opts.block_size);
+        let initial_size = if opts.autogrow {
+            check_journal_path(&extjournal::journal_path_for(&path))?;
+            bs
+        } else {
+            let blocks = self.options.max_size.unwrap_or_default() / bs;
+            if !(2048..=u64::from(u32::MAX)).contains(&blocks) {
+                return Err(Error::InvalidArgument(
+                    "image: fixed ext4 needs max_size between 8 MiB and 2^32 - 1 blocks".into(),
+                ));
+            }
+            opts.blocks_count = blocks as u32;
+            opts.inodes_count = opts.blocks_count / 4;
+            blocks * bs
+        };
+
+        // Keep the exclusive handle across publication. Readers can only
+        // see the final name after the entire filesystem is durable.
+        let (disk, ext) = crate::block::imageops::write_new(&path, |tmp| {
+            let mut disk = self.create_device(kind, tmp, initial_size)?;
+            let mut ext = Ext::format_with(&mut disk.dev, &opts)?;
+            if self
+                .options
+                .max_size
+                .is_some_and(|max| max < disk.dev.total_size())
+            {
+                return Err(Error::InvalidArgument(
+                    "image: max_size is too small for the filesystem metadata".into(),
+                ));
+            }
+            ext.flush(&mut disk.dev)?;
+            disk.dev.sync()?;
+            Ok((disk, ext))
+        })?;
+        self.options
+            .start(path, disk, Volume::Ext(Box::new(ext)), false)
+    }
+
+    /// Open an existing image for editing. See [`ImageBuilder::open`].
+    pub fn open(self, path: impl AsRef<Path>) -> Result<Image> {
+        self.open_inner(absolute(path)?, false)
+    }
+
+    /// Open an existing image read-only. See [`ImageBuilder::open_read_only`].
+    pub fn open_read_only(self, path: impl AsRef<Path>) -> Result<Image> {
+        self.open_inner(absolute(path)?, true)
+    }
+
+    fn open_inner(self, path: PathBuf, read_only: bool) -> Result<Image> {
+        let mut disk = Disk::open(&path, self.options.partition, self.password, read_only)?;
+        if self
+            .options
+            .container
+            .is_some_and(|expected| expected != disk.source.kind)
+        {
+            return Err(Error::InvalidArgument(format!(
+                "image: unexpected container {}",
+                disk.source.kind.name()
+            )));
+        }
+        let volume = Volume::open(&mut disk.dev)?;
+        self.options.start(path, disk, volume, read_only)
     }
 }
 
@@ -432,13 +531,13 @@ pub struct Image {
     dev: Box<dyn BlockDevice>,
     read_only: bool,
     #[cfg(feature = "qcow2")]
-    options: ImageBuilder<'static>,
+    options: ImageBuilder,
     source: Source,
 }
 
 impl Image {
     /// Options for creating or reopening a filesystem image.
-    pub fn builder<'a>() -> ImageBuilder<'a> {
+    pub fn builder() -> ImageBuilder {
         ImageBuilder::default()
     }
 

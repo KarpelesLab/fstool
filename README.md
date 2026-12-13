@@ -982,6 +982,11 @@ fn inspect_and_create(passphrase: &str) -> Result<()> {
 }
 ```
 
+You can store a copy of `ImageBuilder` in your configuration and supply
+the passphrase when opening the image. Calling `password` or `luks_options`
+returns `fstool::image::ImageBuilderWithCredentials<'_>`, which borrows
+those arguments. The opened `Image` retains neither reference.
+
 Encrypted creation uses LUKS2 on raw files (feature `luks`) or embedded
 LUKS1 on qcow2 (`qcow2-crypto`). Use `luks_options` to customize it.
 Supply the plaintext capacity with `max_size`. The high-level API creates
