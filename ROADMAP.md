@@ -44,18 +44,24 @@ filesystem with e2fsprogs.
   partition selection in the library and CLI.
 - [x] Map free blocks on growing ext4 volumes across `meta_bg` descriptor
   boundaries. Test deletion and reclamation through a chain of overlays.
-- [x] Coordinate concurrent `Image` handles on Unix with advisory locks
-  on the open image and its backing files.
-- [ ] Coordinate writers across CLI, library and the backing chain. Prevent
-  mutation of a parent while another process uses a descendant.
-- [ ] Expose a per-session growth cap in CLI write commands alongside
-  the existing initial size option.
-- [ ] Extend the high-level API to partitions, encrypted images and other
-  writable filesystems. Expose supported operations per volume.
-- [ ] Report guest capacity, allocated host bytes and growth limits together.
-  Add structured errors, progress and cancellation for long jobs.
-- [ ] Support growing ext destinations in `repack` and explicit qcow2
-  container resizing. Keep filesystem resizing a separate operation.
+- [x] Take shared reader and exclusive writer locks across the API, CLI and
+  qcow2 backing chain on Unix and Windows. Exercise conflicting writer,
+  resize and alias opens in [locking tests](tests/image_locking.rs).
+- [x] Stage regular-file builds, conversion, repacking and new snapshots
+  before publication. See [output failure tests](tests/atomic_outputs.rs).
+- [x] Cap virtual capacity per CLI write session with `--max-size`.
+- [x] Select partitions and open encrypted ext images through `ImageBuilder`.
+- [x] Report virtual, host-allocated, free and reclaimable bytes and the
+  growth ceiling with `Image::stats` and `fstool info --json`.
+- [x] Stream growing ext destinations in `repack` for images, tar streams
+  and merged layers. Replay source journals in a private view.
+- [ ] Extend the high-level API to other writable filesystems and expose
+  supported operations per volume.
+- [ ] Add structured errors, progress and cancellation for long jobs.
+- [ ] Resize a qcow2 container explicitly without changing any filesystem.
+  A growing ext volume can already extend its qcow2 device.
+- [ ] Add native publication on filesystems without hard-link support and
+  additional fault injection for power loss and full host filesystems.
 
 See the [API example](examples/image.rs), [image lifecycle tests](tests/image_api.rs),
 [reclamation tests](tests/qcow2_reclaim.rs) and
@@ -63,19 +69,22 @@ See the [API example](examples/image.rs), [image lifecycle tests](tests/image_ap
 
 ## Snapshots, recovery and automation
 
-- [ ] Inspect and validate backing chains. List ancestors, detect missing
-  parents, and explain how to relocate a chain safely.
-- [ ] Add safe rebase, merge and export operations with recovery tests.
-  Require explicit handling of other children before changing a parent.
-- [ ] Track changed blocks for incremental backups and verify restores.
+- [x] Inspect and validate backing chains and document safe relocation.
+- [x] Rebase, merge and export to fresh outputs while leaving the inputs
+  available to other children. See [chain tests](tests/qcow2_chain.rs).
+- [x] Track changed ranges since an immutable external snapshot, write
+  incremental qcow2 backups, and [test restores](tests/qcow2_backup.rs).
+- [x] Check committed ext metadata with bounded diagnostics and plan
+  offline filesystem and partition resizing. See the [verification
+  tests](tests/ext_verify.rs) and [resize tests](tests/ext_resize.rs).
+- [ ] Verify backup contents against trusted parent digests.
+- [ ] Extend native ext verification to reachability, exact link counts,
+  xattrs and backup metadata. Move occupied extents during shrink.
 - [ ] Evaluate internal qcow2 snapshots and coordinated live snapshots.
   The current external snapshot workflow requires a quiescent image.
-- [ ] Add native ext verification and offline resize, then extend ext
-  writes beyond the 32-bit block count.
+- [ ] Extend ext writes beyond the 32-bit block count.
 - [ ] Add noninteractive tree extraction, image diff and sync, and
-  machine-readable listings and image information.
-- [ ] Stage regular-file outputs and publish atomically. Exercise failed
-  writes, full disks and interruptions between metadata updates.
+  machine-readable directory listings.
 - [ ] Test reproducible builds and expand cross-tool round trips in CI.
 
 ## Filesystem coverage

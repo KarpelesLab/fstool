@@ -134,21 +134,21 @@ through xattrs under `user.ntfs.*` and `system.ntfs_security`.
 |---------------|-------------------------------------------------------------------------|
 | `create`      | Build a bare image of any supported FS (`-t ext4` / `fat12` / `fat16` / `fat32` / `xfs` / `hfs+` / `ntfs` / `f2fs` / `littlefs` / `squashfs` / `cramfs` / `iso` / `apfs` / `exfat` / `grf` / `zip` / `7z` / `cpio` / `ar`) from a host directory tree. FS-specific knobs go through `-O key=val,key=val`; ext's `-O autogrow=true` starts minimal and grows the image as the tree is copied in. |
 | `build`       | Build a bare filesystem or partitioned disk from TOML with optional encryption or qcow2 backing. |
-| `info`        | Print partition table (whole-disk) or FS summary + root listing. For ext, also says whether the image grows on demand and whether it still references an external journal. |
+| `info`        | Print partition table (whole-disk) or FS summary + root listing. Use `--json` for [storage statistics](#storage-statistics) and the backing chain. |
 | `ls`          | List a directory inside an image; `-R` walks subdirectories recursively. |
 | `cat`         | Stream a file's bytes out of an image to stdout. `--rsrc` streams the resource fork (HFS / HFS+). |
 | `resources`   | Inventory an HFS / HFS+ file's resource fork (ResEdit-style: `vers`/`ICN#`/`DITL`/… with decoded summaries); `--extract TYPE:ID` dumps one resource. |
 | `add`         | Copy a host file / tree into an existing image (any mutable FS). An ext autogrow image grows to fit; an ext4 image without a journal of its own is protected by a temporary `IMAGE.journal` while fstool writes (`--no-journal` to skip); an ext image a crashed write session left attached to its journal file is recovered first. |
 | `rm`          | Unlink a file, symlink, device, or empty directory.                     |
 | `settle`      | Make an ext image standalone again after an interrupted write: apply what its leftover `IMAGE.journal` holds, drop the image's reference to it and delete the file. Prints what it did; a no-op on a clean image. See [External journal](#external-journal-imagejournal). |
-| `snapshot`    | Preserve a closed raw or qcow2 image as the parent of a new writable qcow2 overlay. See [qcow2 snapshots with growing ext4](#qcow2-snapshots-with-growing-ext4). |
+| `snapshot`    | Branch, inspect, verify, rebase, merge, export or back up a raw or qcow2 chain. See [qcow2 snapshots with growing ext4](#qcow2-snapshots-with-growing-ext4). |
 | `shell`       | SFTP-style REPL — `ls cd pwd cat put get rm mkdir info` (`get` copies a file/dir out of the image to the host — the inverse of `put`), plus `find` (name/type/mtime filters, `-sort`/`-limit` for e.g. the N newest files) and `grep` (`-i`/`-n`/`-r`/`-v`/`-l`/`-c`; binary matches print as `hexdump -C`). Ctrl-C cancels a running `find`/`grep` without leaving the shell. `--with-cache` preloads all inodes into RAM so `find`/`ls` are instant; `--ro` browses read-only (incl. tar/ISO/SquashFS). On a TTY it has line editing + ↑/↓ command history (rustyline). |
 | `convert`     | Byte-level raw ↔ qcow2 conversion with optional growth. Flattens a qcow2 backing chain into an independent image by default. |
 | `compact`     | Release all-zero qcow2 clusters or Apple sparse image bands. |
 | `reclaim`     | Find unused space on clean filesystems inside qcow2 and Apple sparse images. Use `-n` for a preview. See [Reclaiming qcow2 space](#reclaiming-qcow2-space). |
-| `check`       | Read-only filesystem check (`fsck -n`) with structured, bounded diagnostics; exits nonzero on errors. HFS+ / HFSX / FAT12/16/32. |
-| `resize-fs`   | Grow or shrink an HFS+ / HFSX filesystem — and with `IMG:N` its GPT / MBR / APM partition, keeping neighbours and GUIDs. Plans first (typed refusal reasons), `--dry-run` stops there. |
-| `repack`      | Walk one or more source FSes, merge bottom→top with whiteouts, rebuild into a fresh image. `-O key=val` passes ext format options to an ext destination (an image that grows on demand is refused: make it with `create`). |
+| `check`       | Read-only filesystem check (`fsck -n`) with structured, bounded diagnostics; exits nonzero on errors. ext2/3/4, HFS+ / HFSX and FAT12/16/32. |
+| `resize-fs`   | Grow or shrink an ext or HFS+ / HFSX filesystem — and with `IMG:N` its GPT / MBR / APM partition, keeping neighbours and GUIDs. Plans first (typed refusal reasons), `--dry-run` stops there. |
+| `repack`      | Walk one or more source FSes, merge bottom→top with whiteouts, rebuild into a fresh image. Use `-O autogrow=true` for growing ext2 or ext4 destinations. |
 | `mount`       | Mount an image at a host directory through FUSE (`fuse` feature). An ext4 image without a journal of its own journals its metadata into `IMAGE.journal` while mounted and is settled on unmount (`--ext-journal` does this for ext2 too, `--no-journal` turns it off); `df` on a growing ext image counts the host's free space. |
 | `dd`          | Resilient raw block copy (file/device → file/device), `ddrescue`-style: reads in 1 MiB blocks that halve on error down to the source sector and skip unreadable spots. Threaded reader/writer pipeline with a live progress bar (%, ETA, separate read/write speed, buffer occupancy, current block, bytes skipped). Ctrl-C cancels cleanly. |
 
@@ -157,7 +157,7 @@ Use `--password` / `--password-file` to open encrypted images and
 unencrypted images. See [Encryption](#encryption) and
 [Backing files](#backing-files).
 
-All inspection / modification commands accept a `disk.img:N` (1-indexed)
+Filesystem commands accept a `disk.img:N` (1-indexed)
 target to walk into a partition of a GPT, MBR, or Apple Partition Map disk
 image. `fstool info disk.img` without the suffix prints the partition table
 itself.
@@ -332,6 +332,32 @@ signature, resources a target can't hold) are explicit options.
 Cross-checked against `hdiutil verify` / `attach` / `checksum` / `segment`
 / `udifrez` / `udifderez` / `imageinfo` and `codesign` in
 `tests/dmg_ops_external.rs`.
+
+### Output and locking guarantees
+
+`fstool create`, `build`, `repack` and `convert` build a regular file in
+the destination directory, sync it, and publish it after success. This
+includes the optional qcow2 compression pass. A failed build leaves the
+previous destination intact. Plan for both copies during replacement.
+Avoid symlink destinations and keep the directory stable. Replacement
+changes the directory entry, so other hard links retain the previous
+file. New output names require host hard-link support.
+
+Use `block::imageops::write_image` for this behavior in a custom builder.
+Check all source paths against the final destination before entering the
+closure. `ImageBuilder::create` and snapshot operations always require
+a fresh name. Low-level `block::create_image` can truncate an existing
+file. Block devices, sparsebundle directories and split ZIP sets use
+different publication rules and can be partially written on error.
+In-place writes and filesystem resizing also require a backup.
+
+On Unix and Windows, fstool opens regular images with shared reader
+locks or an exclusive writer lock. An open qcow2 child holds shared
+locks on its backing chain. A conflict returns `WouldBlock` immediately.
+These are cooperative locks. Keep other programs, mounts and renames
+away from open images. On other platforms coordinate access yourself.
+**A closed child releases its locks.** Keep its parents unchanged until
+the last dependent copy has been retired.
 
 ### Backing files
 
@@ -632,7 +658,7 @@ Use a `.qcow2` output for copy-on-write storage and
 [external snapshots](#qcow2-snapshots-with-growing-ext4).
 
 ```sh
-# An empty growing image (a few hundred KiB), then add to it.
+# Start with the minimum layout, then add to it.
 fstool create -t ext4 -O autogrow=true -o grow.ext4
 fstool add grow.ext4 ./photos /photos        # the file grows as needed
 
@@ -672,14 +698,89 @@ and keeps growing it when the device can grow. Caveats:
   last group to full size and appends another — a sparse hole until used,
   but it counts towards the file's apparent size. A volume meant for many
   small files wants a larger `inodes_per_group`.
-- `repack` does not write an image that grows on demand (`-O autogrow=true`
-  is refused): make one with `create` and copy files in with `add`.
+- `repack -t ext4 -O autogrow=true` grows while copying from a filesystem
+  image, a streaming tar archive or merged directory and tar layers.
+  The input's capacity is irrelevant. `--size` reserves initial room.
+  `--shrink` needs no sizing pass for a growing destination.
 - On raw files, blocks freed by deleting or truncating files are given back to the
   host as holes after the flush that freed them (Linux, macOS and
   Windows, where the host filesystem supports it: not on HFS+ or FAT).
   The file keeps its length; only its storage shrinks.
 - A FUSE mount's `df` counts the host's free space on top of the volume's,
   capped at what the format and the container can reach.
+
+### Growth caps and repacking
+
+`--max-size` limits virtual capacity for one command. It includes filesystem
+metadata. Host allocation can also include container metadata, the temporary
+journal and any staged output files. Existing images larger than the cap are
+refused. A session that exhausts its space may leave a partial file. After
+a failed in-place edit, settle the image before using it outside fstool.
+
+```sh
+fstool repack old.img growing.qcow2 -t ext4 -O autogrow=true --max-size 2GiB
+fstool repack root.tar.gz from-tar.qcow2 -t ext4 -O autogrow=true
+fstool repack ./lower ./upper layered.qcow2 -t ext4 -O autogrow=true
+fstool add growing.qcow2 ./payload /payload --max-size 2GiB
+```
+
+Repeat the cap on `create`, `build`, `repack` and writable `add`, `rm`,
+`shell` or `mount` sessions as needed. The allocator rounds down to whole
+filesystem blocks. Rust callers can set `ImageBuilder::max_size`,
+`block::CreateOpts::max_size` or `Ext::limit_autogrow` on an already
+opened filesystem.
+
+### Checking and resizing ext filesystems
+
+Close all writers and unmount the volume. Run `fstool settle` first if
+there was an interrupted journal session. Keep a backup before resizing.
+
+```sh
+fstool check growing.qcow2
+fstool resize-fs growing.qcow2 3GiB --dry-run
+fstool resize-fs growing.qcow2 3GiB
+fstool check growing.qcow2
+fstool resize-fs disk.img:1 512MiB --dry-run
+```
+
+`fstool check` reads ext2/3/4 superblock and group metadata, allocation
+bitmaps, inodes, file block mappings and directory entries, including
+supported checksums. Errors and incomplete checks return a nonzero
+status. It leaves the disk untouched. Use `e2fsck` for a full offline
+check or repairs, including backup metadata, reachability, exact link
+counts, xattrs and journal contents.
+
+On an `Image`, call `verify()` or `verify_with(&VerifyOpts)` for a report.
+Verification reads committed metadata. Finish writes and close the
+journal session first. Lower-level APIs live in `fs::ext::verify` and
+`fs::ext::resize`. `plan_resize` returns size bounds and refusal reasons.
+`apply_resize` checks the plan again before modifying the volume.
+
+```rust
+use fstool::block::{BlockDevice, Qcow2Backend};
+use fstool::fs::ext::resize::{apply_resize, plan_resize};
+
+fn extend(path: &std::path::Path) -> fstool::Result<()> {
+    let mut disk = Qcow2Backend::open(path)?;
+    let plan = plan_resize(&mut disk, 3 << 30, &Default::default())?;
+    if !plan.is_feasible() {
+        return Err(fstool::Error::InvalidArgument(format!("{:?}", plan.refusals)));
+    }
+    apply_resize(&mut disk, &plan)?;
+    disk.sync()
+}
+```
+
+Growing ext layouts can add groups and drop empty trailing groups.
+Classic layouts with local group metadata can change size within the
+last group. Shrinking preserves every occupied block and inode in place,
+so free space scattered throughout the volume may be insufficient.
+Use `repack` into a new file to move data. A bare ext filesystem can
+extend a growable qcow2 disk. Shrinking it leaves qcow2 virtual capacity
+unchanged. The CLI truncates a bare raw file after a successful shrink.
+For partitioned disks use `plan_resize_in_partition` and
+`apply_resize_in_partition` or a CLI target like `disk.img:1`. Review
+the plan before applying it. An interrupted resize can require repair.
 
 ### External journal (`IMAGE.journal`)
 
@@ -764,7 +865,7 @@ with the path adjusted to your project.
 fstool = { path = "../fstool", default-features = false, features = ["ext", "qcow2"] }
 ```
 
-For a whole ext filesystem, `fstool::Image` owns the device and the journal
+For a whole ext filesystem or one partition, `fstool::Image` owns the device and journal
 session. Creation defaults to a growing ext4 volume with 4 KiB blocks.
 `create` and `snapshot` require fresh output paths. The extension selects raw
 or qcow2 on creation, or you can specify `.raw()` or `.qcow2()` explicitly.
@@ -811,9 +912,61 @@ Run [the complete example](examples/image.rs) in a temporary directory with
   use `.autogrow(false).max_size(bytes)` with at least 8 MiB.
 - `snapshot` consumes the handle even on failure. To branch again, open
   the parent read-only. Keep every ancestor immutable while any child
-  depends on it. On Unix, advisory locks coordinate `Image` users. Keep
-  CLI tools, mounts and other writers away from open images. On other
-  platforms the caller coordinates all access.
+  depends on it. See [output and locking guarantees](#output-and-locking-guarantees).
+
+### Partitions and encrypted images
+
+The builder's partition index is zero-based. `partition(0)` selects
+`disk.img:1` on the CLI. The selected filesystem stays within its
+partition. A snapshot branches the entire disk and reopens that partition
+in the child. Use `fstool build` or `spec::build` to create a partition table.
+
+```rust
+use fstool::{Image, Result};
+
+fn inspect_and_create(passphrase: &str) -> Result<()> {
+    let mut first = Image::builder().partition(0).open_read_only("disk.img")?;
+    first.verify()?;
+    println!("{:?}", first.stats()?);
+    let mut private = Image::builder()
+        .password(passphrase)
+        .max_size(128 << 20)
+        .create("private.qcow2")?;
+    private.write("/message", b"hello")?;
+    private.close()?;
+    let mut saved = Image::builder().password(passphrase).open_read_only("private.qcow2")?;
+    assert_eq!(saved.read("/message")?, b"hello");
+    Ok(())
+}
+```
+
+Encrypted creation uses LUKS2 on raw files (feature `luks`) or embedded
+LUKS1 on qcow2 (`qcow2-crypto`). Use `luks_options` to customize it.
+Supply the plaintext capacity with `max_size`. The high-level API creates
+fixed-size ext4 with an internal journal so metadata stays encrypted.
+It refuses encrypted autogrow and encrypted snapshot parents. Use
+`--password-file` to unlock from the CLI. See [Encryption](#encryption).
+
+### Storage statistics
+
+`Image::stats()` and `fstool::image::stats(&target)` return `ImageStats`.
+`fstool info --json work.qcow2` and `fstool info --json disk.img:1`
+expose the same fields in a build with `ext`. CLI partition numbers
+start at one. The Rust index starts at zero. Missing measurements
+serialize to `null`.
+
+| Field | Meaning |
+|---|---|
+| `container`, `encrypted`, `partition`, `filesystem` | Selected volume and container type |
+| `virtual_bytes` | Capacity visible after decryption and partition selection |
+| `allocated_bytes` | Unix host allocation of the entire current file, excluding parents and journals |
+| `free_bytes` | Free space reported by the selected filesystem |
+| `growth_limit` | Ceiling for the open session, or the potential layout and backend limit on read-only opens |
+| `reclaimable_bytes` | Private qcow2 guest bytes eligible for reclamation according to a dry run on a supported settled read-only volume |
+| `backing_chain` | Resolved parent paths from immediate parent to oldest base |
+
+Collecting reclaimable bytes scans allocation metadata and can be
+expensive. The storage the host actually recovers may differ.
 
 ### Working directly with the block device
 
@@ -924,7 +1077,7 @@ standalone.qcow2  /update  (independent copy of next)
 
 - **Take snapshots offline.** Unmount and close every writer first.
   The API and CLI open ancestors read-only. They leave permissions unchanged
-  and take no exclusive lock. Keep each parent unchanged as long as a child
+  and take shared locks on Unix and Windows. Keep each parent unchanged as long as a child
   depends on it. A second writer to a parent can change data visible to
   every descendant. Multiple independent leaves can share the same parents.
 - **Settle before branching or flattening.** Each writable leaf has its
@@ -955,6 +1108,76 @@ standalone.qcow2  /update  (independent copy of next)
   that names an ancestor. Flatten periodically to bound lookup costs and
   stay within `MAX_BACKING_DEPTH` (32). A standalone copy can start a new
   chain.
+
+### Inspecting and rebuilding a chain
+
+Continue with the `base.qcow2` → `work.qcow2` → `next.qcow2` chain above.
+All output names must be fresh. Close any writers before these operations.
+
+```sh
+fstool snapshot list next.qcow2 --json
+fstool snapshot verify next.qcow2
+fstool snapshot merge next.qcow2 -o combined.qcow2
+fstool snapshot rebase next.qcow2 --new-base retry.qcow2 -o moved.qcow2
+fstool snapshot export next.qcow2 -o independent.raw
+```
+
+| Command | `Qcow2Backend` method | Result |
+|---|---|---|
+| `list` | `inspect_chain(path)` | The leaf first, then each ancestor, with format, size, cluster size and the stored backing name |
+| `verify` | `verify_chain(path)` | Checks backing paths, cycles, depth, qcow2 metadata, mappings, reference counts and pending ext recovery |
+| `merge` | `merge(src, output)` | Folds the leaf and immediate parent into a new file backed by the grandparent, standalone if there is none |
+| `rebase` | `rebase(src, new_base, output)` | Preserves guest bytes on a different immutable parent, copying differences and masking inherited data with zeros |
+| `export` | `export(src, output)` | Independent qcow2 for `.qcow2`, `.qcow` or `.q2`, otherwise raw |
+
+These operations leave originals and siblings alone. Chain verification
+checks structure. Use `fstool check` separately for filesystem metadata.
+A valid chain cannot prove the identity of an altered parent. When
+relocating a chain, preserve relative paths or rebase **while the old
+chain is still accessible**. Check the result before retiring anything.
+
+### Incremental backups
+
+Take an external snapshot to establish a checkpoint. Keep the checkpoint
+and all its parents immutable. Write to the child and close it before
+collecting changes. `--since` must name an actual ancestor.
+
+```sh
+fstool snapshot changes next.qcow2 --since base.qcow2 --json
+fstool snapshot backup next.qcow2 --since base.qcow2 -o delta.qcow2
+fstool snapshot verify delta.qcow2
+fstool snapshot restore delta.qcow2 -o restored.qcow2
+fstool check restored.qcow2
+fstool cat restored.qcow2 /update
+```
+
+```rust
+use fstool::block::Qcow2Backend;
+
+fn save() -> fstool::Result<()> {
+    let changes = Qcow2Backend::changed_ranges("next.qcow2", "base.qcow2")?;
+    println!("{} bytes to inspect", changes.changed_bytes);
+    Qcow2Backend::backup("next.qcow2", "base.qcow2", "delta.qcow2")?;
+    Qcow2Backend::verify_chain("delta.qcow2")?;
+    Qcow2Backend::restore("delta.qcow2", "restored.qcow2")?;
+    fstool::Image::open_read_only("restored.qcow2")?.verify()
+}
+```
+
+The qcow2 allocation tables track changes across all intervening layers.
+`ChangeSet` reports `previous_bytes`, `virtual_bytes`, `changed_bytes` and
+sorted half-open byte `ranges`. Ranges include zero overrides, compressed
+clusters and data hidden by a shorter intermediate layer. They can include
+bytes rewritten with the same values. To update a separate copy yourself,
+resize it to `virtual_bytes` first, zero-fill any extension and copy each
+range from the unchanged leaf. A resize can have zero changed ranges.
+
+`backup` writes a standard qcow2 overlay directly on the checkpoint.
+Only differences from the checkpoint need storage. The delta no longer
+depends on intermediate layers. **Keep the checkpoint with the delta**
+and preserve the backing paths. Retain separate trusted checksums for
+the checkpoint and its parents. `restore` combines them into an independent
+image. For one self-contained backup use `snapshot export`.
 
 ### Growth and limits
 
