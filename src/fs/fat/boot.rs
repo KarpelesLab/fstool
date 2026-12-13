@@ -291,8 +291,7 @@ impl BootSector {
         }
         let kind = FatKind::from_cluster_count(clusters);
         // Cap the count at what the entry width can actually address. This
-        // also keeps the allocator's two-sweep bound (`2 * clusters`) and
-        // the `clusters + 2` end-of-range arithmetic inside `u32`.
+        // also keeps the allocator's `clusters + 2` upper bound inside `u32`.
         if clusters > kind.max_clusters() {
             return Err(crate::Error::InvalidImage(format!(
                 "{}: {clusters} data clusters exceeds the maximum {} for this entry width",

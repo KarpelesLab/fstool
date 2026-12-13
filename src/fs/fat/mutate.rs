@@ -130,7 +130,7 @@ impl Fat32 {
             return Ok(Vec::new());
         }
         let clusters = self.boot.cluster_count();
-        let mut found: Vec<u32> = Vec::with_capacity(n as usize);
+        let mut found: Vec<u32> = Vec::with_capacity(n.min(clusters) as usize);
         // An out-of-range cursor (an opened volume starts with one past
         // the end) restarts the search at the first data cluster. Clamping
         // it to the *last* cluster instead handed that one out first and
@@ -140,8 +140,10 @@ impl Fat32 {
         } else {
             2
         };
-        // Scan up to two full sweeps before giving up.
-        for _ in 0..(2 * clusters) {
+        // Each cluster gets one visit, including across the wrap. We
+        // record the chain only after the whole allocation succeeds, so
+        // a second visit would count the same free cluster twice.
+        for _ in 0..clusters {
             if cur >= clusters + 2 {
                 cur = 2;
             }
@@ -886,3 +888,37 @@ pub(super) fn host_mtime_secs(md: &std::fs::Metadata) -> u32 {
 // here via re-import so the helpers above can call them through `self`.
 #[allow(dead_code)]
 const _: u32 = SECTOR; // keep the import used
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::MemoryBackend;
+    use crate::fs::fat::{FatFormatOpts, FatKind};
+
+    #[test]
+    fn allocation_counts_each_free_cluster_once_across_wrap() {
+        let opts = FatFormatOpts {
+            kind: FatKind::Fat12,
+            total_sectors: 2880,
+            ..Default::default()
+        };
+        let mut dev = MemoryBackend::new(2880 * 512);
+        let mut fs = Fat32::format(&mut dev, &opts).unwrap();
+        let last = fs.boot.cluster_count() + 1;
+        let eoc = fs.fat.eoc();
+        for c in 3..last {
+            fs.fat.set(c, eoc);
+        }
+        fs.next_free = last;
+
+        // Only the last and first data clusters are free. An unsuccessful
+        // request must preserve both, including the original search hint.
+        assert!(fs.alloc_free_clusters(3).is_err());
+        assert_eq!(fs.next_free, last);
+        assert_eq!(fs.fat.get(last), table::FREE);
+        assert_eq!(fs.fat.get(2), table::FREE);
+        assert_eq!(fs.alloc_free_clusters(2).unwrap(), [last, 2]);
+        assert_eq!(fs.fat.get(last), 2);
+        assert_eq!(fs.fat.get(2), eoc);
+    }
+}
