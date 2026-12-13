@@ -1573,7 +1573,10 @@ mod tests {
         let (mut ext, mut dev) = crashed_while_settling(&jpath);
         let stale = file_uuid(&jpath);
         begin_session(&mut ext, &mut dev, &jpath).unwrap();
-        let fresh = file_uuid(&jpath);
+        // The session owns the file's exclusive lock. Inspect its on-disk
+        // header via that handle, as a second open must be refused.
+        let journal = ext.ext_journal.as_mut().unwrap().dev();
+        let fresh = read_journal_device(journal.as_mut(), BS).unwrap().0;
         assert_ne!(stale, fresh);
         assert_eq!(ext.external_journal_uuid(), Some(fresh));
         end_session(&mut ext, &mut dev, &jpath).unwrap();
