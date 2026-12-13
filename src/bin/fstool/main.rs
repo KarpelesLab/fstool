@@ -2161,7 +2161,12 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
     // Open the source once and walk it; the source FS stays open across
     // the destination build so we stream each file straight through
     // without ever touching the host filesystem.
-    with_target_view(&src_target, |src_dev| {
+    // Repack can replay an internal ext journal onto the source, so it
+    // needs the writable variant even though the file walk only reads.
+    fstool::inspect::with_target_device_recovered(&src_target, |src_dev, replayed| {
+        if replayed {
+            note_recovered_view(&src_target);
+        }
         let src_fs = &mut fstool::inspect::AnyFs::open_with_password(
             src_dev,
             src_target.password.as_deref(),
@@ -3935,7 +3940,7 @@ fn target_spec(target: &fstool::inspect::Target) -> String {
     }
 }
 
-/// [`fstool::inspect::with_target_device`] for read-only commands: an ext
+/// [`fstool::inspect::with_target_device_read_only`] for read-only commands: an ext
 /// image a crashed external-journal session left behind is shown in its
 /// recovered state (see [`fstool::inspect::with_recovered_view`]), with
 /// a note saying so.
