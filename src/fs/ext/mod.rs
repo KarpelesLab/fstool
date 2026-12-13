@@ -207,6 +207,11 @@ pub struct FormatOpts {
     /// case write sessions journal into a sibling file (see
     /// [`extjournal`]) and a grow commits in the same transaction as
     /// the allocation that caused it. Off by default.
+    ///
+    /// With `qcow2`, a writable external snapshot made with
+    /// `Qcow2Backend::create_snapshot` inherits this layout. Open the
+    /// child with [`Ext::open`] and it will grow independently. End any
+    /// [`extjournal`] session and sync before taking a snapshot.
     pub autogrow: bool,
     /// Blocks per group of an `autogrow` volume: a multiple of 8 in
     /// `256..=8 * block_size`; 0 (the default) means `8 * block_size`,

@@ -39,6 +39,21 @@
 //! opened read-only, and [`MAX_BACKING_DEPTH`] bounds how far a chain
 //! (or a cycle) can be followed.
 //!
+//! ## External snapshots and filesystem growth
+//!
+//! [`Qcow2Backend::create_snapshot`] preserves a closed raw or qcow2
+//! image as the parent and returns a new writable child. Keep all
+//! parents immutable. [`Qcow2Backend::backing_chain`] lists them in order.
+//! Branch again from any parent to roll back, or flatten a closed branch
+//! to a separate image with [`crate::block::imageops::convert_image`].
+//!
+//! The child inherits the parent's virtual size. [`BlockDevice::grow_to`]
+//! extends the child with zeros. For custom overlays shorter than their
+//! backing file, growth is disabled to keep hidden parent bytes hidden.
+//! With the `ext` feature, format the initial image with
+//! `FormatOpts::autogrow = true` and use `Ext::open` on every child.
+//! End any external journal session and sync before branching again.
+//!
 //! ## Concurrency
 //!
 //! qcow2 is not safe to share between writers. `Qcow2Backend` holds the

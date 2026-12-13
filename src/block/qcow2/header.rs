@@ -17,7 +17,7 @@
 //!    40   8  l1_table_offset             byte offset of the L1 table
 //!    48   8  refcount_table_offset       byte offset of the refcount table
 //!    56   4  refcount_table_clusters     number of clusters in refcount table
-//!    60   4  nb_snapshots                0 (we don't support snapshots)
+//!    60   4  nb_snapshots                internal snapshots (read-only if nonzero)
 //!    64   8  snapshots_offset            0
 //!    --- v3-only below ---
 //!    72   8  incompatible_features       must be 0 for us

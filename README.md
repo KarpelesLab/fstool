@@ -111,7 +111,8 @@ any of the filesystems above is then laid down *inside* — fstool reads
 and writes through them transparently. qcow2 is read/write (v2 + v3,
 allocate-on-write), including **compressed** clusters — reads zlib and zstd
 transparently (writing to a compressed cluster copies it out to a plain one)
-— plus **backing files** and **encryption**; LUKS1 / LUKS2 volumes are
+— plus **backing files**, [external snapshots](#qcow2-snapshots-with-growing-ext4)
+and **encryption**. LUKS1 / LUKS2 volumes are
 read/write and can be created; dmg reads UDIF v4 mish chunks (zero /
 raw / zlib / ADC / bzip2 / LZFSE / LZMA, plus encrypted v2 `encrcdsa`)
 and *writes* UDRO / UDCO / UDZO / UDBZ / ULMO / UFBI / UDRW images (see
@@ -139,22 +140,19 @@ through xattrs under `user.ntfs.*` and `system.ntfs_security`.
 | `add`         | Copy a host file / tree into an existing image (any mutable FS). An ext autogrow image grows to fit; an ext4 image without a journal of its own is protected by a temporary `IMAGE.journal` while fstool writes (`--no-journal` to skip); an ext image a crashed write session left attached to its journal file is recovered first. |
 | `rm`          | Unlink a file, symlink, device, or empty directory.                     |
 | `settle`      | Make an ext image standalone again after an interrupted write: apply what its leftover `IMAGE.journal` holds, drop the image's reference to it and delete the file. Prints what it did; a no-op on a clean image. See [External journal](#external-journal-imagejournal). |
+| `snapshot`    | Preserve a closed raw or qcow2 image as the parent of a new writable qcow2 overlay. See [qcow2 snapshots with growing ext4](#qcow2-snapshots-with-growing-ext4). |
 | `shell`       | SFTP-style REPL — `ls cd pwd cat put get rm mkdir info` (`get` copies a file/dir out of the image to the host — the inverse of `put`), plus `find` (name/type/mtime filters, `-sort`/`-limit` for e.g. the N newest files) and `grep` (`-i`/`-n`/`-r`/`-v`/`-l`/`-c`; binary matches print as `hexdump -C`). Ctrl-C cancels a running `find`/`grep` without leaving the shell. `--with-cache` preloads all inodes into RAM so `find`/`ls` are instant; `--ro` browses read-only (incl. tar/ISO/SquashFS). On a TTY it has line editing + ↑/↓ command history (rustyline). |
-| `convert`     | Byte-level raw ↔ qcow2 conversion with optional grow.                   |
+| `convert`     | Byte-level raw ↔ qcow2 conversion with optional growth. Flattens a qcow2 backing chain into an independent image by default. |
 | `check`       | Read-only filesystem check (`fsck -n`) with structured, bounded diagnostics; exits nonzero on errors. HFS+ / HFSX / FAT12/16/32. |
 | `resize-fs`   | Grow or shrink an HFS+ / HFSX filesystem — and with `IMG:N` its GPT / MBR / APM partition, keeping neighbours and GUIDs. Plans first (typed refusal reasons), `--dry-run` stops there. |
 | `repack`      | Walk one or more source FSes, merge bottom→top with whiteouts, rebuild into a fresh image. `-O key=val` passes ext format options to an ext destination (an image that grows on demand is refused: make it with `create`). |
 | `mount`       | Mount an image at a host directory through FUSE (`fuse` feature). An ext4 image without a journal of its own journals its metadata into `IMAGE.journal` while mounted and is settled on unmount (`--ext-journal` does this for ext2 too, `--no-journal` turns it off); `df` on a growing ext image counts the host's free space. |
 | `dd`          | Resilient raw block copy (file/device → file/device), `ddrescue`-style: reads in 1 MiB blocks that halve on error down to the source sector and skip unreadable spots. Threaded reader/writer pipeline with a live progress bar (%, ETA, separate read/write speed, buffer occupancy, current block, bytes skipped). Ctrl-C cancels cleanly. |
 
-All commands accept partition-aware `disk.img:N` targets (1-indexed) — see
-"Partitions, block devices, qcow2, LUKS" below.
-
-Encrypted images — a LUKS volume, or a qcow2 with either `crypt_method` —
-open with `--password` / `--password-file` on any command; commands that
-*create* an image take `--encrypt` to make an encrypted one, and a qcow2
-destination takes `--backing` to make it a thin overlay. See "Encryption"
-and "Backing files" below.
+Use `--password` / `--password-file` to open encrypted images and
+`--encrypt` to create one. The `snapshot` command works on whole,
+unencrypted images. See [Encryption](#encryption) and
+[Backing files](#backing-files).
 
 All inspection / modification commands accept a `disk.img:N` (1-indexed)
 target to walk into a partition of a GPT, MBR, or Apple Partition Map disk
@@ -320,6 +318,7 @@ signature, resources a target can't hold) are explicit options.
 | Operation | Library | CLI |
 |---|---|---|
 | Convert raw / UDIF (any format, segmented too) / sparse / qcow2 / encrypted `.dmg` → raw / UDIF / sparse / qcow2, logical sectors exact; a partitioned `.dmg` keeps its `blkx` map, other resources (SLA…) carried | `imageops::convert_image` | `fstool convert` |
+| Branch an image and inspect its dependencies | `Qcow2Backend::create_snapshot`, `Qcow2Backend::backing_chain` | `fstool snapshot`, `fstool info` |
 | CRC-32 / MD5 over logical sectors (= `hdiutil checksum`) or stored bytes; others are `Unsupported` | `imageops::image_checksum` | `fstool checksum` |
 | Verify embedded partition, data-fork (per segment) and master checksums (= `hdiutil verify`) | `dmg::verify_udif` | `fstool verify` |
 | Resize the **container only** (raw, sparse, UDIF): grow with zeros, shrink only over zeros unless `ShrinkData::Discard`; filesystem and partition table untouched | `imageops::resize_container` | `fstool resize` |
@@ -333,12 +332,15 @@ Cross-checked against `hdiutil verify` / `attach` / `checksum` / `segment`
 
 ### Backing files
 
-A qcow2 image may name a **backing file**: a base image supplying every
-cluster the overlay has not allocated. `fstool` reads an overlay `qemu-img
-create -b` produced, and creates its own:
+A qcow2 image may name a **backing file**. This base image supplies every
+cluster the overlay has not allocated. `fstool` reads overlays produced
+by `qemu-img create -b` and can create them itself.
 
 ```sh
-# A thin ext2 overlay over an existing base; the overlay holds only its deltas.
+# Inherit the entire filesystem, including its files and autogrow layout.
+fstool snapshot base.qcow2 -o work.qcow2
+
+# Format a NEW ext2 filesystem in an overlay. This replaces filesystem metadata.
 fstool create -t ext2 --size 32M -o overlay.qcow2 \
        --backing base.qcow2 --backing-format qcow2
 ```
@@ -595,6 +597,8 @@ format allows (one partial block group) and **extends itself — and the
 image file — while fstool writes to it**: `create` from a tree, `add`,
 `shell put`, a FUSE `mount`. The file ends up about as large as
 what it holds, and nothing has to be sized up front.
+Use a `.qcow2` output for copy-on-write storage and
+[external snapshots](#qcow2-snapshots-with-growing-ext4).
 
 ```sh
 # An empty growing image (a few hundred KiB), then add to it.
@@ -639,7 +643,7 @@ and keeps growing it when the device can grow. Caveats:
   small files wants a larger `inodes_per_group`.
 - `repack` does not write an image that grows on demand (`-O autogrow=true`
   is refused): make one with `create` and copy files in with `add`.
-- Blocks freed by deleting or truncating files are given back to the
+- On raw files, blocks freed by deleting or truncating files are given back to the
   host as holes after the flush that freed them (Linux, macOS and
   Windows, where the host filesystem supports it: not on HFS+ or FAT).
   The file keeps its length; only its storage shrinks.
@@ -709,6 +713,189 @@ journal and may say `needs_recovery`:
 A lost journal file is reported with how to repair the image without it
 (`e2fsck -fy disk.ext4`, losing the interrupted transaction). A settled
 image needs no journal and mounts anywhere.
+
+## qcow2 snapshots with growing ext4
+
+**The parent is the snapshot point. The child is where you write next.**
+An external snapshot creates a new qcow2 file containing metadata and a
+reference to its parent. It inherits the parent's files, free space and
+virtual disk size. You can branch directly from an existing raw `.ext4`
+file or from a qcow2 image, including another overlay.
+
+### Rust API
+
+Enable `ext` and `qcow2` for this workflow. Both are included by default.
+For a library-only build against this checkout, use the following dependency
+with the path adjusted to your project.
+
+```toml
+[dependencies]
+fstool = { path = "../fstool", default-features = false, features = ["ext", "qcow2"] }
+```
+
+This example starts with fresh names. `Qcow2Backend::create` truncates
+an existing file. `create_snapshot` refuses an existing destination.
+
+```rust
+use std::path::Path;
+use fstool::block::{BlockDevice, Qcow2Backend, imageops};
+use fstool::fs::ext::{Ext, FormatOpts, FsKind, extjournal};
+use fstool::fs::{FileMeta, Filesystem};
+
+fn main() -> fstool::Result<()> {
+    let base = Path::new("base.qcow2");
+    let work = Path::new("work.qcow2");
+    {
+        let mut opts = FormatOpts::default();
+        opts.kind = FsKind::Ext4;
+        opts.block_size = 4096;
+        opts.autogrow = true;
+        // Start with one ext block. The qcow2 cluster size is 64 KiB.
+        let mut disk = Qcow2Backend::create(base, 4096, 65536)?;
+        let mut ext = Ext::format_with(&mut disk, &opts)?;
+        ext.flush(&mut disk)?;
+        disk.sync()?;
+    }
+
+    {
+        let mut disk = Qcow2Backend::create_snapshot(base, work)?;
+        let mut ext = Ext::open(&mut disk)?;
+        assert!(ext.is_autogrow());
+        let log = extjournal::journal_path_for(work);
+        extjournal::begin_session(&mut ext, &mut disk, &log)?;
+        ext.create_file_streaming(
+            &mut disk, Path::new("/payload"), &mut std::io::repeat(42),
+            4 << 20, FileMeta::with_mode(0o644),
+        )?;
+        extjournal::end_session(&mut ext, &mut disk, &log)?;
+        disk.sync()?;
+    }
+
+    // Preserve work and return to the original state on another branch.
+    let retry = Qcow2Backend::create_snapshot(base, "retry.qcow2")?;
+    drop(retry);
+    assert_eq!(Qcow2Backend::backing_chain(work)?.len(), 1);
+    imageops::convert_image(work, Path::new("standalone.qcow2"), &Default::default())?;
+    Ok(())
+}
+```
+
+For an existing image, skip the initial format block and pass its path
+as `base`. Use `Qcow2Backend::open` and `Ext::open` to resume writing a leaf.
+Use `Qcow2Backend::open_read_only` to inspect a parent. Formatting a child
+would replace the inherited filesystem. The library caller controls the
+journal session explicitly. A successful `end_session` flushes the filesystem,
+detaches the journal and removes the journal file.
+
+The [runnable example](examples/qcow2_snapshots.rs) uses a temporary
+directory and checks that the branches diverge and the flattened
+filesystem still grows. Run it from this repository.
+
+```sh
+cargo run --example qcow2_snapshots --no-default-features --features ext,qcow2
+```
+
+### CLI walkthrough
+
+Run in an empty directory. The first two commands create the initial
+filesystem and put one file in it. Each successful `add` settles its
+own journal before it exits.
+
+```sh
+printf 'shared\n' > original
+fstool create -t ext4 -O autogrow=true,block_size=4096 -o base.qcow2
+fstool add base.qcow2 original /original
+
+# Preserve base and continue in work.
+fstool snapshot base.qcow2 -o work.qcow2
+printf 'only on work\n' > update
+fstool add work.qcow2 update /update
+fstool cat work.qcow2 /original
+
+# Preserve work too. Changes to next leave work and base untouched.
+fstool snapshot work.qcow2 -o next.qcow2
+fstool rm next.qcow2 /original
+fstool info next.qcow2
+fstool cat work.qcow2 /original
+
+# Roll back to base by starting another branch. It has no /update.
+fstool snapshot base.qcow2 -o retry.qcow2
+fstool ls retry.qcow2 /
+
+# Export next with no dependency on work or base.
+fstool convert next.qcow2 standalone.qcow2
+fstool cat standalone.qcow2 /update
+```
+
+```text
+base.qcow2  /original
+├── work.qcow2  /original, /update
+│   └── next.qcow2  /update
+└── retry.qcow2  /original
+
+standalone.qcow2  /update  (independent copy of next)
+```
+
+### Operating a snapshot chain
+
+- **Take snapshots offline.** Unmount and close every writer first.
+  The API and CLI open ancestors read-only. They leave permissions unchanged
+  and take no exclusive lock. Keep each parent unchanged as long as a child
+  depends on it. A second writer to a parent can change data visible to
+  every descendant. Multiple independent leaves can share the same parents.
+- **Settle before branching or flattening.** Each writable leaf has its
+  own temporary journal, e.g. `work.qcow2.journal`. After an interrupted
+  session keep that file with its image. Run `fstool settle work.qcow2`
+  or open the writable device and call `extjournal::settle_image` with
+  the original journal path. Snapshot creation refuses an attached
+  external journal even when its log is clean, and refuses ext volumes
+  marked for recovery. The check includes detected partitions. Settle
+  a partition with `fstool settle disk.qcow2:2`, then snapshot the whole
+  disk. Conversion copies logical sectors and cannot include a sidecar.
+- **Track dependencies.** `backing_file()` and `backing_format()` report
+  the immediate parent's header entry. `Qcow2Backend::backing_chain(path)`
+  returns resolved paths from nearest parent to oldest base. `fstool info`
+  shows the immediate parent and any further ancestors. The snapshot
+  constructor takes ordinary host paths and records a relative path where
+  possible. Preserve the directory layout when moving a chain. Backing
+  names must fit in 1023 UTF-8 bytes. Keep your own record of children,
+  since the parent has no list of them.
+- **Roll back or delete.** Branch from the desired earlier state into a
+  fresh filename and switch your application to it. This preserves the
+  old branch for comparison. To discard a branch, close it and remove
+  only files no surviving child uses, starting at the leaves.
+- **Flatten for export.** Use a fresh path outside the chain. Conversion
+  reads the entire logical disk and preserves the filesystem layout,
+  including autogrow. A `.qcow2` target is standalone qcow2 and a `.raw`
+  target is a raw disk. Both conversion interfaces reject a destination
+  that names an ancestor. Flatten periodically to bound lookup costs and
+  stay within `MAX_BACKING_DEPTH` (32). A standalone copy can start a new
+  chain.
+
+### Growth and limits
+
+An autogrowing ext4 filesystem asks its writable device for more blocks
+when it runs out of space or inodes. qcow2 extends the child's virtual
+size and leaves the new range sparse. Reads beyond the parent's end
+return zeros. Changes to inherited clusters copy data into the child at
+64 KiB granularity by default. Physical usage includes metadata and
+copied clusters. Removing files frees ext blocks for reuse and leaves the
+virtual size unchanged. qcow2 currently retains allocated host clusters.
+
+The high-level constructor creates qcow2 v3 children. For custom cluster
+sizes or explicit backing formats, `Qcow2Backend::create_with_backing`
+is the lower-level constructor. It truncates the output and leaves
+filesystem consistency to the caller. A virtual size of zero inherits the
+parent's size. A shorter overlay cannot grow because extending it could
+expose previously hidden parent data.
+
+Snapshots preserve the original filesystem's growth policy. A fixed
+filesystem stays fixed, and a partition still bounds its filesystem.
+Automatic growth runs during fstool writes. A guest kernel sees the
+current size. This workflow supports unencrypted raw and qcow2 files
+and external disk snapshots. VM memory and live writers are outside its
+scope. An image with internal qcow2 snapshots opens read-only at its
+active state.
 
 ## ext-specific niceties
 
@@ -932,6 +1119,9 @@ copiers and isn't wired yet (same limitation as XFS/HFS+ sources) — convert
 between archives, or to `iso`/`grf`, via the generic trait path.
 
 ## Using fstool as a library
+
+See [qcow2 snapshots with growing ext4](#qcow2-snapshots-with-growing-ext4)
+for a library-only example of creating, branching and flattening images.
 
 The crate is a library first and a command second. The binary's
 dependencies — `clap`, and `rustyline` for the shell's line editing — sit

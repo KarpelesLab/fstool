@@ -46,6 +46,10 @@ name = "format_empty_ext2"
 required-features = ["ext"]
 
 [[example]]
+name = "qcow2_snapshots"
+required-features = ["ext", "qcow2"]
+
+[[example]]
 name = "inspect_gpt"
 required-features = ["std"]
 

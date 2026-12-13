@@ -214,6 +214,11 @@ pub fn check_conversion_paths(src: &Path, dst: &Path) -> Result<()> {
 /// rebuilt, so this works the same for partitioned disks, bare volumes
 /// and unknown contents.
 ///
+/// For a qcow2 overlay, conversion flattens the whole backing chain
+/// into an independent image. Close all writers and settle any external
+/// ext journal first. The journal lives outside the logical sectors.
+/// Choose a fresh destination outside the backing chain.
+///
 /// Any readable source (raw, UDIF of any readable format — segmented
 /// too —, sparse, qcow2, LUKS / encrypted `.dmg` with
 /// [`ConvertOptions::password`]) converts to any writable target (raw,
