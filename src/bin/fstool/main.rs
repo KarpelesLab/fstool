@@ -229,7 +229,27 @@ impl JournalMode {
 }
 
 #[derive(Subcommand, Debug)]
+enum AndroidCommand {
+    /// Encode an image in Android sparse v1 format at a new path.
+    Pack {
+        src: PathBuf,
+        dst: PathBuf,
+        /// Bytes per block. Must divide the logical input size exactly.
+        #[arg(long, default_value_t = 4096)]
+        block_size: u32,
+    },
+    /// Expand an Android sparse image to a new raw file.
+    Unpack { src: PathBuf, dst: PathBuf },
+}
+
+#[derive(Subcommand, Debug)]
 enum Command {
+    /// Pack or expand an Android sparse disk image.
+    AndroidSparse {
+        #[command(subcommand)]
+        action: AndroidCommand,
+    },
+
     /// Create a fresh filesystem image of the chosen type, optionally
     /// populated from a host directory tree. Replaces the older
     /// `ext-build` / `fat-build` commands.
@@ -610,7 +630,7 @@ enum Command {
         with_cache: bool,
     },
 
-    /// Convert an image between container formats (raw, qcow2, UDIF
+    /// Convert an image between container formats (raw, qcow2, VMDK, VHDX, UDIF
     /// `.dmg` of any format, `.sparseimage`, `.sparsebundle`). Streams
     /// every logical sector from SRC to DST; no filesystem awareness, so
     /// this works on partitioned disks just as well as bare filesystems.
@@ -618,12 +638,13 @@ enum Command {
     /// `repack` instead if you want to shrink the filesystem — `convert`
     /// can only grow it (and `resize` changes only the container).
     Convert {
-        /// Source image (raw, qcow2, dmg, or block device).
+        /// Source image or block device. Image format is detected by content.
         #[arg(value_name = "SRC")]
         src: PathBuf,
         /// Destination image. Format is picked from the extension
         /// (`.qcow2` / `.qcow` / `.q2` → qcow2; `.dmg` → UDIF, with the
-        /// `dmg-write` feature; otherwise raw).
+        /// `dmg-write` feature, `.vmdk`, `.vhdx`, `.sparseimage` or
+        /// `.sparsebundle`). Other extensions including `.img` select raw.
         #[arg(value_name = "DST")]
         dst: PathBuf,
         /// UDIF format for a `.dmg` destination: UDRO (raw), UDCO (ADC),
@@ -1539,6 +1560,31 @@ fn run(cli: Cli) -> fstool::Result<()> {
                 session,
             )
         }
+        Command::AndroidSparse { action } => {
+            #[cfg(feature = "qcow2")]
+            let opts = container.create_opts("64KiB")?;
+            #[cfg(not(feature = "qcow2"))]
+            let opts = container.create_opts()?;
+            if opts.encrypt.is_some()
+                || opts.backing.is_some()
+                || opts.max_size.is_some()
+                || password.is_some()
+            {
+                return Err(fstool::Error::InvalidArgument(
+                    "android-sparse does not accept encryption, passwords, backing files or --max-size".into(),
+                ));
+            }
+            let bytes = match action {
+                AndroidCommand::Pack {
+                    src,
+                    dst,
+                    block_size,
+                } => fstool::block::android::pack(&src, &dst, block_size)?,
+                AndroidCommand::Unpack { src, dst } => fstool::block::android::unpack(&src, &dst)?,
+            };
+            eprintln!("converted {bytes} logical bytes");
+            Ok(())
+        }
         Command::Convert {
             src,
             dst,
@@ -1563,6 +1609,58 @@ fn run(cli: Cli) -> fstool::Result<()> {
             #[cfg(feature = "qcow2")]
             compress,
         } => {
+            use fstool::block::imageops::ImageKind;
+            let virtual_target = matches!(
+                ImageKind::from_extension(&dst),
+                ImageKind::Vmdk | ImageKind::Vhdx
+            );
+            if virtual_target {
+                #[cfg(feature = "qcow2")]
+                let opts = container.create_opts(&cluster_size)?;
+                #[cfg(not(feature = "qcow2"))]
+                let opts = container.create_opts()?;
+                if size.is_some()
+                    || opts.max_size.is_some()
+                    || opts.encrypt.is_some()
+                    || opts.backing.is_some()
+                    || fstool::block::file::is_block_device(&dst)
+                {
+                    return Err(fstool::Error::InvalidArgument(
+                        "VMDK and VHDX output requires a standalone, unencrypted file at the original size".into(),
+                    ));
+                }
+                #[cfg(feature = "qcow2")]
+                if compress.is_some() || opts.cluster_size != 65536 {
+                    return Err(fstool::Error::InvalidArgument(
+                        "VMDK and VHDX output cannot use qcow2 compression or cluster options"
+                            .into(),
+                    ));
+                }
+                #[cfg(feature = "dmg-write")]
+                if dmg_format.is_some()
+                    || dmg_level.is_some()
+                    || dmg_checksum.is_some()
+                    || dmg_layout.is_some()
+                {
+                    return Err(fstool::Error::InvalidArgument(
+                        "VMDK and VHDX output cannot use DMG writer options".into(),
+                    ));
+                }
+                #[cfg(not(feature = "dmg"))]
+                {
+                    use fstool::block::imageops::{ConvertOptions, convert_image};
+                    let mut options = ConvertOptions::default();
+                    options.password = password;
+                    let report = convert_image(&src, &dst, &options)?;
+                    eprintln!(
+                        "converted {} to {} ({} bytes)",
+                        report.source.name(),
+                        report.target.name(),
+                        report.bytes
+                    );
+                    return Ok(());
+                }
+            }
             #[cfg(feature = "dmg")]
             {
                 #[cfg(feature = "dmg-write")]
@@ -1584,7 +1682,8 @@ fn run(cli: Cli) -> fstool::Result<()> {
                 // The library converter covers every .dmg source or target;
                 // a .dmg source into a block device, a compressed qcow2 or a
                 // grown raw image keeps the byte-copy path below.
-                let lib_path = to_dmg
+                let lib_path = virtual_target
+                    || to_dmg
                     || (from_dmg
                         && size.is_none()
                         && !compressing

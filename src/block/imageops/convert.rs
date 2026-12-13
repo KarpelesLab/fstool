@@ -11,6 +11,8 @@ use crate::block::BlockDevice;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ImageKind {
+    /// Android sparse image. An explicit target uses 4096-byte blocks.
+    AndroidSparse,
     /// Bare sectors in a file.
     Raw,
     /// Apple UDIF (`.dmg`); the format is [`ConvertOptions::udif`]'s.
@@ -19,6 +21,10 @@ pub enum ImageKind {
     SparseImage,
     /// Apple `.sparsebundle` (a directory).
     SparseBundle,
+    /// Standalone VMware hosted sparse disk.
+    Vmdk,
+    /// Standalone Microsoft VHDX.
+    Vhdx,
     /// qcow2.
     Qcow2,
     /// Any other source container fstool reads (LUKS, DiskCopy, split
@@ -28,7 +34,7 @@ pub enum ImageKind {
 
 impl ImageKind {
     /// The target kind a destination's extension names: `.dmg` → UDIF,
-    /// `.sparseimage`, `.sparsebundle`, `.qcow2` / `.qcow` / `.q2`, and
+    /// `.sparseimage`, `.sparsebundle`, `.vmdk`, `.vhdx`, `.qcow2` / `.qcow` / `.q2`, and
     /// anything else raw.
     pub fn from_extension(path: &Path) -> Self {
         let ext = path
@@ -36,6 +42,8 @@ impl ImageKind {
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase);
         match ext.as_deref() {
+            Some("vmdk") => Self::Vmdk,
+            Some("vhdx") => Self::Vhdx,
             Some("dmg") => Self::Udif,
             Some("sparseimage") => Self::SparseImage,
             Some("sparsebundle") => Self::SparseBundle,
@@ -46,6 +54,12 @@ impl ImageKind {
 
     /// The kind of an existing image, by content.
     pub fn detect(path: &Path) -> Result<Self> {
+        if let Some(kind) = crate::block::virtual_disk::detect(path)? {
+            return Ok(kind);
+        }
+        if crate::block::android::probe(path)? {
+            return Ok(Self::AndroidSparse);
+        }
         #[cfg(feature = "sparse-image")]
         {
             if crate::block::SparseBundleBackend::probe(path)? {
@@ -85,6 +99,9 @@ impl ImageKind {
     /// A short name (`"raw"`, `"udif"`, …).
     pub fn name(self) -> &'static str {
         match self {
+            Self::Vmdk => "vmdk",
+            Self::Vhdx => "vhdx",
+            Self::AndroidSparse => "android-sparse",
             Self::Raw => "raw",
             Self::Udif => "udif",
             Self::SparseImage => "sparseimage",
@@ -222,7 +239,10 @@ pub fn check_conversion_paths(src: &Path, dst: &Path) -> Result<()> {
 /// Any readable source (raw, UDIF of any readable format — segmented
 /// too —, sparse, qcow2, LUKS / encrypted `.dmg` with
 /// [`ConvertOptions::password`]) converts to any writable target (raw,
-/// UDIF in any writable format, `.sparseimage`, `.sparsebundle`, qcow2).
+/// UDIF in any writable format, `.sparseimage`, `.sparsebundle`, qcow2,
+/// VMDK monolithicSparse, dynamic VHDX, Android sparse). Select
+/// [`ImageKind::AndroidSparse`] explicitly, or use [`crate::block::android::pack`]
+/// for a custom block size.
 /// Every logical sector is reproduced; all-zero runs stay holes in sparse
 /// targets. From a partitioned UDIF to UDIF the `blkx` map is preserved
 /// (see [`ConvertOptions::preserve_layout`]); other resources follow
@@ -365,6 +385,27 @@ pub fn convert_image(src: &Path, dst: &Path, opts: &ConvertOptions) -> Result<Co
                 copy_sectors(dev.as_mut(), out.as_mut(), total)?;
                 out.sync()?;
                 Ok(())
+            })?;
+        }
+        ImageKind::Vmdk => {
+            #[cfg(feature = "vmdk")]
+            super::write_regular(dst, |tmp| crate::block::vmdk::write(dev.as_mut(), tmp, dst))?;
+            #[cfg(not(feature = "vmdk"))]
+            return Err(crate::Error::Unsupported(
+                "convert: writing VMDK needs the `vmdk` feature".into(),
+            ));
+        }
+        ImageKind::Vhdx => {
+            #[cfg(feature = "vhdx")]
+            super::write_regular(dst, |tmp| crate::block::vhdx::write(dev.as_mut(), tmp))?;
+            #[cfg(not(feature = "vhdx"))]
+            return Err(crate::Error::Unsupported(
+                "convert: writing VHDX needs the `vhdx` feature".into(),
+            ));
+        }
+        ImageKind::AndroidSparse => {
+            super::write_regular(dst, |tmp| {
+                crate::block::android::write(dev.as_mut(), tmp, 4096)
             })?;
         }
         ImageKind::Other => {

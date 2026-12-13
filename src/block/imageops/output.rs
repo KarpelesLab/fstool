@@ -220,7 +220,6 @@ pub(crate) fn write_regular<T>(dst: &Path, build: impl FnOnce(&Path) -> Result<T
 
 /// Build in a reserved, empty temporary file, then publish without
 /// replacing any existing file, even one created while building.
-#[cfg(any(feature = "ext", feature = "fat", feature = "qcow2"))]
 pub(crate) fn write_new<T>(dst: &Path, build: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     write_sibling(dst, false, build)
 }

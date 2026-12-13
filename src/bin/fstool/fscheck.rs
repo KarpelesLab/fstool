@@ -88,9 +88,18 @@ fn is_raw_file(path: &Path, dev_size: u64) -> bool {
     let Ok(mut f) = std::fs::File::open(path) else {
         return false;
     };
-    let mut head = [0u8; 8];
-    let _ = std::io::Read::read(&mut f, &mut head);
-    !(head.starts_with(b"QFI\xfb") || head.starts_with(b"sprs") || head.starts_with(b"LUKS"))
+    let mut head = [0u8; 21];
+    if std::io::Read::read_exact(&mut f, &mut head).is_err() {
+        return false;
+    }
+    !(head.starts_with(b"QFI\xfb")
+        || head.starts_with(b"sprs")
+        || head.starts_with(b"LUKS")
+        || head.starts_with(b"KDMV")
+        || head.starts_with(b"COWD")
+        || head.starts_with(b"# Disk DescriptorFile")
+        || head.starts_with(b"vhdxfile")
+        || head.starts_with(&0xed26ff3au32.to_le_bytes()))
 }
 
 #[cfg(any(feature = "hfs-plus", feature = "ext"))]

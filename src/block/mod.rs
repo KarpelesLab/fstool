@@ -40,6 +40,8 @@ use alloc::boxed::Box;
 use crate::Result;
 
 #[cfg(feature = "std")]
+pub mod android;
+#[cfg(feature = "std")]
 pub mod crash_inject;
 #[cfg(feature = "diskcopy")]
 pub mod diskcopy;
@@ -66,7 +68,15 @@ pub mod sliced;
 pub mod sparse;
 #[cfg(feature = "std")]
 pub mod split;
+#[cfg(feature = "vhdx")]
+pub mod vhdx;
+#[cfg(feature = "std")]
+mod virtual_disk;
+#[cfg(feature = "vmdk")]
+pub mod vmdk;
 
+#[cfg(feature = "std")]
+pub use android::AndroidSparse;
 #[cfg(feature = "std")]
 pub use crash_inject::{CrashInject, FailAfter};
 #[cfg(feature = "diskcopy")]
@@ -88,6 +98,10 @@ pub use sliced::SlicedBackend;
 pub use sparse::{ShrinkPolicy, SparseBundleBackend, SparseImageBackend};
 #[cfg(feature = "std")]
 pub use split::SplitBackend;
+#[cfg(feature = "vhdx")]
+pub use vhdx::VhdxBackend;
+#[cfg(feature = "vmdk")]
+pub use vmdk::VmdkBackend;
 
 // The traits a *driver* implements live one layer down, in `crate::device`,
 // because the allocator-free filesystems are written against them and this
@@ -113,11 +127,13 @@ mod host {
     ///
     /// - a `.sparsebundle` directory, or `sprs` magic at offset 0 →
     ///   [`SparseBundleBackend`] / [`SparseImageBackend`]
+    /// - Android sparse magic at offset 0 → [`AndroidSparse`] (read-only)
     /// - qcow2 magic `"QFI\xfb"` at offset 0   → [`Qcow2Backend`]
     /// - UDIF `koly` trailer at `file_size-512` → [`DmgBackend`] (scaffold:
     ///   parses the trailer; reads return `Unsupported` until the chunk
     ///   decoder lands)
     /// - LUKS magic at offset 0                 → [`luks::LuksBackend`]
+    /// - standalone VMDK / VHDX disks → read-only logical disks
     /// - everything else (regular file, block device, raw image) →
     ///   [`FileBackend`]
     ///
@@ -152,6 +168,9 @@ mod host {
         if let Some(set) = super::split::SplitBackend::open_volume_set(path, false)? {
             return Ok(Box::new(set));
         }
+        if android::probe(path)? {
+            return Ok(Box::new(AndroidSparse::open(path)?));
+        }
         #[cfg(feature = "qcow2")]
         if Qcow2Backend::probe(path)? {
             return open_qcow2(path, password, false);
@@ -167,6 +186,9 @@ mod host {
             return Ok(Box::new(DiskCopy42Backend::new(Box::new(
                 FileBackend::open(path)?,
             ))?));
+        }
+        if let Some(dev) = virtual_disk::open(path)? {
+            return Ok(dev);
         }
         let file = FileBackend::open(path)?;
         open_maybe_luks(file, path, password, false)
@@ -320,6 +342,9 @@ mod host {
         if let Some(set) = super::split::SplitBackend::open_volume_set(path, true)? {
             return Ok(Box::new(set));
         }
+        if android::probe(path)? {
+            return Ok(Box::new(AndroidSparse::open(path)?));
+        }
         #[cfg(feature = "qcow2")]
         if Qcow2Backend::probe(path)? {
             return open_qcow2(path, password, true);
@@ -336,6 +361,9 @@ mod host {
             return Ok(Box::new(DiskCopy42Backend::new(Box::new(
                 FileBackend::open_read_only(path)?,
             ))?));
+        }
+        if let Some(dev) = virtual_disk::open(path)? {
+            return Ok(dev);
         }
         let file = FileBackend::open_read_only(path)?;
         open_maybe_luks(file, path, password, true)
@@ -447,8 +475,9 @@ mod host {
     /// Create a new image at `path` of capacity `virtual_size` bytes. The
     /// backend is chosen by the path's extension: `.qcow2` (or `.qcow` /
     /// `.q2`) → [`Qcow2Backend`], `.sparseimage` / `.sparsebundle` → the
-    /// Apple sparse backends (feature `sparse-image`), everything else →
-    /// [`FileBackend`] (sparse raw file or block device).
+    /// Apple sparse backends (feature `sparse-image`). Use
+    /// [`imageops::convert_image`] for `.vmdk` and `.vhdx`. Remaining
+    /// paths use [`FileBackend`] (sparse raw file or block device).
     ///
     /// With [`CreateOpts::encrypt`] set, the returned device is the
     /// *plaintext* view: writes to it land encrypted, and offset 0 is the
@@ -484,6 +513,14 @@ mod host {
         virtual_size: u64,
         opts: &CreateOpts,
     ) -> crate::Result<Box<dyn BlockDevice>> {
+        if matches!(
+            imageops::ImageKind::from_extension(path),
+            imageops::ImageKind::Vmdk | imageops::ImageKind::Vhdx
+        ) {
+            return Err(crate::Error::Unsupported(
+                "create a VMDK or VHDX with imageops::convert_image".into(),
+            ));
+        }
         if is_sparse_image_path(path) {
             return create_sparse(path, virtual_size, opts);
         }

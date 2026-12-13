@@ -168,7 +168,9 @@ impl<'a> ImageBuilder<'a> {
     }
 
     /// Create a new image. Existing files are refused. By default
-    /// `.qcow2`, `.qcow` and `.q2` select qcow2 and other paths select raw.
+    /// `.qcow2`, `.qcow` and `.q2` select qcow2. Use
+    /// [`crate::block::imageops::convert_image`] for `.vmdk` and `.vhdx`.
+    /// Other paths select raw.
     /// ext4 uses 4 KiB blocks and a fresh UUID. The initial autogrow
     /// layout needs slightly more than 1 MiB for its metadata. FAT32 and
     /// exFAT use 512-byte sectors and require [`Self::max_size`].
@@ -190,6 +192,16 @@ impl<'a> ImageBuilder<'a> {
             ));
         }
         let path = absolute(path)?;
+        if self.container.is_none()
+            && matches!(
+                ImageKind::from_extension(&path),
+                ImageKind::Vmdk | ImageKind::Vhdx
+            )
+        {
+            return Err(Error::Unsupported(
+                "image: create a VMDK or VHDX with imageops::convert_image".into(),
+            ));
+        }
         let kind = self.container.unwrap_or_else(|| {
             if is_qcow2_path(&path) {
                 ImageKind::Qcow2

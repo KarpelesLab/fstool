@@ -66,6 +66,10 @@ name = "image_fat"
 required-features = ["std", "exfat"]
 
 [[example]]
+name = "placement"
+required-features = ["std", "fat"]
+
+[[example]]
 name = "straighten"
 required-features = ["fat"]
 
@@ -224,9 +228,10 @@ exfat = ["fat"]
 # images, and a whole-volume in-use bitmap that makes the driver above
 # faster through exactly the same API.
 littlefs = []
-# ext2 / ext3 / ext4.
+# Read-only Linux filesystems.
 btrfs = ["std"]
 erofs = ["std"]
+# ext2 / ext3 / ext4.
 ext = ["std"]
 # XFS.
 xfs = ["std"]
@@ -288,7 +293,10 @@ ramfs = ["std"]
 # Disk-image containers — the `BlockDevice` layers between a host file
 # and the filesystem inside it. All `std`.
 # ---------------------------------------------------------------------
-containers = ["qcow2", "dmg", "dmg-write", "diskcopy", "dmg-encrypted", "dmg-encrypted-write", "dmg-encrypted-recovery", "luks", "qcow2-crypto", "sparse-image"]
+containers = ["vmdk", "vhdx", "qcow2", "dmg", "dmg-write", "diskcopy", "dmg-encrypted", "dmg-encrypted-write", "dmg-encrypted-recovery", "luks", "qcow2-crypto", "sparse-image"]
+# Standalone virtual disks.
+vmdk = ["std"]
+vhdx = ["std"]
 # qcow2 (with backing files; encryption via `qcow2-crypto`).
 qcow2 = ["std"]
 # Apple UDIF `.dmg` (read-only; zero / raw / zlib / ADC always, the other
