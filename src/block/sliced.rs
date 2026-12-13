@@ -154,6 +154,11 @@ impl<'a, B: BlockDevice + ?Sized> BlockDevice for SlicedBackend<'a, B> {
         self.parent.zero_range(parent_off, len)
     }
 
+    fn discard(&mut self, offset: u64, len: u64) -> Result<()> {
+        let parent_off = self.translate(offset, len)?;
+        self.parent.discard(parent_off, len)
+    }
+
     fn sync(&mut self) -> Result<()> {
         self.parent.sync()
     }

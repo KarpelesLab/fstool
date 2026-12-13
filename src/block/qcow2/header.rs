@@ -48,6 +48,20 @@ pub const VERSION_V3: u32 = 3;
 pub const V2_HEADER_LEN: usize = 72;
 pub const V3_HEADER_LEN: usize = 104;
 
+const CLUSTER_BITS: std::ops::RangeInclusive<u32> = 9..=21;
+
+/// Validate a cluster size in bytes and return its qcow2 `cluster_bits`
+/// field. Readers and writers support powers of two from 512 B to 2 MiB.
+pub fn cluster_bits_for_size(cluster_size: u32) -> Result<u32> {
+    let bits = cluster_size.trailing_zeros();
+    if !cluster_size.is_power_of_two() || !CLUSTER_BITS.contains(&bits) {
+        return Err(crate::Error::InvalidArgument(format!(
+            "qcow2: cluster_size {cluster_size} must be a power of two from 512 B to 2 MiB"
+        )));
+    }
+    Ok(bits)
+}
+
 /// Largest L1 table qemu accepts, in bytes (`QCOW_MAX_L1_SIZE`): 32 MiB,
 /// i.e. 4 M entries.
 pub const MAX_L1_BYTES: u64 = 0x0200_0000;
@@ -224,7 +238,7 @@ impl Header {
             )));
         }
         let cluster_bits = u32_be(buf, 20);
-        if !(9..=21).contains(&cluster_bits) {
+        if !CLUSTER_BITS.contains(&cluster_bits) {
             return Err(crate::Error::InvalidImage(format!(
                 "qcow2: cluster_bits {cluster_bits} out of range [9, 21]"
             )));

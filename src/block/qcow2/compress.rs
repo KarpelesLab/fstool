@@ -209,6 +209,7 @@ fn zstd_encode(_plain: &[u8]) -> Result<Vec<u8>> {
 /// tables, refcount table/blocks, and header are built to match — including
 /// exact refcounts for host clusters shared between adjacent compressed
 /// clusters, so `qemu-img check` is clean. Returns the output file size.
+/// `cluster_size` must be a power of two from 512 B to 2 MiB.
 pub fn write_compressed_image(
     src: &mut dyn crate::block::BlockDevice,
     path: &std::path::Path,
@@ -220,13 +221,8 @@ pub fn write_compressed_image(
     use super::l1l2::{COMPRESSED, COPIED};
     use std::io::{Seek, SeekFrom, Write};
 
-    if !cluster_size.is_power_of_two() || cluster_size < 512 {
-        return Err(Error::InvalidArgument(format!(
-            "qcow2: cluster_size {cluster_size} must be a power of two ≥ 512"
-        )));
-    }
+    let cluster_bits = header::cluster_bits_for_size(cluster_size)?;
     let cs = cluster_size as u64;
-    let cluster_bits = cs.trailing_zeros();
     let virtual_size = src.total_size();
     let l2_entries = cs / 8;
     let epb = cs / 2; // refcount entries per block (16-bit)

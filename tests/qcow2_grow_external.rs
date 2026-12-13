@@ -129,10 +129,14 @@ fn grows_a_qemu_made_image_past_its_l1_table() {
     let old_l1 = q.header().l1_table_offset;
     assert_eq!(q.header().l1_size, 1);
     q.write_at(0, &[0x11; 65536]).unwrap();
+    q.sync().unwrap();
     q.grow_to(4 << 30).unwrap();
     assert_eq!(q.total_size(), 4 << 30);
     assert!(q.header().l1_size >= 8);
     assert_ne!(q.header().l1_table_offset, old_l1);
+    // The next data allocation reuses the old L1 cluster. Metadata
+    // consistency checks alone cannot detect stale bytes around this write.
+    q.write_at(65536 + 128, &[0x33; 7]).unwrap();
     q.write_at((4 << 30) - 65536, &[0x22; 65536]).unwrap();
     q.sync().unwrap();
     drop(q);
@@ -141,6 +145,9 @@ fn grows_a_qemu_made_image_past_its_l1_table() {
     assert_eq!(qemu_virtual_size(tmp.path()), 4 << 30);
     if which("qemu-io") {
         qemu_reads_pattern(tmp.path(), 0, 65536, 0x11);
+        qemu_reads_pattern(tmp.path(), 65536, 128, 0);
+        qemu_reads_pattern(tmp.path(), 65536 + 128, 7, 0x33);
+        qemu_reads_pattern(tmp.path(), 65536 + 135, 65536 - 135, 0);
         qemu_reads_pattern(tmp.path(), (4 << 30) - 65536, 65536, 0x22);
         qemu_reads_pattern(tmp.path(), 1 << 30, 65536, 0);
     }

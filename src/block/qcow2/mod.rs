@@ -65,8 +65,11 @@ pub mod compress;
 pub mod crypto;
 pub mod header;
 pub mod l1l2;
+pub mod reclaim;
 pub mod refcount;
 mod snapshot;
+
+pub use reclaim::{ReclaimOpts, ReclaimReport, ReclaimStats, reclaim};
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -144,7 +147,7 @@ impl Qcow2Backend {
     /// A backing file named in the header is resolved relative to this
     /// image's directory and opened read-only.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        Self::open_inner(path.as_ref(), false, 0, None)
+        Self::open_inner(path.as_ref(), false, 0, None, None)
     }
 
     /// Open an encrypted qcow2 image with `password`.
@@ -155,13 +158,13 @@ impl Qcow2Backend {
     /// unencrypted image this way is fine — the password is ignored.
     #[cfg(feature = "qcow2-crypto")]
     pub fn open_encrypted<P: AsRef<Path>>(path: P, password: &str) -> Result<Self> {
-        Self::open_inner(path.as_ref(), false, 0, Some(password))
+        Self::open_inner(path.as_ref(), false, 0, Some(password), None)
     }
 
     /// [`open_encrypted`](Self::open_encrypted), read-only.
     #[cfg(feature = "qcow2-crypto")]
     pub fn open_encrypted_read_only<P: AsRef<Path>>(path: P, password: &str) -> Result<Self> {
-        Self::open_inner(path.as_ref(), true, 0, Some(password))
+        Self::open_inner(path.as_ref(), true, 0, Some(password), None)
     }
 
     /// Open an existing qcow2 file read-only. The backing `File` is
@@ -169,7 +172,7 @@ impl Qcow2Backend {
     /// API would fail at the syscall. The qcow2 read paths
     /// (L1/L2/refcount load, cluster reads) work unchanged.
     pub fn open_read_only<P: AsRef<Path>>(path: P) -> Result<Self> {
-        Self::open_inner(path.as_ref(), true, 0, None)
+        Self::open_inner(path.as_ref(), true, 0, None, None)
     }
 
     fn open_inner(
@@ -177,6 +180,7 @@ impl Qcow2Backend {
         read_only: bool,
         depth: usize,
         password: Option<&str>,
+        output: Option<&Path>,
     ) -> Result<Self> {
         if depth > MAX_BACKING_DEPTH {
             return Err(crate::Error::InvalidImage(format!(
@@ -214,6 +218,7 @@ impl Qcow2Backend {
                 name,
                 backing_format.as_deref(),
                 depth,
+                output,
             )?),
             None => None,
         };
@@ -390,6 +395,7 @@ impl Qcow2Backend {
         name: &str,
         format: Option<&str>,
         depth: usize,
+        output: Option<&Path>,
     ) -> Result<Box<dyn BlockDevice>> {
         let path = Self::resolve_backing_path(image, name);
         if !path.exists() {
@@ -398,10 +404,24 @@ impl Qcow2Backend {
                 path.display()
             )));
         }
+        // During overlay creation walk every link with the same format
+        // and relative-path rules used for reads, before truncating output.
+        if output.is_some_and(|out| super::imageops::same_file(out, &path)) {
+            return Err(crate::Error::InvalidArgument(format!(
+                "qcow2: output aliases backing file {}",
+                path.display()
+            )));
+        }
         // No password is threaded down the chain. An encrypted backing
         // file needs its own secret and is refused.
         if Self::backing_is_qcow2(&path, format)? {
-            Ok(Box::new(Self::open_inner(&path, true, depth + 1, None)?))
+            Ok(Box::new(Self::open_inner(
+                &path,
+                true,
+                depth + 1,
+                None,
+                output,
+            )?))
         } else if format == Some("raw") {
             Ok(Box::new(super::FileBackend::open_read_only(&path)?))
         } else {
@@ -442,7 +462,8 @@ impl Qcow2Backend {
     /// Format a fresh qcow2 v3 image at `path`. The file is created
     /// (truncating any existing one) and seeded with the header, an
     /// empty refcount table + refcount block, and an L1 table. All
-    /// data clusters are allocate-on-write.
+    /// data clusters are allocate-on-write. `cluster_size` must be a
+    /// power of two from 512 B to 2 MiB.
     pub fn create<P: AsRef<Path>>(path: P, virtual_size: u64, cluster_size: u32) -> Result<Self> {
         Self::create_full(path.as_ref(), virtual_size, cluster_size, None, None, None)
     }
@@ -459,8 +480,10 @@ impl Qcow2Backend {
     /// is better, and is why `qemu-img` warns when you don't.
     ///
     /// `virtual_size` of 0 means "same as the backing file", matching
-    /// `qemu-img create -b`'s default. This low-level constructor truncates
-    /// `path`. Use [`Self::create_snapshot`] to branch an existing image
+    /// `qemu-img create -b`'s default. Cluster sizes follow [`Self::create`].
+    /// This low-level constructor truncates `path` unless it names a file
+    /// in the backing chain, in which case creation fails.
+    /// Use [`Self::create_snapshot`] to branch an existing image
     /// with journal checks and protection against overwriting a file.
     pub fn create_with_backing<P: AsRef<Path>>(
         path: P,
@@ -480,6 +503,7 @@ impl Qcow2Backend {
 
     /// Format a fresh **encrypted** qcow2 v3 image (`crypt_method = 2`).
     ///
+    /// Cluster sizes follow [`Self::create`].
     /// A LUKS1 header protecting a fresh random master key with
     /// `password` is embedded in the image and pointed at by the
     /// crypto-header extension, and every cluster written from here on is
@@ -518,6 +542,8 @@ impl Qcow2Backend {
         #[cfg(not(feature = "qcow2-crypto"))] encrypt: Option<()>,
         snapshot_base: Option<&Path>,
     ) -> Result<Self> {
+        let cluster_bits = header::cluster_bits_for_size(cluster_size)?;
+        let cs = cluster_size as u64;
         // Resolve the backing file first: it settles the virtual size when
         // the caller left that to us, and a broken reference should fail
         // before we truncate anything.
@@ -534,7 +560,10 @@ impl Qcow2Backend {
                         "qcow2: backing filename exceeds the format's 1023-byte limit".into(),
                     ));
                 }
-                let mut dev = Self::open_backing(path, name_str, format, 0)?;
+                // Snapshots use exclusive creation, which already refuses
+                // all existing outputs, including links to a parent.
+                let output = snapshot_base.is_none().then_some(path);
+                let mut dev = Self::open_backing(path, name_str, format, 0, output)?;
                 if let Some(base) = snapshot_base {
                     snapshot::check_source(dev.as_mut(), base)?;
                 }
@@ -546,14 +575,6 @@ impl Qcow2Backend {
             (0, Some((_, _, dev))) => dev.total_size(),
             (n, _) => n,
         };
-
-        if !cluster_size.is_power_of_two() || cluster_size < 512 {
-            return Err(crate::Error::InvalidArgument(format!(
-                "qcow2: cluster_size {cluster_size} must be a power of two ≥ 512"
-            )));
-        }
-        let cs = cluster_size as u64;
-        let cluster_bits = cs.trailing_zeros();
 
         // Compute L1 size: one L2 cluster covers (cs/8) clusters, which
         // covers (cs/8) * cs virtual bytes. l1 entries needed:
@@ -874,32 +895,28 @@ impl Qcow2Backend {
         Ok(())
     }
 
-    /// Write `buf` to virtual offset `offset`, allocating physical
-    /// clusters and L2 tables on demand.
-    fn write_virtual(&mut self, mut offset: u64, mut buf: &[u8]) -> Result<()> {
-        if buf.is_empty() {
-            return Ok(());
-        }
+    /// Check before changing even a cached L2 entry on a read-only image.
+    fn check_write_range(&self, offset: u64, len: u64) -> Result<u64> {
         if self.read_only {
             return Err(crate::Error::Io(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "Qcow2Backend opened read-only — write refused",
             )));
         }
-        let end = offset
-            .checked_add(buf.len() as u64)
-            .ok_or(crate::Error::OutOfBounds {
-                offset,
-                len: buf.len() as u64,
-                size: self.header.size,
-            })?;
-        if end > self.header.size {
-            return Err(crate::Error::OutOfBounds {
-                offset,
-                len: buf.len() as u64,
-                size: self.header.size,
-            });
+        let size = self.header.size;
+        offset
+            .checked_add(len)
+            .filter(|&end| end <= size)
+            .ok_or(crate::Error::OutOfBounds { offset, len, size })
+    }
+
+    /// Write `buf` to virtual offset `offset`, allocating physical
+    /// clusters and L2 tables on demand.
+    fn write_virtual(&mut self, mut offset: u64, mut buf: &[u8]) -> Result<()> {
+        if buf.is_empty() {
+            return Ok(());
         }
+        self.check_write_range(offset, buf.len() as u64)?;
         let cs = self.cluster_size;
         while !buf.is_empty() {
             let in_cluster = offset & (cs - 1);
@@ -927,69 +944,90 @@ impl Qcow2Backend {
                 buf = rest;
                 continue;
             }
-            let phys = match mapping {
-                // Writing to a compressed cluster: copy it out to a fresh
-                // plain cluster first (qemu's behaviour), then write into that.
+            match mapping {
+                Mapping::Normal(phys) => {
+                    self.write_cluster_bytes(phys, cluster_start, in_cluster, chunk)?;
+                }
                 Mapping::Compressed {
                     host_offset,
                     byte_len,
-                } => self.cow_compressed_cluster(cluster_start, host_offset, byte_len)?,
-                // An unallocated cluster over a backing file has to be
-                // copied up whole before the partial write lands: once the
-                // L2 entry points somewhere, the backing file is shadowed
-                // for the *entire* cluster, so the bytes this write does
-                // not cover must already be there.
-                Mapping::Unallocated if self.backing.is_some() => {
-                    self.cow_from_backing(cluster_start)?
+                } => {
+                    let phys = self.cow_compressed_cluster(cluster_start, host_offset, byte_len)?;
+                    self.write_cluster_bytes(phys, cluster_start, in_cluster, chunk)?;
                 }
-                // A ZERO-flagged cluster becomes a real one; the flag has
-                // to come off, and any bytes outside this write must read
-                // as the zeros the flag promised.
-                Mapping::Zero { .. } => self.materialise_zero_cluster(cluster_start)?,
-                _ => self.ensure_mapping(cluster_start)?,
-            };
-            self.write_cluster_bytes(phys, cluster_start, in_cluster, chunk)?;
+                Mapping::Unallocated | Mapping::Zero { .. } => {
+                    self.write_sparse_cluster(mapping, cluster_start, in_cluster, chunk)?;
+                }
+            }
             offset += take as u64;
             buf = rest;
         }
         Ok(())
     }
 
-    /// Copy the cluster at virtual `cluster_start` up from the backing
-    /// file into a freshly allocated cluster of our own, and return its
-    /// physical offset.
-    ///
-    /// Bytes past the end of the backing file — a legal situation, since
-    /// an overlay may be larger than its base — come back as zeros.
-    fn cow_from_backing(&mut self, cluster_start: u64) -> Result<u64> {
+    /// Materialise an unallocated or ZERO-flagged cluster. Preserve every
+    /// guest byte outside the write before publishing the new L2 entry.
+    fn write_sparse_cluster(
+        &mut self,
+        mapping: Mapping,
+        cluster_start: u64,
+        in_cluster: u64,
+        data: &[u8],
+    ) -> Result<()> {
         let cs = self.cluster_size;
-        let mut cluster = vec![0u8; cs as usize];
-        if let Some(backing) = self.backing.as_mut() {
-            let backing_size = backing.total_size();
-            if cluster_start < backing_size {
-                let avail = (backing_size - cluster_start).min(cs) as usize;
-                backing.read_at(cluster_start, &mut cluster[..avail])?;
+        let partial = data.len() as u64 != cs;
+        // Only unallocated clusters inherit backing bytes. A ZERO flag
+        // shadows the parent, including when a host cluster is preallocated.
+        let mut inherited = None;
+        if partial
+            && mapping == Mapping::Unallocated
+            && let Some(backing) = self.backing.as_mut()
+        {
+            let avail = backing.total_size().saturating_sub(cluster_start).min(cs);
+            if avail != 0 {
+                let mut cluster = vec![0; cs as usize];
+                backing.read_at(cluster_start, &mut cluster[..avail as usize])?;
+                inherited = Some(cluster);
             }
         }
-        let phys = self.ensure_mapping(cluster_start)?;
-        self.write_cluster_bytes(phys, cluster_start, 0, &cluster)?;
-        Ok(phys)
-    }
 
-    /// Turn a ZERO-flagged cluster into an ordinary allocated one: make
-    /// sure a cluster exists, fill it with the zeros the flag promised,
-    /// and clear the flag. Returns the physical offset.
-    fn materialise_zero_cluster(&mut self, cluster_start: u64) -> Result<u64> {
-        let phys = self.ensure_mapping(cluster_start)?;
-        self.file.seek(SeekFrom::Start(phys))?;
-        self.file
-            .write_all(&vec![0u8; self.cluster_size as usize])?;
-        // `ensure_mapping` has loaded (or created) the L2, so the entry is
-        // in cache and can be rewritten without the flag.
-        let (l1_idx, l2_idx, _) = self.l1l2.split_addr(cluster_start);
-        let l2_off = self.l1l2.l1[l1_idx] & l1l2::OFFSET_MASK;
-        self.l1l2.set_l2_entry(l2_off, l2_idx, phys | COPIED)?;
-        Ok(phys)
+        let l2_off = self.ensure_l2_table(cluster_start)?;
+        let (_, l2_idx, _) = self.l1l2.split_addr(cluster_start);
+        let old_len = self.file_len;
+        let (phys, allocated) = match mapping {
+            Mapping::Zero { host_offset } if host_offset != 0 => (host_offset, false),
+            _ => {
+                let index = self
+                    .refcount
+                    .alloc_cluster(&mut self.file, &mut self.file_len)?;
+                (index * cs, true)
+            }
+        };
+        let result = (|| {
+            if phys + cs > old_len {
+                self.file_len = self.file_len.max(phys + cs);
+                self.file.set_len(self.file_len)?;
+            }
+
+            // Newly extended plaintext storage is already zero. Reused
+            // clusters can contain old data or a relocated L1 table, and
+            // encrypted zeros must be written through the cipher even at EOF.
+            if partial && (inherited.is_some() || phys < old_len || self.encrypted()) {
+                let mut cluster = inherited.unwrap_or_else(|| vec![0; cs as usize]);
+                let start = in_cluster as usize;
+                cluster[start..start + data.len()].copy_from_slice(data);
+                self.write_cluster_bytes(phys, cluster_start, 0, &cluster)?;
+            } else {
+                self.write_cluster_bytes(phys, cluster_start, in_cluster, data)?;
+            }
+            self.l1l2.set_l2_entry(l2_off, l2_idx, phys | COPIED)
+        })();
+        if result.is_err() && allocated {
+            // The failed write never published the mapping. A preallocated
+            // ZERO cluster, by contrast, still belongs to its original entry.
+            self.refcount.release_range(&mut self.file, phys, cs)?;
+        }
+        result
     }
 
     /// Mark the cluster at virtual `cluster_start` as reading all-zero.
@@ -1000,28 +1038,7 @@ impl Qcow2Backend {
     /// to allocate a cluster and write real zeros into it.
     fn mark_zero_cluster(&mut self, cluster_start: u64) -> Result<()> {
         if self.header.version < 3 {
-            let phys = match self.l1l2.map(&mut self.file, cluster_start)? {
-                Mapping::Compressed {
-                    host_offset,
-                    byte_len,
-                } => self.cow_compressed_cluster(cluster_start, host_offset, byte_len)?,
-                _ => self.ensure_mapping(cluster_start)?,
-            };
-            self.file.seek(SeekFrom::Start(phys))?;
-            self.file
-                .write_all(&vec![0u8; self.cluster_size as usize])?;
-            return Ok(());
-        }
-        // Release a compressed cluster's host range first; the ZERO flag
-        // replaces its mapping entirely.
-        if let Mapping::Compressed {
-            host_offset,
-            byte_len,
-        } = self.l1l2.map(&mut self.file, cluster_start)?
-        {
-            self.refcount
-                .release_range(&mut self.file, host_offset, byte_len)?;
-            self.decomp_cache = None;
+            return self.write_virtual(cluster_start, &vec![0; self.cluster_size as usize]);
         }
         let l2_off = self.ensure_l2_table(cluster_start)?;
         let (_, l2_idx, _) = self.l1l2.split_addr(cluster_start);
@@ -1106,67 +1123,6 @@ impl Qcow2Backend {
         // the subsequent in-place write isn't shadowed by stale data.
         self.decomp_cache = None;
         Ok(new_off)
-    }
-
-    /// Make sure the cluster covering virtual offset `vaddr_cluster_aligned`
-    /// has a physical mapping, allocating one if not. Returns the
-    /// physical byte offset of the cluster.
-    fn ensure_mapping(&mut self, vaddr: u64) -> Result<u64> {
-        let (l1_idx, l2_idx, _) = self.l1l2.split_addr(vaddr);
-        // The header validation guarantees the L1 table covers the virtual
-        // size, and `write_virtual` bounds `vaddr` by it; this is the
-        // backstop that turns any gap between the two into an error.
-        let l1_entry = *self.l1l2.l1.get(l1_idx).ok_or_else(|| {
-            crate::Error::InvalidImage(format!(
-                "qcow2: virtual offset {vaddr:#x} lies past the {}-entry L1 table",
-                self.l1l2.l1.len()
-            ))
-        })?;
-        let l2_off = l1_entry & l1l2::OFFSET_MASK;
-        let (l2_off, _) = if l2_off == 0 {
-            // Allocate an L2 cluster.
-            let cluster_idx = self
-                .refcount
-                .alloc_cluster(&mut self.file, &mut self.file_len)?;
-            // Make sure the file is long enough to hold the new L2 cluster.
-            let new_end = (cluster_idx + 1) * self.cluster_size;
-            if new_end > self.file_len {
-                self.file_len = new_end;
-            }
-            self.file.set_len(self.file_len)?;
-            let new_l2_off = cluster_idx * self.cluster_size;
-            self.l1l2.insert_empty_l2(new_l2_off);
-            self.l1l2.set_l1(l1_idx, new_l2_off | COPIED);
-            (new_l2_off, l2_idx)
-        } else {
-            // Cache-load the L2 if it isn't already in cache.
-            let _ = self.l1l2.lookup(&mut self.file, vaddr)?;
-            (l2_off, l2_idx)
-        };
-
-        let l2_entry = self
-            .l1l2
-            .l2_cache
-            .get(&l2_off)
-            .expect("L2 just loaded/created")
-            .entries[l2_idx];
-        let data_off = l2_entry & l1l2::OFFSET_MASK;
-        if data_off != 0 {
-            return Ok(data_off);
-        }
-        // Allocate a data cluster.
-        let data_cluster = self
-            .refcount
-            .alloc_cluster(&mut self.file, &mut self.file_len)?;
-        let new_data_off = data_cluster * self.cluster_size;
-        let new_end = new_data_off + self.cluster_size;
-        if new_end > self.file_len {
-            self.file_len = new_end;
-        }
-        self.file.set_len(self.file_len)?;
-        self.l1l2
-            .set_l2_entry(l2_off, l2_idx, new_data_off | COPIED)?;
-        Ok(new_data_off)
     }
 
     /// True when cluster data is encrypted.
@@ -1570,22 +1526,19 @@ impl BlockDevice for Qcow2Backend {
         Ok(())
     }
 
+    fn discard(&mut self, offset: u64, len: u64) -> Result<()> {
+        self.discard_clusters(offset, len)
+    }
+
     fn zero_range(&mut self, offset: u64, len: u64) -> Result<()> {
         if len == 0 {
             return Ok(());
         }
-        let size = self.header.size;
-        let end = offset
-            .checked_add(len)
-            .ok_or(crate::Error::OutOfBounds { offset, len, size })?;
-        if end > size {
-            return Err(crate::Error::OutOfBounds { offset, len, size });
-        }
+        let end = self.check_write_range(offset, len)?;
         // Sparse-aware: an unallocated qcow2 cluster already reads as
         // zero, so a zero_range over unallocated clusters is a no-op.
         // Only clusters that already carry a physical mapping need to
-        // be overwritten with zeros (we don't punch/discard yet — that
-        // would require touching the refcount table). This is what
+        // be overwritten with zeros (discard is a separate hint). This
         // keeps an 8 GiB virtual image at a few megabytes on disk when
         // the FS formatter prefaces format with a full-device zero.
         //
@@ -1613,7 +1566,15 @@ impl BlockDevice for Qcow2Backend {
                     self.mark_zero_cluster(cluster_start)?;
                     None
                 }
-                Mapping::Unallocated => Some(self.cow_from_backing(cluster_start)?),
+                Mapping::Unallocated => {
+                    self.write_sparse_cluster(
+                        mapping,
+                        cluster_start,
+                        in_cluster,
+                        &vec![0; take as usize],
+                    )?;
+                    None
+                }
                 Mapping::Normal(phys) => Some(phys),
                 // A compressed cluster carries real data; copy it out to a
                 // plain cluster so we can zero the requested sub-range in place.
@@ -1751,6 +1712,98 @@ mod tests {
         let mut got = [0u8; 5];
         back.read_at(600 * 1024 * 1024, &mut got).unwrap();
         assert_eq!(&got, b"hello");
+    }
+
+    #[test]
+    fn create_rejects_unsupported_cluster_sizes_before_truncating() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), b"original").unwrap();
+        let mut source = crate::block::MemoryBackend::new(4096);
+        for size in [0, 256, 513, 4 << 20] {
+            assert!(matches!(
+                Qcow2Backend::create(tmp.path(), 1 << 20, size),
+                Err(crate::Error::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                compress::write_compressed_image(
+                    &mut source,
+                    tmp.path(),
+                    size,
+                    compress::CTYPE_ZLIB,
+                    6
+                ),
+                Err(crate::Error::InvalidArgument(_))
+            ));
+            assert_eq!(std::fs::read(tmp.path()).unwrap(), b"original");
+        }
+        for size in [512, 2 << 20] {
+            Qcow2Backend::create(tmp.path(), 1 << 20, size).unwrap();
+            let q = Qcow2Backend::open_read_only(tmp.path()).unwrap();
+            assert_eq!(q.cluster_size, u64::from(size));
+        }
+    }
+
+    #[test]
+    fn zero_range_refuses_to_shadow_backing_data_in_a_read_only_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let overlay = dir.path().join("child.qcow2");
+        std::fs::write(dir.path().join("base.raw"), [0x5a; 8192]).unwrap();
+        let mut q = Qcow2Backend::create_with_backing(
+            &overlay,
+            0,
+            4096,
+            Some((Path::new("base.raw"), Some("raw"))),
+        )
+        .unwrap();
+        // Ensure the L2 table exists, so setting ZERO can happen in cache.
+        q.write_at(0, b"child").unwrap();
+        q.sync().unwrap();
+        drop(q);
+        let mut q = Qcow2Backend::open_read_only(&overlay).unwrap();
+        assert!(matches!(q.zero_range(4096, 4096), Err(crate::Error::Io(e))
+            if e.kind() == io::ErrorKind::PermissionDenied));
+        let mut buf = [0; 4096];
+        q.read_at(4096, &mut buf).unwrap();
+        assert_eq!(buf, [0x5a; 4096]);
+    }
+
+    #[test]
+    fn create_with_backing_preserves_the_entire_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("root.raw");
+        let child = dir.path().join("sub/child.qcow2");
+        std::fs::create_dir(child.parent().unwrap()).unwrap();
+        let mut raw = [0x5a; 4096];
+        // An explicit raw format takes precedence over the magic bytes.
+        raw[..4].copy_from_slice(&header::MAGIC);
+        std::fs::write(&base, raw).unwrap();
+        let overlay = |output: &Path, name: &str, format| {
+            Qcow2Backend::create_with_backing(output, 0, 4096, Some((Path::new(name), format)))
+        };
+        std::fs::write(&child, b"replace this").unwrap();
+        overlay(&child, "../root.raw", Some("raw")).unwrap();
+        let child_bytes = std::fs::read(&child).unwrap();
+
+        let rejected = |output: &Path, name: &str, format| {
+            assert!(matches!(
+                overlay(output, name, format),
+                Err(crate::Error::InvalidArgument(_))
+            ));
+            assert_eq!(std::fs::read(&base).unwrap(), raw);
+            assert_eq!(std::fs::read(&child).unwrap(), child_bytes);
+        };
+        rejected(&base, "root.raw", Some("raw"));
+        rejected(&child, "./child.qcow2", Some("qcow2"));
+        rejected(&base, "sub/child.qcow2", None);
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::fs::hard_link(&base, &link).unwrap();
+            rejected(&link, "sub/child.qcow2", Some("qcow2"));
+            let symlink = dir.path().join("symlink");
+            std::os::unix::fs::symlink(&child, &symlink).unwrap();
+            rejected(&symlink, "sub/child.qcow2", None);
+        }
     }
 
     /// `create` sizes the L1 table with checked arithmetic: a disk too
@@ -2045,6 +2098,68 @@ mod tests {
         q.sync().unwrap();
         drop(q);
         assert_refcounts_consistent(tmp.path());
+    }
+
+    #[test]
+    fn partial_write_reusing_a_relocated_l1_cluster_keeps_unwritten_bytes_zero() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let mut q = Qcow2Backend::create(tmp.path(), 1 << 20, 512).unwrap();
+        q.write_at(0, b"start").unwrap();
+        q.sync().unwrap();
+        let old_l1 = q.header.l1_table_offset;
+        q.grow_to(3 << 20).unwrap();
+        assert_ne!(q.header.l1_table_offset, old_l1);
+        // Fail the data write at the host file. The old L1 bytes must
+        // stay invisible, and a retry must be able to reuse the cluster.
+        let writable = std::mem::replace(&mut q.file, File::open(tmp.path()).unwrap());
+        assert!(q.write_at(512 + 128, b"payload").is_err());
+        q.file = writable;
+        assert_eq!(q.l1l2.map(&mut q.file, 512).unwrap(), Mapping::Unallocated);
+        q.sync().unwrap();
+        assert_refcounts_consistent(tmp.path());
+        q.write_at(512 + 128, b"payload").unwrap();
+        assert_eq!(
+            q.l1l2.map(&mut q.file, 512).unwrap(),
+            Mapping::Normal(old_l1)
+        );
+        q.sync().unwrap();
+        drop(q);
+        assert_refcounts_consistent(tmp.path());
+
+        let mut q = Qcow2Backend::open_read_only(tmp.path()).unwrap();
+        let mut data = [0xff; 512];
+        q.read_at(512, &mut data).unwrap();
+        let mut expected = [0; 512];
+        expected[128..135].copy_from_slice(b"payload");
+        assert_eq!(data, expected);
+    }
+
+    #[cfg(feature = "qcow2-crypto")]
+    #[test]
+    fn encrypted_partial_writes_preserve_zero_bytes_in_fresh_and_zero_clusters() {
+        use crate::block::luks::{FormatOpts, Version};
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let mut opts = FormatOpts::fast_for_tests();
+        opts.version = Version::V1;
+        let cs = 65536;
+        let mut q = Qcow2Backend::create_encrypted(tmp.path(), 1 << 20, cs, "pw", &opts).unwrap();
+        let cs = u64::from(cs);
+        q.write_at(123, b"payload").unwrap();
+        q.write_at(cs, &[0xaa; 1024]).unwrap();
+        q.mark_zero_cluster(cs).unwrap();
+        q.write_at(cs + 123, b"payload").unwrap();
+        q.sync().unwrap();
+        drop(q);
+
+        let mut q = Qcow2Backend::open_encrypted_read_only(tmp.path(), "pw").unwrap();
+        let mut buf = vec![0xff; cs as usize];
+        let mut expected = vec![0; cs as usize];
+        expected[123..130].copy_from_slice(b"payload");
+        for offset in [0, cs] {
+            q.read_at(offset, &mut buf).unwrap();
+            assert!(buf == expected, "unexpected bytes in cluster at {offset}");
+        }
     }
 
     /// A new L1 table needing more refcount blocks than a one-cluster

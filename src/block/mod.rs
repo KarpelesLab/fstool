@@ -54,6 +54,8 @@ pub mod luks;
 pub mod memory;
 #[cfg(feature = "qcow2")]
 pub mod qcow2;
+#[cfg(any(feature = "qcow2", feature = "sparse-image"))]
+pub mod reclaim;
 pub mod sector;
 pub mod sliced;
 #[cfg(feature = "sparse-image")]
@@ -365,7 +367,7 @@ mod host {
     #[derive(Debug, Clone)]
     #[non_exhaustive]
     pub struct CreateOpts {
-        /// qcow2 cluster size in bytes (power of two, ≥ 512). Default 64 KiB,
+        /// qcow2 cluster size in bytes (power of two, 512 B to 2 MiB). Default 64 KiB,
         /// matching qemu-img. Ignored when creating a raw image.
         pub cluster_size: u32,
         /// Encrypt the new image, protecting it with this passphrase.
@@ -379,8 +381,7 @@ mod host {
         /// where `path` is recorded in the header (relative paths resolve
         /// against the new image's directory) and `format` is the backing
         /// file's format name (`"qcow2"`, `"raw"`, …) or `None` to have it
-        /// probed. Ignored for a raw destination, which has nowhere to
-        /// record it.
+        /// probed. Only a qcow2 destination accepts a backing file.
         pub backing: Option<(PathBuf, Option<String>)>,
         /// Band size in bytes for a `.sparseimage` / `.sparsebundle`
         /// destination (a multiple of 512). `0` — the default — picks
@@ -413,6 +414,16 @@ mod host {
     }
 
     impl CreateOpts {
+        /// Whether a freshly created image at `path` is guaranteed to read
+        /// as zeros. An overlay reads from its parent, block devices retain
+        /// their contents, and raw LUKS decrypts sparse holes as ciphertext.
+        /// Unmapped clusters in encrypted qcow2 still read as logical zeros.
+        pub fn is_prezeroed(&self, path: &Path) -> bool {
+            self.backing.is_none()
+                && (self.encrypt.is_none() || is_qcow2_path(path))
+                && !super::file::is_block_device(path)
+        }
+
         /// Defaults with an explicit cluster size.
         pub fn with_cluster_size(cluster_size: u32) -> Self {
             Self {

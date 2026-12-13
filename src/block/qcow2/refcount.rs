@@ -218,6 +218,18 @@ impl Refcount {
         Ok(self.block_cache.get_mut(&block_off).unwrap())
     }
 
+    /// Number of references to the host cluster at a given byte offset.
+    pub(super) fn count<F: Read + Seek>(&mut self, file: &mut F, offset: u64) -> Result<u16> {
+        let cluster = offset / self.cluster_size;
+        let epb = self.entries_per_block();
+        let index = usize::try_from(cluster / epb)
+            .map_err(|_| crate::Error::InvalidImage("qcow2: refcount index overflow".into()))?;
+        match self.table.get(index).copied() {
+            None | Some(0) => Ok(0),
+            Some(off) => Ok(self.load_block(file, off)?.entries[(cluster % epb) as usize]),
+        }
+    }
+
     /// Allocate one physical cluster: find a free entry in an existing
     /// refcount block, bump it to 1, and return the cluster index. If no
     /// existing block has space, extend the file by allocating the next

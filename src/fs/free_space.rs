@@ -16,7 +16,7 @@
 //! journal is refused with [`Error::InvalidImage`](crate::Error::InvalidImage).
 //! Layouts this module cannot read with certainty (HFS+ embedded in an HFS
 //! wrapper, an allocation file spilling into overflow extents, ext4
-//! `meta_bg` or `bigalloc`, TexFAT) are refused with
+//! `bigalloc`, TexFAT) are refused with
 //! [`Error::Unsupported`](crate::Error::Unsupported) rather than guessed,
 //! and so is any filesystem not listed here (NTFS, APFS, XFS, …). Uncertain
 //! regions are reported as *used*: an ext4 group whose bitmap was never
@@ -689,6 +689,28 @@ fn exfat(dev: &mut dyn BlockDevice, head: &[u8]) -> Result<FreeSpace> {
 // ext2 / ext3 / ext4
 // ---------------------------------------------------------------------
 
+// Free-space mapping also builds without the ext driver. Follow its
+// SparseSuperMode rules for the first group in each meta group.
+fn ext_has_superblock(sb: &[u8], group: u64) -> bool {
+    if group == 0 {
+        return true;
+    }
+    if le32(sb, 92) & 0x200 != 0 {
+        // sparse_super2
+        return group == u64::from(le32(sb, 0x24c)) || group == u64::from(le32(sb, 0x250));
+    }
+    if le32(sb, 100) & 1 == 0 {
+        return true;
+    }
+    [3, 5, 7].into_iter().any(|base| {
+        let mut n = group;
+        while n.is_multiple_of(base) {
+            n /= base;
+        }
+        n == 1
+    })
+}
+
 fn ext(dev: &mut dyn BlockDevice, head: &[u8]) -> Result<FreeSpace> {
     const FS: &str = "ext";
     let sb = &head[1024..2048];
@@ -707,9 +729,12 @@ fn ext(dev: &mut dyn BlockDevice, head: &[u8]) -> Result<FreeSpace> {
     if incompat & 0x8 != 0 {
         return Err(unsupported("ext external-journal device"));
     }
-    if incompat & 0x10 != 0 {
-        return Err(unsupported("ext4 meta_bg"));
+    // Even a clean checkpoint can belong to an active external-journal
+    // session. HAS_JOURNAL with no journal inode names a separate device.
+    if le32(sb, 0x5c) & 0x4 != 0 && le32(sb, 0xe0) == 0 {
+        return Err(not_clean(FS, "has an attached external journal"));
     }
+    let first_meta_bg = (incompat & 0x10 != 0).then(|| u64::from(le32(sb, 0x104)));
     if ro_compat & 0x200 != 0 {
         return Err(unsupported("ext4 bigalloc"));
     }
@@ -740,10 +765,30 @@ fn ext(dev: &mut dyn BlockDevice, head: &[u8]) -> Result<FreeSpace> {
     // with group checksums; they are counted as used.
     let csums = ro_compat & (0x10 | 0x400) != 0;
     let groups = (blocks - first_data).div_ceil(per_group);
-    let gdt = read(dev, (first_data + 1) * bs, groups * desc_size, FS)?;
+    let per_block = bs / desc_size;
+    let mut descriptors = vec![0; bs as usize];
     let mut out = Ranges(Vec::new());
     for g in 0..groups {
-        let d = &gdt[(g * desc_size) as usize..((g + 1) * desc_size) as usize];
+        // Classic descriptor blocks follow the primary superblock. From
+        // s_first_meta_bg onwards each block instead lives in the first
+        // group it describes, after that group's superblock if present.
+        let index = g % per_block;
+        if index == 0 {
+            let i = g / per_block;
+            let block = if first_meta_bg.is_some_and(|first| i >= first) {
+                first_data + g * per_group + u64::from(ext_has_superblock(sb, g))
+            } else {
+                first_data + 1 + i
+            };
+            if block >= blocks {
+                return Err(bad(
+                    FS,
+                    format_args!("group descriptor block {block} outside volume"),
+                ));
+            }
+            dev.read_at(block * bs, &mut descriptors)?;
+        }
+        let d = &descriptors[(index * desc_size) as usize..((index + 1) * desc_size) as usize];
         let flags = le16(d, 18);
         if csums && flags & 0x2 != 0 {
             continue;
@@ -956,6 +1001,42 @@ mod tests {
         };
         let _ = crate::fs::fat::Fat32::format(&mut dev, &opts).unwrap();
         keep_and_delete(&mut dev, "fat16");
+    }
+
+    #[cfg(all(feature = "std", feature = "ext"))]
+    #[test]
+    fn ext_autogrow_across_descriptor_blocks() {
+        use crate::fs::ext::{Ext, FormatOpts, FsKind};
+        use crate::fs::{FileMeta, FileSource, Filesystem};
+        for use_64bit in [false, true] {
+            let mut dev = MemoryBackend::new(16 << 20);
+            let opts = FormatOpts {
+                kind: FsKind::Ext4,
+                autogrow: true,
+                block_size: 1024,
+                blocks_per_group: 256,
+                inodes_per_group: 16,
+                use_64bit,
+                ..Default::default()
+            };
+            let mut fs = Ext::format_with(&mut dev, &opts).unwrap();
+            // A descriptor block covers 8 MiB (4 MiB with wide descriptors).
+            fs.create_file(
+                &mut dev,
+                std::path::Path::new("/live"),
+                FileSource::Reader {
+                    len: 9 << 20,
+                    reader: Box::new(std::io::Cursor::new(vec![0x5a; 9 << 20])),
+                },
+                FileMeta::with_mode(0o644),
+            )
+            .unwrap();
+            fs.flush(&mut dev).unwrap();
+            let map = free_space(&mut dev).unwrap();
+            assert!(map.volume_size > 9 << 20);
+            assert_eq!(map.free_bytes(), fs.statfs(&mut dev).unwrap().free_bytes());
+            assert_eq!(sectors_of(&mut dev, &map.ranges, 0x5a), 0);
+        }
     }
 
     #[cfg(all(feature = "std", feature = "ext"))]

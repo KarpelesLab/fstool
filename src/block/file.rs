@@ -402,7 +402,7 @@ pub(crate) fn pwrite_all(file: &File, mut buf: &[u8], mut offset: u64) -> io::Re
 /// the file marked sparse). A host filesystem that cannot punch holes
 /// fails with `Unsupported`, and the caller falls back to writing zeros.
 #[cfg(all(any(unix, windows), feature = "unix-host"))]
-fn punch_hole(file: &File, offset: u64, len: u64) -> io::Result<()> {
+pub(crate) fn punch_hole(file: &File, offset: u64, len: u64) -> io::Result<()> {
     #[cfg(unix)]
     let handle = {
         use std::os::fd::AsFd;
@@ -418,7 +418,7 @@ fn punch_hole(file: &File, offset: u64, len: u64) -> io::Result<()> {
 }
 
 #[cfg(not(all(any(unix, windows), feature = "unix-host")))]
-fn punch_hole(_file: &File, _offset: u64, _len: u64) -> io::Result<()> {
+pub(crate) fn punch_hole(_file: &File, _offset: u64, _len: u64) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "fstool: hole punching needs the `unix-host` feature",
