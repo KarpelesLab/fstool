@@ -38,6 +38,10 @@ impl BitmapPage<'_> {
 }
 
 impl<D: SectorDriver, const S: usize> Volume<D, S> {
+    /// Create a zeroed file in one contiguous run. Fail if the path already exists.
+    pub fn create_contiguous(&mut self, path: &str, size: u64) -> Result<(), Error<D::Error>> {
+        self.create_contiguous_in(path, size, Default::default())
+    }
     /// Move a fragmented regular file into a single contiguous allocation.
     ///
     /// Flush and close all file handles to this path first. Reopen them after

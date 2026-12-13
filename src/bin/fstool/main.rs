@@ -22,6 +22,8 @@ mod fscheck;
 mod hybrid;
 mod imgops;
 mod interrupt;
+#[cfg(feature = "fat")]
+mod placement;
 mod safety;
 mod shell;
 #[cfg(feature = "qcow2")]
@@ -479,7 +481,35 @@ enum Command {
         fs_path: String,
     },
 
-    /// Move one fragmented FAT or exFAT file into a single free run.
+    /// List the contiguous runs of a FAT or exFAT file.
+    #[cfg(feature = "fat")]
+    Layout(placement::FileArgs),
+    /// Create a new zero-filled FAT or exFAT file in one contiguous run.
+    #[cfg(feature = "fat")]
+    CreateContiguous {
+        #[command(flatten)]
+        file: placement::FileArgs,
+        /// File size, e.g. 8MiB.
+        size: String,
+        #[command(flatten)]
+        placement: placement::Bounds,
+    },
+    /// Extend an existing FAT or exFAT file, preserving its contents.
+    #[cfg(feature = "fat")]
+    Preallocate {
+        #[command(flatten)]
+        file: placement::FileArgs,
+        /// Minimum logical file size. Never truncates an existing file.
+        size: String,
+    },
+    /// Measure the largest free run and free-space fragmentation.
+    FreeSpace {
+        image: String,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Move one FAT or exFAT file into a single free run.
     ///
     /// Unmount the volume and close all file handles before moving data.
     /// The old allocation stays in use during the copy. Offsets are bytes
@@ -495,6 +525,8 @@ enum Command {
         /// Show a possible move without writing or reserving space.
         #[arg(short = 'n', long)]
         dry_run: bool,
+        #[command(flatten)]
+        placement: placement::Bounds,
         /// Print the relocation report as JSON.
         #[arg(long)]
         json: bool,
@@ -1392,8 +1424,52 @@ fn run(cli: Cli) -> fstool::Result<()> {
             password.as_deref(),
             session,
         ),
+        Command::FreeSpace { image, json } => {
+            let target = fstool::inspect::Target::parse(&image).with_password(password);
+            let stats = fstool::inspect::with_target_device_read_only(&target, |dev| {
+                Ok(fstool::fs::free_space::free_space(dev)?.stats())
+            })?;
+            if json {
+                let mut data = serde_json::to_value(stats).map_err(std::io::Error::other)?;
+                data["fragmentation_percent"] = stats.fragmentation_percent().into();
+                print_json(&data)
+            } else {
+                println!(
+                    "{} bytes in {} free runs, {}% fragmented",
+                    stats.free_bytes,
+                    stats.runs,
+                    stats.fragmentation_percent()
+                );
+                if let Some(off) = stats.largest_offset {
+                    println!(
+                        "largest run  {} bytes at volume offset {off}",
+                        stats.largest_bytes
+                    );
+                }
+                Ok(())
+            }
+        }
+        #[cfg(feature = "fat")]
+        Command::Layout(file) => file.run(cli.path_style, password, None),
+        #[cfg(feature = "fat")]
+        Command::CreateContiguous {
+            file,
+            size,
+            placement,
+        } => file.run(
+            cli.path_style,
+            password,
+            Some((fstool::spec::parse_size(&size)?, Some(placement.parse()?))),
+        ),
+        #[cfg(feature = "fat")]
+        Command::Preallocate { file, size } => file.run(
+            cli.path_style,
+            password,
+            Some((fstool::spec::parse_size(&size)?, None)),
+        ),
         #[cfg(feature = "fat")]
         Command::Straighten {
+            placement,
             image,
             path,
             dry_run,
@@ -1403,7 +1479,11 @@ fn run(cli: Cli) -> fstool::Result<()> {
             // FAT and exFAT share the native backslash separator.
             let path =
                 path_style::to_canonical(&path, fstool::inspect::FsKind::Fat32, cli.path_style);
-            let report = target.straighten_with(&path, &fstool::fs::StraightenOpts { dry_run })?;
+            let report = target.straighten_in(
+                &path,
+                placement.parse()?,
+                &fstool::fs::StraightenOpts { dry_run },
+            )?;
             print_straighten(&report, json)
         }
         #[cfg(feature = "ext")]

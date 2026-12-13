@@ -188,3 +188,147 @@ impl<'a> LayoutVisitor<'a> {
         self.summary
     }
 }
+
+#[cfg(feature = "std")]
+impl crate::inspect::AnyFs {
+    /// Map a file to volume-relative extents. Flush pending edits before inspecting.
+    pub fn file_layout(
+        &mut self,
+        dev: &mut dyn crate::block::BlockDevice,
+        path: &crate::path::Path,
+    ) -> crate::Result<crate::fs::FileLayout> {
+        self.as_filesystem_mut().file_layout(dev, path)
+    }
+
+    /// Measure usable free runs and fragmentation. Flush outstanding edits first.
+    pub fn free_space_stats(
+        &mut self,
+        dev: &mut dyn crate::block::BlockDevice,
+    ) -> crate::Result<crate::fs::FreeSpaceStats> {
+        self.as_filesystem_mut().free_space_stats(dev)
+    }
+
+    /// Relocate a file to a run within the given volume-relative bounds. Close handles first.
+    pub fn straighten_in(
+        &mut self,
+        dev: &mut dyn crate::block::BlockDevice,
+        path: &crate::path::Path,
+        placement: crate::fs::Placement,
+        opts: &crate::fs::StraightenOpts,
+    ) -> crate::Result<crate::fs::StraightenReport> {
+        self.as_filesystem_mut()
+            .straighten_in(dev, path, placement, opts)
+    }
+
+    /// Create a zeroed file in one run within volume-relative bounds. Never replace an existing file.
+    pub fn create_contiguous_in(
+        &mut self,
+        dev: &mut dyn crate::block::BlockDevice,
+        path: &crate::path::Path,
+        size: u64,
+        placement: crate::fs::Placement,
+    ) -> crate::Result<()> {
+        self.as_filesystem_mut()
+            .create_contiguous_in(dev, path, size, placement)
+    }
+
+    /// Create a zeroed file in one contiguous run. Fail if the path already exists.
+    pub fn create_contiguous(
+        &mut self,
+        dev: &mut dyn crate::block::BlockDevice,
+        path: &crate::path::Path,
+        size: u64,
+    ) -> crate::Result<()> {
+        self.as_filesystem_mut().create_contiguous(dev, path, size)
+    }
+
+    /// Extend an existing file to at least this size. The new bytes read as zero and may be fragmented. Close handles first.
+    pub fn preallocate(
+        &mut self,
+        dev: &mut dyn crate::block::BlockDevice,
+        path: &crate::path::Path,
+        size: u64,
+    ) -> crate::Result<()> {
+        self.as_filesystem_mut().preallocate(dev, path, size)
+    }
+}
+#[cfg(feature = "std")]
+impl crate::inspect::Target {
+    /// Map a file to volume-relative extents. Flush pending edits before inspecting.
+    pub fn file_layout(
+        &self,
+        path: impl AsRef<std::path::Path>,
+    ) -> crate::Result<crate::fs::FileLayout> {
+        let run = |dev: &mut dyn crate::block::BlockDevice| {
+            crate::inspect::AnyFs::open(dev)?.file_layout(dev, path.as_ref())
+        };
+        crate::inspect::with_target_device_read_only(self, run)
+    }
+
+    /// Measure usable free runs and fragmentation. Flush outstanding edits first.
+    pub fn free_space_stats(&self) -> crate::Result<crate::fs::FreeSpaceStats> {
+        let run = |dev: &mut dyn crate::block::BlockDevice| {
+            crate::inspect::AnyFs::open(dev)?.free_space_stats(dev)
+        };
+        crate::inspect::with_target_device_read_only(self, run)
+    }
+
+    /// Relocate a file to a run within the given volume-relative bounds. Close handles first.
+    pub fn straighten_in(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        placement: crate::fs::Placement,
+        opts: &crate::fs::StraightenOpts,
+    ) -> crate::Result<crate::fs::StraightenReport> {
+        let run = |dev: &mut dyn crate::block::BlockDevice| {
+            crate::inspect::AnyFs::open(dev)?.straighten_in(dev, path.as_ref(), placement, opts)
+        };
+        if opts.dry_run {
+            crate::inspect::with_target_device_read_only(self, run)
+        } else {
+            crate::inspect::reject_compressed_for_mutation(self)?;
+            crate::inspect::with_target_device(self, run)
+        }
+    }
+
+    /// Create a zeroed file in one run within volume-relative bounds. Never replace an existing file.
+    pub fn create_contiguous_in(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        size: u64,
+        placement: crate::fs::Placement,
+    ) -> crate::Result<()> {
+        let run = |dev: &mut dyn crate::block::BlockDevice| {
+            crate::inspect::AnyFs::open(dev)?.create_contiguous_in(
+                dev,
+                path.as_ref(),
+                size,
+                placement,
+            )
+        };
+        crate::inspect::reject_compressed_for_mutation(self)?;
+        crate::inspect::with_target_device(self, run)
+    }
+
+    /// Create a zeroed file in one contiguous run. Fail if the path already exists.
+    pub fn create_contiguous(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        size: u64,
+    ) -> crate::Result<()> {
+        let run = |dev: &mut dyn crate::block::BlockDevice| {
+            crate::inspect::AnyFs::open(dev)?.create_contiguous(dev, path.as_ref(), size)
+        };
+        crate::inspect::reject_compressed_for_mutation(self)?;
+        crate::inspect::with_target_device(self, run)
+    }
+
+    /// Extend an existing file to at least this size. The new bytes read as zero and may be fragmented. Close handles first.
+    pub fn preallocate(&self, path: impl AsRef<std::path::Path>, size: u64) -> crate::Result<()> {
+        let run = |dev: &mut dyn crate::block::BlockDevice| {
+            crate::inspect::AnyFs::open(dev)?.preallocate(dev, path.as_ref(), size)
+        };
+        crate::inspect::reject_compressed_for_mutation(self)?;
+        crate::inspect::with_target_device(self, run)
+    }
+}

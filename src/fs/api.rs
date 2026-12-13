@@ -493,7 +493,11 @@ impl CloneCapability {
 
 /// File-type bucket exposed by [`DirEntry`]. Mirrors POSIX `d_type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature="json", derive(serde::Serialize), serde(rename_all = "snake_case"))]
+#[cfg_attr(
+    feature = "json",
+    derive(serde::Serialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum EntryKind {
     Regular,
     Dir,
@@ -513,6 +517,80 @@ pub enum EntryKind {
 /// / `F2fs` / `Squashfs` / `Xfs` through the same `create_*` /
 /// `remove` / `list` / `read_file` / `flush` entry points.
 pub trait Filesystem {
+    /// Map a file to volume-relative extents. Flush pending edits before inspecting.
+    fn file_layout(
+        &mut self,
+        dev: &mut dyn crate::block::BlockDevice,
+        path: &crate::path::Path,
+    ) -> crate::Result<crate::fs::FileLayout> {
+        let _ = (dev, path);
+        Err(crate::Error::Unsupported(
+            "file placement requires FAT or exFAT".into(),
+        ))
+    }
+
+    /// Measure usable free runs and fragmentation. Flush outstanding edits first.
+    fn free_space_stats(
+        &mut self,
+        dev: &mut dyn crate::block::BlockDevice,
+    ) -> crate::Result<crate::fs::FreeSpaceStats> {
+        let _ = (dev,);
+        Err(crate::Error::Unsupported(
+            "file placement requires FAT or exFAT".into(),
+        ))
+    }
+
+    /// Relocate a file to a run within the given volume-relative bounds. Close handles first.
+    fn straighten_in(
+        &mut self,
+        dev: &mut dyn crate::block::BlockDevice,
+        path: &crate::path::Path,
+        placement: crate::fs::Placement,
+        opts: &crate::fs::StraightenOpts,
+    ) -> crate::Result<crate::fs::StraightenReport> {
+        let _ = (dev, path, placement, opts);
+        Err(crate::Error::Unsupported(
+            "file placement requires FAT or exFAT".into(),
+        ))
+    }
+
+    /// Create a zeroed file in one run within volume-relative bounds. Never replace an existing file.
+    fn create_contiguous_in(
+        &mut self,
+        dev: &mut dyn crate::block::BlockDevice,
+        path: &crate::path::Path,
+        size: u64,
+        placement: crate::fs::Placement,
+    ) -> crate::Result<()> {
+        let _ = (dev, path, size, placement);
+        Err(crate::Error::Unsupported(
+            "file placement requires FAT or exFAT".into(),
+        ))
+    }
+
+    /// Create a zeroed file in one contiguous run. Fail if the path already exists.
+    fn create_contiguous(
+        &mut self,
+        dev: &mut dyn crate::block::BlockDevice,
+        path: &crate::path::Path,
+        size: u64,
+    ) -> crate::Result<()> {
+        self.create_contiguous_in(dev, path, size, Default::default())
+    }
+
+    /// Extend an existing file to at least this size. The new bytes read as zero and may be fragmented. Close handles first.
+    fn preallocate(
+        &mut self,
+        dev: &mut dyn crate::block::BlockDevice,
+        path: &crate::path::Path,
+        size: u64,
+    ) -> crate::Result<()> {
+        let _ = (dev, path, size);
+        Err(crate::Error::Unsupported(
+            "file placement requires FAT or exFAT".into(),
+        ))
+    }
+
     /// Relocate a fragmented regular file into one free run. Check the
     /// report's status for insufficient contiguous space. Other files and
     /// directories are never moved. Close handles on this file first.

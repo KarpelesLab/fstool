@@ -1638,6 +1638,55 @@ impl crate::fs::FilesystemFactory for Fat32 {
     }
 }
 
+impl Fat32 {
+    // The embedded driver owns its own caches. Always refresh after a
+    // write attempt, including one interrupted during metadata publication.
+    fn placement_op<T>(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &crate::path::Path,
+        read_only: bool,
+        operation: &'static str,
+        bytes: u64,
+        run: impl FnOnce(
+            &mut super::Volume<crate::fs::straighten::Sectors<'_>, 512>,
+            &str,
+        ) -> core::result::Result<T, super::Error<crate::Error>>,
+    ) -> Result<T> {
+        use super::Error as DriverError;
+        use crate::fs::straighten::Sectors;
+        let path = path
+            .to_str()
+            .ok_or_else(|| crate::Error::InvalidArgument("FAT: non-UTF-8 path".into()))?;
+        if self.fat.is_dirty() || !self.dir_batch.is_empty() {
+            if read_only {
+                return Err(crate::Error::InvalidArgument(
+                    "FAT: flush pending edits before a read-only operation".into(),
+                ));
+            }
+            self.flush(dev)?;
+            dev.sync()?;
+        }
+
+        let sectors = Sectors::new(dev, u32::from(self.boot.bytes_per_sector));
+        let result = super::Volume::<_, 512>::mount(sectors)
+            .and_then(|mut vol| run(&mut vol, &path.replace('\\', "/")));
+        if !read_only {
+            *self = Self::open(dev)?;
+        }
+        result.map_err(|e| match e {
+            DriverError::Io(err) => err,
+            DriverError::NoSpace => crate::Error::NoSpace { operation, bytes },
+            DriverError::AlreadyExists => {
+                crate::Error::InvalidArgument(format!("file already exists: {path}"))
+            }
+            DriverError::CorruptChain => crate::Error::InvalidImage(format!("FAT: {e}")),
+            DriverError::Unsupported(_) => crate::Error::Unsupported(format!("FAT: {e}")),
+            _ => crate::Error::InvalidArgument(format!("FAT: {e}")),
+        })
+    }
+}
+
 impl crate::fs::Filesystem for Fat32 {
     fn statfs(&mut self, _dev: &mut dyn BlockDevice) -> Result<crate::fs::StatFs> {
         // Include unflushed file allocations and space promised to
@@ -1660,45 +1709,80 @@ impl crate::fs::Filesystem for Fat32 {
         path: &Path,
         opts: &crate::fs::StraightenOpts,
     ) -> Result<crate::fs::StraightenReport> {
-        use super::{Error as DriverError, Volume};
-        use crate::fs::StraightenStatus;
-        use crate::fs::straighten::Sectors;
-
-        let path = path
-            .to_str()
-            .ok_or_else(|| crate::Error::InvalidArgument("FAT: non-UTF-8 path".into()))?;
-        if self.fat.is_dirty() || !self.dir_batch.is_empty() {
-            if opts.dry_run {
-                return Err(crate::Error::InvalidArgument(
-                    "FAT: flush pending edits before a dry run".into(),
-                ));
-            }
-            self.flush(dev)?;
-            dev.sync()?;
-        }
-
-        let result = {
-            let sectors = Sectors::new(dev, u32::from(self.boot.bytes_per_sector));
-            Volume::<_, 512>::mount(sectors)
-                .and_then(|mut volume| volume.straighten_with(&path.replace('\\', "/"), opts))
-        };
-        // The sector driver has its own FAT and directory caches. Reopen
-        // before any hosted allocation can reuse a newly moved cluster.
-        let refresh = match &result {
-            Ok(r) => r.status == StraightenStatus::Moved,
-            Err(_) => true,
-        };
-        if !opts.dry_run && refresh {
-            *self = Self::open(dev)?;
-        }
-        result.map_err(|e| match e {
-            DriverError::Io(err) => err,
-            DriverError::CorruptChain => crate::Error::InvalidImage(format!("FAT: {e}")),
-            DriverError::Unsupported(_) => crate::Error::Unsupported(format!("FAT: {e}")),
-            _ => crate::Error::InvalidArgument(format!("FAT: {e}")),
-        })
+        self.straighten_in(dev, path, Default::default(), opts)
     }
 
+    fn file_layout(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &crate::path::Path,
+    ) -> crate::Result<crate::fs::FileLayout> {
+        self.placement_op(dev, path, true, "file_layout", 0, |vol, path| {
+            let mut extents = alloc::vec::Vec::new();
+            let summary = vol.visit_extents(path, &mut |run| extents.push(run))?;
+            Ok(crate::fs::FileLayout { summary, extents })
+        })
+    }
+    fn free_space_stats(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+    ) -> crate::Result<crate::fs::FreeSpaceStats> {
+        self.placement_op(
+            dev,
+            crate::path::Path::new("/"),
+            true,
+            "free_space_stats",
+            0,
+            |vol, _path| vol.free_space_stats(),
+        )
+    }
+    fn straighten_in(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &crate::path::Path,
+        placement: crate::fs::Placement,
+        opts: &crate::fs::StraightenOpts,
+    ) -> crate::Result<crate::fs::StraightenReport> {
+        if !placement.is_valid() {
+            return Err(crate::Error::InvalidArgument(
+                "alignment must be a power of two and bounds must be ordered".into(),
+            ));
+        }
+        self.placement_op(dev, path, opts.dry_run, "straighten_in", 0, |vol, path| {
+            vol.straighten_in(path, placement, opts)
+        })
+    }
+    fn create_contiguous_in(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &crate::path::Path,
+        size: u64,
+        placement: crate::fs::Placement,
+    ) -> crate::Result<()> {
+        if !placement.is_valid() {
+            return Err(crate::Error::InvalidArgument(
+                "alignment must be a power of two and bounds must be ordered".into(),
+            ));
+        }
+        self.placement_op(
+            dev,
+            path,
+            false,
+            "create_contiguous_in",
+            size,
+            |vol, path| vol.create_contiguous_in(path, size, placement),
+        )
+    }
+    fn preallocate(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &crate::path::Path,
+        size: u64,
+    ) -> crate::Result<()> {
+        self.placement_op(dev, path, false, "preallocate", size, |vol, path| {
+            vol.preallocate(path, size)
+        })
+    }
     fn create_file(
         &mut self,
         dev: &mut dyn BlockDevice,

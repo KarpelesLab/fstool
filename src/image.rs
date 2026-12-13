@@ -617,6 +617,60 @@ impl Image {
             .straighten_with(&mut self.dev, Path::new(path), opts)
     }
 
+    /// Map a file to volume-relative extents. Flush pending edits before inspecting.
+    pub fn file_layout(&mut self, path: &str) -> crate::Result<crate::fs::FileLayout> {
+        self.volume.fs().file_layout(&mut self.dev, Path::new(path))
+    }
+
+    /// Measure usable free runs and fragmentation. Flush outstanding edits first.
+    pub fn free_space_stats(&mut self) -> crate::Result<crate::fs::FreeSpaceStats> {
+        self.volume.fs().free_space_stats(&mut self.dev)
+    }
+
+    /// Relocate a file to a run within the given volume-relative bounds. Close handles first.
+    pub fn straighten_in(
+        &mut self,
+        path: &str,
+        placement: crate::fs::Placement,
+        opts: &crate::fs::StraightenOpts,
+    ) -> crate::Result<crate::fs::StraightenReport> {
+        if !opts.dry_run {
+            self.check_edit(path)?;
+        }
+        self.volume
+            .fs()
+            .straighten_in(&mut self.dev, Path::new(path), placement, opts)
+    }
+
+    /// Create a zeroed file in one run within volume-relative bounds. Never replace an existing file.
+    pub fn create_contiguous_in(
+        &mut self,
+        path: &str,
+        size: u64,
+        placement: crate::fs::Placement,
+    ) -> crate::Result<()> {
+        self.check_edit(path)?;
+        self.volume
+            .fs()
+            .create_contiguous_in(&mut self.dev, Path::new(path), size, placement)
+    }
+
+    /// Create a zeroed file in one contiguous run. Fail if the path already exists.
+    pub fn create_contiguous(&mut self, path: &str, size: u64) -> crate::Result<()> {
+        self.check_edit(path)?;
+        self.volume
+            .fs()
+            .create_contiguous(&mut self.dev, Path::new(path), size)
+    }
+
+    /// Extend an existing file to at least this size. The new bytes read as zero and may be fragmented. Close handles first.
+    pub fn preallocate(&mut self, path: &str, size: u64) -> crate::Result<()> {
+        self.check_edit(path)?;
+        self.volume
+            .fs()
+            .preallocate(&mut self.dev, Path::new(path), size)
+    }
+
     /// Commit staged metadata and sync the device. An external journal
     /// stays attached until [`Self::close`]. A read-only flush does nothing.
     pub fn flush(&mut self) -> Result<()> {

@@ -1835,6 +1835,65 @@ impl Exfat {
 }
 
 /// `Filesystem` adapter so `inspect::open(dev)` can return a
+impl Exfat {
+    // The embedded driver owns its own caches. Always refresh after a
+    // write attempt, including one interrupted during metadata publication.
+    fn placement_op<T>(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &crate::path::Path,
+        read_only: bool,
+        operation: &'static str,
+        bytes: u64,
+        run: impl FnOnce(
+            &mut super::Volume<crate::fs::straighten::Sectors<'_>, 4096>,
+            &str,
+        ) -> core::result::Result<T, super::Error<crate::Error>>,
+    ) -> Result<T> {
+        use super::Error;
+        use crate::fs::straighten::Sectors;
+        let path = path
+            .to_str()
+            .ok_or_else(|| crate::Error::InvalidArgument("exfat: non-UTF-8 path".into()))?;
+        // The driver operates on disk. Make any pending hosted edits visible
+        // first, but never allow a read-only probe to write on their behalf.
+        if self.fat_dirty
+            || self.bitmap_dirty
+            || !self.dir_batch.is_empty()
+            || !self.dir_len_patches.is_empty()
+        {
+            if read_only {
+                return Err(crate::Error::InvalidArgument(
+                    "exfat: flush pending edits before a read-only operation".into(),
+                ));
+            }
+            self.flush(dev)?;
+        }
+
+        let sectors = Sectors::new(dev, self.boot.bytes_per_sector());
+        let result =
+            super::Volume::<_, 4096>::mount(sectors).and_then(|mut vol| run(&mut vol, path));
+        if !read_only {
+            self.bitmap.clear();
+            *self = Self::open(dev)?;
+        }
+        result.map_err(|e| match e {
+            Error::Io(err) => err,
+            Error::NoSpace => crate::Error::NoSpace { operation, bytes },
+            Error::AlreadyExists => {
+                crate::Error::InvalidArgument(format!("file already exists: {path}"))
+            }
+            Error::Unsupported(_) => crate::Error::Unsupported(format!("exfat: {e}")),
+            Error::NotFound
+            | Error::NotADirectory
+            | Error::IsADirectory
+            | Error::InvalidName
+            | Error::InvalidPath => crate::Error::InvalidArgument(format!("exfat: {path}: {e}")),
+            _ => crate::Error::InvalidImage(format!("exfat: {e}")),
+        })
+    }
+}
+
 /// `Box<dyn Filesystem>` that walks and mutates an exFAT image. Symlinks
 /// and device nodes have no representation in exFAT and return
 /// `Unsupported`. The caller must call `flush` to persist FAT + bitmap
@@ -1869,51 +1928,80 @@ impl crate::fs::Filesystem for Exfat {
         path: &crate::path::Path,
         opts: &crate::fs::StraightenOpts,
     ) -> Result<crate::fs::StraightenReport> {
-        use super::{Error, Volume};
-        use crate::fs::{StraightenStatus, straighten::Sectors};
-
-        let path = path
-            .to_str()
-            .ok_or_else(|| crate::Error::InvalidArgument("exfat: non-UTF-8 path".into()))?;
-        // The driver operates on disk. Make any pending hosted edits visible
-        // first, but never allow a read-only probe to write on their behalf.
-        if self.fat_dirty
-            || self.bitmap_dirty
-            || !self.dir_batch.is_empty()
-            || !self.dir_len_patches.is_empty()
-        {
-            if opts.dry_run {
-                return Err(crate::Error::InvalidArgument(
-                    "exfat: flush pending edits before a dry run".into(),
-                ));
-            }
-            self.flush(dev)?;
-        }
-        let sectors = Sectors::new(dev, self.boot.bytes_per_sector());
-        let result =
-            Volume::<_, 4096>::mount(sectors).and_then(|mut vol| vol.straighten_with(path, opts));
-        let refresh = match &result {
-            Ok(r) => r.status == StraightenStatus::Moved,
-            Err(_) => true,
-        };
-        if !opts.dry_run && refresh {
-            // Reload even after an interrupted move. If reloading fails,
-            // prevent subsequent allocations against the stale bitmap.
-            self.bitmap.clear();
-            *self = Self::open(dev)?;
-        }
-        result.map_err(|e| match e {
-            Error::Io(err) => err,
-            Error::Unsupported(_) => crate::Error::Unsupported(format!("exfat: {e}")),
-            Error::NotFound
-            | Error::NotADirectory
-            | Error::IsADirectory
-            | Error::InvalidName
-            | Error::InvalidPath => crate::Error::InvalidArgument(format!("exfat: {path}: {e}")),
-            _ => crate::Error::InvalidImage(format!("exfat: {e}")),
-        })
+        self.straighten_in(dev, path, Default::default(), opts)
     }
 
+    fn file_layout(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &crate::path::Path,
+    ) -> crate::Result<crate::fs::FileLayout> {
+        self.placement_op(dev, path, true, "file_layout", 0, |vol, path| {
+            let mut extents = alloc::vec::Vec::new();
+            let summary = vol.visit_extents(path, &mut |run| extents.push(run))?;
+            Ok(crate::fs::FileLayout { summary, extents })
+        })
+    }
+    fn free_space_stats(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+    ) -> crate::Result<crate::fs::FreeSpaceStats> {
+        self.placement_op(
+            dev,
+            crate::path::Path::new("/"),
+            true,
+            "free_space_stats",
+            0,
+            |vol, _path| vol.free_space_stats(),
+        )
+    }
+    fn straighten_in(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &crate::path::Path,
+        placement: crate::fs::Placement,
+        opts: &crate::fs::StraightenOpts,
+    ) -> crate::Result<crate::fs::StraightenReport> {
+        if !placement.is_valid() {
+            return Err(crate::Error::InvalidArgument(
+                "alignment must be a power of two and bounds must be ordered".into(),
+            ));
+        }
+        self.placement_op(dev, path, opts.dry_run, "straighten_in", 0, |vol, path| {
+            vol.straighten_in(path, placement, opts)
+        })
+    }
+    fn create_contiguous_in(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &crate::path::Path,
+        size: u64,
+        placement: crate::fs::Placement,
+    ) -> crate::Result<()> {
+        if !placement.is_valid() {
+            return Err(crate::Error::InvalidArgument(
+                "alignment must be a power of two and bounds must be ordered".into(),
+            ));
+        }
+        self.placement_op(
+            dev,
+            path,
+            false,
+            "create_contiguous_in",
+            size,
+            |vol, path| vol.create_contiguous_in(path, size, placement),
+        )
+    }
+    fn preallocate(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &crate::path::Path,
+        size: u64,
+    ) -> crate::Result<()> {
+        self.placement_op(dev, path, false, "preallocate", size, |vol, path| {
+            vol.preallocate(path, size)
+        })
+    }
     fn create_file(
         &mut self,
         dev: &mut dyn BlockDevice,

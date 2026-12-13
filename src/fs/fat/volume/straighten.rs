@@ -9,6 +9,10 @@ use crate::fs::{
 };
 
 impl<D: SectorDriver, const S: usize> Volume<D, S> {
+    /// Create a zeroed file in one contiguous run. Fail if the path already exists.
+    pub fn create_contiguous(&mut self, path: &str, size: u64) -> Result<(), Error<D::Error>> {
+        self.create_contiguous_in(path, size, Default::default())
+    }
     /// Place one file in consecutive clusters. Flush and retire any open
     /// handles to the file first, including handles cached by the caller.
     /// See [`Self::straighten_with`] for dry runs and recovery behavior.

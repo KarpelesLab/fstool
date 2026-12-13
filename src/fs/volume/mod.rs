@@ -411,6 +411,40 @@ pub trait Straighten: Volume {
     ) -> Result<crate::fs::StraightenReport, Self::Error>;
 }
 
+/// Query and control the placement of files without a heap. Offsets are
+/// in bytes relative to the volume. Unmount other users, close handles and
+/// flush outstanding edits before changing placement.
+pub trait FilePlacement: Straighten {
+    /// Visit runs in file order. Discard partial results on failure. Flush outstanding edits first.
+    fn visit_extents(
+        &mut self,
+        path: &str,
+        emit: &mut dyn FnMut(crate::fs::FileExtent),
+    ) -> Result<crate::fs::LayoutSummary, Self::Error>;
+    /// Measure usable free runs and fragmentation. Flush outstanding edits first.
+    fn free_space_stats(&mut self) -> Result<crate::fs::FreeSpaceStats, Self::Error>;
+    /// Relocate a file to a run within the given volume-relative bounds. Close handles first.
+    fn straighten_in(
+        &mut self,
+        path: &str,
+        placement: crate::fs::Placement,
+        opts: &crate::fs::StraightenOpts,
+    ) -> Result<crate::fs::StraightenReport, Self::Error>;
+    /// Create a zeroed file in one run within volume-relative bounds. Never replace an existing file.
+    fn create_contiguous_in(
+        &mut self,
+        path: &str,
+        size: u64,
+        placement: crate::fs::Placement,
+    ) -> Result<(), Self::Error>;
+    /// Create a zeroed file in one contiguous run. Fail if the path already exists.
+    fn create_contiguous(&mut self, path: &str, size: u64) -> Result<(), Self::Error> {
+        self.create_contiguous_in(path, size, Default::default())
+    }
+    /// Extend an existing file to at least this size. The new bytes read as zero and may be fragmented. Close handles first.
+    fn preallocate(&mut self, path: &str, size: u64) -> Result<(), Self::Error>;
+}
+
 /// An open file on a `V`.
 ///
 /// Changes to a file's length reach its directory entry on

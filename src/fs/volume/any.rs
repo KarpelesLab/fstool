@@ -430,6 +430,103 @@ pub enum AnyVolume<D: SectorDriver, const SECTOR: usize = 512, const BLOCK: usiz
     LittleFs(littlefs::Volume<SectorFlash<D, SECTOR>, BLOCK, SECTOR>),
 }
 
+impl<D: SectorDriver, const SECTOR: usize, const BLOCK: usize> super::FilePlacement
+    for AnyVolume<D, SECTOR, BLOCK>
+{
+    fn visit_extents(
+        &mut self,
+        path: &str,
+        emit: &mut dyn FnMut(crate::fs::FileExtent),
+    ) -> Result<crate::fs::LayoutSummary, Self::Error> {
+        #[cfg(not(feature = "fat"))]
+        let _ = (path, emit);
+        match self {
+            #[cfg(feature = "fat")]
+            Self::Fat(v) => v.visit_extents(path, emit).map_err(AnyError::Fat),
+            #[cfg(feature = "exfat")]
+            Self::Exfat(v) => v.visit_extents(path, emit).map_err(AnyError::Exfat),
+            #[cfg(feature = "littlefs")]
+            Self::LittleFs(_) => Err(AnyError::LittleFs(littlefs::Error::Unsupported(
+                "file placement requires FAT or exFAT",
+            ))),
+        }
+    }
+    fn free_space_stats(&mut self) -> Result<crate::fs::FreeSpaceStats, Self::Error> {
+        #[cfg(not(feature = "fat"))]
+        let _ = ();
+        match self {
+            #[cfg(feature = "fat")]
+            Self::Fat(v) => v.free_space_stats().map_err(AnyError::Fat),
+            #[cfg(feature = "exfat")]
+            Self::Exfat(v) => v.free_space_stats().map_err(AnyError::Exfat),
+            #[cfg(feature = "littlefs")]
+            Self::LittleFs(_) => Err(AnyError::LittleFs(littlefs::Error::Unsupported(
+                "file placement requires FAT or exFAT",
+            ))),
+        }
+    }
+    fn straighten_in(
+        &mut self,
+        path: &str,
+        placement: crate::fs::Placement,
+        opts: &crate::fs::StraightenOpts,
+    ) -> Result<crate::fs::StraightenReport, Self::Error> {
+        #[cfg(not(feature = "fat"))]
+        let _ = (path, placement, opts);
+        match self {
+            #[cfg(feature = "fat")]
+            Self::Fat(v) => v
+                .straighten_in(path, placement, opts)
+                .map_err(AnyError::Fat),
+            #[cfg(feature = "exfat")]
+            Self::Exfat(v) => v
+                .straighten_in(path, placement, opts)
+                .map_err(AnyError::Exfat),
+            #[cfg(feature = "littlefs")]
+            Self::LittleFs(_) => Err(AnyError::LittleFs(littlefs::Error::Unsupported(
+                "file placement requires FAT or exFAT",
+            ))),
+        }
+    }
+    fn create_contiguous_in(
+        &mut self,
+        path: &str,
+        size: u64,
+        placement: crate::fs::Placement,
+    ) -> Result<(), Self::Error> {
+        #[cfg(not(feature = "fat"))]
+        let _ = (path, size, placement);
+        match self {
+            #[cfg(feature = "fat")]
+            Self::Fat(v) => v
+                .create_contiguous_in(path, size, placement)
+                .map_err(AnyError::Fat),
+            #[cfg(feature = "exfat")]
+            Self::Exfat(v) => v
+                .create_contiguous_in(path, size, placement)
+                .map_err(AnyError::Exfat),
+            #[cfg(feature = "littlefs")]
+            Self::LittleFs(_) => Err(AnyError::LittleFs(littlefs::Error::Unsupported(
+                "file placement requires FAT or exFAT",
+            ))),
+        }
+    }
+    fn preallocate(&mut self, path: &str, size: u64) -> Result<(), Self::Error> {
+        #[cfg(not(feature = "fat"))]
+        let _ = (path, size);
+        match self {
+            #[cfg(feature = "fat")]
+            Self::Fat(v) => v.preallocate(path, size).map_err(AnyError::Fat),
+            #[cfg(feature = "exfat")]
+            Self::Exfat(v) => v.preallocate(path, size).map_err(AnyError::Exfat),
+            #[cfg(feature = "littlefs")]
+            Self::LittleFs(_) => Err(AnyError::LittleFs(littlefs::Error::Unsupported(
+                "file placement requires FAT or exFAT",
+            ))),
+        }
+    }
+}
+
 impl<D: SectorDriver, const SECTOR: usize, const BLOCK: usize> super::Straighten
     for AnyVolume<D, SECTOR, BLOCK>
 {
@@ -458,6 +555,44 @@ impl<D: SectorDriver, const SECTOR: usize, const BLOCK: usize> super::Straighten
 }
 
 impl<D: SectorDriver, const SECTOR: usize, const BLOCK: usize> AnyVolume<D, SECTOR, BLOCK> {
+    /// Visit runs in file order. Discard partial results on failure. Flush outstanding edits first.
+    pub fn visit_extents(
+        &mut self,
+        path: &str,
+        emit: &mut dyn FnMut(crate::fs::FileExtent),
+    ) -> Result<crate::fs::LayoutSummary, AnyError<D::Error>> {
+        super::FilePlacement::visit_extents(self, path, emit)
+    }
+    /// Measure usable free runs and fragmentation. Flush outstanding edits first.
+    pub fn free_space_stats(&mut self) -> Result<crate::fs::FreeSpaceStats, AnyError<D::Error>> {
+        super::FilePlacement::free_space_stats(self)
+    }
+    /// Relocate a file to a run within the given volume-relative bounds. Close handles first.
+    pub fn straighten_in(
+        &mut self,
+        path: &str,
+        placement: crate::fs::Placement,
+        opts: &crate::fs::StraightenOpts,
+    ) -> Result<crate::fs::StraightenReport, AnyError<D::Error>> {
+        super::FilePlacement::straighten_in(self, path, placement, opts)
+    }
+    /// Create a zeroed file in one run within volume-relative bounds. Never replace an existing file.
+    pub fn create_contiguous_in(
+        &mut self,
+        path: &str,
+        size: u64,
+        placement: crate::fs::Placement,
+    ) -> Result<(), AnyError<D::Error>> {
+        super::FilePlacement::create_contiguous_in(self, path, size, placement)
+    }
+    /// Create a zeroed file in one contiguous run. Fail if the path already exists.
+    pub fn create_contiguous(&mut self, path: &str, size: u64) -> Result<(), AnyError<D::Error>> {
+        super::FilePlacement::create_contiguous(self, path, size)
+    }
+    /// Extend an existing file to at least this size. The new bytes read as zero and may be fragmented. Close handles first.
+    pub fn preallocate(&mut self, path: &str, size: u64) -> Result<(), AnyError<D::Error>> {
+        super::FilePlacement::preallocate(self, path, size)
+    }
     /// Move a FAT or exFAT file into one contiguous run if necessary.
     /// See [`Straighten`](super::Straighten) for handle and offset conventions.
     pub fn straighten(

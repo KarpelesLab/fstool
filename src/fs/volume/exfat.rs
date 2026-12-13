@@ -32,6 +32,38 @@ impl<E> VolumeError for Error<E> {
     }
 }
 
+impl<D: SectorDriver, const S: usize> super::FilePlacement for Exfat<D, S> {
+    fn visit_extents(
+        &mut self,
+        path: &str,
+        emit: &mut dyn FnMut(crate::fs::FileExtent),
+    ) -> Result<crate::fs::LayoutSummary, Self::Error> {
+        Exfat::visit_extents(self, path, emit)
+    }
+    fn free_space_stats(&mut self) -> Result<crate::fs::FreeSpaceStats, Self::Error> {
+        Exfat::free_space_stats(self)
+    }
+    fn straighten_in(
+        &mut self,
+        path: &str,
+        placement: crate::fs::Placement,
+        opts: &crate::fs::StraightenOpts,
+    ) -> Result<crate::fs::StraightenReport, Self::Error> {
+        Exfat::straighten_in(self, path, placement, opts)
+    }
+    fn create_contiguous_in(
+        &mut self,
+        path: &str,
+        size: u64,
+        placement: crate::fs::Placement,
+    ) -> Result<(), Self::Error> {
+        Exfat::create_contiguous_in(self, path, size, placement)
+    }
+    fn preallocate(&mut self, path: &str, size: u64) -> Result<(), Self::Error> {
+        Exfat::preallocate(self, path, size)
+    }
+}
+
 impl<D: SectorDriver, const S: usize> super::Straighten for Exfat<D, S> {
     fn straighten_with(
         &mut self,
