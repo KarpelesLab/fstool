@@ -12,7 +12,9 @@
 //! a `&str`.
 
 use super::boot::Geometry;
-use super::{Attributes, Dir, EntryLoc, Error, FatKind, Metadata, SectorDriver, Timestamp, Volume};
+use super::{
+    Attributes, Dir, EntryLoc, Error, Extension, FatKind, Metadata, SectorDriver, Timestamp, Volume,
+};
 
 /// Bytes in a directory entry.
 const ENTRY: usize = 32;
@@ -741,7 +743,7 @@ impl<D: SectorDriver, const S: usize> Volume<D, S> {
 
     /// Append one zeroed cluster to `dir`'s chain and return its first
     /// sector. Fails for a fixed root, which cannot grow.
-    fn extend_dir(&mut self, dir: &Dir) -> Result<u32, Error<D::Error>> {
+    fn extend_dir(&mut self, dir: &Dir, extension: &mut Extension) -> Result<u32, Error<D::Error>> {
         if dir.fixed_root {
             return Err(Error::DirectoryFull);
         }
@@ -758,7 +760,7 @@ impl<D: SectorDriver, const S: usize> Volume<D, S> {
                 return Err(Error::CorruptChain);
             }
         }
-        let cluster = self.alloc_zeroed_cluster(Some(last))?;
+        let cluster = extension.append(self, Some(last), true)?;
         Ok(self.geom.cluster_first_sector(cluster))
     }
 
@@ -774,6 +776,7 @@ impl<D: SectorDriver, const S: usize> Volume<D, S> {
         &mut self,
         dir: &Dir,
         count: usize,
+        extension: &mut Extension,
     ) -> Result<[EntryLoc; MAX_SLOTS], Error<D::Error>> {
         let mut out = [EntryLoc::NONE; MAX_SLOTS];
         let mut have = 0usize;
@@ -837,7 +840,7 @@ impl<D: SectorDriver, const S: usize> Volume<D, S> {
         // The directory has run out: grow it. A fresh cluster is zeroed,
         // so its slots are free and follow the ones above in chain order.
         while have < count {
-            let first = self.extend_dir(dir)?;
+            let first = self.extend_dir(dir, extension)?;
             for n in 0..self.geom.sectors_per_cluster {
                 for i in 0..per_sector {
                     out[have] = EntryLoc {
@@ -888,51 +891,77 @@ impl<D: SectorDriver, const S: usize> Volume<D, S> {
         };
 
         let total = lfn_slots + 1;
-        let slots = self.find_slots(dir, total)?;
-        let checksum = lfn_checksum(&short);
-
-        // Long-name entries come first, highest ordinal first.
-        for (slot, &where_) in slots.iter().enumerate().take(lfn_slots) {
-            let ord = (lfn_slots - slot) as u8;
-            let start = (ord as usize - 1) * LFN_CHUNK;
-            let mut units_buf = [0xFFFFu16; LFN_CHUNK];
-            let mut it = name.encode_utf16().skip(start);
-            let mut n = 0;
-            while n < LFN_CHUNK {
-                match it.next() {
-                    Some(u) => units_buf[n] = u,
-                    None => {
-                        // NUL-terminate, then pad with 0xFFFF.
-                        units_buf[n] = 0;
-                        break;
-                    }
-                }
-                n += 1;
+        let mut extension = Extension::default();
+        let slots = match self.find_slots(dir, total, &mut extension) {
+            Ok(slots) => slots,
+            Err(err) => {
+                extension.rollback(self)?;
+                return Err(err);
             }
-            let mut raw = [0u8; ENTRY];
-            raw[0] = ord | if slot == 0 { LAST_LONG_ENTRY } else { 0 };
-            raw[11] = Attributes::LONG_NAME;
-            raw[13] = checksum;
-            set_lfn_units(&mut raw, &units_buf);
-            self.set_entry_bytes(where_, &raw)?;
-        }
+        };
+        let mut written = 0;
+        let mut old_first = END;
+        let result = (|| {
+            old_first = self.entry_bytes(slots[0])?[0];
+            let checksum = lfn_checksum(&short);
 
-        let mut raw = [0u8; ENTRY];
-        raw[..11].copy_from_slice(&short);
-        raw[11] = attrs;
-        raw[12] = nt_flags;
-        raw[13] = self.now.tenths;
-        raw[14..16].copy_from_slice(&self.now.time.to_le_bytes());
-        raw[16..18].copy_from_slice(&self.now.date.to_le_bytes());
-        raw[18..20].copy_from_slice(&self.now.date.to_le_bytes());
-        raw[20..22].copy_from_slice(&((first_cluster >> 16) as u16).to_le_bytes());
-        raw[22..24].copy_from_slice(&self.now.time.to_le_bytes());
-        raw[24..26].copy_from_slice(&self.now.date.to_le_bytes());
-        raw[26..28].copy_from_slice(&(first_cluster as u16).to_le_bytes());
-        raw[28..32].copy_from_slice(&len.to_le_bytes());
-        let loc = slots[lfn_slots];
-        self.set_entry_bytes(loc, &raw)?;
-        Ok(loc)
+            // Long-name entries come first, highest ordinal first.
+            for (slot, &where_) in slots.iter().enumerate().take(lfn_slots) {
+                let ord = (lfn_slots - slot) as u8;
+                let start = (ord as usize - 1) * LFN_CHUNK;
+                let mut units_buf = [0xFFFFu16; LFN_CHUNK];
+                let mut it = name.encode_utf16().skip(start);
+                let mut n = 0;
+                while n < LFN_CHUNK {
+                    match it.next() {
+                        Some(u) => units_buf[n] = u,
+                        None => {
+                            // NUL-terminate, then pad with 0xFFFF.
+                            units_buf[n] = 0;
+                            break;
+                        }
+                    }
+                    n += 1;
+                }
+                let mut raw = [0u8; ENTRY];
+                raw[0] = ord | if slot == 0 { LAST_LONG_ENTRY } else { 0 };
+                raw[11] = Attributes::LONG_NAME;
+                raw[13] = checksum;
+                set_lfn_units(&mut raw, &units_buf);
+                self.set_entry_bytes(where_, &raw)?;
+                written += 1;
+            }
+
+            let mut raw = [0u8; ENTRY];
+            raw[..11].copy_from_slice(&short);
+            raw[11] = attrs;
+            raw[12] = nt_flags;
+            raw[13] = self.now.tenths;
+            raw[14..16].copy_from_slice(&self.now.time.to_le_bytes());
+            raw[16..18].copy_from_slice(&self.now.date.to_le_bytes());
+            raw[18..20].copy_from_slice(&self.now.date.to_le_bytes());
+            raw[20..22].copy_from_slice(&((first_cluster >> 16) as u16).to_le_bytes());
+            raw[22..24].copy_from_slice(&self.now.time.to_le_bytes());
+            raw[24..26].copy_from_slice(&self.now.date.to_le_bytes());
+            raw[26..28].copy_from_slice(&(first_cluster as u16).to_le_bytes());
+            raw[28..32].copy_from_slice(&len.to_le_bytes());
+            let loc = slots[lfn_slots];
+            self.set_entry_bytes(loc, &raw)?;
+            Ok(loc)
+        })();
+        if result.is_err() {
+            // Entry runs start either on a series of deleted entries or
+            // on the end marker. Restore that marker before releasing
+            // any directory extension used by the remaining slots.
+            for loc in &slots[..written] {
+                self.sector_mut(loc.sector)?[loc.offset as usize] = old_first;
+                if old_first == END {
+                    break;
+                }
+            }
+            extension.rollback(self)?;
+        }
+        result
     }
 
     /// Mark an entry and its long-name run deleted.
@@ -1002,15 +1031,15 @@ impl<D: SectorDriver, const S: usize> Volume<D, S> {
         dotdot[..11].copy_from_slice(b"..         ");
         dotdot[20..22].copy_from_slice(&((parent_cluster >> 16) as u16).to_le_bytes());
         dotdot[26..28].copy_from_slice(&(parent_cluster as u16).to_le_bytes());
-        {
+        // Keep all fallible work after allocation in the same cleanup
+        // scope, including loading the first sector on multi-sector media.
+        let result = (|| {
             let sector = self.sector_mut(first_sector)?;
             sector[..ENTRY].copy_from_slice(&dot);
             sector[ENTRY..ENTRY * 2].copy_from_slice(&dotdot);
-        }
-
-        // Only now link it into the parent, so a failure above leaves no
-        // entry pointing at a half-built directory.
-        let loc = match self.add_entry(&parent, leaf, Attributes::DIRECTORY, cluster, 0) {
+            self.add_entry(&parent, leaf, Attributes::DIRECTORY, cluster, 0)
+        })();
+        let loc = match result {
             Ok(loc) => loc,
             Err(e) => {
                 self.free_chain(cluster)?;

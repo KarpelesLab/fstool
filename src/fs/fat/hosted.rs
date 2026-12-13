@@ -362,6 +362,9 @@ pub struct Fat32 {
     /// cluster. Staged instead of rewriting the parent's cluster chain on
     /// every child; serialized once on eviction or at flush.
     dir_batch: DirBatch<u32, mutate::PendingEntry>,
+    /// Space promised to pending directory growth. The actual chains
+    /// are allocated in one pass per directory at batch flush.
+    dir_reserved: u32,
     /// Per-directory set of names ever staged (ASCII-lowercased so the
     /// lookup matches FAT's case-insensitive comparison). Lets
     /// `child_exists` answer in O(1) instead of linearly scanning the
@@ -582,6 +585,7 @@ impl Fat32 {
             // the root out of the data area entirely, so cluster 2 is free.
             next_free: if kind == FatKind::Fat32 { 3 } else { 2 },
             dir_batch: DirBatch::new(DEFAULT_CAPACITY),
+            dir_reserved: 0,
             pending_names: BTreeMap::new(),
             pending_shorts: BTreeMap::new(),
             dir_index: BTreeMap::new(),
@@ -902,6 +906,11 @@ impl Fat32 {
     /// repack flow where the destination has been formatted already.
     #[cfg(feature = "std")]
     pub fn populate_from_host_dir(&mut self, dev: &mut dyn BlockDevice, src: &Path) -> Result<()> {
+        if !self.dir_batch.is_empty() {
+            return Err(crate::Error::InvalidArgument(
+                "fat: cannot populate a volume with pending directory entries".into(),
+            ));
+        }
         let root_cluster = self.boot.root_cluster;
         // The tree writer lays directories down wholesale, behind the
         // name indexes' backs.
@@ -1217,6 +1226,7 @@ impl Fat32 {
             active_fat,
             next_free,
             dir_batch: DirBatch::new(DEFAULT_CAPACITY),
+            dir_reserved: 0,
             pending_names: BTreeMap::new(),
             pending_shorts: BTreeMap::new(),
             dir_index: BTreeMap::new(),
@@ -1629,6 +1639,21 @@ impl crate::fs::FilesystemFactory for Fat32 {
 }
 
 impl crate::fs::Filesystem for Fat32 {
+    fn statfs(&mut self, _dev: &mut dyn BlockDevice) -> Result<crate::fs::StatFs> {
+        // Include unflushed file allocations and space promised to
+        // directory batches. Reading FSInfo here would miss both.
+        let free = u64::from(self.count_free_clusters().saturating_sub(self.dir_reserved));
+        Ok(crate::fs::StatFs {
+            block_size: self.cluster_bytes() as u32,
+            blocks: u64::from(self.boot.cluster_count()),
+            blocks_free: free,
+            blocks_avail: free,
+            inodes: 0,
+            inodes_free: 0,
+            name_max: 255,
+        })
+    }
+
     fn straighten_with(
         &mut self,
         dev: &mut dyn BlockDevice,

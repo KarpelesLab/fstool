@@ -10,7 +10,7 @@
 //! forwards costs one FAT lookup per cluster boundary rather than a walk
 //! from the start. Seeking backwards re-walks the chain.
 
-use super::{EntryLoc, Error, SectorDriver, Volume};
+use super::{EntryLoc, Error, Extension, SectorDriver, Volume};
 
 /// FAT records a file's size in 32 bits.
 pub const MAX_FILE_LEN: u32 = u32::MAX;
@@ -164,13 +164,10 @@ impl File {
         vol: &mut Volume<D, S>,
         index: u32,
         zero_new: bool,
+        extension: &mut Extension,
     ) -> Result<u32, Error<D::Error>> {
         if self.first_cluster == 0 {
-            let cluster = if zero_new {
-                vol.alloc_zeroed_cluster(None)?
-            } else {
-                vol.alloc_cluster(None)?
-            };
+            let cluster = extension.append(vol, None, zero_new)?;
             self.first_cluster = cluster;
             self.cur_cluster = cluster;
             self.cur_index = 0;
@@ -192,13 +189,7 @@ impl File {
         while at < index {
             cluster = match vol.next_cluster(cluster)? {
                 Some(next) => next,
-                None => {
-                    if zero_new {
-                        vol.alloc_zeroed_cluster(Some(cluster))?
-                    } else {
-                        vol.alloc_cluster(Some(cluster))?
-                    }
-                }
+                None => extension.append(vol, Some(cluster), zero_new)?,
             };
             at += 1;
         }
@@ -290,6 +281,24 @@ impl File {
         }
     }
 
+    /// Track the first new link for the whole operation, including any
+    /// gap before a write. Roll back the chain and handle on failure.
+    /// Bytes overwritten inside the existing file cannot be rolled back.
+    fn with_extension<D: SectorDriver, const S: usize, T>(
+        &mut self,
+        vol: &mut Volume<D, S>,
+        op: impl FnOnce(&mut Self, &mut Volume<D, S>, &mut Extension) -> Result<T, Error<D::Error>>,
+    ) -> Result<T, Error<D::Error>> {
+        let before = *self;
+        let mut extension = Extension::default();
+        let result = op(self, vol, &mut extension);
+        if result.is_err() {
+            *self = before;
+            extension.rollback(vol)?;
+        }
+        result
+    }
+
     /// Write `buf` at the cursor, extending the file as needed.
     pub fn write<D: SectorDriver, const S: usize>(
         &mut self,
@@ -299,16 +308,23 @@ impl File {
         if buf.is_empty() {
             return Ok(0);
         }
-        // Writing past the end leaves a gap that must read as zeros.
-        if self.pos > self.len {
-            let gap_to = self.pos;
-            self.pos = self.len;
-            self.zero_extend(vol, gap_to)?;
-            self.pos = gap_to;
-        }
         let len = u32::try_from(buf.len()).map_err(|_| Error::FileTooLarge)?;
         let end = self.pos.checked_add(len).ok_or(Error::FileTooLarge)?;
+        self.with_extension(vol, |file, vol, extension| {
+            file.write_data(vol, buf, end, extension)
+        })
+    }
 
+    fn write_data<D: SectorDriver, const S: usize>(
+        &mut self,
+        vol: &mut Volume<D, S>,
+        buf: &[u8],
+        end: u32,
+        extension: &mut Extension,
+    ) -> Result<usize, Error<D::Error>> {
+        if self.pos > self.len {
+            self.zero_extend(vol, self.pos, extension)?;
+        }
         let bps = vol.bps();
         let spc = vol.geom.sectors_per_cluster;
         let cb = vol.geom.cluster_bytes();
@@ -320,7 +336,7 @@ impl File {
             let left = buf.len() - done;
             // A cluster the write covers end to end needs no zeroing.
             let covers_cluster = in_cluster == 0 && left >= cb as usize;
-            let cluster = self.cluster_at_or_alloc(vol, index, !covers_cluster)?;
+            let cluster = self.cluster_at_or_alloc(vol, index, !covers_cluster, extension)?;
             let sector_in_cluster = in_cluster / bps as u32;
             let in_sector = (in_cluster % bps as u32) as usize;
             let first_sector = vol.geom.cluster_first_sector(cluster) + sector_in_cluster;
@@ -335,7 +351,7 @@ impl File {
                     // consecutive: one transfer instead of one per cluster.
                     let (mut last, mut at) = (cluster, index);
                     while left - n * bps >= cb as usize {
-                        let next = self.cluster_at_or_alloc(vol, at + 1, false)?;
+                        let next = self.cluster_at_or_alloc(vol, at + 1, false, extension)?;
                         if next != last.wrapping_add(1) {
                             break;
                         }
@@ -383,6 +399,7 @@ impl File {
         &mut self,
         vol: &mut Volume<D, S>,
         new_len: u32,
+        extension: &mut Extension,
     ) -> Result<(), Error<D::Error>> {
         let cb = vol.geom.cluster_bytes();
         let bps = vol.bps();
@@ -391,11 +408,10 @@ impl File {
             let index = at / cb;
             let in_cluster = at % cb;
             let left = new_len - at;
-            let covers = in_cluster == 0 && left >= cb;
-            // A cluster allocated here is zeroed at allocation; only the
-            // tail of an already-allocated one needs clearing.
+            // This is a logical zero fill. Even a freshly allocated full
+            // cluster may still contain bytes from its previous owner.
             let existed = self.cluster_at(vol, index)?.is_some();
-            let cluster = self.cluster_at_or_alloc(vol, index, !covers)?;
+            let cluster = self.cluster_at_or_alloc(vol, index, true, extension)?;
             let step = left.min(cb - in_cluster);
             if existed {
                 let mut off = in_cluster;
@@ -426,10 +442,9 @@ impl File {
         new_len: u32,
     ) -> Result<(), Error<D::Error>> {
         if new_len > self.len {
-            let keep = self.pos;
-            self.zero_extend(vol, new_len)?;
-            self.pos = keep;
-            return Ok(());
+            return self.with_extension(vol, |file, vol, extension| {
+                file.zero_extend(vol, new_len, extension)
+            });
         }
         if new_len == self.len {
             return Ok(());

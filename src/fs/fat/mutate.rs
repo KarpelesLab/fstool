@@ -53,6 +53,11 @@ pub(super) struct IndexedChild {
 /// into a volume quadratic in directory size.
 #[derive(Debug, Default)]
 pub(super) struct DirIndex {
+    /// End of the last entry, including any pending batch. A retry after
+    /// a partial append must start at the original slot.
+    used: usize,
+    /// Directory bytes, including growth reserved for the pending batch.
+    capacity: usize,
     /// ASCII-lower-cased long and short names. When several entries
     /// answer to one key, the first in directory order wins — the one an
     /// on-disk scan would find.
@@ -80,6 +85,7 @@ impl DirIndex {
     /// Record a child staged this session (not yet on disk). Its 8.3
     /// entry is the last slot of its run.
     fn insert_staged(&mut self, e: &PendingEntry) {
+        self.used += e.bytes.len();
         let Some(slot) = e.bytes.len().checked_sub(dir::ENTRY_SIZE) else {
             return;
         };
@@ -171,18 +177,6 @@ impl Fat32 {
         Ok(found)
     }
 
-    /// Free a whole cluster chain by setting every entry to FREE.
-    pub(super) fn free_chain(&mut self, start: u32) -> Result<()> {
-        if start < 2 {
-            return Ok(()); // zero-length file
-        }
-        let chain = self.fat.chain(start, self.boot.cluster_count())?;
-        for c in chain {
-            self.fat.set(c, table::FREE);
-        }
-        Ok(())
-    }
-
     // -- directory-entry insertion / deletion ----------------------------
 
     /// Read the directory at `dir_cluster` as a flat byte buffer, together
@@ -209,26 +203,26 @@ impl Fat32 {
     ) -> Result<()> {
         let (mut layout, mut bytes) = self.read_dir_with_layout(dev, dir_cluster)?;
         let cb = self.cluster_bytes() as usize;
-        // Find the first end-of-directory slot (byte 0 == 0x00).
-        let mut end_pos = bytes.len();
-        for i in (0..bytes.len()).step_by(dir::ENTRY_SIZE) {
-            if bytes[i] == 0x00 {
-                end_pos = i;
-                break;
-            }
-        }
-        let need = new_entries.len();
-        let avail = bytes.len() - end_pos;
-        if avail < need {
-            // Grow the chain by the shortfall; `grow_dir` rejects the
-            // fixed root, which has nowhere to grow into.
-            let deficit = need - avail;
-            self.grow_dir(&mut layout, deficit.div_ceil(cb) as u32)?;
-            // Combined byte buffer: original + zero pad for new clusters.
+        let end = self.dir_index[&dir_cluster].used;
+        let start = end - new_entries.len();
+        let growth = end.saturating_sub(bytes.len()).div_ceil(cb) as u32;
+        if growth != 0 {
+            // Space was reserved before staging. The directory remains
+            // extended if I/O fails, and the same batch retries in place.
+            self.grow_dir(&mut layout, growth)?;
+            self.dir_reserved -= growth;
             bytes.resize(layout.len(), 0);
         }
-        bytes[end_pos..end_pos + need].copy_from_slice(new_entries);
-        layout.write_range(dev, &bytes, end_pos, end_pos + need)?;
+        bytes[start..end].copy_from_slice(new_entries);
+        // The old terminator may have concealed stale slots. If we still
+        // have room, terminate the new listing explicitly.
+        let write_end = if end < bytes.len() {
+            bytes[end] = 0;
+            end + 1
+        } else {
+            end
+        };
+        layout.write_range(dev, &bytes, start, write_end)?;
         Ok(())
     }
 
@@ -355,42 +349,7 @@ impl Fat32 {
                 "fat32: {dest_path:?} is {size} bytes; FAT files cannot exceed 4 GiB"
             )));
         }
-        let (parent_cluster, leaf) = self.resolve_parent(dev, dest_path)?;
-        validate_leaf_name(&leaf)?;
-        if !self.scan_dir_for_create(dev, parent_cluster, &leaf)? {
-            return Err(crate::Error::InvalidArgument(format!(
-                "fat32: {dest_path:?} already exists"
-            )));
-        }
-        let cb = self.cluster_bytes();
-        let chain = if size == 0 {
-            Vec::new()
-        } else {
-            let n = size.div_ceil(cb) as u32;
-            self.alloc_free_clusters(n)?
-        };
-        self.stream_into_chain(dev, reader, &chain, size)?;
-        let first = chain.first().copied().unwrap_or(0);
-        let mut entries: Vec<u8> = Vec::new();
-        self.push_dir_entry(
-            &mut entries,
-            &leaf,
-            dir::ATTR_ARCHIVE,
-            first,
-            size as u32,
-            mtime,
-            parent_cluster,
-        )?;
-        self.stage_dir_entry(
-            dev,
-            parent_cluster,
-            PendingEntry {
-                bytes: entries,
-                name: leaf,
-                first_cluster: first,
-                is_dir: false,
-            },
-        )
+        self.create_child(dev, dest_path, mtime, Some((reader, size as u32)))
     }
 
     /// Create a directory at `dest_path`. The parent must already exist.
@@ -401,48 +360,90 @@ impl Fat32 {
         dest_path: &str,
         mtime: u32,
     ) -> Result<()> {
-        let (parent_cluster, leaf) = self.resolve_parent(dev, dest_path)?;
+        self.create_child(dev, dest_path, mtime, None)
+    }
+
+    /// Hold the new chain only until the parent accepts its entry. An
+    /// unpublished chain has no other owners, even after a partial copy.
+    fn create_child(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        dest_path: &str,
+        mtime: u32,
+        file: Option<(&mut dyn Read, u32)>,
+    ) -> Result<()> {
+        let (parent, leaf) = self.resolve_parent(dev, dest_path)?;
         validate_leaf_name(&leaf)?;
-        if !self.scan_dir_for_create(dev, parent_cluster, &leaf)? {
+        if !self.scan_dir_for_create(dev, parent, &leaf)? {
             return Err(crate::Error::InvalidArgument(format!(
                 "fat32: {dest_path:?} already exists"
             )));
         }
-        let chain = self.alloc_free_clusters(1)?;
-        let child_cluster = chain[0];
-        // Initialise the new directory with "." and ".." entries.
-        let mut dir_body: Vec<u8> = Vec::with_capacity(2 * dir::ENTRY_SIZE);
-        dir_body.extend_from_slice(&dot_entry(b".          ", child_cluster));
-        let parent_in_dotdot = if parent_cluster == self.boot.root_cluster {
-            0
-        } else {
-            parent_cluster
-        };
-        dir_body.extend_from_slice(&dot_entry(b"..         ", parent_in_dotdot));
-        let cb = self.cluster_bytes() as usize;
-        dir_body.resize(cb, 0);
-        dev.write_at(self.cluster_offset(child_cluster), &dir_body)?;
+        let cb = self.cluster_bytes() as u32;
+        let is_dir = file.is_none();
+        let size = file.as_ref().map_or(0, |(_, len)| *len);
+        let count = if is_dir { 1 } else { size.div_ceil(cb) };
+        let hint = self.next_free;
+        let chain = self.alloc_free_clusters(count)?;
+        let first = chain.first().copied().unwrap_or(0);
+        let result = (|| {
+            let mut bytes = Vec::new();
+            let attr = if is_dir {
+                dir::ATTR_DIRECTORY
+            } else {
+                dir::ATTR_ARCHIVE
+            };
+            self.push_dir_entry(&mut bytes, &leaf, attr, first, size, mtime, parent)?;
+            // Include all previously promised extensions in this check.
+            // Otherwise a later file can consume the space needed to
+            // publish an earlier child, leaving a batch impossible to flush.
+            let ix = &self.dir_index[&parent];
+            let need = bytes
+                .len()
+                .saturating_sub(ix.capacity.saturating_sub(ix.used));
+            if need != 0 && self.is_fixed_root(parent) {
+                return Err(self.fixed_root_full_err());
+            }
+            let growth = need.div_ceil(cb as usize) as u32;
+            if self.dir_reserved + growth > self.count_free_clusters() {
+                return Err(crate::Error::Unsupported(
+                    "fat: no space for the parent directory".into(),
+                ));
+            }
 
-        let mut entries: Vec<u8> = Vec::new();
-        self.push_dir_entry(
-            &mut entries,
-            &leaf,
-            dir::ATTR_DIRECTORY,
-            child_cluster,
-            0,
-            mtime,
-            parent_cluster,
-        )?;
-        self.stage_dir_entry(
-            dev,
-            parent_cluster,
-            PendingEntry {
-                bytes: entries,
-                name: leaf,
-                first_cluster: child_cluster,
-                is_dir: true,
-            },
-        )
+            if let Some((reader, size)) = file {
+                self.stream_into_chain(dev, reader, &chain, u64::from(size))?;
+            } else {
+                let mut body = Vec::with_capacity(cb as usize);
+                body.extend_from_slice(&dot_entry(b".          ", first));
+                let up = if parent == self.boot.root_cluster {
+                    0
+                } else {
+                    parent
+                };
+                body.extend_from_slice(&dot_entry(b"..         ", up));
+                body.resize(cb as usize, 0);
+                dev.write_at(self.cluster_offset(first), &body)?;
+            }
+            self.stage_dir_entry(
+                dev,
+                parent,
+                PendingEntry {
+                    bytes,
+                    name: leaf,
+                    first_cluster: first,
+                    is_dir,
+                },
+                growth,
+            )
+        })();
+        if result.is_err() {
+            for c in chain {
+                self.fat.set(c, table::FREE);
+            }
+            self.next_free = hint;
+        }
+        result
     }
 
     /// Stage a child entry for `parent_cluster` instead of rewriting the
@@ -454,7 +455,23 @@ impl Fat32 {
         dev: &mut dyn BlockDevice,
         parent_cluster: u32,
         entry: PendingEntry,
+        growth: u32,
     ) -> Result<()> {
+        if let Some((victim, entries)) = self.dir_batch.stage(parent_cluster, entry)
+            && let Err(err) = self.serialize_one_dir(dev, victim, &entries)
+        {
+            // Eviction only occurs when staging the first child of a
+            // new batch. Undo it before exposing the new name.
+            self.dir_batch.take(&parent_cluster);
+            self.restore_batch(victim, entries);
+            return Err(err);
+        }
+        let entry = self
+            .dir_batch
+            .peek(&parent_cluster)
+            .unwrap()
+            .last()
+            .unwrap();
         // Record the leaf name (ASCII-lowercased) in the per-parent index
         // so the duplicate check is O(1) instead of scanning the growing
         // batch, and its 8.3 name (the last slot of the run) so later
@@ -471,13 +488,21 @@ impl Fat32 {
                 .or_default()
                 .insert(short);
         }
-        if let Some(ix) = self.dir_index.get_mut(&parent_cluster) {
-            ix.insert_staged(&entry);
-        }
-        if let Some((victim, entries)) = self.dir_batch.stage(parent_cluster, entry) {
-            self.serialize_one_dir(dev, victim, entries)?;
-        }
+        let cb = self.cluster_bytes() as usize;
+        let ix = self.dir_index.get_mut(&parent_cluster).unwrap();
+        ix.insert_staged(entry);
+        ix.capacity += growth as usize * cb;
+        self.dir_reserved += growth;
         Ok(())
+    }
+
+    /// Restore a batch removed by eviction or drain. Its name indexes
+    /// and directory reservations are already in place.
+    fn restore_batch(&mut self, parent: u32, entries: Vec<PendingEntry>) {
+        for entry in entries {
+            let victim = self.dir_batch.stage(parent, entry);
+            debug_assert!(victim.is_none());
+        }
     }
 
     /// Append a directory's whole pending batch to its cluster chain in
@@ -487,13 +512,13 @@ impl Fat32 {
         &mut self,
         dev: &mut dyn BlockDevice,
         dir_cluster: u32,
-        entries: Vec<PendingEntry>,
+        entries: &[PendingEntry],
     ) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
         let mut combined = Vec::new();
-        for e in &entries {
+        for e in entries {
             combined.extend_from_slice(&e.bytes);
         }
         self.append_dir_entries(dev, dir_cluster, &combined)
@@ -502,8 +527,15 @@ impl Fat32 {
     /// Serialize every pending directory batch (at flush, or before a
     /// read path that consumes on-disk directory blocks).
     pub(super) fn flush_dir_batches(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
-        for (dir_cluster, entries) in self.dir_batch.drain_all() {
-            self.serialize_one_dir(dev, dir_cluster, entries)?;
+        let mut batches = self.dir_batch.drain_all().into_iter();
+        while let Some((parent, entries)) = batches.next() {
+            if let Err(err) = self.serialize_one_dir(dev, parent, &entries) {
+                self.restore_batch(parent, entries);
+                for (dir, batch) in batches {
+                    self.restore_batch(dir, batch);
+                }
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -529,9 +561,17 @@ impl Fat32 {
     ) -> Result<&DirIndex> {
         if !self.dir_index.contains_key(&dir_cluster) {
             let bytes = self.read_dir_bytes(dev, dir_cluster)?;
-            let mut ix = DirIndex::default();
+            let mut ix = DirIndex {
+                used: 0,
+                capacity: bytes.len(),
+                ..DirIndex::default()
+            };
             let mut lfn_run: Vec<dir::LfnFragment> = Vec::new();
             for slot in bytes.as_chunks::<{ dir::ENTRY_SIZE }>().0 {
+                if slot[0] == 0 {
+                    break;
+                }
+                ix.used += dir::ENTRY_SIZE;
                 match dir::classify_slot(slot) {
                     dir::RawSlot::End => break,
                     dir::RawSlot::Deleted => lfn_run.clear(),
@@ -688,10 +728,17 @@ impl Fat32 {
                 )));
             }
         }
-        if entry.first_cluster >= 2 {
-            self.free_chain(entry.first_cluster)?;
-        }
+        // Validate the entire chain first, but never release it if the
+        // parent write fails. Its entry might still be live.
+        let chain = if entry.first_cluster >= 2 {
+            self.chain_of(entry.first_cluster)?
+        } else {
+            Vec::new()
+        };
         self.mark_entries_deleted(dev, &layout, &mut bytes, run_start, entry_pos)?;
+        for cluster in chain {
+            self.fat.set(cluster, table::FREE);
+        }
         // The parent lost a name; a removed directory's cluster is free
         // for reuse. Neither index may answer for what is gone.
         self.drop_dir_index(parent_cluster);

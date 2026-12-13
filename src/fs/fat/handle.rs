@@ -150,6 +150,27 @@ impl<'a> FatFileHandle<'a> {
         Ok(())
     }
 
+    /// Extend only for the duration of a successful data operation.
+    /// Existing bytes may have been partially overwritten on I/O error,
+    /// but no unpublished tail may remain allocated or change the size.
+    fn with_extension(
+        &mut self,
+        needed: u32,
+        covered: (u64, u64),
+        write: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let old_clusters = self.chain.len() as u32;
+        let hint = self.fs.next_free;
+        let result = self
+            .ensure_chain_clusters(needed, covered)
+            .and_then(|()| write(self));
+        if result.is_err() {
+            self.truncate_chain(old_clusters);
+            self.fs.next_free = hint;
+        }
+        result
+    }
+
     /// Zero the file byte range `[start, end)` on the device, one
     /// `zero_range` per physically contiguous run. The chain must cover it.
     fn zero_file_range(&mut self, start: u64, end: u64) -> Result<()> {
@@ -161,40 +182,34 @@ impl<'a> FatFileHandle<'a> {
 
     /// Truncate the cluster chain to at most `keep` clusters, freeing the rest.
     /// Updates the new tail (if any) to EOC.
-    fn truncate_chain(&mut self, keep: u32) -> Result<()> {
-        if self.chain.len() as u32 <= keep {
-            return Ok(());
-        }
-        let drained: Vec<u32> = self.chain.drain(keep as usize..).collect();
-        for c in &drained {
-            self.fs.fat_mut().set(*c, super::table::FREE);
+    fn truncate_chain(&mut self, keep: u32) {
+        let Some(&first_freed) = self.chain.get(keep as usize) else {
+            return;
+        };
+        for c in self.chain.drain(keep as usize..) {
+            self.fs.fat_mut().set(c, super::table::FREE);
         }
         if let Some(&last) = self.chain.last() {
             let eoc = self.fs.fat().eoc();
             self.fs.fat_mut().set(last, eoc);
         }
         // Allow the allocator to revisit these.
-        if let Some(&first_freed) = drained.first() {
-            self.fs.hint_next_free(first_freed);
-        }
-        Ok(())
+        self.fs.hint_next_free(first_freed);
     }
 
     /// Write `data` into the cluster chain starting at byte offset `off`. The
     /// chain must already be large enough to cover `off + data.len()` bytes.
-    fn write_into_chain(&mut self, off: u64, data: &[u8]) -> io::Result<()> {
+    fn write_into_chain(&mut self, off: u64, data: &[u8]) -> Result<()> {
         let mut written = 0usize;
         // One device write per physically contiguous run, not per cluster.
         for (dst, n) in self.extents(off, data.len() as u64) {
             let n = n as usize;
-            self.dev
-                .write_at(dst, &data[written..written + n])
-                .map_err(io::Error::other)?;
+            self.dev.write_at(dst, &data[written..written + n])?;
             written += n;
         }
         if written != data.len() {
-            return Err(io::Error::other(
-                "fat: cluster chain shorter than the write",
+            return Err(crate::Error::InvalidImage(
+                "fat: cluster chain shorter than the write".into(),
             ));
         }
         Ok(())
@@ -218,16 +233,6 @@ impl<'a> FatFileHandle<'a> {
         Ok(())
     }
 
-    /// Write zeros into the file across the byte range `[start, end)`. The
-    /// chain must already cover that range. Used to fill the gap when the
-    /// user `set_len`-grows past EOF.
-    fn zero_range(&mut self, start: u64, end: u64) -> io::Result<()> {
-        if end <= start {
-            return Ok(());
-        }
-        self.zero_file_range(start, end).map_err(io::Error::other)
-    }
-
     /// Internal write path: extends the chain as needed, writes the bytes,
     /// updates `file_size`, and marks the handle dirty.
     fn write_inner(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -245,25 +250,14 @@ impl<'a> FatFileHandle<'a> {
             ));
         }
         let needed_clusters = new_end.div_ceil(cb) as u32;
-        // If we're writing past EOF and EOF isn't on a cluster boundary, the
-        // remainder of the EOF cluster is already zeroed (we always zero new
-        // clusters on allocation). If EOF *is* mid-cluster and we leave a
-        // gap (seek + write), the gap clusters and the gap bytes inside the
-        // current EOF cluster also need to be zeroed — handled below.
-        let gap_start = self.file_size;
-        let gap_end = self.pos.min(new_end);
-        // Everything from the start of the gap (or of the write, when
-        // there is none) to the end of the write is about to be written.
-        self.ensure_chain_clusters(needed_clusters, (gap_start.min(self.pos), new_end))
-            .map_err(io::Error::other)?;
-        // Zero the gap (between old EOF and the cursor) so unwritten bytes
-        // read back as zero. Newly-allocated clusters are already zeroed,
-        // but bytes inside the old EOF cluster between old_size and
-        // start-of-new-cluster aren't.
-        if gap_end > gap_start {
-            self.zero_range(gap_start, gap_end)?;
-        }
-        self.write_into_chain(self.pos, buf)?;
+        let covered = (self.file_size.min(self.pos), new_end);
+        self.with_extension(needed_clusters, covered, |this| {
+            if this.pos > this.file_size {
+                this.zero_file_range(this.file_size, this.pos)?;
+            }
+            this.write_into_chain(this.pos, buf)
+        })
+        .map_err(io::Error::other)?;
         self.pos += buf.len() as u64;
         if self.pos > self.file_size {
             self.file_size = self.pos;
@@ -277,16 +271,13 @@ impl<'a> FatFileHandle<'a> {
         let cb = self.cb();
         let needed_clusters = new_len.div_ceil(cb) as u32;
         if new_len > self.file_size {
-            // Grow. `zero_range` below writes the old-EOF..new-EOF span.
-            self.ensure_chain_clusters(needed_clusters, (self.file_size, new_len))?;
-            // Fill the gap between old EOF and new EOF with zeros.
-            let old_len = self.file_size;
+            self.with_extension(needed_clusters, (self.file_size, new_len), |this| {
+                this.zero_file_range(this.file_size, new_len)
+            })?;
             self.file_size = new_len;
-            self.zero_range(old_len, new_len)
-                .map_err(crate::Error::Io)?;
         } else if new_len < self.file_size {
             // Shrink.
-            self.truncate_chain(needed_clusters)?;
+            self.truncate_chain(needed_clusters);
             self.file_size = new_len;
             // Clamp the cursor if it now points past EOF.
             if self.pos > self.file_size {

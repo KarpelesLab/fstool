@@ -516,6 +516,43 @@ pub struct Dir {
     pub(crate) loc: EntryLoc,
 }
 
+/// Track only the attachment point of a new chain. The FAT itself
+/// records all subsequent allocations, even for a fragmented extension.
+#[derive(Default)]
+struct Extension {
+    first: Option<(Option<u32>, u32)>,
+}
+
+impl Extension {
+    fn append<D: SectorDriver, const S: usize>(
+        &mut self,
+        vol: &mut Volume<D, S>,
+        prev: Option<u32>,
+        zero: bool,
+    ) -> Result<u32, Error<D::Error>> {
+        let cluster = if zero {
+            vol.alloc_zeroed_cluster(prev)?
+        } else {
+            vol.alloc_cluster(prev)?
+        };
+        self.first.get_or_insert((prev, cluster));
+        Ok(cluster)
+    }
+
+    fn rollback<D: SectorDriver, const S: usize>(
+        self,
+        vol: &mut Volume<D, S>,
+    ) -> Result<(), Error<D::Error>> {
+        if let Some((prev, first)) = self.first {
+            if let Some(tail) = prev {
+                vol.set_fat_entry(tail, vol.geom.kind.eoc_mark())?;
+            }
+            vol.free_chain(first)?;
+        }
+        Ok(())
+    }
+}
+
 /// A mounted FAT volume that owns its device.
 ///
 /// `SECTOR` is the size of the single sector of scratch RAM the volume
@@ -840,6 +877,8 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
             return Ok(());
         }
         self.flush_cache()?;
+        // Failed reads can still overwrite part of the scratch buffer.
+        self.cache_lba = None;
         let n = self.bps();
         self.dev
             .read_sectors(abs, &mut self.buf[..n])
@@ -913,7 +952,7 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
     /// Copy the pending window of copy 0's FAT sectors to every other
     /// copy, one sector at a time through the scratch buffer.
     fn sync_mirrors(&mut self) -> Result<(), Error<D::Error>> {
-        let Some((lo, hi)) = self.mirror_pending.take() else {
+        let Some((lo, hi)) = self.mirror_pending else {
             return Ok(());
         };
         let bps = self.bps();
@@ -932,6 +971,8 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
                     .map_err(Error::Io)?;
             }
         }
+        // A failed transfer retains the window for the next flush.
+        self.mirror_pending = None;
         Ok(())
     }
 
@@ -1095,11 +1136,11 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
         for &(at_off, keep, set) in &edits[..n] {
             let rel = (at_off / bps) as u32;
             let at = (at_off % bps) as usize;
-            let buf = self.sector_mut(self.fat_start(copy) + rel)?;
-            buf[at] = (buf[at] & keep) | set;
             if deferred {
                 self.note_mirror(rel)?;
             }
+            let buf = self.sector_mut(self.fat_start(copy) + rel)?;
+            buf[at] = (buf[at] & keep) | set;
         }
         // Keep the in-memory copy in step rather than dropping it: an
         // allocation walk writes and re-reads the same entries constantly.
@@ -1153,9 +1194,18 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
         let cluster = found.ok_or(Error::NoSpace)?;
 
         let eoc = self.geom.kind.eoc_mark();
-        self.set_fat_entry(cluster, eoc)?;
-        if let Some(prev) = prev {
-            self.set_fat_entry(prev, cluster)?;
+        // A FAT12 entry can straddle sectors. Restore the entry even
+        // when a device failed halfway through the update.
+        if let Err(err) = self.set_fat_entry(cluster, eoc) {
+            self.set_fat_entry(cluster, 0)?;
+            return Err(err);
+        }
+        if let Some(prev) = prev
+            && let Err(err) = self.set_fat_entry(prev, cluster)
+        {
+            self.set_fat_entry(prev, eoc)?;
+            self.set_fat_entry(cluster, 0)?;
+            return Err(err);
         }
         self.next_free = if cluster >= last { 2 } else { cluster + 1 };
         if let Some(free) = self.free_count.as_mut() {
@@ -1173,9 +1223,17 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
     ) -> Result<u32, Error<D::Error>> {
         let cluster = self.alloc_cluster(prev)?;
         let first = self.geom.cluster_first_sector(cluster);
+        let zeros = [0; SECTOR];
         for i in 0..self.geom.sectors_per_cluster {
-            let buf = self.sector_mut(first + i)?;
-            buf.fill(0);
+            // Bypass the cache so a failing data sector cannot trap
+            // dirty bytes in the only buffer available for FAT repair.
+            if let Err(err) = self.write_sectors_direct(first + i, &zeros[..self.bps()]) {
+                Extension {
+                    first: Some((prev, cluster)),
+                }
+                .rollback(self)?;
+                return Err(err);
+            }
         }
         Ok(cluster)
     }
