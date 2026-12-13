@@ -38,7 +38,7 @@ mod tests;
 
 pub use checksum::{
     ChecksumAlgorithm, ChecksumHasher, ChecksumOptions, ChecksumScope, ImageChecksum,
-    image_checksum,
+    image_checksum, image_checksum_with_progress,
 };
 pub use convert::{
     ConvertOptions, ConvertReport, ImageKind, ResourcePolicy, check_conversion_paths, convert_image,

@@ -206,6 +206,28 @@ pub fn image_checksum(
     algorithm: ChecksumAlgorithm,
     opts: &ChecksumOptions,
 ) -> Result<ImageChecksum> {
+    image_checksum_with_progress(path, algorithm, opts, |_, _| true)
+}
+
+/// Like [`image_checksum`], calling `progress(bytes_hashed, total_bytes)`
+/// before hashing and after each chunk. The total is the size at open
+/// time and can be zero for a special file. Return `false` to stop with
+/// [`crate::Error::Cancelled`]. No partial checksum is returned.
+pub fn image_checksum_with_progress(
+    path: &Path,
+    algorithm: ChecksumAlgorithm,
+    opts: &ChecksumOptions,
+    mut progress: impl FnMut(u64, u64) -> bool,
+) -> Result<ImageChecksum> {
+    let mut check = |done, total| {
+        if progress(done, total) {
+            Ok(())
+        } else {
+            Err(crate::Error::Cancelled {
+                operation: "checksum",
+            })
+        }
+    };
     let mut h = ChecksumHasher::new(algorithm);
     let mut buf = vec![0u8; COPY_CHUNK];
     let mut bytes = 0u64;
@@ -213,11 +235,13 @@ pub fn image_checksum(
         ChecksumScope::LogicalSectors => {
             let mut dev = open_source(path, opts.password.as_deref())?;
             let total = dev.total_size();
+            check(0, total)?;
             while bytes < total {
                 let n = (total - bytes).min(buf.len() as u64) as usize;
                 dev.read_at(bytes, &mut buf[..n])?;
                 h.update(&buf[..n]);
                 bytes += n as u64;
+                check(bytes, total)?;
             }
         }
         ChecksumScope::StoredBytes => {
@@ -231,11 +255,13 @@ pub fn image_checksum(
             if super::is_udif(path)? {
                 let mut dev = crate::block::dmg::DmgBackend::open(path)?;
                 let total = dev.info().fork_length;
+                check(0, total)?;
                 while bytes < total {
                     let n = (total - bytes).min(buf.len() as u64) as usize;
                     dev.read_fork(bytes, &mut buf[..n])?;
                     h.update(&buf[..n]);
                     bytes += n as u64;
+                    check(bytes, total)?;
                 }
                 return Ok(ImageChecksum {
                     algorithm,
@@ -245,6 +271,8 @@ pub fn image_checksum(
                 });
             }
             let mut f = std::fs::File::open(path)?;
+            let total = f.metadata()?.len();
+            check(0, total)?;
             loop {
                 let n = f.read(&mut buf)?;
                 if n == 0 {
@@ -252,6 +280,7 @@ pub fn image_checksum(
                 }
                 h.update(&buf[..n]);
                 bytes += n as u64;
+                check(bytes, total)?;
             }
         }
     }

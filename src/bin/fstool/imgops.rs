@@ -27,6 +27,9 @@ pub struct ChecksumArgs {
     /// bytes).
     #[arg(long, value_name = "SCOPE", default_value = "logical")]
     pub scope: String,
+    /// Report bytes hashed and total bytes to stderr.
+    #[arg(long)]
+    pub progress: bool,
 }
 
 pub fn checksum_cmd(a: &ChecksumArgs, password: Option<&str>) -> fstool::Result<()> {
@@ -43,7 +46,19 @@ pub fn checksum_cmd(a: &ChecksumArgs, password: Option<&str>) -> fstool::Result<
         }
     };
     o.password = password.map(str::to_owned);
-    let c = fstool::block::imageops::image_checksum(&a.image, alg, &o)?;
+    crate::interrupt::install();
+    let mut last = None;
+    let c =
+        fstool::block::imageops::image_checksum_with_progress(&a.image, alg, &o, |done, total| {
+            if a.progress
+                && (done == total
+                    || last.is_none_or(|t: std::time::Instant| t.elapsed().as_millis() >= 250))
+            {
+                eprintln!("checksum {done}/{total} bytes");
+                last = Some(std::time::Instant::now());
+            }
+            !crate::interrupt::interrupted()
+        })?;
     let scope = match c.scope {
         ChecksumScope::LogicalSectors => "logical sectors",
         _ => "stored bytes",
