@@ -512,6 +512,35 @@ pub enum EntryKind {
 /// / `F2fs` / `Squashfs` / `Xfs` through the same `create_*` /
 /// `remove` / `list` / `read_file` / `flush` entry points.
 pub trait Filesystem {
+    /// Relocate a fragmented regular file into one free run. Check the
+    /// report's status for insufficient contiguous space. Other files and
+    /// directories are never moved. Close handles on this file first.
+    ///
+    /// FAT and exFAT implement this operation. The byte offset is relative
+    /// to the start of the filesystem, even when it lives in a partition.
+    fn straighten(
+        &mut self,
+        dev: &mut dyn crate::block::BlockDevice,
+        path: &Path,
+    ) -> crate::Result<super::StraightenReport> {
+        self.straighten_with(dev, path, &Default::default())
+    }
+
+    /// Like [`Self::straighten`], with an optional read-only dry run.
+    /// Flush pending edits first. Hold exclusive access for a move.
+    /// FAT and exFAT have no transaction log. After an I/O error during
+    /// relocation, remount and check the volume before further writes.
+    fn straighten_with(
+        &mut self,
+        _dev: &mut dyn crate::block::BlockDevice,
+        _path: &Path,
+        _opts: &super::StraightenOpts,
+    ) -> crate::Result<super::StraightenReport> {
+        Err(crate::Error::Unsupported(
+            "straighten requires FAT or exFAT".into(),
+        ))
+    }
+
     /// Create a regular file at `path` populated from `src` with metadata `meta`.
     fn create_file(
         &mut self,

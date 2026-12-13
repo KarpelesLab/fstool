@@ -430,6 +430,53 @@ pub enum AnyVolume<D: SectorDriver, const SECTOR: usize = 512, const BLOCK: usiz
     LittleFs(littlefs::Volume<SectorFlash<D, SECTOR>, BLOCK, SECTOR>),
 }
 
+impl<D: SectorDriver, const SECTOR: usize, const BLOCK: usize> super::Straighten
+    for AnyVolume<D, SECTOR, BLOCK>
+{
+    fn straighten_with(
+        &mut self,
+        path: &str,
+        opts: &crate::fs::StraightenOpts,
+    ) -> Result<crate::fs::StraightenReport, Self::Error> {
+        #[cfg(not(feature = "fat"))]
+        let _ = (path, opts);
+        match self {
+            #[cfg(feature = "fat")]
+            Self::Fat(vol) => {
+                super::Straighten::straighten_with(vol, path, opts).map_err(AnyError::Fat)
+            }
+            #[cfg(feature = "exfat")]
+            Self::Exfat(vol) => {
+                super::Straighten::straighten_with(vol, path, opts).map_err(AnyError::Exfat)
+            }
+            #[cfg(feature = "littlefs")]
+            Self::LittleFs(_) => Err(AnyError::LittleFs(littlefs::Error::Unsupported(
+                "straightening requires FAT or exFAT",
+            ))),
+        }
+    }
+}
+
+impl<D: SectorDriver, const SECTOR: usize, const BLOCK: usize> AnyVolume<D, SECTOR, BLOCK> {
+    /// Move a FAT or exFAT file into one contiguous run if necessary.
+    /// See [`Straighten`](super::Straighten) for handle and offset conventions.
+    pub fn straighten(
+        &mut self,
+        path: &str,
+    ) -> Result<crate::fs::StraightenReport, AnyError<D::Error>> {
+        super::Straighten::straighten(self, path)
+    }
+
+    /// Inspect or move a file. See [`Straighten::straighten_with`](super::Straighten::straighten_with).
+    pub fn straighten_with(
+        &mut self,
+        path: &str,
+        opts: &crate::fs::StraightenOpts,
+    ) -> Result<crate::fs::StraightenReport, AnyError<D::Error>> {
+        super::Straighten::straighten_with(self, path, opts)
+    }
+}
+
 /// A file open on an [`AnyVolume`].
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]

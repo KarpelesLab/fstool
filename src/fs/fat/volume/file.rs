@@ -19,7 +19,11 @@ impl<D: SectorDriver, const S: usize> Volume<D, S> {
     /// Read whole sectors straight into the caller's buffer, going around
     /// the one-sector cache (after writing it back if it covers any of
     /// them).
-    fn read_sectors_direct(&mut self, first: u32, buf: &mut [u8]) -> Result<(), Error<D::Error>> {
+    pub(super) fn read_sectors_direct(
+        &mut self,
+        first: u32,
+        buf: &mut [u8],
+    ) -> Result<(), Error<D::Error>> {
         let count = (buf.len() / self.bps()) as u32;
         // These two are the only paths that do not go through `load`, so
         // they carry its bounds check themselves: the `SectorDriver`
@@ -32,7 +36,11 @@ impl<D: SectorDriver, const S: usize> Volume<D, S> {
     }
 
     /// Write whole sectors straight from the caller's buffer.
-    fn write_sectors_direct(&mut self, first: u32, buf: &[u8]) -> Result<(), Error<D::Error>> {
+    pub(super) fn write_sectors_direct(
+        &mut self,
+        first: u32,
+        buf: &[u8],
+    ) -> Result<(), Error<D::Error>> {
         let count = (buf.len() / self.bps()) as u32;
         self.check_range(first, count)?;
         self.invalidate(first, count)?;

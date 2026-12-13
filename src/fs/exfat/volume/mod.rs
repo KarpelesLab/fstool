@@ -110,6 +110,7 @@ mod dir;
 mod entry;
 mod file;
 mod format;
+mod straighten;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -281,6 +282,8 @@ pub struct Geometry {
     fat_start: u32,
     /// Sectors in one FAT.
     fat_sectors: u32,
+    /// TexFAT keeps two tables and bitmaps, switched transactionally.
+    number_of_fats: u8,
     /// Which FAT copy is active (VolumeFlags bit 0).
     active_fat: u8,
     /// Volume-relative sector where cluster 2 starts.
@@ -592,6 +595,7 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
             serial: boot.volume_serial_number,
             fat_start: boot.fat_offset,
             fat_sectors: boot.fat_length,
+            number_of_fats: boot.number_of_fats,
             // VolumeFlags bit 0 selects the FAT in use; a volume with one
             // FAT always uses the first.
             active_fat: if boot.number_of_fats > 1 {

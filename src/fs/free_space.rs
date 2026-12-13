@@ -874,9 +874,9 @@ mod tests {
         let mut fs = crate::fs::fat::Fat32::open(&mut dev).unwrap();
         fs.create_file(
             &mut dev,
-            std::path::Path::new("/big"),
+            crate::path::Path::new("/big"),
             crate::fs::FileSource::Reader {
-                reader: Box::new(std::io::Cursor::new(data.clone())),
+                reader: alloc::boxed::Box::new(crate::io::Cursor::new(data.clone())),
                 len: data.len() as u64,
             },
             crate::fs::FileMeta::default(),

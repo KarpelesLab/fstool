@@ -50,6 +50,8 @@
 //! operation on a handle takes the volume back.
 //!
 //! * [`Volume`] — paths, directories, opening files, space, unmounting.
+//! * [`Straighten`] — inspect or move a FAT or exFAT file into one run of
+//!   consecutive clusters.
 //! * [`VolumeFile`] — reading, writing, seeking and resizing an open file.
 //! * [`VolumeDirIter`] — a lending iterator: an [`Entry`]'s name borrows the
 //!   iterator, so a listing is `while let`, not `for`.
@@ -368,6 +370,45 @@ pub trait Volume: Sized {
 
     /// Flush and hand the device back.
     fn unmount(self) -> Result<Self::Device, Self::Error>;
+}
+
+/// Inspect or move a file into one run of consecutive clusters.
+///
+/// Implemented for the FAT and exFAT drivers and for [`AnyVolume`]. An
+/// [`AnyVolume`] holding littlefs reports [`ErrorKind::Unsupported`].
+///
+/// Flush the volume before a dry run. Flush and discard all handles to the
+/// file before moving it. Open it again afterwards, since an old handle may
+/// refer to the original clusters. Use exclusive access. An interrupted
+/// move can leave allocated clusters behind.
+/// Reported byte offsets start at the volume. For a partition, add
+/// [`Found::start_lba`] times the device's sector size to locate the data
+/// on the whole medium.
+///
+/// ```no_run
+/// use fstool::fs::volume::Straighten;
+/// use fstool::fs::{StraightenReport, StraightenOpts};
+///
+/// fn preview<V: Straighten>(vol: &mut V) -> Result<StraightenReport, V::Error> {
+///     vol.straighten_with("/boot.bin", &StraightenOpts { dry_run: true })
+/// }
+/// ```
+pub trait Straighten: Volume {
+    /// Inspect the file and, if necessary, move it to a contiguous free run.
+    /// Call [`StraightenReport::contiguous_range`](crate::fs::StraightenReport::contiguous_range)
+    /// to get the resulting file range. A missing run is reported as
+    /// [`NoSpace`](crate::fs::StraightenStatus::NoSpace).
+    fn straighten(&mut self, path: &str) -> Result<crate::fs::StraightenReport, Self::Error> {
+        self.straighten_with(path, &Default::default())
+    }
+
+    /// Like [`straighten`](Self::straighten), with an optional dry run that
+    /// reports the proposed location without changing the file.
+    fn straighten_with(
+        &mut self,
+        path: &str,
+        opts: &crate::fs::StraightenOpts,
+    ) -> Result<crate::fs::StraightenReport, Self::Error>;
 }
 
 /// An open file on a `V`.

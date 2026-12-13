@@ -90,6 +90,7 @@ mod boot;
 mod dir;
 mod file;
 mod format;
+mod straighten;
 
 pub use boot::{Geometry, MAX_SECTOR_SIZE, MIN_SECTOR_SIZE};
 pub use dir::{DirEntry, DirIter};
@@ -1287,14 +1288,22 @@ impl<D: SectorDriver, const SECTOR: usize> Volume<D, SECTOR> {
         let free = self.free_count.unwrap_or(u32::MAX);
         let next = self.next_free;
         let sector = self.geom.fs_info_sector;
-        let buf = self.sector_mut(sector)?;
-        // Only rewrite the two counters, and only if the signatures are
-        // there: an unrecognised FSInfo is left exactly as found.
-        let lead = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-        let struc = u32::from_le_bytes([buf[484], buf[485], buf[486], buf[487]]);
-        if lead == 0x4161_5252 && struc == 0x6141_7272 {
-            buf[488..492].copy_from_slice(&free.to_le_bytes());
-            buf[492..496].copy_from_slice(&next.to_le_bytes());
+        let boot = self.sector(0)?;
+        let backup = u32::from(u16::from_le_bytes([boot[50], boot[51]]));
+        let other = (backup != 0 && backup + sector < self.geom.reserved_sectors)
+            .then_some(backup + sector);
+        for slot in core::iter::once(sector).chain(other) {
+            // Update only the counters of recognizable FSInfo sectors,
+            // including the optional copy in the backup boot region.
+            let buf = self.sector(slot)?;
+            if buf[..4] == 0x4161_5252u32.to_le_bytes()
+                && buf[484..488] == 0x6141_7272u32.to_le_bytes()
+                && buf[508..512] == 0xAA55_0000u32.to_le_bytes()
+            {
+                let buf = self.sector_mut(slot)?;
+                buf[488..492].copy_from_slice(&free.to_le_bytes());
+                buf[492..496].copy_from_slice(&next.to_le_bytes());
+            }
         }
         self.fsinfo_dirty = false;
         Ok(())

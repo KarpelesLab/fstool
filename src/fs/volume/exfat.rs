@@ -32,6 +32,16 @@ impl<E> VolumeError for Error<E> {
     }
 }
 
+impl<D: SectorDriver, const S: usize> super::Straighten for Exfat<D, S> {
+    fn straighten_with(
+        &mut self,
+        path: &str,
+        opts: &crate::fs::StraightenOpts,
+    ) -> Result<crate::fs::StraightenReport, Self::Error> {
+        Exfat::straighten_with(self, path, opts)
+    }
+}
+
 impl<D: SectorDriver, const S: usize> Volume for Exfat<D, S> {
     type Error = Error<D::Error>;
     type Device = D;

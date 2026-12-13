@@ -1785,6 +1785,57 @@ impl Exfat {
 /// `Unsupported`. The caller must call `flush` to persist FAT + bitmap
 /// changes before dropping the volume.
 impl crate::fs::Filesystem for Exfat {
+    fn straighten_with(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &crate::path::Path,
+        opts: &crate::fs::StraightenOpts,
+    ) -> Result<crate::fs::StraightenReport> {
+        use super::{Error, Volume};
+        use crate::fs::{StraightenStatus, straighten::Sectors};
+
+        let path = path
+            .to_str()
+            .ok_or_else(|| crate::Error::InvalidArgument("exfat: non-UTF-8 path".into()))?;
+        // The driver operates on disk. Make any pending hosted edits visible
+        // first, but never allow a read-only probe to write on their behalf.
+        if self.fat_dirty
+            || self.bitmap_dirty
+            || !self.dir_batch.is_empty()
+            || !self.dir_len_patches.is_empty()
+        {
+            if opts.dry_run {
+                return Err(crate::Error::InvalidArgument(
+                    "exfat: flush pending edits before a dry run".into(),
+                ));
+            }
+            self.flush(dev)?;
+        }
+        let sectors = Sectors::new(dev, self.boot.bytes_per_sector());
+        let result =
+            Volume::<_, 4096>::mount(sectors).and_then(|mut vol| vol.straighten_with(path, opts));
+        let refresh = match &result {
+            Ok(r) => r.status == StraightenStatus::Moved,
+            Err(_) => true,
+        };
+        if !opts.dry_run && refresh {
+            // Reload even after an interrupted move. If reloading fails,
+            // prevent subsequent allocations against the stale bitmap.
+            self.bitmap.clear();
+            *self = Self::open(dev)?;
+        }
+        result.map_err(|e| match e {
+            Error::Io(err) => err,
+            Error::Unsupported(_) => crate::Error::Unsupported(format!("exfat: {e}")),
+            Error::NotFound
+            | Error::NotADirectory
+            | Error::IsADirectory
+            | Error::InvalidName
+            | Error::InvalidPath => crate::Error::InvalidArgument(format!("exfat: {path}: {e}")),
+            _ => crate::Error::InvalidImage(format!("exfat: {e}")),
+        })
+    }
+
     fn create_file(
         &mut self,
         dev: &mut dyn BlockDevice,

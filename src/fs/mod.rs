@@ -25,6 +25,8 @@ pub use api::*;
 // configuration.
 mod statfs;
 pub use statfs::StatFs;
+mod straighten;
+pub use straighten::{StraightenOpts, StraightenReport, StraightenStatus};
 
 #[cfg(all(feature = "alloc", feature = "affs"))]
 pub mod affs;

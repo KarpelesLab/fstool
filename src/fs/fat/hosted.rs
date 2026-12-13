@@ -354,6 +354,8 @@ pub(super) fn extents(
 pub struct Fat32 {
     boot: BootSector,
     fat: Fat,
+    /// FAT32 with mirroring disabled uses only the selected copy.
+    active_fat: Option<u8>,
     /// Cluster to hand out next from the free pool.
     next_free: u32,
     /// Pending child directory entries keyed by parent directory start
@@ -575,6 +577,7 @@ impl Fat32 {
         let mut fs = Self {
             boot,
             fat,
+            active_fat: None,
             // FAT32 spends cluster 2 on the root directory; FAT12/16 keep
             // the root out of the data area entirely, so cluster 2 is free.
             next_free: if kind == FatKind::Fat32 { 3 } else { 2 },
@@ -808,7 +811,10 @@ impl Fat32 {
         if !self.fat.is_dirty() {
             return Ok(());
         }
-        let boot_bytes = self.boot.encode();
+        let mut boot_bytes = self.boot.encode();
+        if let Some(active) = self.active_fat {
+            boot_bytes[40] = 0x80 | active;
+        }
         dev.write_at(0, &boot_bytes)?;
 
         if self.boot.kind == FatKind::Fat32 {
@@ -843,10 +849,11 @@ impl Fat32 {
 
         // Only the sectors of the table that changed since the last write
         // go out (the whole table for a freshly formatted volume) — to
-        // every copy, so the mirrors stay identical.
+        // every live copy, leaving inactive FAT32 tables untouched.
         for (start, end) in self.fat.dirty_byte_ranges() {
             let bytes = self.fat.encode_range(start, end);
-            for i in 0..self.boot.num_fats as u32 {
+            let copies = self.active_fat.map_or(0..self.boot.num_fats, |n| n..n + 1);
+            for i in copies {
                 let off = (self.boot.reserved_sector_count as u64
                     + i as u64 * self.boot.fat_size as u64)
                     * SECTOR as u64;
@@ -1180,11 +1187,25 @@ impl Fat32 {
                 kind.as_str()
             )));
         }
-        // Read the first FAT copy. `fat_size` is now bounded by the volume,
+        // Read the same active FAT as the sector driver. Otherwise a
+        // post-relocation reopen could see the old, inactive chain.
+        let active_fat = if kind == FatKind::Fat32 && bs[40] & 0x80 != 0 {
+            let active = bs[40] & 0x0f;
+            if active >= boot.num_fats {
+                return Err(crate::Error::InvalidImage(
+                    "FAT32: invalid active FAT".into(),
+                ));
+            }
+            Some(active)
+        } else {
+            None
+        };
+        // `fat_size` is now bounded by the volume,
         // which is bounded by the device, so this allocation is safe.
         let fat_bytes_len = boot.fat_size as u64 * SECTOR as u64;
         let mut fat_bytes = vec![0u8; fat_bytes_len as usize];
-        let fat_off = boot.reserved_sector_count as u64 * SECTOR as u64;
+        let fat_off = boot.reserved_sector_count as u64 * SECTOR as u64
+            + u64::from(active_fat.unwrap_or(0)) * fat_bytes_len;
         dev.read_at(fat_off, &mut fat_bytes)?;
         let fat = Fat::decode(kind, &fat_bytes);
         // For an opened volume we don't track a free-pool cursor; set it
@@ -1193,6 +1214,7 @@ impl Fat32 {
         Ok(Self {
             boot,
             fat,
+            active_fat,
             next_free,
             dir_batch: DirBatch::new(DEFAULT_CAPACITY),
             pending_names: BTreeMap::new(),
@@ -1607,6 +1629,51 @@ impl crate::fs::FilesystemFactory for Fat32 {
 }
 
 impl crate::fs::Filesystem for Fat32 {
+    fn straighten_with(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &Path,
+        opts: &crate::fs::StraightenOpts,
+    ) -> Result<crate::fs::StraightenReport> {
+        use super::{Error as DriverError, Volume};
+        use crate::fs::StraightenStatus;
+        use crate::fs::straighten::Sectors;
+
+        let path = path
+            .to_str()
+            .ok_or_else(|| crate::Error::InvalidArgument("FAT: non-UTF-8 path".into()))?;
+        if self.fat.is_dirty() || !self.dir_batch.is_empty() {
+            if opts.dry_run {
+                return Err(crate::Error::InvalidArgument(
+                    "FAT: flush pending edits before a dry run".into(),
+                ));
+            }
+            self.flush(dev)?;
+            dev.sync()?;
+        }
+
+        let result = {
+            let sectors = Sectors::new(dev, u32::from(self.boot.bytes_per_sector));
+            Volume::<_, 512>::mount(sectors)
+                .and_then(|mut volume| volume.straighten_with(&path.replace('\\', "/"), opts))
+        };
+        // The sector driver has its own FAT and directory caches. Reopen
+        // before any hosted allocation can reuse a newly moved cluster.
+        let refresh = match &result {
+            Ok(r) => r.status == StraightenStatus::Moved,
+            Err(_) => true,
+        };
+        if !opts.dry_run && refresh {
+            *self = Self::open(dev)?;
+        }
+        result.map_err(|e| match e {
+            DriverError::Io(err) => err,
+            DriverError::CorruptChain => crate::Error::InvalidImage(format!("FAT: {e}")),
+            DriverError::Unsupported(_) => crate::Error::Unsupported(format!("FAT: {e}")),
+            _ => crate::Error::InvalidArgument(format!("FAT: {e}")),
+        })
+    }
+
     fn create_file(
         &mut self,
         dev: &mut dyn BlockDevice,

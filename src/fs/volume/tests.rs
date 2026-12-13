@@ -316,6 +316,87 @@ fn mount_recognises_each_filesystem_and_the_workout_passes_through_it() {
     }
 }
 
+#[cfg(feature = "fat")]
+fn straighten_partition(how: FormatAs<'_>) {
+    use crate::fs::{StraightenOpts, StraightenReport, StraightenStatus};
+
+    fn preview<V: Straighten>(vol: &mut V) -> Result<StraightenReport, V::Error> {
+        vol.straighten_with("/boot.bin", &StraightenOpts { dry_run: true })
+    }
+
+    const START: u32 = 2048;
+    const SECTORS: u32 = 70_000; // Enough for FAT32 with 512-byte clusters.
+    let mut card = Card::blank((START + SECTORS) as usize);
+    write_mbr(&mut card, &[(0x0c, START, SECTORS)]);
+    let mut vol = format::<_, 512, 4096>(card, START.into(), SECTORS.into(), how).unwrap();
+    assert_eq!(preview(&mut vol).unwrap_err().kind(), ErrorKind::NotFound);
+    let unit = vol.statfs().unwrap().block_size as usize;
+    let data: Vec<_> = (0..unit + 37).map(|i| (i % 251) as u8).collect();
+    {
+        let mut file = vol.create_file("/boot.bin").unwrap();
+        file.write_all(&mut vol, &data[..unit]).unwrap();
+        file.flush(&mut vol).unwrap();
+        let mut other = vol.create_file("/keep.bin").unwrap();
+        other.write_all(&mut vol, b"keep").unwrap();
+        other.flush(&mut vol).unwrap();
+        file.write_all(&mut vol, &data[unit..]).unwrap();
+        file.flush(&mut vol).unwrap();
+    }
+    let plan = preview(&mut vol).unwrap();
+    assert_eq!(plan.status, StraightenStatus::WouldMove);
+    assert_eq!(plan.contiguous_range(), None);
+    assert_eq!((plan.clusters, plan.fragments), (2, 2));
+    assert_eq!(read_all(&mut vol, "/boot.bin"), data);
+
+    let moved = vol.straighten("/boot.bin").unwrap();
+    assert_eq!(moved.status, StraightenStatus::Moved);
+    assert_eq!(moved.fragments, 2);
+    assert_ne!(moved.offset, moved.original_offset);
+    let range = moved.contiguous_range().unwrap();
+    let card = vol.unmount().unwrap();
+    let base = START as usize * 512;
+    assert_eq!(
+        &card.0[base + range.start as usize..base + range.end as usize],
+        &data
+    );
+
+    let mut vol = mount::<_, 512, 4096>(card).unwrap();
+    let after = vol
+        .straighten_with("/boot.bin", &Default::default())
+        .unwrap();
+    assert_eq!(after.status, StraightenStatus::AlreadyContiguous);
+    assert_eq!(after.contiguous_range(), Some(range));
+    assert_eq!(read_all(&mut vol, "/boot.bin"), data);
+    assert_eq!(read_all(&mut vol, "/keep.bin"), b"keep");
+}
+
+#[test]
+#[cfg(feature = "fat")]
+fn straighten_fat32_on_a_partition() {
+    straighten_partition(FormatAs::Fat(crate::fs::fat::FormatOpts {
+        kind: Some(crate::fs::fat::FatKind::Fat32),
+        ..Default::default()
+    }));
+}
+
+#[test]
+#[cfg(feature = "exfat")]
+fn straighten_exfat_on_a_partition() {
+    straighten_partition(FormatAs::Exfat(Default::default()));
+}
+
+#[test]
+#[cfg(feature = "littlefs")]
+fn straighten_is_unsupported_on_littlefs() {
+    let mut card = Card::blank(VOL_SECTORS as usize);
+    lay_out_littlefs(&mut card, 0, 1024);
+    let mut vol = mount::<_, 512, 4096>(card).unwrap();
+    assert_eq!(
+        vol.straighten("/boot.bin").unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+}
+
 #[test]
 fn a_blank_card_holds_nothing_and_says_so() {
     let mut card = Card::blank(4096);
