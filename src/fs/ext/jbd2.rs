@@ -1275,6 +1275,14 @@ pub(crate) fn replay_journal_from(
     }
 
     if replayed {
+        // Every replayed block must be on disk before the journal stops
+        // pointing at it: once the clean mark is durable nothing replays
+        // those blocks again, so a crash that kept the mark but lost a
+        // home write would lose that write for good. The kernel's
+        // `jbd2_journal_recover` ends with the same flush. It is the
+        // filesystem device that needs it; an external journal is
+        // flushed separately below.
+        dev.sync()?;
         // Mark the journal clean: s_start = 0, s_sequence = next-expected
         // tid (so the next mutation reuses a fresh sequence). Clear the
         // FS-level INCOMPAT_RECOVER if it was set (we have, in fact, done
@@ -1283,6 +1291,12 @@ pub(crate) fn replay_journal_from(
         set_start(&mut jsb_new, 0);
         set_sequence(&mut jsb_new, expected_tid);
         jt.write_block(ext, dev, sb_idx, &jsb_new)?;
+        // And the clean mark is durable before the log is reused: the
+        // next commit overwrites it from `s_first`, and a crash that kept
+        // the old `s_start` would then replay a damaged log over blocks
+        // already home. The kernel writes it with `REQ_FUA`
+        // (`journal_reset`) for the same reason.
+        jt.sync(dev)?;
     }
     Ok(replayed)
 }
@@ -2137,6 +2151,99 @@ mod revoke_tests {
         // block) plus the journal superblock.
         assert!(reads <= 12, "replay issued {reads} reads");
         assert!(writes <= 4, "replay issued {writes} writes");
+    }
+
+    /// Forwards to a [`MemoryBackend`], recording each positional write
+    /// (by its first block) and each `sync`, in order.
+    struct OrderLog {
+        inner: MemoryBackend,
+        bs: u64,
+        log: Vec<String>,
+    }
+
+    impl crate::io::Read for OrderLog {
+        fn read(&mut self, buf: &mut [u8]) -> crate::io::Result<usize> {
+            crate::io::Read::read(&mut self.inner, buf)
+        }
+    }
+
+    impl crate::io::Write for OrderLog {
+        fn write(&mut self, buf: &[u8]) -> crate::io::Result<usize> {
+            self.log.push("stream write".into());
+            crate::io::Write::write(&mut self.inner, buf)
+        }
+        fn flush(&mut self) -> crate::io::Result<()> {
+            crate::io::Write::flush(&mut self.inner)
+        }
+    }
+
+    impl crate::io::Seek for OrderLog {
+        fn seek(&mut self, pos: crate::io::SeekFrom) -> crate::io::Result<u64> {
+            crate::io::Seek::seek(&mut self.inner, pos)
+        }
+    }
+
+    impl BlockDevice for OrderLog {
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+        fn total_size(&self) -> u64 {
+            self.inner.total_size()
+        }
+        fn sync(&mut self) -> Result<()> {
+            self.log.push("sync".into());
+            self.inner.sync()
+        }
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
+            self.log.push(format!("write {}", offset / self.bs));
+            self.inner.write_at(offset, buf)
+        }
+    }
+
+    /// Replay flushes the filesystem device after writing the replayed
+    /// blocks home and before marking the log clean, then flushes the
+    /// clean mark. Without the first flush a crash can make the clean
+    /// mark durable while a home write is still lost, and the next open
+    /// sees a clean log with nothing to replay.
+    #[test]
+    fn replay_flushes_home_blocks_before_marking_the_log_clean() {
+        let mut h = harness();
+        h.set_fs_block(TARGET, 0x55);
+        h.set_fs_block(UNTOUCHED, 0x55);
+        let (a, b) = (fill(&h, 0xAA), fill(&h, 0xBB));
+        let blocks = vec![(TARGET as u32, a), (UNTOUCHED as u32, b)];
+        log(&mut h, &[(100, 1, blocks)]);
+        let jinode = h.journal_inode;
+        let jsb_block = h.ext.file_block(&mut h.dev, &jinode, 0).unwrap() as u64;
+
+        let inner = std::mem::replace(&mut h.dev, MemoryBackend::new(0));
+        let mut dev = OrderLog {
+            inner,
+            bs: h.bs as u64,
+            log: Vec::new(),
+        };
+        assert!(replay_journal(&h.ext, &mut dev).unwrap());
+        let order = std::mem::take(&mut dev.log);
+        h.dev = dev.inner;
+
+        // TARGET and UNTOUCHED are consecutive: one merged home write.
+        assert_eq!(
+            order,
+            [
+                format!("write {TARGET}"),
+                "sync".to_string(),
+                format!("write {jsb_block}"),
+                "sync".to_string(),
+            ],
+            "home writes, flush, clean mark, flush"
+        );
+        assert_eq!(h.fs_block(TARGET)[0], 0xAA);
+        assert_eq!(h.fs_block(UNTOUCHED)[0], 0xBB);
+        let jsb = jsb_now(&mut h);
+        assert_eq!((jsb.start, jsb.sequence), (0, 101));
     }
 
     #[test]
