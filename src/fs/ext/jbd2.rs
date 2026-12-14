@@ -1311,17 +1311,15 @@ pub(crate) fn parse_descriptor_tags(
 ) -> Result<(Vec<ParsedTag>, usize)> {
     let mut out = Vec::new();
     let mut off = 12usize;
-    let mut first = true;
     // Stop when a whole tag no longer fits, exactly as the kernel does —
     // a short trailing slot is the end of the array, not a corrupt journal.
+    // Nothing else ends the walk but `LAST_TAG`: a first tag for block 0
+    // with no flags is a real tag (the kernel logs block 0, which holds
+    // the superblock on a 4 KiB volume), as in the kernel's `count_tags`.
     let limit = descriptor_payload_len(block_size, feature_incompat).min(buf.len());
     let tag_bytes = journal_tag_bytes(feature_incompat);
     while off + tag_bytes <= limit {
         let (fs_block, flags, sz) = decode_tag(&buf[off..], feature_incompat)?;
-        if fs_block == 0 && flags == 0 && first {
-            // Empty descriptor — bail.
-            break;
-        }
         let csum = if feature_incompat & JBD2_FEATURE_INCOMPAT_CSUM_V3 != 0 {
             // journal_block_tag3_t: {blocknr, flags, blocknr_high, checksum}.
             u32::from_be_bytes(buf[off + 12..off + 16].try_into().unwrap())
@@ -1337,7 +1335,6 @@ pub(crate) fn parse_descriptor_tags(
             csum,
         });
         off += sz;
-        first = false;
         if flags & JBD2_FLAG_LAST_TAG != 0 {
             break;
         }
@@ -2290,6 +2287,36 @@ mod revoke_tests {
         assert_eq!(JournalSuperblock::decode(&sb).unwrap().start, 0);
         assert_eq!(JournalSuperblock::decode(&sb).unwrap().sequence, 102);
         LogFormat::check(&sb).expect("the reset superblock keeps a valid checksum");
+    }
+
+    /// A transaction whose first logged block is filesystem block 0 (the
+    /// kernel logs it: on a 4 KiB volume it holds the superblock) starts
+    /// its descriptor with a tag for block 0 and no flags. That is a tag
+    /// like any other: the transaction and the ones after it replay.
+    #[test]
+    fn a_first_tag_for_block_zero_is_replayed() {
+        let mut h = harness();
+        set_format(&mut h, 0, V3);
+        h.set_fs_block(TARGET, 0x55);
+        h.set_fs_block(UNTOUCHED, 0x55);
+        let (z, a, b) = (fill(&h, 0x11), fill(&h, 0xAA), fill(&h, 0xBB));
+        let placed = log(
+            &mut h,
+            &[
+                (100, 1, vec![(0, z.clone()), (TARGET as u32, a)]),
+                (101, 2, vec![(UNTOUCHED as u32, b)]),
+            ],
+        );
+        let desc = get(&mut h, placed[0].desc);
+        let (first_block, first_flags, _) = decode_tag(&desc[12..], V3).unwrap();
+        assert_eq!((first_block, first_flags), (0, 0));
+
+        assert!(replay(&mut h).unwrap());
+        assert_eq!(h.fs_block(0), z);
+        assert_eq!(h.fs_block(TARGET)[0], 0xAA);
+        assert_eq!(h.fs_block(UNTOUCHED)[0], 0xBB);
+        let jsb = jsb_now(&mut h);
+        assert_eq!((jsb.start, jsb.sequence), (0, 102));
     }
 
     /// A payload that starts with the JBD2 magic is escaped in the log,
