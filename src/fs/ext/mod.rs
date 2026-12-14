@@ -2917,6 +2917,9 @@ impl Ext {
                 jsb.blocksize
             )));
         }
+        // The transaction goes at `s_first` and must fit `s_first..s_maxlen`
+        // (below); both have to describe a ring inside the journal.
+        jsb.check_ring(journal_inode.file_size() / bs as u64)?;
         // `s_start != 0` means the log holds committed transactions that
         // have not been checkpointed to their home blocks — the image
         // crashed, or was detached mid-commit. We lay our transaction

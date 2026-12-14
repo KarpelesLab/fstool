@@ -379,6 +379,32 @@ impl JournalSuperblock {
             uuid,
         })
     }
+
+    /// Check the log ring against a journal `journal_blocks` long before
+    /// anything walks it, as the kernel's `journal_check_superblock` and
+    /// `journal_reset` do: `s_maxlen` may not exceed the journal ("journal
+    /// file too short"), `s_first` may not be 0, the superblock's own
+    /// block ("Invalid start block of journal"), and the ring must not be
+    /// empty, `s_first` at or past `s_maxlen` ("Journal too short").
+    /// The ring is `s_first..s_maxlen` (see [`ring_next`]); without this
+    /// a transaction could start on the journal superblock, a ring could
+    /// wrap onto it, or run past the journal into blocks it does not own.
+    pub(crate) fn check_ring(&self, journal_blocks: u64) -> Result<()> {
+        if self.maxlen as u64 > journal_blocks {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: journal superblock claims {} blocks (s_maxlen) but the journal has \
+                 {journal_blocks}",
+                self.maxlen
+            )));
+        }
+        if self.first == 0 || self.first >= self.maxlen {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: journal log start s_first = {} is outside the ring (1..{})",
+                self.first, self.maxlen
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Encode a 12-byte journal block header.
@@ -986,6 +1012,10 @@ pub(crate) fn replay_journal_from(
         )));
     }
     let fmt = LogFormat::check(&jsb_buf)?;
+    // The internal journal's ring must lie inside the journal inode.
+    if let JournalTarget::Inode(inode) = &*jt {
+        jsb.check_ring(inode.file_size() / bs as u64)?;
+    }
 
     // -- pass 1: scan ---------------------------------------------------
     //
@@ -2579,5 +2609,85 @@ mod revoke_tests {
         );
         assert_eq!(h.fs_block(TARGET)[0], 0x55);
         assert_eq!(h.fs_block(UNTOUCHED)[0], 0x55);
+    }
+
+    // ── ring bounds in the journal superblock ──
+
+    /// Store `v` in the journal superblock field at `off` (big-endian).
+    fn put_jsb(h: &mut Harness, off: usize, v: u32) {
+        let mut sb = h.jsb_buf.clone();
+        sb[off..off + 4].copy_from_slice(&v.to_be_bytes());
+        h.put(0, &sb);
+    }
+
+    /// A flush with something to commit is refused, and writes nothing.
+    fn assert_flush_refused_without_writing(h: &mut Harness) {
+        let mut ext = Ext::open(&mut h.dev).unwrap();
+        ext.add_file_to_streaming(
+            &mut h.dev,
+            crate::fs::ext::constants::INO_ROOT_DIR,
+            b"f",
+            &mut std::io::Cursor::new(b"data".to_vec()),
+            4,
+            crate::fs::FileMeta::default(),
+        )
+        .unwrap();
+        let mut before = h.dev.clone();
+        let err = ext.flush(&mut h.dev).unwrap_err();
+        assert!(matches!(err, crate::Error::InvalidImage(_)), "{err:?}");
+        assert_same_bytes(&mut before, &mut h.dev, "the refused flush wrote");
+    }
+
+    fn assert_same_bytes(a: &mut MemoryBackend, b: &mut MemoryBackend, why: &str) {
+        let mut x = vec![0u8; a.total_size() as usize];
+        let mut y = vec![0u8; b.total_size() as usize];
+        a.read_at(0, &mut x).unwrap();
+        b.read_at(0, &mut y).unwrap();
+        assert!(x == y, "{why}");
+    }
+
+    /// `s_first = 0` puts the log on the journal superblock: the commit
+    /// used to write its descriptor over it.
+    #[test]
+    fn a_log_starting_on_the_journal_superblock_is_refused() {
+        let mut h = harness();
+        put_jsb(&mut h, JSB_OFF_FIRST, 0);
+        assert_flush_refused_without_writing(&mut h);
+    }
+
+    /// `s_first = s_maxlen` leaves an empty ring: the commit used to find
+    /// no room in it and write the update straight to its home blocks,
+    /// with no journal protection.
+    #[test]
+    fn a_log_starting_past_its_ring_is_refused() {
+        let mut h = harness();
+        let maxlen = h.jsb.maxlen;
+        put_jsb(&mut h, JSB_OFF_FIRST, maxlen);
+        assert_flush_refused_without_writing(&mut h);
+    }
+
+    /// `s_maxlen` one block longer than the journal inode: the ring would
+    /// run past the journal. Linux refuses it ("journal file too short").
+    #[test]
+    fn a_ring_longer_than_the_journal_is_refused() {
+        let mut h = harness();
+        let len = (h.journal_inode.file_size() / h.bs as u64) as u32;
+        assert_eq!(h.jsb.maxlen, len);
+        put_jsb(&mut h, JSB_OFF_MAXLEN, len + 1);
+        assert_flush_refused_without_writing(&mut h);
+    }
+
+    /// Replay checks the ring before walking a dirty log.
+    #[test]
+    fn replay_refuses_a_log_starting_on_the_journal_superblock() {
+        let mut h = harness();
+        h.arm(h.jsb.first, h.jsb.sequence);
+        let mut sb = read_journal_block(&h.ext, &mut h.dev, &h.journal_inode, 0).unwrap();
+        sb[JSB_OFF_FIRST..JSB_OFF_FIRST + 4].copy_from_slice(&0u32.to_be_bytes());
+        h.put(0, &sb);
+        let mut before = h.dev.clone();
+        let err = replay(&mut h).unwrap_err();
+        assert!(matches!(err, crate::Error::InvalidImage(_)), "{err:?}");
+        assert_same_bytes(&mut before, &mut h.dev, "the refused replay wrote");
     }
 }
