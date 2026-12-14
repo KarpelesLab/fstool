@@ -1008,6 +1008,8 @@ impl Ext {
     /// completed, even if we haven't yet flushed that back to the
     /// on-disk SB (callers writing back to the source should issue a
     /// fresh flush; read-only consumers won't notice the difference).
+    /// `INCOMPAT_RECOVER` set over a clean internal log is cleared from
+    /// the in-memory superblock the same way, and `false` is returned.
     pub fn replay_pending_journal(&mut self, dev: &mut dyn BlockDevice) -> Result<bool> {
         if self.sb.feature_compat & constants::feature::COMPAT_HAS_JOURNAL == 0 {
             return Ok(false);
@@ -1035,7 +1037,16 @@ impl Ext {
             }
             false
         } else {
-            jbd2::replay_journal(self, dev)?
+            let replayed = jbd2::replay_journal(self, dev)?;
+            // A crash after the internal commit's clean mark and before
+            // its final superblock write leaves `needs_recovery` over a
+            // clean log. There is nothing to replay (the kernel's recovery
+            // returns early there too), so recovery is complete: drop the
+            // flag, and the next superblock write clears it.
+            if !replayed && self.needs_recovery() && jbd2::internal_log_is_clean(self, dev)? {
+                self.sb.feature_incompat &= !constants::feature::INCOMPAT_RECOVER;
+            }
+            replayed
         };
         if replayed {
             self.reload_groups_from_disk(dev)?;
@@ -2996,15 +3007,27 @@ impl Ext {
         dev.write_at(jsb_phys as u64 * bs as u64, &jsb_buf)?;
         dev.sync()?;
 
+        // Before touching any home block, flag the image as needing
+        // recovery, as the external-journal commit does: the kernel
+        // replays a dirty log only when `needs_recovery` is set (without
+        // it, it wipes the log), and `fstool settle` and read-only opens
+        // look at the same flag. A crash in the checkpoint below would
+        // otherwise leave its half-written blocks with the log that
+        // repairs them thrown away.
+        self.set_on_disk_recover_flag(dev)?;
+        dev.sync()?;
+
         // Checkpoint: write each block image to its FS-home location.
         write_block_images(dev, images, bs)?;
         dev.sync()?;
 
         // Mark the journal clean: s_start = 0, s_sequence = tid + 1. A
-        // future open sees a clean journal and skips replay.
+        // future open sees a clean journal and skips replay. The caller's
+        // superblock write clears `needs_recovery`.
         jbd2::set_start(&mut jsb_buf, 0);
         jbd2::set_sequence(&mut jsb_buf, tid.wrapping_add(1));
         dev.write_at(jsb_phys as u64 * bs as u64, &jsb_buf)?;
+        self.sb.feature_incompat &= !constants::feature::INCOMPAT_RECOVER;
         Ok(())
     }
 
@@ -7638,6 +7661,165 @@ mod tests {
             .expect("read jsb");
         let s_start_after = u32::from_be_bytes(jsb_after[28..32].try_into().unwrap());
         assert_eq!(s_start_after, 0, "journal SB s_start must be cleared");
+    }
+
+    /// The kernel replays an internal journal only when the superblock
+    /// carries `needs_recovery`; with the flag clear, `ext4_load_journal`
+    /// wipes a dirty log instead. So a crash anywhere between the first
+    /// checkpoint write and the clean mark must leave the flag set on
+    /// disk, or the half-written checkpoint stays and the log that would
+    /// complete it is discarded. Crash the commit after each of its
+    /// writes in turn and check every state where the log is dirty and a
+    /// home block already holds the new contents.
+    #[test]
+    fn internal_journal_checkpoint_runs_with_needs_recovery_set() {
+        let (ext, mut dev) = ext3_with_file(b"foo.bin", &[b'a'; 3 * 1024]);
+        let bs = ext.layout.block_size as u64;
+        // Two home blocks a block apart, so the checkpoint writes them
+        // one at a time and a crash can fall between them.
+        let ino = ext.path_to_inode(&mut dev, "/foo.bin").unwrap();
+        let inode = ext.read_inode(&mut dev, ino).unwrap();
+        let homes = [
+            ext.file_block(&mut dev, &inode, 0).unwrap(),
+            ext.file_block(&mut dev, &inode, 2).unwrap(),
+        ];
+        let images: Vec<(u32, Vec<u8>)> = homes
+            .iter()
+            .map(|&b| (b, vec![0xC5u8; bs as usize]))
+            .collect();
+        let jinode = ext.read_inode(&mut dev, ext.sb.journal_inum).unwrap();
+        let jsb_phys = ext.file_block(&mut dev, &jinode, 0).unwrap() as u64;
+        let mut base = vec![0u8; dev.total_size() as usize];
+        dev.read_at(0, &mut base).unwrap();
+
+        let mut checked = 0;
+        for n in 0.. {
+            let mut ci = crate::block::CrashInject::new(
+                MemoryBackend::from_bytes(base.clone()),
+                crate::block::FailAfter::Writes(n),
+            );
+            let mut ext = Ext::open(&mut ci).unwrap();
+            ext.commit_journal_and_checkpoint(&mut ci, &images).unwrap();
+            let crashed = ci.crashed();
+            let mut dev = ci.into_inner();
+
+            let mut jsb = vec![0u8; bs as usize];
+            dev.read_at(jsb_phys * bs, &mut jsb).unwrap();
+            let log_dirty = jbd2::JournalSuperblock::decode(&jsb).unwrap().start != 0;
+            let home_written = homes.iter().any(|&b| {
+                let mut buf = vec![0u8; bs as usize];
+                dev.read_at(b as u64 * bs, &mut buf).unwrap();
+                buf == images[0].1
+            });
+            if log_dirty && home_written {
+                let mut raw = [0u8; constants::SUPERBLOCK_SIZE];
+                dev.read_at(constants::SUPERBLOCK_OFFSET, &mut raw).unwrap();
+                let sb = superblock::Superblock::decode(&raw).unwrap();
+                assert_ne!(
+                    sb.feature_incompat & constants::feature::INCOMPAT_RECOVER,
+                    0,
+                    "crash after write {n}: the checkpoint has started and the log \
+                     is dirty, but needs_recovery is clear"
+                );
+                checked += 1;
+            }
+            if !crashed {
+                break;
+            }
+        }
+        assert!(checked > 0, "no crash fell inside the checkpoint");
+
+        // A whole flush leaves the flag clear again.
+        let mut re = Ext::open(&mut dev).unwrap();
+        re.add_file_to_streaming(
+            &mut dev,
+            constants::INO_ROOT_DIR,
+            b"bar.bin",
+            &mut std::io::Cursor::new(b"bar".to_vec()),
+            3,
+            FileMeta::default(),
+        )
+        .unwrap();
+        re.flush(&mut dev).unwrap();
+        assert!(!re.needs_recovery());
+        let mut raw = [0u8; constants::SUPERBLOCK_SIZE];
+        dev.read_at(constants::SUPERBLOCK_OFFSET, &mut raw).unwrap();
+        let sb = superblock::Superblock::decode(&raw).unwrap();
+        assert_eq!(
+            sb.feature_incompat & constants::feature::INCOMPAT_RECOVER,
+            0
+        );
+    }
+
+    /// A crash after the checkpoint's clean mark and before the caller's
+    /// superblock write leaves `needs_recovery` set over a clean log. The
+    /// kernel mounts that (its recovery finds nothing to do); fstool's
+    /// recovery must likewise drop the flag, so a flush clears it on disk
+    /// and read-only opens stop refusing the image.
+    #[test]
+    fn needs_recovery_over_a_clean_internal_log_is_cleared() {
+        let (ext, mut dev) = ext3_with_file(b"foo.bin", &[b'a'; 1024]);
+        let bs = ext.layout.block_size as u64;
+        let ino = ext.path_to_inode(&mut dev, "/foo.bin").unwrap();
+        let inode = ext.read_inode(&mut dev, ino).unwrap();
+        let home = ext.file_block(&mut dev, &inode, 0).unwrap();
+        let images = vec![(home, vec![0xC5u8; bs as usize])];
+        let on_disk_flag = |dev: &mut MemoryBackend| {
+            let mut raw = [0u8; constants::SUPERBLOCK_SIZE];
+            dev.read_at(constants::SUPERBLOCK_OFFSET, &mut raw).unwrap();
+            superblock::Superblock::decode(&raw)
+                .unwrap()
+                .feature_incompat
+                & constants::feature::INCOMPAT_RECOVER
+                != 0
+        };
+
+        // The commit runs whole; the superblock write after it does not.
+        let mut ext = Ext::open(&mut dev).unwrap();
+        ext.commit_journal_and_checkpoint(&mut dev, &images)
+            .unwrap();
+        drop(ext);
+        assert!(on_disk_flag(&mut dev));
+        let ext = Ext::open(&mut dev).unwrap();
+        assert!(jbd2::internal_log_is_clean(&ext, &mut dev).unwrap());
+        let mut snapshot = vec![0u8; dev.total_size() as usize];
+        dev.read_at(0, &mut snapshot).unwrap();
+
+        let mut ext = Ext::open(&mut dev).unwrap();
+        assert!(ext.needs_recovery());
+        assert!(!ext.replay_pending_journal(&mut dev).unwrap());
+        assert!(
+            !ext.needs_recovery(),
+            "recovery over a clean log left needs_recovery set"
+        );
+        ext.flush(&mut dev).unwrap();
+        assert!(!on_disk_flag(&mut dev));
+
+        // `fstool settle` writes only the flag, and the image opens clean.
+        let mut copy = MemoryBackend::from_bytes(snapshot.clone());
+        let mut ext = Ext::open(&mut copy).unwrap();
+        assert!(!ext.replay_pending_journal(&mut copy).unwrap());
+        ext.clear_on_disk_recover_flag(&mut copy).unwrap();
+        assert!(!on_disk_flag(&mut copy));
+        assert!(!Ext::open(&mut copy).unwrap().needs_recovery());
+
+        // A journal superblock that fails its check is not taken as clean:
+        // here it claims checksum v3 with no valid checksum type.
+        let mut copy = MemoryBackend::from_bytes(snapshot);
+        let ext = Ext::open(&mut copy).unwrap();
+        let jinode = ext.read_inode(&mut copy, ext.sb.journal_inum).unwrap();
+        let jsb_at = ext.file_block(&mut copy, &jinode, 0).unwrap() as u64 * bs;
+        let at = jsb_at + jbd2::JSB_OFF_FEATURE_INCOMPAT as u64;
+        let mut word = [0u8; 4];
+        copy.read_at(at, &mut word).unwrap();
+        let incompat = u32::from_be_bytes(word) | jbd2::JBD2_FEATURE_INCOMPAT_CSUM_V3;
+        copy.write_at(at, &incompat.to_be_bytes()).unwrap();
+        let mut ext = Ext::open(&mut copy).unwrap();
+        assert!(!ext.replay_pending_journal(&mut copy).unwrap());
+        assert!(
+            ext.needs_recovery(),
+            "a journal superblock that fails its check was taken as clean"
+        );
     }
 
     /// Build a fresh ext4 image (4 KiB blocks, depth-0 inline extents) with
