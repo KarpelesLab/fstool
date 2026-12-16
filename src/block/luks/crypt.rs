@@ -499,8 +499,9 @@ impl SectorCipher {
         self.sector_size
     }
 
-    /// Build the 16-byte IV for `sector`.
-    fn iv(&self, sector: u64) -> [u8; 16] {
+    /// Build the 16-byte IV for `sector`, with `benbi_shift` for the
+    /// `benbi` generator.
+    fn iv(&self, sector: u64, benbi_shift: u32) -> [u8; 16] {
         let mut iv = [0u8; 16];
         match self.spec.ivgen {
             IvGen::Null => {}
@@ -509,7 +510,7 @@ impl SectorCipher {
             IvGen::Plain64Be => iv[8..].copy_from_slice(&sector.to_be_bytes()),
             IvGen::Benbi => {
                 // dm-crypt numbers cipher blocks from 1 across the volume.
-                let val = (sector << self.benbi_shift).wrapping_add(1);
+                let val = (sector << benbi_shift).wrapping_add(1);
                 iv[8..].copy_from_slice(&val.to_be_bytes());
             }
             IvGen::Essiv(_) => {
@@ -527,15 +528,65 @@ impl SectorCipher {
     /// starting at `first_sector`; its length must be a multiple of
     /// [`sector_size`](Self::sector_size).
     pub fn decrypt(&self, first_sector: u64, buf: &mut [u8]) -> Result<()> {
-        self.apply(first_sector, buf, false)
+        self.apply(first_sector, buf, false, 1, self.benbi_shift)
     }
 
     /// Encrypt `buf` in place. Mirrors [`decrypt`](Self::decrypt).
     pub fn encrypt(&self, first_sector: u64, buf: &mut [u8]) -> Result<()> {
-        self.apply(first_sector, buf, true)
+        self.apply(first_sector, buf, true, 1, self.benbi_shift)
     }
 
-    fn apply(&self, first_sector: u64, buf: &mut [u8], encrypt: bool) -> Result<()> {
+    /// Decrypt `buf` in place, numbering its sectors as dm-crypt does for a
+    /// LUKS payload (no `iv_large_sectors`): `first_iv_sector` counts
+    /// 512-byte units (the sector at payload byte `o` is `o / 512`),
+    /// consecutive sectors are `sector_size / 512` apart, and `benbi`
+    /// shifts by `9 - log2(16) = 5`. For sectors of 512 bytes this is the
+    /// same numbering as [`decrypt`](Self::decrypt); below 512 bytes, a
+    /// size dm-crypt does not have, it falls back to it.
+    pub(crate) fn decrypt_iv512(&self, first_iv_sector: u64, buf: &mut [u8]) -> Result<()> {
+        let (step, shift) = self.iv512_numbering();
+        self.apply(first_iv_sector, buf, false, step, shift)
+    }
+
+    /// Encrypt `buf` in place. Mirrors [`decrypt_iv512`](Self::decrypt_iv512).
+    pub(crate) fn encrypt_iv512(&self, first_iv_sector: u64, buf: &mut [u8]) -> Result<()> {
+        let (step, shift) = self.iv512_numbering();
+        self.apply(first_iv_sector, buf, true, step, shift)
+    }
+
+    /// Whether a sector gets the same IV as IV sector `sector` under
+    /// [`encrypt`](Self::encrypt)'s numbering and as IV sector
+    /// `iv512_sector` under [`encrypt_iv512`](Self::encrypt_iv512)'s: then
+    /// both encrypt it the same way. Always true for `ecb`, which takes no
+    /// IV, and for the `null` generator.
+    pub(crate) fn same_iv_as_iv512(&self, sector: u64, iv512_sector: u64) -> bool {
+        if self.spec.mode == Mode::Ecb {
+            return true;
+        }
+        let (_, shift) = self.iv512_numbering();
+        self.iv(sector, self.benbi_shift) == self.iv(iv512_sector, shift)
+    }
+
+    /// The IV step between consecutive sectors and the `benbi` shift of
+    /// dm-crypt's 512-byte numbering (Linux 6.18.66
+    /// `drivers/md/dm-crypt.c:1593`, and `:414-434` for a 16-byte-block
+    /// transform).
+    fn iv512_numbering(&self) -> (u64, u32) {
+        if self.sector_size < 512 {
+            (1, self.benbi_shift)
+        } else {
+            (self.sector_size as u64 / 512, 5)
+        }
+    }
+
+    fn apply(
+        &self,
+        first_sector: u64,
+        buf: &mut [u8],
+        encrypt: bool,
+        step: u64,
+        benbi_shift: u32,
+    ) -> Result<()> {
         let ss = self.sector_size as usize;
         if !buf.len().is_multiple_of(ss) {
             return Err(crate::Error::InvalidArgument(format!(
@@ -544,15 +595,24 @@ impl SectorCipher {
             )));
         }
         for (i, sector) in buf.chunks_exact_mut(ss).enumerate() {
-            let index = first_sector.checked_add(i as u64).ok_or_else(|| {
-                crate::Error::InvalidArgument("crypt: sector index overflows u64".into())
-            })?;
-            self.apply_one(index, sector, encrypt)?;
+            let index = (i as u64)
+                .checked_mul(step)
+                .and_then(|o| first_sector.checked_add(o))
+                .ok_or_else(|| {
+                    crate::Error::InvalidArgument("crypt: sector index overflows u64".into())
+                })?;
+            self.apply_one(index, sector, encrypt, benbi_shift)?;
         }
         Ok(())
     }
 
-    fn apply_one(&self, index: u64, sector: &mut [u8], encrypt: bool) -> Result<()> {
+    fn apply_one(
+        &self,
+        index: u64,
+        sector: &mut [u8],
+        encrypt: bool,
+        benbi_shift: u32,
+    ) -> Result<()> {
         match self.spec.mode {
             Mode::Xts => {
                 // dm-crypt hands the generated IV to XTS as its tweak block,
@@ -563,7 +623,7 @@ impl SectorCipher {
                 // tweak from the little-endian bytes of the index, so
                 // reading the IV back that way feeds it verbatim — and
                 // leaves `plain64` bit-identical to the bare sector index.
-                let tweak = u128::from_le_bytes(self.iv(index));
+                let tweak = u128::from_le_bytes(self.iv(index, benbi_shift));
                 let xts = self.xts.as_ref().expect("xts keyed for Mode::Xts");
                 if encrypt {
                     xts.encrypt_sector(tweak, sector)
@@ -572,7 +632,7 @@ impl SectorCipher {
                 }
             }
             Mode::Cbc => {
-                let iv = self.iv(index);
+                let iv = self.iv(index, benbi_shift);
                 let block = self.block.as_ref().expect("block keyed for Mode::Cbc");
                 let mut ctx = block.cbc(&iv);
                 if encrypt {
@@ -582,7 +642,7 @@ impl SectorCipher {
                 }
             }
             Mode::Ctr => {
-                let iv = self.iv(index);
+                let iv = self.iv(index, benbi_shift);
                 let block = self.block.as_ref().expect("block keyed for Mode::Ctr");
                 // CTR is its own inverse.
                 block.ctr(&iv).apply(sector);
@@ -793,6 +853,100 @@ mod tests {
             buf
         };
         assert_eq!(enc("aes-xts-plain64be", 1), direct_be);
+    }
+
+    /// dm-crypt's `benbi` IV is `(iv_sector << (9 - log2(16))) + 1`
+    /// big-endian in the last 8 bytes, with the IV sector in 512-byte units
+    /// for every encryption sector size. The 512-byte numbering must not
+    /// scale the counter a second time; the public numbering keeps its own
+    /// shift.
+    #[test]
+    fn benbi_counts_cipher_blocks_from_512_byte_iv_sectors() {
+        for ss in [512u32, 4096] {
+            let spec = CipherSpec::parse("aes-cbc-benbi", 32).unwrap();
+            let c = SectorCipher::new(spec, &[3u8; 32], ss).unwrap();
+            let (_, shift) = c.iv512_numbering();
+            let iv = c.iv(8, shift);
+            assert_eq!(iv[..8], [0u8; 8], "sector size {ss}");
+            assert_eq!(iv[8..], ((8u64 << 5) + 1).to_be_bytes(), "sector size {ss}");
+        }
+        let spec = CipherSpec::parse("aes-cbc-benbi", 32).unwrap();
+        let c = SectorCipher::new(spec, &[3u8; 32], 4096).unwrap();
+        assert_eq!(c.iv(1, c.benbi_shift)[8..], ((1u64 << 8) + 1).to_be_bytes());
+    }
+
+    /// Under the 512-byte numbering, several sectors in one call step
+    /// their IV sectors by `sector_size / 512`, as dm-crypt numbers them;
+    /// the public `encrypt` keeps stepping by one sector.
+    #[test]
+    fn multi_sector_calls_step_iv_sectors_in_512_byte_units() {
+        let spec = CipherSpec::parse("aes-xts-plain64", 64).unwrap();
+        let c = SectorCipher::new(spec, &[9u8; 64], 4096).unwrap();
+        let mut both = vec![0u8; 8192];
+        c.encrypt_iv512(8, &mut both).unwrap();
+        let mut second = vec![0u8; 4096];
+        c.encrypt_iv512(16, &mut second).unwrap();
+        assert_eq!(both[4096..], second[..]);
+
+        let mut both = vec![0u8; 8192];
+        c.encrypt(1, &mut both).unwrap();
+        let mut second = vec![0u8; 4096];
+        c.encrypt(2, &mut second).unwrap();
+        assert_eq!(both[4096..], second[..]);
+    }
+
+    /// Below 512 bytes the 512-byte numbering falls back to the public one
+    /// (whole sectors, `benbi` shift `log2(sector_size / 16)`), so both
+    /// decrypt what fstool 0.5.4 wrote at those sizes: this is
+    /// ciphertext 0.5.4 wrote with `aes-cbc-benbi`, key bytes 0..32, two
+    /// sectors from sector 1, plaintext byte `i` = `i * 7 + 1`.
+    #[test]
+    fn benbi_below_512_bytes_still_decrypts_0_5_4_ciphertext() {
+        const CT: [(u32, &str); 3] = [
+            (
+                16,
+                "0fb84caea39771df8e1f6466f658a8786c8fb28a63fdc9af6475e0ca375884fb",
+            ),
+            (
+                32,
+                "3245f8767fdbf98d50aa3c1ced39b5187507cb0d1205d9327fc74e67364ff713\
+                 6b6dcc8eaf6fb4b3822412c53a16b82ccfc967cfb35ec03211c4155d2dc5bf11",
+            ),
+            (
+                256,
+                "3becec3ab0ecaa2ba8723e5d59cf0659f778576e1e656f8437df66a9278e1d5e\
+                 2f063c5c3d8ff1ca9839e4e9a29e4e653506f637a6a8cc8d8829c1e8eb814249\
+                 a96e22a09a92b8ee0ff90e4fd1c439a7da5360a3ad300fb96bf95f8eaafd787e\
+                 123d36cdcf38bf892c48fd83f1c995601adde6878ec667541316c6a162afeb7a\
+                 463399f17a5ca10c0b93778d331dd0717a4784f8a203f910d26a2c1a550dd33a\
+                 54550c240d3ba2a0a11c13dcab1c3c0db85b6d59f51351c53d91b8d49c86d91b\
+                 3204b2cd829cb3d440752119efd4de2bd8d793a8d8a8433f9b347075b52e4695\
+                 f71dcffb32ef66acac466f09450baa42f3780c3dc388725f17315933bc4bc5c8\
+                 32bda3fac744cd85ddafd88f8d6aaaedb1276fc78c21930da31f195792c5b539\
+                 19d1f2f6a94cfcfce2bbcf603d952e92da240f1a64f1e185c6f0d455a0562657\
+                 9adf17491783916d900117dbb66520242815ba739cc75bd9471cbee528dd35d8\
+                 d2e66ff16ab1d9ea04203b5b0c2dd0a4b49e5d27010aa1ad5794e37e2a5b237c\
+                 56659fe5eb36c1a8281f6d1057a26fb897f9fe356745f3dd8d7b532255a8b355\
+                 9d86daf8908af0c4e3bc8486a1f9e0bb7fa541ac0e6a7ddf0d9fe8e9cbee3fe9\
+                 a00aa0adcc11abfad6f4c98ca3b3269bd4fc7e96873bb1d5f53324c97c47e922\
+                 d087dcf54257d66aaf91c3e103ff442b18fda1061bfce492a20eeabf215367c0",
+            ),
+        ];
+        let key: Vec<u8> = (0u8..32).collect();
+        for (ss, hex) in CT {
+            let mut buf: Vec<u8> = (0..hex.len() / 2)
+                .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+                .collect();
+            assert_eq!(buf.len(), 2 * ss as usize);
+            let spec = CipherSpec::parse("aes-cbc-benbi", 32).unwrap();
+            let c = SectorCipher::new(spec, &key, ss).unwrap();
+            let mut buf512 = buf.clone();
+            c.decrypt(1, &mut buf).unwrap();
+            c.decrypt_iv512(1, &mut buf512).unwrap();
+            let want: Vec<u8> = (0..2 * ss as usize).map(|i| (i * 7 + 1) as u8).collect();
+            assert_eq!(buf, want, "sector size {ss}");
+            assert_eq!(buf512, want, "sector size {ss}, 512-byte numbering");
+        }
     }
 
     /// IEEE 1619-2007 XTS-AES-128 vector 1 (all-zero key, tweak 0), via the

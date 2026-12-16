@@ -2472,6 +2472,64 @@ fn cli_creates_a_luks_volume() {
     }
 }
 
+/// A LUKS volume with 4096-byte sectors that this run of fstool did not
+/// create: `--luks-iv-numbering` says how its IVs are numbered. Without
+/// it, `add` is refused (as is any write) and the error names the flag;
+/// with `dm-crypt` it goes through and reads
+/// back; `legacy` reads the volume with other IVs, so the file does not
+/// come back.
+#[test]
+#[cfg(all(feature = "luks", feature = "ext"))]
+fn cli_luks_iv_numbering_picks_the_numbering() {
+    use fstool::block::{BlockDevice, FileBackend, luks};
+    use fstool::fs::ext::{Ext, FormatOpts, FsKind};
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("4k.img");
+    let img_s = img.to_str().unwrap();
+    {
+        let mut opts = luks::FormatOpts::fast_for_tests();
+        opts.sector_size = 4096;
+        let file = FileBackend::create(&img, 32 << 20).unwrap();
+        let mut vol = luks::format(file, "hunter2", &opts).unwrap();
+        let mut ext_opts = FormatOpts::default();
+        ext_opts.kind = FsKind::Ext4;
+        ext_opts.block_size = 4096;
+        ext_opts.blocks_count = (vol.total_size() / 4096) as u32;
+        ext_opts.inodes_count = 64;
+        ext_opts.journal_blocks = 1024;
+        let mut ext = Ext::format_with(&mut vol, &ext_opts).unwrap();
+        ext.flush(&mut vol).unwrap();
+        vol.sync().unwrap();
+    }
+    let src = dir.path().join("f.txt");
+    std::fs::write(&src, b"numbered as dm-crypt does\n").unwrap();
+    let add = ["add", img_s, src.to_str().unwrap(), "/f.txt"];
+    let pw = ["--password", "hunter2"];
+
+    let out = Command::new(FSTOOL).args(add).args(pw).output().unwrap();
+    assert!(
+        !out.status.success(),
+        "add without a numbering went through"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--luks-iv-numbering"), "{err}");
+
+    let numbering = |n| ["--luks-iv-numbering", n];
+    fstool(&[&add[..], &pw[..], &numbering("dm-crypt")[..]].concat());
+    let body = fstool(&["cat", img_s, "/f.txt", "--password", "hunter2"]);
+    assert_eq!(body, "numbered as dm-crypt does\n");
+    let legacy = Command::new(FSTOOL)
+        .args(["cat", img_s, "/f.txt"])
+        .args(pw)
+        .args(numbering("legacy"))
+        .output()
+        .unwrap();
+    assert!(
+        !legacy.status.success() || legacy.stdout != body.as_bytes(),
+        "legacy numbering read the dm-crypt data back"
+    );
+}
+
 /// The same, but the destination is a qcow2 — which gets qcow2's own
 /// embedded-LUKS encryption instead.
 #[test]
