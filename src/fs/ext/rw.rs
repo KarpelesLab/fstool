@@ -430,9 +430,9 @@ impl<'a> Ext2FileHandle<'a> {
     ///     then internal index levels, until the top fits the 4 inline
     ///     `i_block` idx slots.
     ///
-    /// Every old on-disk tree block is freed first so `alloc_data_block`
-    /// can re-use it; the fresh blocks are staged and tracked for
-    /// `ext4_extent_tail` CRC stamping at flush.
+    /// Every old on-disk tree block is freed first so `alloc_map_block`
+    /// can fall back on it on a full volume; the fresh blocks are staged
+    /// and tracked for `ext4_extent_tail` CRC stamping at flush.
     fn write_extent_runs_with_state(
         &mut self,
         runs: &[ExtentRun],
@@ -442,9 +442,9 @@ impl<'a> Ext2FileHandle<'a> {
         let csum_tail = self.ext.has_metadata_csum();
         let ino = self.ino;
 
-        // Free old tree blocks first so that alloc_data_block can re-use
-        // them if convenient (and so the bitmap accounting stays accurate
-        // if a later allocation fails).
+        // Free old tree blocks first so that alloc_map_block can re-use
+        // them if no other block is free (and so the bitmap accounting
+        // stays accurate if a later allocation fails).
         for &b in &old_state.meta_blocks {
             self.free_leaf_block(b);
         }
@@ -452,7 +452,7 @@ impl<'a> Ext2FileHandle<'a> {
         // Build the tree bottom-up. For ≤ 4 runs this returns an inline
         // depth-0 tree and never touches the allocator.
         let (i_block_bytes, tree_blocks) = {
-            let mut alloc = || self.ext.alloc_data_block();
+            let mut alloc = || self.ext.alloc_map_block();
             extent::pack_extent_tree(runs, bs, csum_tail, &mut alloc)?
         };
         let mut new_meta = Vec::with_capacity(tree_blocks.len());

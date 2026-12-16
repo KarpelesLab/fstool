@@ -410,6 +410,16 @@ struct GroupState {
     /// on a large image dwarfs the actual change. Set by every bitmap /
     /// descriptor mutation, cleared once a flush has landed.
     dirty: bool,
+    /// `block_bitmap` as the last commit left it, copied when the open
+    /// transaction first changes this group's bitmap (see
+    /// [`Ext::keep_committed_bitmap`]). The blocks set in it are not
+    /// handed out for file data until a flush lands, even once freed:
+    /// file data is written when its blocks are allocated, ahead of the
+    /// commit, so reusing a block the committed metadata still points at
+    /// would overwrite a live file if that commit never happens. A block
+    /// the open transaction allocated itself is not set in it, and is
+    /// reusable as soon as it is freed.
+    held: Option<Vec<u8>>,
 }
 
 /// An open / under-construction ext filesystem.
@@ -736,6 +746,7 @@ impl Ext {
                 next_free_block_bit: 0,
                 zero_itable_from: None,
                 dirty: true,
+                held: None,
             });
         }
 
@@ -1160,7 +1171,7 @@ impl Ext {
         let bs = self.layout.block_size;
         let csum_tail = self.has_metadata_csum();
         let (i_block_bytes, tree_blocks) = {
-            let mut alloc = || self.alloc_data_block();
+            let mut alloc = || self.alloc_map_block();
             extent::pack_extent_tree(&runs, bs, csum_tail, &mut alloc)?
         };
         let meta = tree_blocks.len();
@@ -1238,7 +1249,7 @@ impl Ext {
         if range.iter().all(|&b| b == 0) {
             return Ok(0);
         }
-        let ind = self.alloc_data_block()?;
+        let ind = self.alloc_map_block()?;
         *meta += 1;
         let mut buf = vec![0u8; bs as usize];
         for (i, &b) in range.iter().enumerate() {
@@ -1276,7 +1287,7 @@ impl Ext {
         if !any_sub {
             return Ok(0);
         }
-        let dind = self.alloc_data_block()?;
+        let dind = self.alloc_map_block()?;
         *meta += 1;
         self.push_data_block(dind, dind_buf);
         Ok(dind)
@@ -1308,7 +1319,7 @@ impl Ext {
         if !any_dind {
             return Ok(0);
         }
-        let tind = self.alloc_data_block()?;
+        let tind = self.alloc_map_block()?;
         *meta += 1;
         self.push_data_block(tind, tind_buf);
         Ok(tind)
@@ -2415,27 +2426,32 @@ impl Ext {
             // 100 k-file repack profile (~35 % of total Ir).
             let cursor = self.groups[gi].next_free_block_bit.max(start_rel);
             if cursor < group_blocks {
-                let bitmap = &mut self.groups[gi].block_bitmap;
+                let g = &self.groups[gi];
+                let (bitmap, held) = (&g.block_bitmap, g.held.as_deref());
+                let held_byte = |i: usize| held.map_or(0, |h| h[i]);
                 let mut bit = cursor;
                 while bit < group_blocks {
-                    // Step over a fully-allocated byte at once.
+                    // Step over a fully-allocated (or held) byte at once.
                     if bit.is_multiple_of(8)
                         && bit + 8 <= group_blocks
-                        && bitmap[(bit / 8) as usize] == 0xFF
+                        && bitmap[(bit / 8) as usize] | held_byte((bit / 8) as usize) == 0xFF
                     {
                         bit += 8;
                         continue;
                     }
-                    if !test_bit(bitmap, bit) {
-                        set_bit(bitmap, bit);
-                        self.groups[gi].next_free_block_bit = bit + 1;
-                        self.groups[gi].dirty = true;
+                    if !test_bit(bitmap, bit) && !held.is_some_and(|h| test_bit(h, bit)) {
+                        self.keep_committed_bitmap(gi);
+                        let g = &mut self.groups[gi];
+                        set_bit(&mut g.block_bitmap, bit);
+                        g.next_free_block_bit = bit + 1;
+                        g.dirty = true;
                         return Ok(layout_g.start_block + bit);
                     }
                     bit += 1;
                 }
                 // No free bit at-or-past the cursor — mark the group
-                // exhausted so the next call skips straight past it.
+                // exhausted so the next call skips straight past it (a
+                // flush that releases held blocks rewinds it).
                 self.groups[gi].next_free_block_bit = group_blocks;
             }
             if gi == self.alloc_group_hint {
@@ -2450,6 +2466,89 @@ impl Ext {
         Err(crate::Error::Unsupported(
             "ext: filesystem has no free data blocks".into(),
         ))
+    }
+
+    /// Allocate a block for a file's block map: an extent-tree node or an
+    /// indirect block. Takes a free block if there is one. Only when the
+    /// volume has none does it fall back to a block the open transaction
+    /// freed and holds back, and only after that does it let an autogrow
+    /// volume grow. A shrink frees the old map before it builds the new
+    /// one, so it finds room on a full volume without growing it.
+    ///
+    /// A map block is staged, not written: the block's old owner keeps its
+    /// contents until the flush. A flush that goes through the journal then
+    /// commits both changes at once; one too large for the journal writes
+    /// in place (see [`Self::commit_journal_and_checkpoint`]) and is not
+    /// atomic for this block either.
+    pub(crate) fn alloc_map_block(&mut self) -> Result<u32> {
+        let autogrow = self.autogrow.take();
+        let free = self.alloc_data_block();
+        self.autogrow = autogrow;
+        if free.is_ok() {
+            return free;
+        }
+        match self.take_held_block() {
+            Some(blk) => Ok(blk),
+            None => self.alloc_data_block(),
+        }
+    }
+
+    /// Mark and return the first block the open transaction freed and
+    /// holds back.
+    fn take_held_block(&mut self) -> Option<u32> {
+        for (g, layout_g) in self.groups.iter_mut().zip(&self.layout.groups) {
+            let Some(held) = g.held.as_deref() else {
+                continue;
+            };
+            let end = layout_g.end_block - layout_g.start_block + 1;
+            let mut bit = layout_g.data_start - layout_g.start_block;
+            while bit < end {
+                let byte = (bit / 8) as usize;
+                if held[byte] & !g.block_bitmap[byte] == 0 {
+                    // Nothing held back in this byte: step over it.
+                    bit = (bit / 8 + 1) * 8;
+                } else if test_bit(held, bit) && !test_bit(&g.block_bitmap, bit) {
+                    set_bit(&mut g.block_bitmap, bit);
+                    g.dirty = true;
+                    return Some(layout_g.start_block + bit);
+                } else {
+                    bit += 1;
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether a block freed now must be held back from file data until
+    /// the next flush: only once the volume has a committed state that a
+    /// journal transaction is protecting (not during the first flush
+    /// after a format, which writes everything in place).
+    fn holds_freed_blocks(&self) -> bool {
+        !self.bootstrap && (self.has_journal() || self.ext_journal.is_some())
+    }
+
+    /// Keep a copy of group `gi`'s block bitmap as the last commit left
+    /// it. Called before each change the open transaction makes to the
+    /// bitmap; only the first one after a flush copies it (see
+    /// [`GroupState::held`]).
+    fn keep_committed_bitmap(&mut self, gi: usize) {
+        if self.groups[gi].held.is_none() && self.holds_freed_blocks() {
+            let g = &mut self.groups[gi];
+            g.held = Some(g.block_bitmap.clone());
+        }
+    }
+
+    /// After a failed flush: its transaction may have reached the log
+    /// before the error, so the blocks it allocated may be in use in the
+    /// committed state. Hold them back too until a flush lands.
+    fn hold_blocks_in_use(&mut self) {
+        for g in &mut self.groups {
+            if let Some(held) = g.held.as_mut() {
+                for (h, b) in held.iter_mut().zip(&g.block_bitmap) {
+                    *h |= b;
+                }
+            }
+        }
     }
 
     fn recompute_free_counts(&mut self) {
@@ -2534,6 +2633,13 @@ impl Ext {
                 g.zero_itable_from = None;
             }
             g.dirty = false;
+        }
+        // The frees are committed: their blocks may take file data now.
+        for (gi, g) in self.groups.iter_mut().enumerate() {
+            if g.held.take().is_some() {
+                g.next_free_block_bit = 0;
+                self.alloc_group_hint = self.alloc_group_hint.min(gi);
+            }
         }
         self.gdt_ctx = Some(self.current_gdt_ctx());
         self.dirty_inodes.clear();
@@ -4409,6 +4515,9 @@ impl Ext {
         for (gi, g) in self.layout.groups.iter().enumerate() {
             if blk >= g.start_block && blk <= g.end_block {
                 let bit = blk - g.start_block;
+                // A block the last commit left in use stays out of file
+                // data until a flush has committed this free.
+                self.keep_committed_bitmap(gi);
                 group::clear_bit(&mut self.groups[gi].block_bitmap, bit);
                 self.groups[gi].dirty = true;
                 self.freed_blocks.push(blk);
@@ -4547,7 +4656,10 @@ impl Ext {
     /// superblock) to the device. The primary superblock is written last.
     pub fn flush(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
         self.recompute_free_counts();
-        self.flush_metadata(dev)?;
+        if let Err(e) = self.flush_metadata(dev) {
+            self.hold_blocks_in_use();
+            return Err(e);
+        }
         self.discard_freed_blocks(dev)
     }
 
@@ -5810,6 +5922,7 @@ fn load_group_states(
             // Freshly loaded (open, or reload after a journal replay):
             // what is on disk may differ from what was synthesised here.
             dirty: true,
+            held: None,
         });
     }
     Ok(groups)
