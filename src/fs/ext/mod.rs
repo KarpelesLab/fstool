@@ -2902,6 +2902,7 @@ impl Ext {
         // `data_blocks` (first flush after format) — consult that cache
         // before falling back to the device.
         let journal_inode = self.read_inode(dev, jino)?;
+        jbd2::check_journal_map(self, dev, &journal_inode)?;
         let jsb_phys = self.file_block(dev, &journal_inode, 0)?;
         if jsb_phys == 0 {
             return Err(crate::Error::InvalidImage(
