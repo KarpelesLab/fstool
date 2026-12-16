@@ -509,6 +509,15 @@ pub struct Ext {
     /// with — the journal is fresh and clean). Subsequent flushes on an
     /// image with a journal go through the JBD2 commit/checkpoint path.
     bootstrap: bool,
+    /// Set when a journal replay on this handle wrote the log home and
+    /// marked it clean, but the re-read of the group descriptors and
+    /// bitmaps (and, for an external journal, the superblock) that has to
+    /// follow failed (the error, as text). The in-memory copies then
+    /// predate the replay and a later replay finds a clean log and
+    /// re-reads nothing, so every later replay, journal attachment, change
+    /// and flush on this handle is refused; a newly opened handle reads
+    /// the replayed volume.
+    stale_after_replay: Option<String>,
     /// Canonical absolute path (`/a/b`) → inode number of directories
     /// resolved or created through the path-addressed [`Filesystem`]
     /// methods. Populating an image entry by entry (repack, `add`)
@@ -767,6 +776,7 @@ impl Ext {
             // lands this is set to false so subsequent incremental
             // edits ride the journal commit/checkpoint path.
             bootstrap: true,
+            stale_after_replay: None,
             path_cache: std::collections::HashMap::new(),
             last_created: None,
             autogrow: None,
@@ -1008,7 +1018,13 @@ impl Ext {
     /// completed, even if we haven't yet flushed that back to the
     /// on-disk SB (callers writing back to the source should issue a
     /// fresh flush; read-only consumers won't notice the difference).
+    ///
+    /// If that re-read fails, the log is already marked clean, so a later
+    /// call would replay and re-read nothing: every later replay, write
+    /// and flush on this handle then fails, and the volume has to be
+    /// opened again.
     pub fn replay_pending_journal(&mut self, dev: &mut dyn BlockDevice) -> Result<bool> {
+        self.check_not_stale_after_replay()?;
         if self.sb.feature_compat & constants::feature::COMPAT_HAS_JOURNAL == 0 {
             return Ok(false);
         }
@@ -1022,7 +1038,7 @@ impl Ext {
             if r? {
                 // External commits carry the superblock, so the replay
                 // may have changed the geometry (a grow).
-                self.reload_after_external_replay(dev)?;
+                self.reload_after_replay(dev, Self::reload_after_external_replay)?;
                 self.sb.feature_incompat &= !constants::feature::INCOMPAT_RECOVER;
                 return Ok(true);
             }
@@ -1038,10 +1054,47 @@ impl Ext {
             jbd2::replay_journal(self, dev)?
         };
         if replayed {
-            self.reload_groups_from_disk(dev)?;
+            self.reload_after_replay(dev, Self::reload_groups_from_disk)?;
             self.sb.feature_incompat &= !constants::feature::INCOMPAT_RECOVER;
         }
         Ok(replayed)
+    }
+
+    /// Run `reload`, the re-read that must follow a replay, and mark the
+    /// handle stale if it fails (see [`Self::stale_after_replay`]). Every
+    /// replay path re-reads through here.
+    ///
+    /// A re-read that fails part-way has replaced the layout (with more
+    /// groups, after a grow) but not `groups`. The old superblock and
+    /// layout are put back, so that group numbers computed from the layout
+    /// stay valid indices into `groups`.
+    fn reload_after_replay(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        reload: fn(&mut Self, &mut dyn BlockDevice) -> Result<()>,
+    ) -> Result<()> {
+        let before = (self.sb.clone(), self.layout.clone());
+        let reloaded = reload(self, dev);
+        if let Err(e) = &reloaded {
+            (self.sb, self.layout) = before;
+            self.stale_after_replay = Some(e.to_string());
+        }
+        reloaded
+    }
+
+    /// Refuse to go on with a handle whose post-replay re-read failed.
+    /// Everything that changes the volume, or stages a change, checks this
+    /// first, either itself or through [`Self::alloc_inode`] or
+    /// [`Self::ensure_inode_staged`].
+    fn check_not_stale_after_replay(&self) -> Result<()> {
+        match &self.stale_after_replay {
+            None => Ok(()),
+            Some(why) => Err(crate::Error::InvalidArgument(format!(
+                "ext: this handle replayed the journal but could not re-read the \
+                 volume's metadata afterwards ({why}); its view of the \
+                 volume predates the replay, so it does not change it: open the volume again"
+            ))),
+        }
     }
 
     /// Public accessor for `Self::has_metadata_csum`, exposed for the
@@ -1064,6 +1117,7 @@ impl Ext {
     /// the [`crate::fs::Filesystem`] implementation checks this first.
     pub fn check_writable(&self) -> Result<()> {
         use constants::feature;
+        self.check_not_stale_after_replay()?;
         let incompat = self.sb.feature_incompat & !feature::WRITABLE_INCOMPAT;
         let ro_compat = self.sb.feature_ro_compat & !feature::WRITABLE_RO_COMPAT;
         if incompat == 0 && ro_compat == 0 {
@@ -2291,12 +2345,14 @@ impl Ext {
     }
 
     /// Ensure inode `ino` is in the staged write set, fetching from disk if
-    /// not. No-op if already staged.
+    /// not. No-op if already staged. Refuses a handle left stale by
+    /// a replay: most changes to an existing inode start here.
     pub(crate) fn ensure_inode_staged(
         &mut self,
         dev: &mut dyn BlockDevice,
         ino: u32,
     ) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         if self.inode_idx.contains_key(&ino) {
             return Ok(());
         }
@@ -2308,6 +2364,7 @@ impl Ext {
     /// Ensure block `blk` is in the staged write set, fetching from disk
     /// if not. No-op if already staged.
     fn ensure_block_staged(&mut self, dev: &mut dyn BlockDevice, blk: u32) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         if self.data_block_idx.contains_key(&blk) {
             return Ok(());
         }
@@ -2327,6 +2384,7 @@ impl Ext {
     /// overwritten. The scan runs `next_inode..=inodes_count` first and
     /// wraps to `first_ino..next_inode` so freed slots are reused.
     fn alloc_inode(&mut self) -> Result<u32> {
+        self.check_not_stale_after_replay()?;
         let first = self.sb.first_ino.max(1);
         let last = self.layout.inodes_count;
         let cursor = self.next_inode.clamp(first, last.saturating_add(1));
@@ -2404,6 +2462,8 @@ impl Ext {
     /// (good for extent coalescing) and spill into later groups when a group
     /// fills up.
     pub(crate) fn alloc_data_block(&mut self) -> Result<u32> {
+        // A stale bitmap would hand out blocks the replay put in use.
+        self.check_not_stale_after_replay()?;
         let first = self.alloc_group_hint.min(self.layout.groups.len());
         for gi in first..self.layout.groups.len() {
             let layout_g = self.layout.groups[gi];
@@ -3103,6 +3163,7 @@ impl Ext {
         src: FileSource,
         meta: FileMeta,
     ) -> Result<u32> {
+        self.check_not_stale_after_replay()?;
         let len = src.len()?;
         let (mut reader, _) = src.open()?;
         self.add_file_to_streaming(dev, parent_ino, name, &mut *reader, len, meta)
@@ -3122,6 +3183,7 @@ impl Ext {
         meta: FileMeta,
     ) -> Result<u32> {
         let bs = self.layout.block_size;
+        self.check_not_stale_after_replay()?;
         // Cap at u32 logical blocks — this is well beyond the
         // triple-indirect addressing range at every block size we
         // emit (≈ 4 TiB at 4 KiB blocks), so a request past this is
@@ -3280,6 +3342,7 @@ impl Ext {
         meta: FileMeta,
     ) -> Result<u32> {
         let bs = self.layout.block_size;
+        self.check_not_stale_after_replay()?;
         let ino = self.alloc_inode()?;
         let blk = match self.alloc_data_block() {
             Ok(b) => b,
@@ -3339,6 +3402,7 @@ impl Ext {
         n_blocks: u32,
     ) -> Result<u32> {
         let n_blocks = n_blocks.max(1);
+        self.check_not_stale_after_replay()?;
         let bs = self.layout.block_size;
         let csum_tail = self.has_metadata_csum();
         let with_filetype = self.has_filetype();
@@ -3409,6 +3473,7 @@ impl Ext {
         meta: FileMeta,
         expected_names: &[&[u8]],
     ) -> Result<u32> {
+        self.check_not_stale_after_replay()?;
         if !matches!(self.kind, FsKind::Ext4) {
             return Err(crate::Error::Unsupported(
                 "ext: HTree (DIR_INDEX) requires ext4".into(),
@@ -3669,6 +3734,7 @@ impl Ext {
             ));
         }
         let bs = self.layout.block_size;
+        self.check_not_stale_after_replay()?;
         let ino = self.alloc_inode()?;
         let mut inode = Inode::symlink(
             target.len() as u32,
@@ -3800,6 +3866,7 @@ impl Ext {
     /// absolute path `path`. Frees its inode and data blocks and unlinks it
     /// from its parent directory. A non-empty directory is rejected.
     pub fn remove_path(&mut self, dev: &mut dyn BlockDevice, path: &str) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         let (parent, name) = split_path(std::path::Path::new(path))?;
         let parent_str = parent
             .to_str()
@@ -3871,6 +3938,7 @@ impl Ext {
     /// existing inode. Preserves the file-type bits (`S_IFMT`).
     /// POSIX `chmod`.
     pub fn chmod(&mut self, dev: &mut dyn BlockDevice, ino: u32, mode_perms: u16) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         let new_perms = mode_perms & 0o7777;
         self.patch_inode(dev, ino, |i| {
             i.mode = (i.mode & constants::S_IFMT) | new_perms;
@@ -3881,6 +3949,7 @@ impl Ext {
     /// `chown`. All 32 bits are kept: the high halves go to
     /// `osd2.l_i_uid_high` / `osd2.l_i_gid_high`.
     pub fn chown(&mut self, dev: &mut dyn BlockDevice, ino: u32, uid: u32, gid: u32) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         self.patch_inode(dev, ino, |i| {
             i.uid = uid;
             i.gid = gid;
@@ -3899,6 +3968,7 @@ impl Ext {
         mtime: Option<u32>,
         ctime: Option<u32>,
     ) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         self.patch_inode(dev, ino, |i| {
             if let Some(a) = atime {
                 i.atime = a;
@@ -3919,6 +3989,7 @@ impl Ext {
     /// Only operates on regular files; returns `InvalidArgument` for
     /// dirs, symlinks, devices.
     pub fn truncate(&mut self, dev: &mut dyn BlockDevice, ino: u32, new_size: u64) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         self.forget_dir_fill(ino);
         self.invalidate_path_cache();
         let bs = self.layout.block_size;
@@ -4045,6 +4116,7 @@ impl Ext {
         new_parent_ino: u32,
         new_name: &[u8],
     ) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         // Look up the source (names only: no per-sibling inode reads).
         let target_ino = self
             .lookup_dir_entry(dev, old_parent_ino, old_name)?
@@ -4546,6 +4618,7 @@ impl Ext {
     /// Persist all staged metadata (bitmaps, inode table, dir blocks,
     /// superblock) to the device. The primary superblock is written last.
     pub fn flush(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         self.recompute_free_counts();
         self.flush_metadata(dev)?;
         self.discard_freed_blocks(dev)
@@ -4616,6 +4689,7 @@ impl Ext {
         parent_ino: u32,
         src: &std::path::Path,
     ) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         for entry in std::fs::read_dir(src)? {
             let entry = entry?;
             let meta = entry.metadata()?;
@@ -4737,6 +4811,7 @@ impl Ext {
         owner_gid: u32,
         mtime: u32,
     ) -> Result<Option<u32>> {
+        self.check_not_stale_after_replay()?;
         if kind == RootDevs::None {
             return Ok(None);
         }
@@ -4860,6 +4935,7 @@ impl Ext {
             // returning, so by the time we land here the on-disk journal
             // is clean.
             bootstrap: false,
+            stale_after_replay: None,
             path_cache: std::collections::HashMap::new(),
             last_created: None,
             autogrow,
@@ -5378,6 +5454,7 @@ impl Ext {
         ino: u32,
         xattrs: &[xattr::Xattr],
     ) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         if xattrs.is_empty() {
             return Ok(());
         }

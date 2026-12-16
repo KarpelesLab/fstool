@@ -342,11 +342,18 @@ impl Ext {
     /// Refused when a journal is already attached, the image has an
     /// internal journal, or `jdev` is not a journal device for this
     /// filesystem's block size.
+    ///
+    /// If re-reading the volume after the replay fails, the log is
+    /// already marked clean, so attaching again would re-read nothing:
+    /// every later attach, write and flush on this handle then fails, as
+    /// after [`Self::replay_pending_journal`], and the volume has to be
+    /// opened again.
     pub fn attach_external_journal(
         &mut self,
         dev: &mut dyn BlockDevice,
         mut jdev: Box<dyn BlockDevice>,
     ) -> Result<bool> {
+        self.check_not_stale_after_replay()?;
         if self.ext_journal.is_some() {
             return Err(crate::Error::InvalidArgument(
                 "ext: an external journal is already attached".into(),
@@ -402,7 +409,7 @@ impl Ext {
         let replayed =
             jbd2::replay_journal_from(self, dev, &mut JournalTarget::Device(jdev.as_mut()))?;
         if replayed {
-            self.reload_after_external_replay(dev)?;
+            self.reload_after_replay(dev, Self::reload_after_external_replay)?;
         }
 
         // Re-read the (possibly just reset) journal superblock and claim it:
@@ -456,6 +463,7 @@ impl Ext {
         &mut self,
         dev: &mut dyn BlockDevice,
     ) -> Result<Option<Box<dyn BlockDevice>>> {
+        self.check_not_stale_after_replay()?;
         if self.ext_journal.is_none() {
             return Ok(None);
         }
@@ -467,6 +475,8 @@ impl Ext {
     /// Drop the superblock's reference to an external journal and write
     /// the superblocks. Only sound when the log holds nothing to replay.
     fn clear_journal_reference(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
+        // It writes the superblocks from memory.
+        self.check_not_stale_after_replay()?;
         self.sb.feature_compat &= !feature::COMPAT_HAS_JOURNAL;
         self.sb.feature_incompat &= !feature::INCOMPAT_RECOVER;
         self.sb.raw[SB_OFF_JOURNAL_UUID..SB_OFF_JOURNAL_UUID + 16].fill(0);
@@ -779,6 +789,7 @@ fn ensure_journal_room(jdev: &mut dyn BlockDevice, block_size: u32, need: u64) -
 /// explaining how to repair it; one that does not (the crash fell between
 /// two commits, so the log was clean) just has the reference dropped.
 pub fn recover(ext: &mut Ext, dev: &mut dyn BlockDevice, journal_path: &Path) -> Result<bool> {
+    ext.check_not_stale_after_replay()?;
     if ext.has_external_journal() {
         // Already attached: settle it.
         end_session(ext, dev, journal_path)?;
@@ -834,6 +845,7 @@ pub fn begin_session(
     dev: &mut dyn BlockDevice,
     journal_path: &Path,
 ) -> Result<bool> {
+    ext.check_not_stale_after_replay()?;
     if ext.has_external_journal() {
         return Ok(false);
     }
@@ -1123,6 +1135,7 @@ mod tests {
     use super::crash_pair::{Linked, snapshot};
     use super::*;
     use crate::block::MemoryBackend;
+    use crate::fs::ext::regress::{FailRead, changes_not_refused_as_stale};
     use crate::fs::ext::{FormatOpts, FsKind};
     use crate::fs::{FileMeta, FileSource, Filesystem};
 
@@ -1309,6 +1322,80 @@ mod tests {
             get_file(&mut re, &mut dev, "/crash.txt"),
             b"survives the crash"
         );
+    }
+
+    /// Attaching replays the log and marks it clean, then re-reads the
+    /// volume. When that re-read fails, attaching the same journal again
+    /// replays and re-reads nothing: it must be refused, and so must
+    /// every write, or files would be given the blocks and inodes the
+    /// replay put in use.
+    #[test]
+    fn a_failed_reread_while_attaching_refuses_the_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let jpath = dir.path().join("j");
+        let (dev, mut j) = crashed_image();
+        let mut log = vec![0u8; j.total_size() as usize];
+        j.read_at(0, &mut log).unwrap();
+        std::fs::write(&jpath, &log).unwrap();
+        let journal = || Box::new(crate::block::FileBackend::open(&jpath).unwrap());
+
+        let mut dev = FailRead {
+            inner: dev,
+            bytes: 0..0,
+        };
+        let mut ext = Ext::open(&mut dev).unwrap();
+        let gdt = ext.layout.gdt_block_locations(0)[0] as u64 * BS as u64;
+        dev.bytes = gdt..gdt + BS as u64;
+        let err = ext
+            .attach_external_journal(&mut dev, journal())
+            .unwrap_err();
+        assert!(err.to_string().contains("injected read error"), "{err}");
+        dev.bytes = 0..0;
+        // The log is clean now: nothing is left to replay.
+        assert_eq!(jsb_of(journal().as_mut()).start, 0);
+
+        // The same handle, used again.
+        let again = ext.attach_external_journal(&mut dev, journal());
+        let attached = ext.has_external_journal();
+        let mut create = |dev: &mut FailRead, name: &str| {
+            let body = FileSource::Reader {
+                reader: Box::new(std::io::Cursor::new(b"another file's body")),
+                len: 19,
+            };
+            ext.create_file(dev, Path::new(name), body, FileMeta::default())
+        };
+        let created = create(&mut dev, "/other.txt");
+        let flushed = ext.flush(&mut dev);
+        let begun = begin_session(&mut ext, &mut dev, &jpath);
+        let recovered = recover(&mut ext, &mut dev, &jpath);
+        // Nor is the journal reference dropped without the journal.
+        let cleared = ext.clear_journal_reference(&mut dev);
+
+        // A new handle reads the replayed volume and writes to it.
+        let mut dev = dev.inner;
+        let mut re = Ext::open(&mut dev).unwrap();
+        recover(&mut re, &mut dev, &jpath).unwrap();
+        assert_eq!(
+            get_file(&mut re, &mut dev, "/crash.txt"),
+            b"survives the crash",
+            "the replayed file was overwritten"
+        );
+        assert!(!attached);
+        for r in [again.map(drop), created, flushed, begun.map(drop)] {
+            let err = r.unwrap_err().to_string();
+            assert!(err.contains("open the volume again"), "{err}");
+        }
+        assert!(recovered.is_err() && cleared.is_err());
+        let accepted = changes_not_refused_as_stale(&mut ext, &mut dev, "/crash.txt");
+        assert!(accepted.is_empty(), "not refused: {accepted:#?}");
+        put_file(&mut re, &mut dev, "/after.txt", b"fresh");
+        re.flush(&mut dev).unwrap();
+        let mut re = Ext::open(&mut dev).unwrap();
+        assert_eq!(
+            get_file(&mut re, &mut dev, "/crash.txt"),
+            b"survives the crash"
+        );
+        assert_eq!(get_file(&mut re, &mut dev, "/after.txt"), b"fresh");
     }
 
     #[test]

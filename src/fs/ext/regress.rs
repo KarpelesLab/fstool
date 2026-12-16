@@ -1335,6 +1335,255 @@ fn flush_refuses_to_clobber_an_unreplayed_journal() {
     assert_eq!(back, sentinel, "the unreplayed log must be left intact");
 }
 
+/// A device whose reads touching the byte range `bytes` fail.
+pub(super) struct FailRead<B = MemoryBackend> {
+    pub(super) inner: B,
+    pub(super) bytes: std::ops::Range<u64>,
+}
+
+impl<B: BlockDevice> std::io::Read for FailRead<B> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+impl<B: BlockDevice> std::io::Write for FailRead<B> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+impl<B: BlockDevice> std::io::Seek for FailRead<B> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+impl<B: BlockDevice> BlockDevice for FailRead<B> {
+    fn block_size(&self) -> u32 {
+        self.inner.block_size()
+    }
+    fn total_size(&self) -> u64 {
+        self.inner.total_size()
+    }
+    fn sync(&mut self) -> crate::Result<()> {
+        self.inner.sync()
+    }
+    fn can_grow(&self) -> bool {
+        self.inner.can_grow()
+    }
+    fn grow_to(&mut self, new_size: u64) -> crate::Result<()> {
+        self.inner.grow_to(new_size)
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> crate::Result<()> {
+        if offset < self.bytes.end && offset + buf.len() as u64 > self.bytes.start {
+            return Err(crate::Error::Io(std::io::Error::other(
+                "injected read error",
+            )));
+        }
+        self.inner.read_at(offset, buf)
+    }
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> crate::Result<()> {
+        self.inner.write_at(offset, buf)
+    }
+}
+
+/// Call everything that changes a volume on `ext`, a handle whose
+/// re-read after a replay failed, and return the calls that were not
+/// refused for that reason, and whether the device was written to or a
+/// change staged. `path` names a regular file.
+pub(super) fn changes_not_refused_as_stale(
+    ext: &mut Ext,
+    dev: &mut dyn BlockDevice,
+    path: &str,
+) -> Vec<String> {
+    use super::{DeviceKind, FileSource, RootDevs, extjournal, xattr::Xattr};
+    let contents = |dev: &mut dyn BlockDevice| {
+        let mut all = vec![0u8; dev.total_size() as usize];
+        dev.read_at(0, &mut all).unwrap();
+        all
+    };
+    let before = contents(dev);
+    let dir = tempfile::tempdir().unwrap();
+    let jpath = dir.path().join("journal");
+    let jdev = || Box::new(MemoryBackend::new(1 << 20));
+    let ino = ext.path_to_inode(dev, path).unwrap();
+    let (top, m) = (INO_ROOT_DIR, FileMeta::with_mode(0o755));
+    let attrs = [Xattr {
+        name: "user.a".into(),
+        value: b"v".to_vec(),
+    }];
+
+    let mut accepted = Vec::new();
+    let mut check = |name: &str, r: crate::Result<()>| match r {
+        Err(e) if e.to_string().contains("open the volume again") => {}
+        r => accepted.push(format!("{name}: {r:?}")),
+    };
+    check("check_writable", ext.check_writable());
+    check("replay", ext.replay_pending_journal(dev).map(drop));
+    check("attach", ext.attach_external_journal(dev, jdev()).map(drop));
+    check("detach", ext.detach_external_journal(dev).map(drop));
+    let r = extjournal::begin_session(ext, dev, &jpath);
+    check("begin_session", r.map(drop));
+    check("recover", extjournal::recover(ext, dev, &jpath).map(drop));
+    check("end_session", extjournal::end_session(ext, dev, &jpath));
+    check("set_autogrow", ext.set_autogrow(dev, false));
+    check("add_link_to", ext.add_link_to(dev, top, b"link", ino));
+    check("remove_path", ext.remove_path(dev, path));
+    check("rename", ext.rename(dev, top, b"none", top, b"other"));
+    check("truncate", ext.truncate(dev, ino, 0));
+    check("truncate, growing", ext.truncate(dev, ino, 1 << 33));
+    check("chmod", ext.chmod(dev, ino, 0o600));
+    check("chown", ext.chown(dev, ino, 1, 1));
+    check("set_times", ext.set_times(dev, ino, Some(1), None, None));
+    check("set_xattrs", ext.set_xattrs(dev, ino, &attrs));
+    let r = ext.add_file_to(dev, top, b"n", FileSource::Zero(9), m);
+    check("add_file_to", r.map(drop));
+    let r = ext.add_file_to_streaming(dev, top, b"n", &mut std::io::empty(), 0, m);
+    check("add_file_to_streaming", r.map(drop));
+    check("add_dir_to", ext.add_dir_to(dev, top, b"n", m).map(drop));
+    let r = ext.add_dir_to_with_blocks(dev, top, b"n", m, 2);
+    check("add_dir_to_with_blocks", r.map(drop));
+    let r = ext.add_dir_indexed(dev, top, b"n", m, &[b"x"]);
+    check("add_dir_indexed", r.map(drop));
+    let r = ext.add_symlink_to(dev, top, b"n", b"x", m);
+    check("add_symlink_to", r.map(drop));
+    let r = ext.add_device_to(dev, top, b"n", DeviceKind::Fifo, 0, 0, m);
+    check("add_device_to", r.map(drop));
+    let r = ext.populate_from_host_dir(dev, top, dir.path());
+    check("populate_from_host_dir", r);
+    let r = ext.populate_rootdevs(dev, RootDevs::Minimal, 0, 0, 0);
+    check("populate_rootdevs", r.map(drop));
+    let r = super::rw::open_file_rw_ext_by_inode(ext, dev, ino);
+    check("open_file_rw_ext_by_inode", r.map(drop));
+    check("flush", ext.flush(dev));
+    if contents(dev) != before {
+        accepted.push("the device was written to".into());
+    }
+    if !ext.dirty_inodes.is_empty() || !ext.data_blocks.is_empty() {
+        accepted.push("a change was staged".into());
+    }
+    accepted
+}
+
+/// An ext3 volume as a crash between a journal commit and its checkpoint
+/// leaves it: the log holds the committed transaction that created
+/// `/replayed` (whose data, written before the commit, is in place),
+/// and every other block is as it was before that transaction.
+fn crashed_before_checkpoint(body: &[u8]) -> MemoryBackend {
+    let opts = FormatOpts {
+        kind: FsKind::Ext3,
+        journal_blocks: 1024,
+        ..ext4_opts()
+    };
+    let size = opts.blocks_count as u64 * opts.block_size as u64;
+    let bs = opts.block_size as usize;
+    let mut dev = MemoryBackend::new(size);
+    let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+    ext.flush(&mut dev).unwrap();
+    let mut before = vec![0u8; size as usize];
+    dev.read_at(0, &mut before).unwrap();
+    let mut ext = Ext::open(&mut dev).unwrap();
+    add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"replayed", body);
+    ext.flush(&mut dev).unwrap();
+    let mut image = vec![0u8; size as usize];
+    dev.read_at(0, &mut image).unwrap();
+
+    let re = Ext::open(&mut dev).unwrap();
+    let jinode = re.read_inode(&mut dev, re.sb.journal_inum).unwrap();
+    let mut keep: std::collections::BTreeSet<u64> = file_blocks(&re, &mut dev, "/replayed")
+        .into_iter()
+        .collect();
+    for k in 0..jinode.size.div_ceil(bs as u32) {
+        keep.insert(re.file_block(&mut dev, &jinode, k).unwrap() as u64);
+    }
+    for (b, (now, old)) in image.chunks_mut(bs).zip(before.chunks(bs)).enumerate() {
+        if !keep.contains(&(b as u64)) {
+            now.copy_from_slice(old);
+        }
+    }
+    // Arm the log at that transaction: the journal superblock from before
+    // it (its s_sequence is the transaction's), with s_start = s_first.
+    let jsb = re.file_block(&mut dev, &jinode, 0).unwrap() as usize * bs;
+    image[jsb..jsb + bs].copy_from_slice(&before[jsb..jsb + bs]);
+    let first: [u8; 4] = image[jsb + 20..jsb + 24].try_into().unwrap();
+    image[jsb + 28..jsb + 32].copy_from_slice(&first);
+
+    let mut out = MemoryBackend::new(size);
+    out.write_at(0, &image).unwrap();
+    out
+}
+
+/// `replay_pending_journal` writes the log home and marks it clean, then
+/// re-reads the group descriptors and bitmaps. When that re-read fails,
+/// the handle keeps the bitmaps from before the replay, and a second
+/// call finds a clean log and re-reads nothing. Every later replay,
+/// write and flush on that handle must be refused: with the stale
+/// bitmaps the replayed file's blocks and inode read as free.
+#[test]
+fn a_failed_reread_after_a_replay_refuses_later_writes_on_that_handle() {
+    use crate::fs::Filesystem as _;
+    let body = vec![0xA5u8; 8 * 4096];
+    // The fixture replays to the file.
+    let mut check = crashed_before_checkpoint(&body);
+    let mut ext = Ext::open(&mut check).unwrap();
+    assert!(ext.path_to_inode(&mut check, "/replayed").is_err());
+    assert!(ext.replay_pending_journal(&mut check).unwrap());
+    assert_eq!(read_path(&ext, &mut check, "/replayed"), body);
+
+    let mut dev = FailRead {
+        inner: crashed_before_checkpoint(&body),
+        bytes: 0..0,
+    };
+    let mut ext = Ext::open(&mut dev).unwrap();
+    assert_eq!(ext.layout.block_size, 4096);
+    let gdt = ext.layout.gdt_block_locations(0)[0] as u64 * 4096;
+    dev.bytes = gdt..gdt + 4096;
+    assert!(ext.replay_pending_journal(&mut dev).is_err());
+    dev.bytes = 0..0;
+
+    // The same handle, used again.
+    let again = ext.replay_pending_journal(&mut dev);
+    let other = vec![0x3Cu8; 8 * 4096];
+    let created = ext.create_file_streaming(
+        &mut dev,
+        std::path::Path::new("/other"),
+        &mut std::io::Cursor::new(other.clone()),
+        other.len() as u64,
+        FileMeta::with_mode(0o644),
+    );
+    let added = ext.add_file_to_streaming(
+        &mut dev,
+        INO_ROOT_DIR,
+        b"another",
+        &mut std::io::Cursor::new(other.clone()),
+        other.len() as u64,
+        FileMeta::with_mode(0o644),
+    );
+    let flushed = ext.flush(&mut dev);
+
+    let mut dev = dev.inner;
+    let re = Ext::open(&mut dev).unwrap();
+    assert_eq!(
+        read_path(&re, &mut dev, "/replayed"),
+        body,
+        "the replayed file was overwritten"
+    );
+    assert!(
+        again.is_err() && created.is_err() && added.is_err() && flushed.is_err(),
+        "{again:?} {created:?} {added:?} {flushed:?}"
+    );
+    let accepted = changes_not_refused_as_stale(&mut ext, &mut dev, "/replayed");
+    assert!(accepted.is_empty(), "not refused: {accepted:#?}");
+    // A new handle reads the replayed volume and writes to it.
+    let mut re = Ext::open(&mut dev).unwrap();
+    add_file(&mut re, &mut dev, INO_ROOT_DIR, b"after", b"fresh");
+    re.flush(&mut dev).unwrap();
+    let re = Ext::open(&mut dev).unwrap();
+    assert_eq!(read_path(&re, &mut dev, "/replayed"), body);
+    assert_eq!(read_path(&re, &mut dev, "/after"), b"fresh");
+}
+
 // ───── findings 16 / 17: truncate rebuild leaks, i_blocks vs xattrs ─────
 
 /// `truncate` rebuilds `i_block` from the surviving block list, which
