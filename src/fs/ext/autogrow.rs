@@ -452,6 +452,10 @@ impl Ext {
         let g = &mut self.groups[gi];
         for bit in old_len..new_len {
             clear_bit(&mut g.block_bitmap, bit);
+            // The new blocks were never in use: nothing to hold back.
+            if let Some(held) = g.held.as_mut() {
+                clear_bit(held, bit);
+            }
         }
         g.dirty = true;
         self.alloc_group_hint = self.alloc_group_hint.min(gi);
@@ -510,6 +514,7 @@ impl Ext {
             next_free_block_bit: 0,
             zero_itable_from: None,
             dirty: true,
+            held: None,
         });
         self.sb.inodes_count = self.layout.inodes_count;
         if let Some(ag) = self.autogrow.as_mut() {
@@ -1065,6 +1070,81 @@ mod tests {
             assert!(ext.is_autogrow());
             assert_eq!(read_all(&ext, &mut dev, "/big"), big);
             assert_eq!(read_all(&ext, &mut dev, "/f39"), vec![39u8; 700]);
+        }
+    }
+
+    /// A free keeps a copy of its group's bitmap to hold blocks back
+    /// until the next flush; growing that group afterwards must still
+    /// make the new blocks usable, or the volume grows until it runs out
+    /// of room.
+    #[test]
+    fn a_grow_after_a_free_makes_its_blocks_usable() {
+        let mut dev = GrowDev {
+            max: Some(4 << 20),
+            ..GrowDev::default()
+        };
+        let opts = FormatOpts {
+            blocks_per_group: 8192,
+            inodes_per_group: 64,
+            ..journaled_opts(FsKind::Ext4)
+        };
+        let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+        ext.attach_external_journal(&mut dev, jdev(4096, 0x42))
+            .unwrap();
+        put(&mut ext, &mut dev, "small", &[1u8; 700]);
+        ext.flush(&mut dev).unwrap();
+        assert_eq!(ext.layout.num_groups(), 1);
+        ext.remove_path(&mut dev, "/small").unwrap();
+        let body = vec![7u8; 1 << 20];
+        put(&mut ext, &mut dev, "big", &body);
+        ext.flush(&mut dev).unwrap();
+        check_consistent(&mut ext, &dev);
+        assert_eq!(read_all(&ext, &mut dev, "/big"), body);
+    }
+
+    /// Shrinking a file frees its old block map and builds a new one. On
+    /// a full volume that grows on demand the new map takes a block the
+    /// shrink freed: the volume must not grow.
+    #[test]
+    fn a_shrink_on_a_full_volume_does_not_grow_it() {
+        use super::super::regress::{
+            assert_e2fsck_clean, fill_volume, put_striped, shrink, striped,
+        };
+        for (kind, through_handle) in [
+            (FsKind::Ext3, false),
+            (FsKind::Ext3, true),
+            (FsKind::Ext4, false),
+            (FsKind::Ext4, true),
+        ] {
+            let case = format!("{kind:?}, through a handle: {through_handle}");
+            let mut dev = GrowDev::default();
+            let mut ext = Ext::format_with(&mut dev, &journaled_opts(kind)).unwrap();
+            ext.attach_external_journal(&mut dev, jdev(4096, 0x43))
+                .unwrap();
+            put_striped(&mut ext, &mut dev, "/f", 40);
+            ext.set_autogrow(&mut dev, false).unwrap();
+            fill_volume(&mut ext, &mut dev);
+            ext.set_autogrow(&mut dev, true).unwrap();
+            let (blocks, bytes) = (ext.sb.blocks_count, dev.total_size());
+
+            shrink(&mut ext, &mut dev, "/f", 30 * 1024, through_handle);
+            ext.flush(&mut dev).unwrap();
+            assert_eq!(
+                (ext.sb.blocks_count, dev.total_size()),
+                (blocks, bytes),
+                "{case}: the shrink grew the volume"
+            );
+            check_consistent(&mut ext, &dev);
+            drop(ext.detach_external_journal(&mut dev).unwrap());
+            let mut re = Ext::open(&mut dev).unwrap();
+            assert_eq!(read_all(&re, &mut dev, "/f"), striped(30, 1024), "{case}");
+            assert_e2fsck_clean(&mut dev, &case);
+
+            // A write that needs a new block still grows the volume.
+            put(&mut re, &mut dev, "more", &[0x21; 64 * 1024]);
+            re.flush(&mut dev).unwrap();
+            assert!(re.sb.blocks_count > blocks);
+            check_consistent(&mut re, &dev);
         }
     }
 
