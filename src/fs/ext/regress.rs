@@ -1335,6 +1335,315 @@ fn flush_refuses_to_clobber_an_unreplayed_journal() {
     assert_eq!(back, sentinel, "the unreplayed log must be left intact");
 }
 
+// ──────────── journal block map: blocks Linux refuses to use ────────────
+
+/// A journalled image with one file flushed. The device is twice the
+/// filesystem's size, so a journal write past the filesystem lands
+/// instead of failing on the device's end.
+fn journalled_image(opts: &FormatOpts) -> (Ext, MemoryBackend) {
+    let size = 2 * opts.blocks_count as u64 * opts.block_size as u64;
+    let mut dev = MemoryBackend::new(size);
+    let mut ext = Ext::format_with(&mut dev, opts).unwrap();
+    add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"a", b"aaaa");
+    ext.flush(&mut dev).unwrap();
+    (ext, dev)
+}
+
+/// ext3, 1 KiB blocks: the journal inode maps its first blocks through
+/// direct `i_block` pointers.
+fn ext3_journal_opts() -> FormatOpts {
+    FormatOpts {
+        kind: FsKind::Ext3,
+        block_size: 1024,
+        blocks_count: 8192,
+        inodes_count: 256,
+        journal_blocks: 1024,
+        ..ext4_opts()
+    }
+}
+
+/// Device offset of byte `at` of the journal inode.
+fn journal_inode_offset(ext: &Ext, at: u64) -> u64 {
+    let (g, idx) = ext.inode_location(ext.sb.journal_inum);
+    ext.layout.groups[g as usize].inode_table as u64 * ext.layout.block_size as u64
+        + idx as u64 * ext.layout.inode_size as u64
+        + at
+}
+
+/// Device offset of the journal inode's `i_block[k]` (indirect map).
+fn journal_ptr_offset(ext: &Ext, k: u64) -> u64 {
+    journal_inode_offset(ext, 40 + 4 * k)
+}
+
+/// After the journal map was damaged, a flush with something to commit
+/// must fail before it writes anything.
+fn assert_flush_refused_without_writing(dev: &mut MemoryBackend) -> crate::Error {
+    let mut ext = Ext::open(dev).unwrap();
+    add_file(&mut ext, dev, INO_ROOT_DIR, b"b", b"bbbb");
+    let mut before = vec![0u8; dev.total_size() as usize];
+    dev.read_at(0, &mut before).unwrap();
+    let err = ext.flush(dev).unwrap_err();
+    assert!(matches!(err, crate::Error::InvalidImage(_)), "{err:?}");
+    let mut after = vec![0u8; before.len()];
+    dev.read_at(0, &mut after).unwrap();
+    assert!(before == after, "the refused flush wrote to the device");
+    err
+}
+
+/// Journal block 2 (the first payload block of the next transaction)
+/// mapped past the end of the filesystem. Linux refuses the journal;
+/// the commit used to write its payload there.
+#[test]
+fn a_journal_block_past_the_filesystem_is_refused() {
+    let opts = ext3_journal_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    let outside = opts.blocks_count + 16;
+    dev.write_at(journal_ptr_offset(&ext, 2), &outside.to_le_bytes())
+        .unwrap();
+    assert_flush_refused_without_writing(&mut dev);
+}
+
+/// Journal block 2 mapped onto group 0's inode bitmap: the commit used
+/// to write a payload block over it.
+#[test]
+fn a_journal_block_on_group_metadata_is_refused() {
+    let opts = ext3_journal_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    let bitmap = ext.layout.groups[0].inode_bitmap;
+    dev.write_at(journal_ptr_offset(&ext, 2), &bitmap.to_le_bytes())
+        .unwrap();
+    assert_flush_refused_without_writing(&mut dev);
+}
+
+/// Journal blocks 2 and 3 mapped to one block: the commit used to write
+/// both payloads there, the second over the first.
+#[test]
+fn a_block_mapped_twice_in_the_journal_is_refused() {
+    let opts = ext3_journal_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    let mut third = [0u8; 4];
+    dev.read_at(journal_ptr_offset(&ext, 3), &mut third)
+        .unwrap();
+    dev.write_at(journal_ptr_offset(&ext, 2), &third).unwrap();
+    assert_flush_refused_without_writing(&mut dev);
+}
+
+/// The journal's extent with `ee_start_hi = 1`: Linux reads it as
+/// starting past the end of the filesystem and refuses the journal; the
+/// map used to cut the start to its low 32 bits and write there.
+#[test]
+fn a_journal_extent_past_32_bit_block_numbers_is_refused() {
+    let opts = ext4_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    let inode = ext.read_inode(&mut dev, ext.sb.journal_inum).unwrap();
+    assert_ne!(inode.flags & constants::EXT4_EXTENTS_FL, 0);
+    // i_block (inode byte 40) holds the extent header (12 bytes), then
+    // the first extent: ee_block (4), ee_len (2), ee_start_hi (2).
+    dev.write_at(journal_inode_offset(&ext, 40 + 12 + 6), &1u16.to_le_bytes())
+        .unwrap();
+    assert_flush_refused_without_writing(&mut dev);
+}
+
+/// Replay goes through the same check: a dirty log whose journal maps a
+/// block onto group metadata is refused before replay reads or writes
+/// through that map.
+#[test]
+fn replay_refuses_a_journal_block_on_group_metadata() {
+    let opts = ext3_journal_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    let bs = ext.layout.block_size as u64;
+    let jinode = ext.read_inode(&mut dev, ext.sb.journal_inum).unwrap();
+    let jsb_phys = ext.file_block(&mut dev, &jinode, 0).unwrap() as u64;
+    let mut jsb = vec![0u8; bs as usize];
+    dev.read_at(jsb_phys * bs, &mut jsb).unwrap();
+    // Dirty log: s_start = s_first.
+    let first = u32::from_be_bytes(jsb[20..24].try_into().unwrap());
+    jsb[28..32].copy_from_slice(&first.to_be_bytes());
+    dev.write_at(jsb_phys * bs, &jsb).unwrap();
+    let bitmap = ext.layout.groups[0].inode_bitmap;
+    dev.write_at(
+        journal_ptr_offset(&ext, first as u64),
+        &bitmap.to_le_bytes(),
+    )
+    .unwrap();
+
+    let mut re = Ext::open(&mut dev).unwrap();
+    let mut before = vec![0u8; dev.total_size() as usize];
+    dev.read_at(0, &mut before).unwrap();
+    let err = re.replay_pending_journal(&mut dev).unwrap_err();
+    assert!(matches!(err, crate::Error::InvalidImage(_)), "{err:?}");
+    let mut after = vec![0u8; before.len()];
+    dev.read_at(0, &mut after).unwrap();
+    assert!(before == after, "the refused replay wrote to the device");
+}
+
+/// A clean log reads nothing through the journal's map, so recovery of
+/// a clean log does not check it: a damaged map stops writes, not reads.
+#[test]
+fn replay_of_a_clean_log_leaves_a_damaged_journal_map_alone() {
+    let opts = ext3_journal_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    let bitmap = ext.layout.groups[0].inode_bitmap;
+    dev.write_at(journal_ptr_offset(&ext, 2), &bitmap.to_le_bytes())
+        .unwrap();
+    let mut re = Ext::open(&mut dev).unwrap();
+    assert!(!re.replay_pending_journal(&mut dev).unwrap());
+}
+
+/// A journal inode whose size is larger than the filesystem: the map
+/// past the filesystem's block count would go unchecked by a walk capped
+/// there, so the journal is refused.
+#[test]
+fn a_journal_inode_larger_than_the_filesystem_is_refused() {
+    let opts = ext3_journal_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    let size = (opts.blocks_count + 1) * opts.block_size;
+    // i_size_lo is at inode byte 4.
+    dev.write_at(journal_inode_offset(&ext, 4), &size.to_le_bytes())
+        .unwrap();
+    assert_flush_refused_without_writing(&mut dev);
+}
+
+/// Reverse the pointers of every indirect block under the journal
+/// inode's single- and double-indirect pointers: each journal block they
+/// map becomes a run of its own (about a thousand here), all still
+/// distinct and valid.
+fn fragment_journal_map(ext: &Ext, dev: &mut MemoryBackend) {
+    let bs = ext.layout.block_size as u64;
+    let ptr = |dev: &mut MemoryBackend, at: u64| {
+        let mut b = [0u8; 4];
+        dev.read_at(at, &mut b).unwrap();
+        u32::from_le_bytes(b) as u64
+    };
+    let reverse = |dev: &mut MemoryBackend, blk: u64| {
+        let mut buf = vec![0u8; bs as usize];
+        dev.read_at(blk * bs, &mut buf).unwrap();
+        let used = buf.chunks(4).take_while(|p| p != &[0; 4]).count();
+        let mut ptrs: Vec<[u8; 4]> = buf[..used * 4]
+            .chunks(4)
+            .map(|p| p.try_into().unwrap())
+            .collect();
+        ptrs.reverse();
+        dev.write_at(blk * bs, &ptrs.concat()).unwrap();
+    };
+    let ind = ptr(dev, journal_ptr_offset(ext, 12));
+    reverse(dev, ind);
+    let dind = ptr(dev, journal_ptr_offset(ext, 13));
+    for k in 0..bs / 4 {
+        let sub = ptr(dev, dind * bs + 4 * k);
+        if sub != 0 {
+            reverse(dev, sub);
+        }
+    }
+}
+
+/// A fragmented journal map is still a valid one: the check walks it
+/// run by run and accepts it.
+#[test]
+fn a_fragmented_journal_map_is_accepted() {
+    let opts = ext3_journal_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    fragment_journal_map(&ext, &mut dev);
+    let mut re = Ext::open(&mut dev).unwrap();
+    let jinode = re.read_inode(&mut dev, re.sb.journal_inum).unwrap();
+    super::jbd2::check_journal_map(&re, &mut dev, &jinode).unwrap();
+    add_file(&mut re, &mut dev, INO_ROOT_DIR, b"b", b"bbbb");
+    re.flush(&mut dev).unwrap();
+    let back = Ext::open(&mut dev).unwrap();
+    assert_eq!(read_path(&back, &mut dev, "/b"), b"bbbb");
+}
+
+/// A block mapped twice is refused at the first repeat, before the rest
+/// of the map is walked: here journal blocks 0 and 1 share a block, and
+/// the thousand single-block runs after them cost no read. (The check
+/// used to collect every run of the map, then sort them and look for the
+/// repeat, reading the whole map first.)
+#[test]
+fn a_repeated_journal_block_is_refused_before_the_rest_of_the_map_is_read() {
+    let opts = ext3_journal_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    fragment_journal_map(&ext, &mut dev);
+    let mut first = [0u8; 4];
+    dev.read_at(journal_ptr_offset(&ext, 0), &mut first)
+        .unwrap();
+    dev.write_at(journal_ptr_offset(&ext, 1), &first).unwrap();
+    let re = Ext::open(&mut dev).unwrap();
+    let jinode = re.read_inode(&mut dev, re.sb.journal_inum).unwrap();
+    let mut counted = crate::block::test_util::Counting::new(dev);
+    let err = super::jbd2::check_journal_map(&re, &mut counted, &jinode).unwrap_err();
+    assert!(err.to_string().contains("twice"), "{err}");
+    assert!(
+        counted.reads <= 2,
+        "{} reads before refusing the repeat",
+        counted.reads
+    );
+}
+
+/// A map broken into more runs than the cap is refused once the walk
+/// gets there, having read no more than those runs need.
+#[test]
+fn a_journal_map_with_too_many_runs_is_refused() {
+    let opts = ext3_journal_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    fragment_journal_map(&ext, &mut dev);
+    let re = Ext::open(&mut dev).unwrap();
+    let jinode = re.read_inode(&mut dev, re.sb.journal_inum).unwrap();
+    let mut counted = crate::block::test_util::Counting::new(dev);
+    let err = super::jbd2::check_journal_map_within(&re, &mut counted, &jinode, 64).unwrap_err();
+    assert!(err.to_string().contains("more than 64 runs"), "{err}");
+    // A run costs at most two reads here: a double-indirect lookup.
+    assert!(counted.reads <= 2 * 64, "{} reads", counted.reads);
+}
+
+/// An extent header claiming depth 65535 over a chain of index blocks,
+/// each one level shallower than its parent: the lookup used to follow
+/// the chain down a read per level (up to 65,535 per lookup, each level
+/// also searching every block seen so far), and the journal map check
+/// repeats the lookup for every run. A depth past ext4's maximum (5) is
+/// refused from the inode alone, before any block is read.
+#[test]
+fn a_journal_extent_tree_deeper_than_ext4_allows_is_refused_before_any_read() {
+    use super::extent::{ExtentIdx, bytes_to_iblock, encode_header, encode_idx};
+    let opts = ext4_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    let bs = ext.layout.block_size as u64;
+    // The chain sits past the end of the filesystem (the device is twice
+    // its size), 64 levels deep; its last child is never written.
+    let base = opts.blocks_count as u64 + 8;
+    let levels = 64u64;
+    for k in 0..levels {
+        let mut node = vec![0u8; bs as usize];
+        node[..12].copy_from_slice(&encode_header(1, 1, u16::MAX - 1 - k as u16));
+        node[12..24].copy_from_slice(&encode_idx(ExtentIdx {
+            block: 0,
+            leaf: base + k + 1,
+        }));
+        dev.write_at((base + k) * bs, &node).unwrap();
+    }
+    let mut jinode = ext.read_inode(&mut dev, ext.sb.journal_inum).unwrap();
+    assert_ne!(jinode.flags & constants::EXT4_EXTENTS_FL, 0);
+    let mut root = [0u8; 60];
+    root[..12].copy_from_slice(&encode_header(1, 4, u16::MAX));
+    root[12..24].copy_from_slice(&encode_idx(ExtentIdx {
+        block: 0,
+        leaf: base,
+    }));
+    jinode.block = bytes_to_iblock(&root);
+
+    let mut counted = crate::block::test_util::Counting::new(dev);
+    let err = super::jbd2::check_journal_map(&ext, &mut counted, &jinode).unwrap_err();
+    assert!(
+        err.to_string().contains("depth 65535 exceeds max 5"),
+        "{err}"
+    );
+    let err = ext.file_block(&mut counted, &jinode, 0).unwrap_err();
+    assert!(
+        err.to_string().contains("depth 65535 exceeds max 5"),
+        "{err}"
+    );
+    assert_eq!(counted.reads, 0, "blocks read before refusing the depth");
+}
+
 // ───── findings 16 / 17: truncate rebuild leaks, i_blocks vs xattrs ─────
 
 /// `truncate` rebuilds `i_block` from the surviving block list, which

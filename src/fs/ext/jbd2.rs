@@ -890,6 +890,147 @@ fn first_bad_data_block(
     Ok(None)
 }
 
+/// Most lookups [`check_journal_map`] makes in a journal's block map, one
+/// per run of contiguous blocks or of holes. e2fsprogs makes journals of
+/// at most `JBD2_MAX_JOURNAL_BLOCKS` (10,240,000) blocks (e2fsprogs 1.47.4
+/// `lib/ext2fs/kernel-jbd.h:61`, `misc/util.c:292-297`). An
+/// indirect-mapped one breaks into a run per indirect block, about 40,000
+/// at most with 1 KiB blocks; mke2fs lays an extent-mapped one out in a
+/// few hundred extents at most. The cap leaves room for a journal added
+/// to fragmented free space, and bounds the walk to that many lookups and
+/// the set of runs it keeps to that many entries, however large the
+/// filesystem or the journal inode claims to be.
+pub(crate) const MAX_JOURNAL_MAP_RUNS: usize = 1 << 18;
+
+/// Check the block map of the internal journal `inode` before anything
+/// reads or writes through it, as the kernel does at mount: its extent
+/// and indirect checks (`ext4_inode_block_valid`) refuse a block at or
+/// below `s_first_data_block` or past the end of the filesystem, and
+/// `ext4_setup_system_zone` (`ext4_protect_reserved_inode`) refuses a
+/// journal block that is group metadata or that the journal maps twice.
+/// Without this, the commit and the replay write wherever a damaged map
+/// points: past the filesystem, over the bitmaps and inode tables the
+/// journal is protecting, or onto another of the journal's own blocks.
+///
+/// Each run is checked as the walk reaches it, so the first bad block
+/// stops the walk, and a map that breaks into more than
+/// [`MAX_JOURNAL_MAP_RUNS`] runs is refused when it gets there.
+///
+/// Holes are left alone here, as the kernel leaves them to the lookup
+/// that uses one (`jbd2_journal_bmap`); `JournalTarget::run` refuses
+/// them the same way.
+pub(crate) fn check_journal_map(
+    ext: &super::Ext,
+    dev: &mut dyn BlockDevice,
+    inode: &super::Inode,
+) -> Result<()> {
+    check_journal_map_within(ext, dev, inode, MAX_JOURNAL_MAP_RUNS)
+}
+
+/// [`check_journal_map`] with at most `max_runs` map lookups.
+pub(crate) fn check_journal_map_within(
+    ext: &super::Ext,
+    dev: &mut dyn BlockDevice,
+    inode: &super::Inode,
+    max_runs: usize,
+) -> Result<()> {
+    let layout = &ext.layout;
+    let bs = layout.block_size as u64;
+    let fs_blocks = layout.blocks_count as u64;
+    // Every journal block is a distinct filesystem block, so a journal is
+    // never larger than its filesystem. Refusing one that claims to be
+    // leaves no part of the map unchecked.
+    let n = inode.file_size().div_ceil(bs);
+    if n > fs_blocks {
+        return Err(crate::Error::InvalidImage(format!(
+            "ext: the journal inode is {n} blocks long, larger than the filesystem \
+             ({fs_blocks} blocks)"
+        )));
+    }
+    // The blocks mapped so far, as disjoint ranges `start -> end`
+    // (exclusive), touching ones merged: one entry for a contiguous
+    // journal.
+    let mut mapped: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    let mut lookups = 0usize;
+    let mut lblk = 0u64;
+    while lblk < n {
+        lookups += 1;
+        if lookups > max_runs {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: the journal's block map breaks into more than {max_runs} runs \
+                 before journal block {lblk} of {n}"
+            )));
+        }
+        let run = ext.file_block_run(dev, inode, lblk as u32)?;
+        let len = (run.len as u64).min(n - lblk);
+        if run.phys != 0 {
+            let start = run.phys as u64;
+            let end = start + len;
+            if start <= layout.first_data_block as u64 || end > fs_blocks {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ext: journal blocks {lblk}..{} map to blocks {start}..{end}, outside the \
+                     filesystem ({fs_blocks} blocks)",
+                    lblk + len,
+                )));
+            }
+            // The ranges are disjoint and sorted, so only the last one
+            // starting before `end` can reach into `start..end`.
+            let below = mapped.range(..end).next_back().map(|(&s, &e)| (s, e));
+            if let Some((s, _)) = below.filter(|&(_, e)| e > start) {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ext: the journal maps block {} twice",
+                    s.max(start)
+                )));
+            }
+            let mut merged = (start, end);
+            if let Some((s, _)) = below.filter(|&(_, e)| e == start) {
+                mapped.remove(&s);
+                merged.0 = s;
+            }
+            if let Some(e) = mapped.remove(&end) {
+                merged.1 = e;
+            }
+            mapped.insert(merged.0, merged.1);
+        }
+        lblk += len;
+    }
+
+    // Does any journal block lie in `start..start+len`?
+    let hits = |start: u64, len: u64| {
+        mapped
+            .range(..start + len)
+            .next_back()
+            .is_some_and(|(_, &e)| e > start)
+    };
+    let refuse = |what: String, start: u64| {
+        crate::Error::InvalidImage(format!(
+            "ext: the journal maps {what} (block {start}) as a journal block"
+        ))
+    };
+    for (gi, g) in layout.groups.iter().enumerate() {
+        // The superblock copy, descriptor blocks and reserved GDT blocks at
+        // the start of the group: the kernel's system zone takes the same
+        // `ext4_num_base_meta_blocks` count from each group's first block.
+        let base = layout.base_meta_blocks(gi as u32);
+        if base > 0 && hits(g.start_block as u64, base as u64) {
+            return Err(refuse(
+                format!("group {gi}'s superblock or descriptor blocks"),
+                g.start_block as u64,
+            ));
+        }
+        for (what, start, len) in [
+            ("block bitmap", g.block_bitmap, 1),
+            ("inode bitmap", g.inode_bitmap, 1),
+            ("inode table", g.inode_table, layout.inode_table_blocks),
+        ] {
+            if hits(start as u64, len as u64) {
+                return Err(refuse(format!("group {gi}'s {what}"), start as u64));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Replay any committed-but-not-checkpointed transactions in the journal.
 /// On clean exit (`s_start == 0`) this is a no-op.
 ///
@@ -986,6 +1127,11 @@ pub(crate) fn replay_journal_from(
         )));
     }
     let fmt = LogFormat::check(&jsb_buf)?;
+    // Only a dirty log is read or written through the internal journal's
+    // map; a clean one uses nothing past its superblock.
+    if let JournalTarget::Inode(inode) = &*jt {
+        check_journal_map(ext, dev, inode)?;
+    }
 
     // -- pass 1: scan ---------------------------------------------------
     //
