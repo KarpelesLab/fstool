@@ -1597,6 +1597,115 @@ fn removed_file_blocks_are_discarded_after_flush() {
     assert_eq!(read_path(&ext, &mut dev.inner, "/b"), body);
 }
 
+// ─────────── the HTree insert route checks the on-disk index ───────────
+
+/// An indexed directory (dx_root in logical block 0, one leaf in
+/// logical block 1) whose `i_size` claims a third block that is a hole.
+/// Returns the image, the directory's inode and the root's block.
+fn indexed_dir_with_a_hole() -> (Vec<u8>, u32, u64) {
+    let mut dev = MemoryBackend::new(64 * 1024 * 1024);
+    let mut ext = Ext::format_with(&mut dev, &ext4_opts()).unwrap();
+    let names: Vec<String> = (0..4).map(|i| format!("name_{i:04}")).collect();
+    let refs: Vec<&[u8]> = names.iter().map(|n| n.as_bytes()).collect();
+    let dir = ext
+        .add_dir_indexed(
+            &mut dev,
+            INO_ROOT_DIR,
+            b"idx",
+            FileMeta::with_mode(0o755),
+            &refs,
+        )
+        .unwrap();
+    for n in &names {
+        add_file(&mut ext, &mut dev, dir, n.as_bytes(), b"x");
+    }
+    let bs = ext.layout.block_size;
+    let inode = ext.read_inode(&mut dev, dir).unwrap();
+    assert_eq!(inode.size, 2 * bs, "dx_root and one leaf");
+    ext.patch_inode(&mut dev, dir, |i| i.size = 3 * bs).unwrap();
+    ext.flush(&mut dev).unwrap();
+    let root = ext.file_block(&mut dev, &inode, 0).unwrap() as u64 * bs as u64;
+    (dev.as_slice().to_vec(), dir, root)
+}
+
+/// The route to a new entry's leaf comes from the on-disk index, which
+/// is not trusted: a table Linux's `dx_probe` refuses, or a block that
+/// is the root, a hole or past the directory's end, is refused before
+/// anything is staged, instead of appending the entry into the index or
+/// staging physical block 0 as a directory block. Block numbers are
+/// read as `dx_get_block` reads them, low 28 bits.
+#[test]
+fn a_damaged_htree_index_is_refused_before_the_insert_writes() {
+    let (image, dir, root) = indexed_dir_with_a_hole();
+    // (what, byte offset in the root block, little-endian bytes)
+    let cases: [(&str, u64, &[u8]); 5] = [
+        ("count 0", 34, &0u16.to_le_bytes()),
+        ("count above limit", 32, &0u16.to_le_bytes()),
+        ("route to the root", 36, &0u32.to_le_bytes()),
+        ("route to a hole", 36, &2u32.to_le_bytes()),
+        ("route past the end", 36, &7u32.to_le_bytes()),
+    ];
+    for (what, off, bytes) in cases {
+        let mut dev = MemoryBackend::from_bytes(image.clone());
+        dev.write_at(root + off, bytes).unwrap();
+        let mut root_before = vec![0u8; 4096];
+        dev.read_at(root, &mut root_before).unwrap();
+        let mut ext = Ext::open(&mut dev).unwrap();
+        let err = ext
+            .add_file_to_streaming(
+                &mut dev,
+                dir,
+                b"new_name",
+                &mut std::io::Cursor::new(Vec::new()),
+                0,
+                FileMeta::with_mode(0o644),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{what}: create accepted"));
+        assert!(
+            matches!(err, crate::Error::InvalidImage(_)),
+            "{what}: {err:?}"
+        );
+        assert!(
+            ext.data_block_pos(0).is_none(),
+            "{what}: block 0 staged as a directory block"
+        );
+        let mut root_after = vec![0u8; 4096];
+        ext.read_block(&mut dev, (root / 4096) as u32, &mut root_after)
+            .unwrap();
+        assert!(root_after == root_before, "{what}: the index was changed");
+        // Block 0 holds the superblock (rewritten by every flush) and
+        // nothing else the flush may touch.
+        ext.flush(&mut dev).unwrap();
+        let b0 = &dev.as_slice()[..4096];
+        assert!(
+            b0[..1024] == image[..1024] && b0[2048..] == image[2048..4096],
+            "{what}: the flush wrote into block 0"
+        );
+    }
+
+    // The four reserved high bits of a dx_entry block are ignored.
+    let mut dev = MemoryBackend::from_bytes(image);
+    dev.write_at(root + 36, &0x1000_0001u32.to_le_bytes())
+        .unwrap();
+    let mut ext = Ext::open(&mut dev).unwrap();
+    add_file(&mut ext, &mut dev, dir, b"new_name", b"y");
+    assert!(ext.data_block_pos(0).is_none());
+    ext.flush(&mut dev).unwrap();
+    let re = Ext::open(&mut dev).unwrap();
+    let inode = re.read_inode(&mut dev, dir).unwrap();
+    let leaf = re.file_block(&mut dev, &inode, 1).unwrap();
+    let mut buf = vec![0u8; 4096];
+    re.read_block(&mut dev, leaf, &mut buf).unwrap();
+    let data = super::dirent_area(&buf, false, re.has_metadata_csum());
+    assert!(
+        re.find_name_in_dir_block(data, re.has_filetype(), b"new_name")
+            .unwrap()
+            .is_some(),
+        "the entry is in the leaf the index names"
+    );
+}
+
 // ───────────────────── auto traits are public API ─────────────────────
 
 /// `Ext` and its readers are shared across threads and caught panics by
