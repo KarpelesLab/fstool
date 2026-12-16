@@ -454,7 +454,10 @@ fn format_v1<B: BlockDevice>(
     dev.write_at(0, &image.bytes)?;
     dev.sync()?;
 
-    LuksBackend::open(dev, passphrase)
+    let mut vol = LuksBackend::open(dev, passphrase)?;
+    // A fresh payload holds nothing either numbering wrote.
+    vol.set_iv_numbering(super::IvNumbering::DmCrypt);
+    Ok(vol)
 }
 
 fn format_v2<B: BlockDevice>(
@@ -615,7 +618,10 @@ fn format_v2<B: BlockDevice>(
     dev.write_at(keyslots_offset, &material)?;
     dev.sync()?;
 
-    LuksBackend::open(dev, passphrase)
+    let mut vol = LuksBackend::open(dev, passphrase)?;
+    // A fresh payload holds nothing either numbering wrote.
+    vol.set_iv_numbering(super::IvNumbering::DmCrypt);
+    Ok(vol)
 }
 
 #[cfg(test)]
