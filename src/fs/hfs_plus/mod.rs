@@ -220,16 +220,25 @@ impl HfsPlus {
         let vh = read_volume_header(dev)?;
         let hfsx = vh.is_hfsx();
 
-        let cat_fork = ForkReader::from_inline(&vh.catalog_file, vh.block_size, "catalog")?;
-        let catalog = Catalog::open(dev, cat_fork, hfsx)?;
-
+        // The extents-overflow tree first: a fragmented catalog or
+        // attributes file keeps its ninth and later extents there.
         let overflow = open_overflow(dev, &vh)?;
+
+        let cat_fork = open_special_fork(
+            dev,
+            &vh,
+            &vh.catalog_file,
+            CATALOG_FILE_ID,
+            overflow.as_ref(),
+            "catalog",
+        )?;
+        let catalog = Catalog::open(dev, cat_fork, hfsx)?;
 
         // Open the attributes B-tree if the volume carries one. This
         // is the table HFSCompression reads `com.apple.decmpfs` from;
         // images produced by our writer have an empty attributes fork
         // and so skip this path entirely.
-        let attributes = open_attributes(dev, &vh, hfsx)?;
+        let attributes = open_attributes(dev, &vh, overflow.as_ref(), hfsx)?;
 
         // The root folder's thread record is keyed by (ROOT_FOLDER_ID, "");
         // its name field is the volume name.
@@ -263,7 +272,7 @@ impl HfsPlus {
         let cat_fork = ForkReader::from_inline(&vh_mut.catalog_file, vh_mut.block_size, "catalog")?;
         let catalog = Catalog::open(dev, cat_fork, hfsx)?;
         let overflow = open_overflow(dev, &vh_mut)?;
-        let attributes = open_attributes(dev, &vh_mut, hfsx)?;
+        let attributes = open_attributes(dev, &vh_mut, overflow.as_ref(), hfsx)?;
         let volume_name = w.volume_name.clone();
         Ok(Self {
             volume_header: vh_mut,
@@ -711,10 +720,17 @@ impl HfsPlus {
     fn reopen_trees(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
         let vh = &self.volume_header;
         let hfsx = vh.is_hfsx();
-        let cat_fork = ForkReader::from_inline(&vh.catalog_file, vh.block_size, "catalog")?;
-        self.catalog = Catalog::open(dev, cat_fork, hfsx)?;
         self.overflow = open_overflow(dev, vh)?;
-        self.attributes = open_attributes(dev, vh, hfsx)?;
+        let cat_fork = open_special_fork(
+            dev,
+            vh,
+            &vh.catalog_file,
+            CATALOG_FILE_ID,
+            self.overflow.as_ref(),
+            "catalog",
+        )?;
+        self.catalog = Catalog::open(dev, cat_fork, hfsx)?;
+        self.attributes = open_attributes(dev, vh, self.overflow.as_ref(), hfsx)?;
         Ok(())
     }
 
@@ -1274,7 +1290,7 @@ impl HfsPlus {
                         "hfs+: decmpfs xattr stored in a fork that needs overflow extents".into(),
                     ));
                 };
-                let len = cap_alloc(dev, fork.logical_size, "decmpfs xattr fork")?;
+                let len = fork_alloc_len(dev, &fork, &reader, "decmpfs xattr fork")?;
                 let mut buf = vec![0u8; len];
                 reader.read(dev, 0, &mut buf)?;
                 buf
@@ -1303,10 +1319,12 @@ impl HfsPlus {
                 "resource",
             )?;
             // The block table lives inside the fork: bounding the fork by
-            // the device bounds what parsing it may allocate.
-            let rf_len = cap_alloc(
+            // its own extents (and the device) bounds what parsing it may
+            // allocate.
+            let rf_len = fork_alloc_len(
                 dev,
-                file.resource_fork.logical_size,
+                &file.resource_fork,
+                &rf_reader,
                 "decmpfs resource fork",
             )?;
             let table = decmpfs::BlockTable::parse(
@@ -1807,8 +1825,46 @@ fn lookup_thread_name(
     }
 }
 
+/// CNID of the catalog file: the `fileID` its extents-overflow records
+/// are keyed by (TN1150, `kHFSCatalogFileID`).
+pub(crate) const CATALOG_FILE_ID: u32 = 4;
+/// CNID of the attributes file (TN1150, `kHFSAttributesFileID`).
+pub(crate) const ATTRIBUTES_FILE_ID: u32 = 8;
+
+/// Reader over the catalog or attributes file. The volume header holds
+/// only the first eight extents of either; a file fragmented further
+/// continues in the extents-overflow B-tree under its own CNID
+/// (`cnid`, data fork), exactly as a user file's fork does.
+fn open_special_fork(
+    dev: &mut dyn BlockDevice,
+    vh: &VolumeHeader,
+    fork: &ForkData,
+    cnid: u32,
+    overflow: Option<&ExtentsOverflow>,
+    what: &str,
+) -> Result<ForkReader> {
+    if u64::from(fork.total_blocks) <= fork.inline_blocks() {
+        return ForkReader::from_inline(fork, vh.block_size, what);
+    }
+    let overflow = overflow.ok_or_else(|| {
+        crate::Error::InvalidImage(format!(
+            "hfs+: {what} fork needs overflow extents but volume has no \
+             extents-overflow file"
+        ))
+    })?;
+    let first_overflow_block = u32::try_from(fork.inline_blocks()).map_err(|_| {
+        crate::Error::InvalidImage(format!(
+            "hfs+: inline {what} fork block count overflows u32"
+        ))
+    })?;
+    let extra = overflow.find_extents(dev, cnid, extents::FORK_DATA, first_overflow_block)?;
+    ForkReader::from_inline_plus_overflow(fork, &extra, vh.block_size, what)
+}
+
 /// Open the extents-overflow B-tree, or return `None` when its fork has
-/// no blocks (permitted, if unusual, on a fresh volume).
+/// no blocks (permitted, if unusual, on a fresh volume). Its own fork is
+/// inline-only by definition: TN1150 gives the extents-overflow file no
+/// overflow extents.
 fn open_overflow(dev: &mut dyn BlockDevice, vh: &VolumeHeader) -> Result<Option<ExtentsOverflow>> {
     if vh.extents_file.total_blocks == 0 {
         return Ok(None);
@@ -1824,12 +1880,20 @@ fn open_overflow(dev: &mut dyn BlockDevice, vh: &VolumeHeader) -> Result<Option<
 fn open_attributes(
     dev: &mut dyn BlockDevice,
     vh: &VolumeHeader,
+    overflow: Option<&ExtentsOverflow>,
     case_sensitive: bool,
 ) -> Result<Option<Attributes>> {
     if vh.attributes_file.total_blocks == 0 {
         return Ok(None);
     }
-    let fork = ForkReader::from_inline(&vh.attributes_file, vh.block_size, "attributes")?;
+    let fork = open_special_fork(
+        dev,
+        vh,
+        &vh.attributes_file,
+        ATTRIBUTES_FILE_ID,
+        overflow,
+        "attributes",
+    )?;
     Ok(Some(Attributes::open(dev, fork, case_sensitive)?))
 }
 
@@ -1863,6 +1927,30 @@ fn cap_alloc(dev: &dyn BlockDevice, logical_size: u64, what: &str) -> Result<usi
     usize::try_from(logical_size).map_err(|_| {
         crate::Error::InvalidImage(format!("hfs+: {what} size {logical_size} exceeds usize"))
     })
+}
+
+/// Length to allocate for reading `fork` whole through `reader`.
+///
+/// `logical_size` is untrusted: a crafted record can claim gigabytes for
+/// a fork that holds two blocks, and the read only fails after the buffer
+/// has been allocated and zeroed. Refuse any size the fork's own blocks
+/// cannot hold (`total_blocks` × block size, and what the extents behind
+/// `reader` really map), then apply the device-size cap of [`cap_alloc`].
+fn fork_alloc_len(
+    dev: &dyn BlockDevice,
+    fork: &ForkData,
+    reader: &ForkReader,
+    what: &str,
+) -> Result<usize> {
+    let physical =
+        (u64::from(fork.total_blocks) * u64::from(reader.block_size)).min(reader.mapped_bytes());
+    if fork.logical_size > physical {
+        return Err(crate::Error::InvalidImage(format!(
+            "hfs+: {what} claims {} bytes but its extents hold only {physical}",
+            fork.logical_size
+        )));
+    }
+    cap_alloc(dev, fork.logical_size, what)
 }
 
 /// Error for a device-less call that needs writer state a lazily opened
@@ -2073,8 +2161,8 @@ impl crate::fs::Filesystem for HfsPlus {
                 let Some((file_id, fork)) = self.rsrc_fork_on(dev, s)? else {
                     continue;
                 };
-                let size = fork.logical_size.min(CAP) as usize;
                 let reader = self.rsrc_reader(dev, &fork, file_id)?;
+                let size = fork_alloc_len(dev, &fork, &reader, "resource fork")?.min(CAP as usize);
                 let mut buf = vec![0u8; size];
                 reader.read(dev, 0, &mut buf)?;
                 out.push(crate::fs::XattrPair { name, value: buf });
@@ -4188,10 +4276,11 @@ mod tests {
     //      decmpfs payload and returns logical bytes.
 
     /// Build the 16-byte decmpfs header for `compression_type` /
-    /// `uncompressed_size`. Magic is big-endian, the rest little-endian.
+    /// `uncompressed_size` as macOS writes it: little-endian throughout,
+    /// so the magic's bytes are "fpmc".
     fn make_decmpfs_header(compression_type: u32, uncompressed_size: u64) -> [u8; 16] {
         let mut hdr = [0u8; 16];
-        hdr[0..4].copy_from_slice(&decmpfs::DECMPFS_MAGIC.to_be_bytes());
+        hdr[0..4].copy_from_slice(&decmpfs::DECMPFS_MAGIC.to_le_bytes());
         hdr[4..8].copy_from_slice(&compression_type.to_le_bytes());
         hdr[8..16].copy_from_slice(&uncompressed_size.to_le_bytes());
         hdr
