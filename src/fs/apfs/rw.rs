@@ -101,6 +101,15 @@ impl<'a> ApfsFileHandle<'a> {
         // Resolve path → oid via fs's reader API.
         let target_oid = fs.resolve_path_to_oid(dev, path)?;
 
+        // A compressed file's content is a decmpfs payload in its xattrs.
+        // Writing it back as plain extents would leave UF_COMPRESSED and
+        // the payload behind, so refuse rather than corrupt the file.
+        if fs.read_inode_val(dev, target_oid)?.bsd_flags & super::jrec::UF_COMPRESSED != 0 {
+            return Err(crate::Error::Unsupported(format!(
+                "apfs: {path:?} is a compressed (decmpfs) file and cannot be opened for writing"
+            )));
+        }
+
         // Read all current bytes.
         let mut contents = {
             let mut r = fs.open_file_reader(dev, path)?;

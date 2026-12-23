@@ -2463,7 +2463,10 @@ fn apfs_open_writable_refuses_multi_volume_container() {
 /// Issue #58 — verify native APFS file sizes in listings and `getattr`.
 /// Ordinary files store their size in DSTREAM and must read back byte
 /// for byte. A decmpfs file should report its uncompressed size and
-/// return `Unsupported` when opened for reading.
+/// (issue #96) read back as its uncompressed bytes: one small enough to
+/// sit inline in `com.apple.decmpfs`, one whose blocks go to
+/// `com.apple.ResourceFork` in a data stream. Only a codec the crate has
+/// no decoder for (LZVN / LZFSE) may answer `Unsupported`.
 #[cfg(target_os = "macos")]
 #[test]
 fn apfs_native_list_sizes_match_getattr_and_bytes() {
@@ -2527,8 +2530,27 @@ fn apfs_native_list_sizes_match_getattr_and_bytes() {
     let rounds = 12;
     let big_expected: Vec<u8> = (0..chunk * rounds).map(|i| (i % 251) as u8).collect();
     let ditto_expected = "compress me ".repeat(4096);
-    let setup = (|| -> std::io::Result<Option<bool>> {
+    // Hex of a pseudo-random stream: compresses to about half, so the
+    // compressed blocks are far too large for an inline xattr.
+    let mut seed = 0x2545_f491u32;
+    let ditto_big_expected: String = (0..150_000)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            format!("{:02x}", seed >> 24)
+        })
+        .collect();
+    // Far past the 3804 bytes an xattr record can embed, so APFS keeps
+    // the value in a data stream.
+    let big_xattr = "stream-backed xattr value ".repeat(1000);
+    let setup = (|| -> std::io::Result<Option<(bool, bool)>> {
         std::fs::write(mnt.join("small.txt"), &small)?;
+        let tagged = Command::new("xattr")
+            .args(["-w", "com.fstool.big", &big_xattr])
+            .arg(mnt.join("small.txt"))
+            .status()?;
+        if !tagged.success() {
+            return Err(std::io::Error::other("xattr -w failed"));
+        }
         std::fs::write(mnt.join("empty"), b"")?;
         let mut big = std::fs::File::create(mnt.join("big.bin"))?;
         let mut other = std::fs::File::create(mnt.join("spacer.bin"))?;
@@ -2540,18 +2562,28 @@ fn apfs_native_list_sizes_match_getattr_and_bytes() {
         }
         // ditto can succeed without compressing the copy. Check the
         // native file flags while the volume is still mounted.
-        std::fs::write(dir.path().join("plain.txt"), &ditto_expected)?;
-        let copy = mnt.join("compressed.txt");
-        let copied = Command::new("ditto")
-            .arg("--hfsCompression")
-            .arg(dir.path().join("plain.txt"))
-            .arg(&copy)
-            .status()
-            .is_ok_and(|s| s.success());
-        if !copied {
-            return Ok(None);
+        let mut flags = [false; 2];
+        for (i, (name, body)) in [
+            ("compressed.txt", &ditto_expected),
+            ("compressed-big.txt", &ditto_big_expected),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            std::fs::write(dir.path().join("plain.txt"), body)?;
+            let copy = mnt.join(name);
+            let copied = Command::new("ditto")
+                .arg("--hfsCompression")
+                .arg(dir.path().join("plain.txt"))
+                .arg(&copy)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !copied {
+                return Ok(None);
+            }
+            flags[i] = copy.metadata()?.st_flags() & UF_COMPRESSED != 0;
         }
-        Ok(Some(copy.metadata()?.st_flags() & UF_COMPRESSED != 0))
+        Ok(Some((flags[0], flags[1])))
     })();
     // Flush and detach before reading the image file, whatever happened.
     let _ = Command::new("sync").status();
@@ -2565,6 +2597,16 @@ fn apfs_native_list_sizes_match_getattr_and_bytes() {
     let mut apfs = Apfs::open(&mut dev).expect("Apfs::open on native image");
     let listing = apfs.list(&mut dev, Path::new("/")).unwrap();
 
+    // Issue #96: the attribute macOS put in a data stream is returned,
+    // byte for byte, not skipped.
+    let xs = apfs.read_xattrs(&mut dev, "/small.txt").unwrap();
+    assert!(
+        xs.get("com.fstool.big").map(Vec::as_slice) == Some(big_xattr.as_bytes()),
+        "stream-backed xattr missing or wrong; got names {:?}",
+        xs.keys().collect::<Vec<_>>()
+    );
+    eprintln!("small.txt: {}-byte stream xattr read", big_xattr.len());
+
     let mut check = |name: &str, expected: &[u8], compressed: bool| {
         let e = listing
             .iter()
@@ -2574,24 +2616,38 @@ fn apfs_native_list_sizes_match_getattr_and_bytes() {
         let attrs = apfs.getattr(&mut dev, Path::new(&path)).unwrap();
         assert_eq!(e.size, attrs.size, "{name}: listed size vs getattr");
         assert_eq!(e.size, expected.len() as u64, "{name}: logical size");
-        let reader = apfs.read_file(&mut dev, Path::new(&path));
-        if compressed {
-            assert!(
-                matches!(reader, Err(fstool::Error::Unsupported(_))),
-                "{name}: expected Unsupported for a decmpfs file"
-            );
-            return;
-        }
+        let reader = match apfs.read_file(&mut dev, Path::new(&path)) {
+            Ok(r) => r,
+            // A decmpfs codec without a decoder here (LZVN / LZFSE).
+            Err(fstool::Error::Unsupported(why)) if compressed => {
+                eprintln!("note: {name}: compressed with an unsupported codec: {why}");
+                return;
+            }
+            Err(e) => panic!("{name}: read_file failed: {e}"),
+        };
         let mut body = Vec::new();
-        reader.unwrap().read_to_end(&mut body).unwrap();
+        { reader }.read_to_end(&mut body).unwrap();
         assert!(body == expected, "{name}: content differs");
-        eprintln!("{name}: list = getattr = read = {}", e.size);
+        eprintln!(
+            "{name}: list = getattr = read = {}{}",
+            e.size,
+            if compressed { " (decmpfs)" } else { "" }
+        );
     };
     check("small.txt", &small, false);
     check("empty", b"", false);
     check("big.bin", &big_expected, false);
-    if let Some(compressed) = ditto_compressed {
-        check("compressed.txt", ditto_expected.as_bytes(), compressed);
+    if let Some((small_compressed, big_compressed)) = ditto_compressed {
+        check(
+            "compressed.txt",
+            ditto_expected.as_bytes(),
+            small_compressed,
+        );
+        check(
+            "compressed-big.txt",
+            ditto_big_expected.as_bytes(),
+            big_compressed,
+        );
     } else {
         eprintln!("note: ditto --hfsCompression failed; compressed case not exercised");
     }
