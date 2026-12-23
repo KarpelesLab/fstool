@@ -1652,6 +1652,7 @@ fn src_symlink(
 /// [`Filesystem::create_symlink`] takes. On Unix a path holds any bytes;
 /// elsewhere a target that is not UTF-8 gets U+FFFD for each bad
 /// sequence.
+#[cfg(feature = "ext")]
 fn symlink_target_path(target: &[u8]) -> std::borrow::Cow<'_, Path> {
     #[cfg(unix)]
     {

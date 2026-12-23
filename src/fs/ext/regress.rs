@@ -692,7 +692,6 @@ fn inline_data_symlink_target_is_read_from_i_block_and_system_data() {
 /// can hold it, does `Filesystem::read_symlink`.
 #[test]
 fn a_symlink_target_that_is_not_utf8_is_returned_as_bytes() {
-    use crate::fs::Filesystem;
     let fast: &[u8] = b"caf\xe9/\xff\xfe";
     let block: Vec<u8> = (0..200u32)
         .map(|i| if i % 7 == 0 { 0xFF } else { b'b' })
@@ -711,6 +710,8 @@ fn a_symlink_target_that_is_not_utf8_is_returned_as_bytes() {
         .add_symlink_to(&mut dev, INO_ROOT_DIR, b"block", &block, meta)
         .unwrap();
     ext.flush(&mut dev).unwrap();
+    // Only the trait's `read_symlink`, checked on Unix, needs `&mut`.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut ext = Ext::open(&mut dev).unwrap();
     assert!(ext.is_fast_symlink(&ext.read_inode(&mut dev, fast_ino).unwrap()));
     assert_ne!(ext.read_inode(&mut dev, block_ino).unwrap().blocks_512, 0);
@@ -730,6 +731,7 @@ fn a_symlink_target_that_is_not_utf8_is_returned_as_bytes() {
         );
         #[cfg(unix)]
         {
+            use crate::fs::Filesystem as _;
             use std::os::unix::ffi::OsStrExt as _;
             let got = ext
                 .read_symlink(&mut dev, std::path::Path::new(path))
