@@ -4082,3 +4082,43 @@ fn index_block_spanning_two_runs_is_read_whole() {
     let mut ntfs = vol2.open();
     assert_invalid_image(ntfs.list_path(&mut vol2.dev, "/"), "truncated allocation");
 }
+
+/// The root node's entries start at `first_entry_offset`, which need not
+/// be 16: their length is `bytes_in_use - first_entry_offset`. Assuming
+/// 16 made the walk overrun a root whose entries start further in.
+#[test]
+fn index_root_with_padded_first_entry_offset_lists() {
+    let mut vol = MiniVol::basic();
+    let entries = [
+        mini_entry(6, "a.txt", 1, FileName::NAMESPACE_WIN32),
+        build_terminator_entry(None),
+    ]
+    .concat();
+    // Root header, index header, 8 bytes of padding, then the entries.
+    let mut root = build_index_root_value(&[]);
+    assert_eq!(root.len(), 32);
+    root[16..20].copy_from_slice(&24u32.to_le_bytes()); // first entry offset
+    let in_use = 24 + entries.len() as u32;
+    root[20..24].copy_from_slice(&in_use.to_le_bytes());
+    root[24..28].copy_from_slice(&in_use.to_le_bytes());
+    root.extend_from_slice(&[0u8; 8]);
+    root.extend_from_slice(&entries);
+    vol.put_root_attrs(vec![build_resident_attr(
+        TYPE_INDEX_ROOT,
+        &utf16_le("$I30"),
+        &root,
+        2,
+    )]);
+    vol.put_file(
+        6,
+        "a.txt",
+        vec![build_resident_attr(TYPE_DATA, &[], b"A", 2)],
+    );
+
+    let mut ntfs = vol.open();
+    let listed = ntfs.list_path(&mut vol.dev, "/").unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "a.txt");
+    // And through the B-tree search path.
+    assert_eq!(vol.read("/a.txt").unwrap(), b"A");
+}

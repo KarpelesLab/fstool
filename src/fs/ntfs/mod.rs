@@ -750,8 +750,8 @@ impl Ntfs {
     ) -> Result<Vec<IndexEntry>> {
         let (root_value, alloc_runs) = self.load_dir_index(dev, dir_rec)?;
         let root_hdr = index::IndexRootHeader::parse(&root_value)?;
-        let entries_start = root_hdr.header_offset + root_hdr.first_entry_offset as usize;
-        let entries_len = (root_hdr.bytes_in_use as usize).saturating_sub(16);
+        let entries_start = root_hdr.entries_start();
+        let entries_len = root_hdr.entries_byte_len();
 
         let mut out = Vec::new();
         let mut visited_blocks = std::collections::HashSet::<u64>::new();
@@ -918,8 +918,8 @@ impl Ntfs {
         let key = upcase.fold_str(name);
         let fold = |u: u16| upcase.fold_unit(u);
         let root_hdr = index::IndexRootHeader::parse(&root_value)?;
-        let entries_start = root_hdr.header_offset + root_hdr.first_entry_offset as usize;
-        let entries_len = (root_hdr.bytes_in_use as usize).saturating_sub(16);
+        let entries_start = root_hdr.entries_start();
+        let entries_len = root_hdr.entries_byte_len();
         let mut step =
             index::search_index_node(&root_value, entries_start, entries_len, &key, fold)?;
         let Some(runs) = alloc_runs else {
@@ -1658,8 +1658,8 @@ impl Ntfs {
             return Ok(HashMap::new());
         };
         let root_hdr = index::IndexRootHeader::parse(&root_value)?;
-        let entries_start = root_hdr.header_offset + root_hdr.first_entry_offset as usize;
-        let entries_len = (root_hdr.bytes_in_use as usize).saturating_sub(16);
+        let entries_start = root_hdr.entries_start();
+        let entries_len = root_hdr.entries_byte_len();
         let mut cache = HashMap::new();
         // Guard the slice: a malicious $SII root can set first_entry_offset
         // past the end of the resident value. Mirror index::walk_index_node.
