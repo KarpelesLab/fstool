@@ -166,6 +166,15 @@ impl<'a> Iterator for AttributeIter<'a> {
             // 0x10: value_length (u32)
             // 0x14: value_offset (u16)
             // 0x16: indexed_flag (u8)
+            // The common header only guarantees 16 bytes; a shorter
+            // attribute at the end of the record would put these fields
+            // past the buffer.
+            if length < 0x18 {
+                self.finished = true;
+                return Some(Err(crate::Error::InvalidImage(
+                    "ntfs: resident attribute header too short".into(),
+                )));
+            }
             let value_len = u32::from_le_bytes(
                 self.record[self.cursor + 0x10..self.cursor + 0x14]
                     .try_into()
@@ -443,6 +452,32 @@ mod tests {
             _ => panic!("expected resident"),
         }
         assert!(iter.next().is_none());
+    }
+
+    /// A resident attribute of 16..24 bytes at the very end of a record
+    /// has no room for its value length / offset; reading them used to
+    /// index past the record and panic.
+    #[test]
+    fn short_resident_attribute_at_record_end_is_an_error() {
+        for attr_len in [16u32, 20, 23] {
+            let mut rec = vec![0u8; 1024];
+            let off = 1024 - attr_len as usize;
+            rec[off..off + 4].copy_from_slice(&TYPE_DATA.to_le_bytes());
+            rec[off + 4..off + 8].copy_from_slice(&attr_len.to_le_bytes());
+            let got = AttributeIter::new(&rec, off).next().unwrap();
+            assert!(
+                matches!(got, Err(crate::Error::InvalidImage(_))),
+                "length {attr_len}: {got:?}"
+            );
+        }
+        // Same for a non-resident attribute cut short of its 0x40 header.
+        let mut rec = vec![0u8; 1024];
+        let off = 1024 - 0x20;
+        rec[off..off + 4].copy_from_slice(&TYPE_DATA.to_le_bytes());
+        rec[off + 4..off + 8].copy_from_slice(&0x20u32.to_le_bytes());
+        rec[off + 8] = 1;
+        let got = AttributeIter::new(&rec, off).next().unwrap();
+        assert!(matches!(got, Err(crate::Error::InvalidImage(_))));
     }
 
     #[test]
