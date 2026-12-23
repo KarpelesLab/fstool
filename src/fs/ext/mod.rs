@@ -3615,8 +3615,35 @@ impl Ext {
         name: &[u8],
     ) -> Result<u32> {
         let inode_copy = *self.staged_inode(dir_inode).unwrap();
+        let n_blocks = inode_copy.size.div_ceil(self.layout.block_size);
+        // The index is read from disk and not trusted: every block it
+        // names must be a mapped block of this directory, past the root
+        // (and the node it came through). A hole would otherwise resolve
+        // to physical block 0 and be staged and written as a directory
+        // block, and a route back to the root or a node would append the
+        // entry into the index itself.
+        let checked = |this: &Self, dev: &mut dyn BlockDevice, logical: u32, node: u32| {
+            if logical == 0 || logical == node || logical >= n_blocks {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ext4: HTree of dir {dir_inode} routes to logical block {logical} \
+                     (directory has {n_blocks}, root 0, index node {node})"
+                )));
+            }
+            let phys = this.file_block(dev, &inode_copy, logical)?;
+            if phys == 0 {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ext4: HTree of dir {dir_inode} routes to unmapped logical block {logical}"
+                )));
+            }
+            Ok(phys)
+        };
         // Read dx_root from logical block 0.
         let dx_root_blk = self.file_block(dev, &inode_copy, 0)?;
+        if dx_root_blk == 0 {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext4: HTree root of dir {dir_inode} is unmapped"
+            )));
+        }
         self.ensure_block_staged(dev, dx_root_blk)?;
         let root_buf = self.data_blocks[self
             .data_block_pos(dx_root_blk)
@@ -3632,6 +3659,7 @@ impl Ext {
         let next_logical = dx_lookup_logical(&root_buf, htree::DX_ROOT_HEADER_LEN, hash)?;
 
         if indirect_levels == 0 {
+            checked(self, dev, next_logical, 0)?;
             return Ok(next_logical);
         }
         if indirect_levels != 1 {
@@ -3641,7 +3669,7 @@ impl Ext {
         }
         // Depth-1: next_logical is the logical block of a dx_node.
         // Read it and walk its dx_entry table to find the leaf.
-        let dx_node_phys = self.file_block(dev, &inode_copy, next_logical)?;
+        let dx_node_phys = checked(self, dev, next_logical, 0)?;
         self.ensure_block_staged(dev, dx_node_phys)?;
         let node_buf = self.data_blocks[self
             .data_block_pos(dx_node_phys)
@@ -3649,6 +3677,7 @@ impl Ext {
         .1
         .clone();
         let leaf_logical = dx_lookup_logical(&node_buf, htree::DX_NODE_HEADER_LEN, hash)?;
+        checked(self, dev, leaf_logical, next_logical)?;
         Ok(leaf_logical)
     }
 
@@ -6541,6 +6570,14 @@ fn dx_lookup_logical(buf: &[u8], header_len: usize, target: u32) -> Result<u32> 
             "ext4: HTree dx_entry count {count} exceeds block capacity {max_slots}"
         )));
     }
+    // Linux's `dx_probe` refuses an empty table (slot 0 always counts)
+    // and a count above the stored limit.
+    let limit = (cl_hash & 0xFFFF) as usize;
+    if count == 0 || count > limit {
+        return Err(crate::Error::InvalidImage(format!(
+            "ext4: HTree dx_entry count {count} outside 1..={limit}"
+        )));
+    }
     let mut chosen_slot = 0usize;
     for slot in 1..count {
         let off = header_len + slot * htree::DX_ENTRY_LEN;
@@ -6552,9 +6589,9 @@ fn dx_lookup_logical(buf: &[u8], header_len: usize, target: u32) -> Result<u32> 
         }
     }
     let block_off = header_len + chosen_slot * htree::DX_ENTRY_LEN + 4;
-    Ok(u32::from_le_bytes(
-        buf[block_off..block_off + 4].try_into().unwrap(),
-    ))
+    // Linux's `dx_get_block` keeps the low 28 bits; the top four are
+    // reserved.
+    Ok(u32::from_le_bytes(buf[block_off..block_off + 4].try_into().unwrap()) & 0x0FFF_FFFF)
 }
 
 #[cfg(test)]
