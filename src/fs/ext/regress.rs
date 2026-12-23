@@ -1269,6 +1269,107 @@ fn routing_into_a_non_half_md4_index_is_refused() {
     assert!(matches!(err, crate::Error::Unsupported(_)), "{err:?}");
 }
 
+/// Leaves are not split, so a name routed to a full HTree leaf is
+/// refused. It must be refused before anything is allocated or
+/// written: a file's data and a slow symlink's target used to land on
+/// free blocks first, and a device node or hard link left a staged
+/// inode (or link count) behind.
+#[test]
+fn a_create_into_a_full_htree_leaf_writes_nothing() {
+    use crate::fs::DeviceKind;
+    let mut dev = MemoryBackend::new(64 * 1024 * 1024);
+    let mut ext = Ext::format_with(&mut dev, &ext4_opts()).unwrap();
+    let names: Vec<String> = (0..4).map(|i| format!("name_{i:04}")).collect();
+    let refs: Vec<&[u8]> = names.iter().map(|n| n.as_bytes()).collect();
+    let dir = ext
+        .add_dir_indexed(
+            &mut dev,
+            INO_ROOT_DIR,
+            b"idx",
+            FileMeta::with_mode(0o755),
+            &refs,
+        )
+        .unwrap();
+    let target = add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"target", b"t");
+    // One leaf: every name routes to it. Fill it with long names.
+    let long = |i: usize| format!("{i:04}{}", "x".repeat(240)).into_bytes();
+    let mut i = 0;
+    let full_name = loop {
+        let name = long(i);
+        match ext.add_file_to_streaming(
+            &mut dev,
+            dir,
+            &name,
+            &mut std::io::Cursor::new(Vec::new()),
+            0,
+            FileMeta::with_mode(0o644),
+        ) {
+            Ok(_) => i += 1,
+            Err(crate::Error::Unsupported(m)) if m.contains("full") => break name,
+            Err(e) => panic!("unexpected error: {e:?}"),
+        }
+        assert!(i < 64, "the leaf never filled");
+    };
+    ext.flush(&mut dev).unwrap();
+
+    let mut ext = Ext::open(&mut dev).unwrap();
+    let before = dev.as_slice().to_vec();
+    let links_before = ext.read_inode(&mut dev, target).unwrap().links_count;
+    let body = vec![0xA5u8; 3 * 4096];
+    let err = ext
+        .add_file_to_streaming(
+            &mut dev,
+            dir,
+            &full_name,
+            &mut std::io::Cursor::new(body.clone()),
+            body.len() as u64,
+            FileMeta::with_mode(0o644),
+        )
+        .unwrap_err();
+    assert!(matches!(err, crate::Error::Unsupported(_)), "{err:?}");
+    let err = ext
+        .add_symlink_to(
+            &mut dev,
+            dir,
+            &full_name,
+            &[b'L'; 100],
+            FileMeta::with_mode(0o777),
+        )
+        .unwrap_err();
+    assert!(matches!(err, crate::Error::Unsupported(_)), "{err:?}");
+    let err = ext
+        .add_device_to(
+            &mut dev,
+            dir,
+            &full_name,
+            DeviceKind::Fifo,
+            0,
+            0,
+            FileMeta::with_mode(0o644),
+        )
+        .unwrap_err();
+    assert!(matches!(err, crate::Error::Unsupported(_)), "{err:?}");
+    let err = ext
+        .add_link_to(&mut dev, dir, &full_name, target)
+        .unwrap_err();
+    assert!(matches!(err, crate::Error::Unsupported(_)), "{err:?}");
+    assert!(
+        dev.as_slice() == before.as_slice(),
+        "a refused create wrote to the device"
+    );
+
+    // Nothing was staged either: the next flush leaves the counts alone.
+    ext.flush(&mut dev).unwrap();
+    let re = Ext::open(&mut dev).unwrap();
+    let orig = Ext::open(&mut MemoryBackend::from_bytes(before)).unwrap();
+    assert_eq!(re.sb.free_blocks_count, orig.sb.free_blocks_count);
+    assert_eq!(re.sb.free_inodes_count, orig.sb.free_inodes_count);
+    assert_eq!(
+        re.read_inode(&mut dev, target).unwrap().links_count,
+        links_before
+    );
+}
+
 // ────────────── finding 7: free_inode_blocks completeness ──────────────
 
 /// Number of blocks marked in-use across every group bitmap.

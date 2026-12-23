@@ -1620,6 +1620,38 @@ impl Ext {
         reject_inline_dir(&self.read_inode(dev, parent_ino)?, parent_ino)
     }
 
+    /// Refuse a new entry `name` that [`Self::add_entry_to_dir_block_for`]
+    /// could not place in directory `dir_inode`, before the caller
+    /// allocates or writes anything for it. In an HTree-indexed directory
+    /// the name can only go into the leaf its hash routes to, and a full
+    /// leaf is not split; a linear directory grows by a block instead, so
+    /// any name fits it. Reads the leaf without staging it.
+    fn check_dir_entry_fits(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        dir_inode: u32,
+        name: &[u8],
+    ) -> Result<()> {
+        self.ensure_inode_staged(dev, dir_inode)?;
+        let dir = *self.staged_inode(dir_inode).unwrap();
+        if dir.flags & constants::EXT4_INDEX_FL == 0 {
+            return Ok(());
+        }
+        let logical_leaf = self.dx_route_logical_leaf(dev, dir_inode, name)?;
+        let phys = self.file_block(dev, &dir, logical_leaf)?;
+        let bs = self.layout.block_size;
+        let mut block = vec![0u8; bs as usize];
+        self.read_block(dev, phys, &mut block)?;
+        let usable = dir::usable_dir_len(bs, self.has_metadata_csum());
+        let room = dir_block_append_space(&block, self.has_filetype(), usable)?;
+        if room < dir::min_rec_len(name.len()) {
+            return Err(crate::Error::Unsupported(format!(
+                "ext: HTree leaf {phys} for dir {dir_inode} is full — bucket-split not implemented"
+            )));
+        }
+        Ok(())
+    }
+
     fn add_entry_to_dir_block_for(
         &mut self,
         dev: &mut dyn BlockDevice,
@@ -3147,6 +3179,10 @@ impl Ext {
                 "ext: file of {len} bytes needs {n_data_blocks_u64} blocks (> u32::MAX)"
             )));
         }
+        // The file's data is written as its blocks are allocated, before
+        // the name is inserted: a name that cannot be inserted must be
+        // refused first.
+        self.check_dir_entry_fits(dev, parent_ino, name)?;
         // Files > 4 GiB ride the RO_COMPAT_LARGE_FILE layout: the
         // upper 32 bits of size live in i_size_high (the
         // `size_hi_or_dir_acl` field for regular files), and the
@@ -3354,6 +3390,7 @@ impl Ext {
         n_blocks: u32,
     ) -> Result<u32> {
         self.check_parent_dir(dev, parent_ino)?;
+        self.check_dir_entry_fits(dev, parent_ino, name)?;
         let n_blocks = n_blocks.max(1);
         let bs = self.layout.block_size;
         let csum_tail = self.has_metadata_csum();
@@ -3431,6 +3468,7 @@ impl Ext {
             ));
         }
         self.check_parent_dir(dev, parent_ino)?;
+        self.check_dir_entry_fits(dev, parent_ino, name)?;
         let bs = self.layout.block_size;
         let csum_tail = self.has_metadata_csum();
         let with_filetype = self.has_filetype();
@@ -3715,6 +3753,7 @@ impl Ext {
                 "ext: symlink target > 4095 bytes".into(),
             ));
         }
+        self.check_dir_entry_fits(dev, parent_ino, name)?;
         let bs = self.layout.block_size;
         let ino = self.alloc_inode()?;
         let mut inode = Inode::symlink(
@@ -3773,6 +3812,7 @@ impl Ext {
         meta: FileMeta,
     ) -> Result<u32> {
         self.check_parent_dir(dev, parent_ino)?;
+        self.check_dir_entry_fits(dev, parent_ino, name)?;
         let ino = self.alloc_inode()?;
         let special = match kind {
             DeviceKind::Char => SpecialKind::Char,
@@ -3838,6 +3878,7 @@ impl Ext {
             constants::S_IFSOCK => constants::DENT_SOCK,
             _ => 0,
         };
+        self.check_dir_entry_fits(dev, parent_ino, name)?;
         self.patch_inode(dev, target_ino, |i| {
             i.links_count = i.links_count.saturating_add(1);
         })?;
