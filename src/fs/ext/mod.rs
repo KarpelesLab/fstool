@@ -1612,6 +1612,14 @@ impl Ext {
         }
     }
 
+    /// Refuse a parent directory whose entries are inline (see
+    /// [`reject_inline_dir`]). Everything that adds an entry calls this
+    /// before it allocates or stages anything: a new inode that then got
+    /// no entry would be written by the next flush, owned by nothing.
+    fn check_parent_dir(&self, dev: &mut dyn BlockDevice, parent_ino: u32) -> Result<()> {
+        reject_inline_dir(&self.read_inode(dev, parent_ino)?, parent_ino)
+    }
+
     fn add_entry_to_dir_block_for(
         &mut self,
         dev: &mut dyn BlockDevice,
@@ -1629,6 +1637,7 @@ impl Ext {
         // of scanning linearly. The leaf is always non-block-0 (block 0
         // is the dx_root and never holds real entries).
         let inode_copy = self.inodes[self.inode_pos(dir_inode).unwrap()].1;
+        reject_inline_dir(&inode_copy, dir_inode)?;
         if inode_copy.flags & constants::EXT4_INDEX_FL != 0 {
             let logical_leaf = self.dx_route_logical_leaf(dev, dir_inode, name)?;
             let phys = self.file_block(dev, &inode_copy, logical_leaf)?;
@@ -3124,6 +3133,7 @@ impl Ext {
         len: u64,
         meta: FileMeta,
     ) -> Result<u32> {
+        self.check_parent_dir(dev, parent_ino)?;
         let bs = self.layout.block_size;
         // Cap at u32 logical blocks — this is well beyond the
         // triple-indirect addressing range at every block size we
@@ -3282,6 +3292,7 @@ impl Ext {
         name: &[u8],
         meta: FileMeta,
     ) -> Result<u32> {
+        self.check_parent_dir(dev, parent_ino)?;
         let bs = self.layout.block_size;
         let ino = self.alloc_inode()?;
         let blk = match self.alloc_data_block() {
@@ -3341,6 +3352,7 @@ impl Ext {
         meta: FileMeta,
         n_blocks: u32,
     ) -> Result<u32> {
+        self.check_parent_dir(dev, parent_ino)?;
         let n_blocks = n_blocks.max(1);
         let bs = self.layout.block_size;
         let csum_tail = self.has_metadata_csum();
@@ -3417,6 +3429,7 @@ impl Ext {
                 "ext: HTree (DIR_INDEX) requires ext4".into(),
             ));
         }
+        self.check_parent_dir(dev, parent_ino)?;
         let bs = self.layout.block_size;
         let csum_tail = self.has_metadata_csum();
         let with_filetype = self.has_filetype();
@@ -3695,6 +3708,7 @@ impl Ext {
         target: &[u8],
         meta: FileMeta,
     ) -> Result<u32> {
+        self.check_parent_dir(dev, parent_ino)?;
         if target.len() > 4095 {
             return Err(crate::Error::Unsupported(
                 "ext: symlink target > 4095 bytes".into(),
@@ -3757,6 +3771,7 @@ impl Ext {
         minor: u32,
         meta: FileMeta,
     ) -> Result<u32> {
+        self.check_parent_dir(dev, parent_ino)?;
         let ino = self.alloc_inode()?;
         let special = match kind {
             DeviceKind::Char => SpecialKind::Char,
@@ -3799,6 +3814,7 @@ impl Ext {
         name: &[u8],
         target_ino: u32,
     ) -> Result<()> {
+        self.check_parent_dir(dev, parent_ino)?;
         self.ensure_inode_staged(dev, target_ino)?;
         let target = *self.staged_inode(target_ino).unwrap();
         let mode_type = target.mode & constants::S_IFMT;
@@ -4088,6 +4104,12 @@ impl Ext {
             })?;
         let target_inode = self.read_inode(dev, target_ino)?;
         let is_dir = target_inode.mode & constants::S_IFMT == constants::S_IFDIR;
+        // A move to another parent rewrites the directory's `..`, which
+        // an inline directory keeps in `i_block`, not in a block. Refused
+        // before either parent is changed.
+        if is_dir && old_parent_ino != new_parent_ino {
+            reject_inline_dir(&target_inode, target_ino)?;
+        }
 
         // Ensure new_name doesn't already exist in new_parent_ino.
         if self
@@ -4492,6 +4514,7 @@ impl Ext {
         self.invalidate_path_cache();
         self.ensure_inode_staged(dev, dir_inode)?;
         let inode_copy = *self.staged_inode(dir_inode).unwrap();
+        reject_inline_dir(&inode_copy, dir_inode)?;
         let bs = self.layout.block_size;
         // Scan EVERY directory block, not just the first. A directory with
         // more than ~one block of names keeps entries in later blocks
@@ -5069,6 +5092,7 @@ impl Ext {
                 "ext: inode {ino} is not a directory"
             )));
         }
+        reject_inline_dir(&inode, ino)?;
         let bs = self.layout.block_size;
         // A forged directory inode can claim a multi-gigabyte `i_size`, making
         // the scan loop iterate billions of times (CPU DoS). A directory can
@@ -5281,6 +5305,7 @@ impl Ext {
                 "ext: inode {dir_ino} is not a directory"
             )));
         }
+        reject_inline_dir(&inode, dir_ino)?;
         let bs = self.layout.block_size;
         // Same clamp as `list_inode`: a forged `i_size` must not send the
         // scan past the end of the volume.
@@ -5725,6 +5750,21 @@ fn dirent_area(buf: &[u8], dx_root: bool, metadata_csum: bool) -> &[u8] {
     } else {
         buf
     }
+}
+
+/// An `EXT4_INLINE_DATA_FL` directory keeps its entries in `i_block`
+/// (after the parent's inode number) and the `system.data` attribute,
+/// not in blocks. Walked as a block map, its entry bytes would be read
+/// as block numbers, and an entry added would be written into whatever
+/// block they name. Such a directory is refused instead.
+fn reject_inline_dir(inode: &Inode, ino: u32) -> Result<()> {
+    if inode.flags & constants::EXT4_INLINE_DATA_FL != 0 {
+        return Err(crate::Error::Unsupported(format!(
+            "ext: directory inode {ino} keeps its entries inline (inline_data); \
+             inline directories are not supported"
+        )));
+    }
+    Ok(())
 }
 
 /// Read the whole group descriptor table, `gdt_blocks` blocks, each from

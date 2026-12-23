@@ -367,6 +367,177 @@ fn inline_data_oversized_claim_is_an_error_not_a_panic() {
     assert!(matches!(err, crate::Error::InvalidImage(_)), "{err:?}");
 }
 
+/// A volume with a directory `/d` laid out inline, as Linux makes small
+/// directories on an `inline_data` volume, holding one entry `x`, the
+/// file `/x` it links to, and an ordinary directory `/other`. Returns
+/// the device and `/d`'s inode number.
+fn inline_dir_volume() -> (MemoryBackend, u32) {
+    let mut dev = MemoryBackend::new(64 * 1024 * 1024);
+    let opts = FormatOpts {
+        inline_data: true,
+        inode_size: 256,
+        ..ext4_opts()
+    };
+    let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+    let dir = ext
+        .add_dir_to(&mut dev, INO_ROOT_DIR, b"d", FileMeta::with_mode(0o755))
+        .unwrap();
+    let child = add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"x", b"payload");
+    ext.add_dir_to(&mut dev, INO_ROOT_DIR, b"other", FileMeta::with_mode(0o755))
+        .unwrap();
+    // Rewrite `d` the way an inline directory is laid out: the parent's
+    // inode number, then one entry `x` -> `child` filling the rest of
+    // the 60 bytes.
+    let mut body = [0u8; 60];
+    body[0..4].copy_from_slice(&INO_ROOT_DIR.to_le_bytes());
+    body[4..8].copy_from_slice(&child.to_le_bytes());
+    body[8..10].copy_from_slice(&56u16.to_le_bytes());
+    body[10] = 1;
+    body[11] = constants::DENT_REG;
+    body[12] = b'x';
+    ext.patch_inode(&mut dev, dir, |i| {
+        i.flags = (i.flags & !constants::EXT4_EXTENTS_FL) | constants::EXT4_INLINE_DATA_FL;
+        i.block = super::extent::bytes_to_iblock(&body);
+        i.size = 60;
+    })
+    .unwrap();
+    ext.flush(&mut dev).unwrap();
+    (dev, dir)
+}
+
+fn assert_inline_dir_refusal(r: crate::Result<()>) {
+    match r {
+        Err(crate::Error::Unsupported(m)) => assert!(m.contains("inline"), "{m}"),
+        other => panic!("expected an inline-directory refusal, got {other:?}"),
+    }
+}
+
+/// A directory with `EXT4_INLINE_DATA_FL` keeps its parent's inode
+/// number and its entries in `i_block`. Listing it, looking a name up
+/// in it, adding or removing an entry, or moving it to another parent
+/// must be refused: walked as a block map, `i_block[0]` (the parent,
+/// inode 2) names block 2, which is not a directory block.
+#[test]
+fn inline_data_directory_is_refused_not_walked_as_a_block_map() {
+    use crate::fs::Filesystem;
+    use std::path::Path;
+    let (mut dev, dir) = inline_dir_volume();
+    let unsupported = assert_inline_dir_refusal;
+    let bs = 4096usize;
+    let mut block2 = vec![0u8; bs];
+    dev.read_at(2 * bs as u64, &mut block2).unwrap();
+    let mut re = Ext::open(&mut dev).unwrap();
+    unsupported(re.list(&mut dev, Path::new("/d")).map(drop));
+    unsupported(re.lookup_dir_entry(&mut dev, dir, b"x").map(drop));
+    unsupported(re.path_to_inode(&mut dev, "/d/x").map(drop));
+    unsupported(re.create_file(
+        &mut dev,
+        Path::new("/d/new"),
+        crate::fs::FileSource::Zero(0),
+        FileMeta::with_mode(0o644),
+    ));
+    unsupported(re.remove(&mut dev, Path::new("/d/x")));
+    unsupported(Filesystem::rename(
+        &mut re,
+        &mut dev,
+        Path::new("/d"),
+        Path::new("/other/d"),
+    ));
+    re.flush(&mut dev).unwrap();
+
+    let mut after = vec![0u8; bs];
+    dev.read_at(2 * bs as u64, &mut after).unwrap();
+    assert!(after == block2, "block 2 was written as a directory block");
+    // The rest of the volume still reads.
+    let re = Ext::open(&mut dev).unwrap();
+    assert_eq!(read_path(&re, &mut dev, "/x"), b"payload");
+}
+
+/// An operation on an inline directory is refused before it allocates or
+/// stages anything. An inode staged first and left behind by the refusal
+/// would be written by the next flush with no entry naming it.
+#[test]
+fn a_refused_change_to_an_inline_directory_leaves_nothing_behind() {
+    use crate::fs::{DeviceKind, FileSource, Filesystem};
+    use std::path::Path;
+    type Op = fn(&mut Ext, &mut MemoryBackend, u32) -> crate::Result<()>;
+    fn meta() -> FileMeta {
+        FileMeta::with_mode(0o644)
+    }
+    let ops: [(&str, Op); 12] = [
+        ("create a file stored inline", |e, d, _| {
+            e.create_file(d, Path::new("/d/n"), FileSource::Zero(10), meta())
+        }),
+        ("create a file with data blocks", |e, d, _| {
+            e.create_file(d, Path::new("/d/n"), FileSource::Zero(9000), meta())
+        }),
+        ("create a short symlink", |e, d, _| {
+            e.create_symlink(d, Path::new("/d/n"), Path::new("x"), meta())
+        }),
+        ("create a long symlink", |e, d, _| {
+            e.create_symlink(d, Path::new("/d/n"), Path::new(&"x".repeat(80)), meta())
+        }),
+        ("create a directory", |e, d, _| {
+            e.create_dir(d, Path::new("/d/n"), meta())
+        }),
+        ("create a directory of given size", |e, d, dir| {
+            e.add_dir_to_with_blocks(d, dir, b"n", meta(), 3).map(drop)
+        }),
+        ("create an indexed directory", |e, d, dir| {
+            e.add_dir_indexed(d, dir, b"n", meta(), &[b"a"]).map(drop)
+        }),
+        ("create a device node", |e, d, _| {
+            e.create_device(d, Path::new("/d/n"), DeviceKind::Char, 1, 3, meta())
+        }),
+        ("link a file into it", |e, d, _| {
+            e.hardlink(d, Path::new("/x"), Path::new("/d/n"))
+        }),
+        ("move a file into it", |e, d, _| {
+            Filesystem::rename(e, d, Path::new("/x"), Path::new("/d/n"))
+        }),
+        ("move a file out of it", |e, d, _| {
+            Filesystem::rename(e, d, Path::new("/d/x"), Path::new("/n"))
+        }),
+        ("remove it", |e, d, _| e.remove(d, Path::new("/d"))),
+    ];
+
+    // Free inodes and blocks, and what the next flush would write.
+    fn state(ext: &mut Ext) -> [usize; 4] {
+        ext.recompute_free_counts();
+        [
+            ext.sb.free_inodes_count as usize,
+            ext.sb.free_blocks_count as usize,
+            ext.dirty_inodes.len(),
+            ext.data_blocks.len(),
+        ]
+    }
+    fn bytes(dev: &mut MemoryBackend) -> Vec<u8> {
+        let mut all = vec![0u8; dev.total_size() as usize];
+        dev.read_at(0, &mut all).unwrap();
+        all
+    }
+
+    let (mut dev, dir) = inline_dir_volume();
+    // The same volume, flushed by a handle that was asked for nothing (a
+    // flush commits to the journal either way, which counts it).
+    let mut control = MemoryBackend::from_bytes(bytes(&mut dev));
+    let mut untouched = Ext::open(&mut control).unwrap();
+    untouched.flush(&mut control).unwrap();
+    let mut ext = Ext::open(&mut dev).unwrap();
+    let before = state(&mut ext);
+    for (what, op) in ops {
+        let r = op(&mut ext, &mut dev, dir);
+        assert!(r.is_err(), "{what}: not refused");
+        assert_eq!(state(&mut ext), before, "{what}: left something staged");
+        assert_inline_dir_refusal(r);
+    }
+    ext.flush(&mut dev).unwrap();
+    assert!(
+        bytes(&mut dev) == bytes(&mut control),
+        "the flush wrote something a refused operation left"
+    );
+}
+
 // ──────────── findings 4 / 5: uninit_bg flags, GDT_CSUM crc16 ────────────
 
 /// Bitwise CRC-16 (reflected 0x8005), written independently of
