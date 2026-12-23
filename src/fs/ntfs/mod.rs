@@ -383,6 +383,10 @@ impl Ntfs {
         self.boot.bytes_per_sector
     }
 
+    /// The raw BPB sectors-per-cluster byte; values above 0x80 are the
+    /// negative form for clusters over 64 KiB (see
+    /// [`BootSector::sectors_in_cluster`]). Use [`Self::cluster_size`]
+    /// for the cluster size.
     pub fn sectors_per_cluster(&self) -> u8 {
         self.boot.sectors_per_cluster
     }

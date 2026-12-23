@@ -3848,3 +3848,77 @@ fn stream_stored_twice_or_with_vcn_gaps_is_rejected() {
         assert_invalid_image(ntfs.open_file_seekable(&mut vol.dev, "/random.bin"), what);
     }
 }
+
+/// Clusters over 64 KiB store the sectors-per-cluster byte in its
+/// negative form: a value above 0x80 means `2^(256 - value)` sectors.
+/// `decode` used to read it as a plain count and refuse the volume.
+#[test]
+fn decode_reads_negative_form_sectors_per_cluster() {
+    // Index records are sized in bytes (4 KiB), as on any such volume.
+    let boot_with = |bps: u16, raw: u8| {
+        let mut b = fake_boot(bps, raw, 1, -10);
+        b[0x44] = (-12i8) as u8;
+        b
+    };
+    for (raw, want) in [
+        (0x80u8, 64 * 1024u32), // the largest plain count
+        (0xF8, 128 * 1024),     // 2^8 sectors
+        (0xF7, 256 * 1024),
+        (0xF4, 2 * 1024 * 1024), // 2^12 sectors, the NTFS maximum
+        (0xFF, 1024),            // 2^1 sectors
+    ] {
+        let bs = boot::BootSector::decode(&boot_with(512, raw))
+            .unwrap_or_else(|| panic!("byte {raw:#04x} must decode"));
+        assert_eq!(bs.sectors_per_cluster, raw);
+        assert_eq!(bs.cluster_size(), want, "byte {raw:#04x}");
+    }
+    // Past the 2 MiB ceiling, or a shift that cannot be a cluster size.
+    for raw in [0xF3u8, 0xE0, 0x81] {
+        assert!(
+            boot::BootSector::decode(&boot_with(512, raw)).is_none(),
+            "byte {raw:#04x} must be refused"
+        );
+    }
+    // 4 KiB sectors reach the ceiling three shifts earlier.
+    let bs = boot::BootSector::decode(&boot_with(4096, 0xF7)).unwrap();
+    assert_eq!(bs.cluster_size(), 2 * 1024 * 1024);
+    assert!(boot::BootSector::decode(&boot_with(4096, 0xF6)).is_none());
+}
+
+/// A whole volume with 128 KiB clusters (and one with 2 MiB clusters)
+/// opens, lists and reads: every offset is derived from the decoded
+/// cluster size, not the raw BPB byte.
+#[test]
+fn volume_with_clusters_over_64k_reads() {
+    for (raw, cluster_size) in [(0xF8u8, 128 * 1024u64), (0xF4, 2 * 1024 * 1024)] {
+        // Cluster 0: boot, 1: $MFT, 2..4: big.bin.
+        let mut vol = MiniVol::new(raw, cluster_size, 4, &[(1, 1)]);
+        let size = cluster_size + 5;
+        vol.dev.write_at(2 * cluster_size, b"head").unwrap();
+        vol.dev.write_at(3 * cluster_size, b"tail!").unwrap();
+        vol.put_root(vec![
+            mini_entry(6, "big.bin", size, FileName::NAMESPACE_WIN32),
+            mini_entry(7, "small.txt", 3, FileName::NAMESPACE_WIN32),
+        ]);
+        vol.put_file(6, "big.bin", vec![mini_data_piece(0, 2, 2, size, 2)]);
+        vol.put_file(
+            7,
+            "small.txt",
+            vec![build_resident_attr(TYPE_DATA, &[], b"hi\n", 2)],
+        );
+
+        let mut ntfs = vol.open();
+        assert_eq!(u64::from(ntfs.cluster_size()), cluster_size);
+        assert_eq!(
+            u64::from(ntfs.boot_sector().sectors_in_cluster()),
+            cluster_size / 512
+        );
+        let listed = ntfs.list_path(&mut vol.dev, "/").unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(vol.read("/small.txt").unwrap(), b"hi\n");
+        let big = vol.read("/big.bin").unwrap();
+        assert_eq!(big.len() as u64, size);
+        assert_eq!(&big[..4], b"head");
+        assert_eq!(&big[cluster_size as usize..], b"tail!");
+    }
+}
