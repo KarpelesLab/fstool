@@ -40,8 +40,10 @@
 //! material for one passphrase, plus the KDF (Argon2id by default,
 //! PBKDF2 for `--pbkdf pbkdf2` volumes) that turns the passphrase into
 //! the key unwrapping it. `segments` describe the encrypted payload —
-//! where it starts, which cipher, what sector size, and the `iv_tweak`
-//! the IV generator counts from. `digests` bind a master key to the
+//! where it starts, which cipher, what sector size, and an `iv_tweak`
+//! (kept and written back, but not added to the IV sector: cryptsetup
+//! activates an at-rest volume with a dm-crypt IV offset of 0; see the
+//! parent module's "IV numbering"). `digests` bind a master key to the
 //! keyslots and segments it opens, and are the check that says whether a
 //! passphrase was right. `config` records the sizes of the JSON and
 //! keyslots areas.

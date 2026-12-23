@@ -81,6 +81,22 @@ struct Cli {
     )]
     password_file: Option<PathBuf>,
 
+    /// How to number the IVs of an existing LUKS volume whose sectors are
+    /// larger than 512 bytes, or whose LUKS2 segment has a nonzero
+    /// `iv_tweak`: `dm-crypt` for one Linux (or a newer fstool) wrote,
+    /// `legacy` to read or rewrite data fstool 0.6.1 or earlier wrote
+    /// there. Without it such a volume reads as dm-crypt numbers it, and
+    /// every write to it is refused. Other volumes number the same either
+    /// way.
+    #[cfg(feature = "luks")]
+    #[arg(
+        long = "luks-iv-numbering",
+        global = true,
+        value_name = "NUMBERING",
+        value_enum
+    )]
+    luks_iv_numbering: Option<LuksIvNumbering>,
+
     /// Encrypt the image being created. A `.qcow2` destination gets
     /// qcow2's own LUKS encryption (`crypt_method = 2`); anything else
     /// becomes a LUKS container with the filesystem inside it, which
@@ -969,6 +985,24 @@ enum Command {
     },
 }
 
+/// `--luks-iv-numbering`: see [`fstool::block::luks::IvNumbering`].
+#[cfg(feature = "luks")]
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+enum LuksIvNumbering {
+    DmCrypt,
+    Legacy,
+}
+
+#[cfg(feature = "luks")]
+impl From<LuksIvNumbering> for fstool::block::luks::IvNumbering {
+    fn from(n: LuksIvNumbering) -> Self {
+        match n {
+            LuksIvNumbering::DmCrypt => Self::DmCrypt,
+            LuksIvNumbering::Legacy => Self::Legacy,
+        }
+    }
+}
+
 /// Settle the passphrase from `--password` / `--password-file`.
 ///
 /// `--password-file -` reads stdin. A trailing newline is stripped (a
@@ -1207,6 +1241,12 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> fstool::Result<()> {
     let password = resolve_password(cli.password.as_deref(), cli.password_file.as_deref())?;
+    // Before any image is opened: every LUKS volume unlocked below picks
+    // it up.
+    #[cfg(feature = "luks")]
+    if let Some(numbering) = cli.luks_iv_numbering {
+        fstool::block::luks::set_default_iv_numbering(Some(numbering.into()));
+    }
     let max_size = cli
         .max_size
         .as_deref()

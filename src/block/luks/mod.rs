@@ -42,6 +42,25 @@
 //! - **Detached headers** (`cryptsetup --header`). The header is expected
 //!   at offset 0 of the device handed in.
 //!
+//! ## IV numbering
+//!
+//! Payload sectors are numbered for the IV generator as dm-crypt numbers
+//! them when `cryptsetup open` maps the volume: in 512-byte units
+//! ([`IvNumbering::DmCrypt`]). fstool 0.6.1 and earlier numbered them in
+//! whole sectors from the LUKS2 segment's `iv_tweak`
+//! ([`IvNumbering::Legacy`]). The two agree for 512-byte sectors with
+//! `iv_tweak` 0, the only kind `fstool`'s CLI formats; elsewhere data
+//! written by those releases reads as garbage under the default, and
+//! nothing in the header says which numbering wrote it. Reads use the
+//! selected numbering. A write under the wrong one would leave a volume
+//! that neither numbering reads whole (and a write to part of a sector
+//! would also destroy the rest of that sector), so on a volume where the
+//! two numberings differ every write is refused, before anything is
+//! written, until the caller picks one with
+//! [`LuksBackend::set_iv_numbering`] (or, for every volume the process
+//! opens, [`set_default_iv_numbering`]). A volume [`format()`] creates
+//! needs no choice.
+//!
 //! ## A caution about `sync`
 //!
 //! None of these modes authenticate (see [`crypt`]). A garbled sector
@@ -56,6 +75,7 @@ pub mod v1;
 pub mod v2;
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::Result;
 
@@ -63,6 +83,57 @@ use super::BlockDevice;
 use crypt::SectorCipher;
 
 pub use format::{FormatOpts, KdfChoice, format};
+
+/// How [`LuksBackend`] numbers payload sectors for the IV generator. See
+/// the module's "IV numbering" section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum IvNumbering {
+    /// dm-crypt's numbering when `cryptsetup open` maps a LUKS volume: the
+    /// IV sector of payload sector `n` is `n * (sector_size / 512)`, with
+    /// no offset. What Linux reads and writes, and the default.
+    #[default]
+    DmCrypt,
+    /// fstool 0.6.1 and earlier: the IV sector of payload sector `n` is
+    /// the LUKS2 segment's `iv_tweak` (0 for LUKS1) plus `n`, in whole
+    /// sectors. Only for reading, or rewriting, data those releases wrote
+    /// to a volume with sectors above 512 bytes or a nonzero `iv_tweak`.
+    Legacy,
+}
+
+/// The process-wide [`IvNumbering`] that [`set_default_iv_numbering`]
+/// picked: 0 for none, else 1 + the variant.
+static DEFAULT_IV_NUMBERING: AtomicU8 = AtomicU8::new(0);
+
+/// Pick the [`IvNumbering`] of every [`LuksBackend`] this process unlocks
+/// from now on, as if [`LuksBackend::set_iv_numbering`] were called on each
+/// right after it opened; `None`, the default, leaves the choice open (see
+/// the module's "IV numbering" section). [`format()`] still numbers a new
+/// volume as dm-crypt does.
+///
+/// This is for an application whose user picks the numbering and that
+/// unlocks volumes through the generic openers
+/// ([`open_image_with_password`](crate::block::open_image_with_password)
+/// and the rest), as the `fstool` CLI does for `--luks-iv-numbering`. It
+/// applies to the whole process: code that holds its own [`LuksBackend`]
+/// should call [`LuksBackend::set_iv_numbering`] instead.
+pub fn set_default_iv_numbering(numbering: Option<IvNumbering>) {
+    let v = match numbering {
+        None => 0,
+        Some(IvNumbering::DmCrypt) => 1,
+        Some(IvNumbering::Legacy) => 2,
+    };
+    DEFAULT_IV_NUMBERING.store(v, Ordering::Relaxed);
+}
+
+/// What [`set_default_iv_numbering`] last picked.
+fn default_iv_numbering() -> Option<IvNumbering> {
+    match DEFAULT_IV_NUMBERING.load(Ordering::Relaxed) {
+        1 => Some(IvNumbering::DmCrypt),
+        2 => Some(IvNumbering::Legacy),
+        _ => None,
+    }
+}
 
 /// Which on-disk format a volume uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,9 +280,13 @@ pub struct LuksBackend<B: BlockDevice> {
     payload_offset: u64,
     /// Payload length in bytes, a whole number of cipher sectors.
     payload_size: u64,
-    /// Sector index the IV generator counts from (LUKS2's `iv_tweak`;
-    /// always 0 for LUKS1).
+    /// LUKS2's `iv_tweak` (always 0 for LUKS1), used only by
+    /// [`IvNumbering::Legacy`].
     iv_tweak: u64,
+    iv_numbering: IvNumbering,
+    /// The caller picked `iv_numbering` (or the volume was just
+    /// formatted), so writes may go out where the two numberings differ.
+    iv_numbering_chosen: bool,
     master_key: MasterKey,
     cursor: u64,
     read_only: bool,
@@ -279,6 +354,7 @@ impl<B: BlockDevice> LuksBackend<B> {
             };
 
         let cipher = SectorCipher::new(cipher_spec, mk.as_bytes(), sector_size)?;
+        let picked = default_iv_numbering();
         Ok(Self {
             inner: dev,
             header,
@@ -286,6 +362,8 @@ impl<B: BlockDevice> LuksBackend<B> {
             payload_offset,
             payload_size,
             iv_tweak,
+            iv_numbering: picked.unwrap_or_default(),
+            iv_numbering_chosen: picked.is_some(),
             master_key: mk,
             cursor: 0,
             read_only,
@@ -573,6 +651,23 @@ impl<B: BlockDevice> LuksBackend<B> {
         &self.cipher
     }
 
+    /// How payload sectors are numbered for the IV generator.
+    pub fn iv_numbering(&self) -> IvNumbering {
+        self.iv_numbering
+    }
+
+    /// Number payload sectors with `numbering` from now on, and allow
+    /// writes on a volume where the two numberings differ (see the
+    /// module's "IV numbering" section). Pick
+    /// [`IvNumbering::Legacy`] to read data fstool 0.6.1 or earlier wrote
+    /// to a volume with sectors above 512 bytes or a nonzero `iv_tweak`,
+    /// and [`IvNumbering::DmCrypt`] for a volume Linux or a newer fstool
+    /// wrote.
+    pub fn set_iv_numbering(&mut self, numbering: IvNumbering) {
+        self.iv_numbering = numbering;
+        self.iv_numbering_chosen = true;
+    }
+
     /// Consume the backend and hand back the container device.
     pub fn into_inner(self) -> B {
         self.inner
@@ -597,6 +692,80 @@ impl<B: BlockDevice> LuksBackend<B> {
         &mut self.scratch[..len]
     }
 
+    /// The IV sector of payload sector `sector` (in `sector_size` units)
+    /// under [`IvNumbering::DmCrypt`].
+    ///
+    /// cryptsetup activates an at-rest LUKS1 or LUKS2 volume with dm-crypt
+    /// `iv_offset` 0 (a LUKS2 segment's `iv_tweak` is used only by
+    /// re-encryption, which `open` refuses) and without the
+    /// `iv_large_sectors` option, so dm-crypt numbers IVs in 512-byte
+    /// units: the IV sector of a sector is its payload byte offset / 512,
+    /// and with 4096-byte sectors consecutive sectors are 8 apart.
+    /// [`SectorCipher::encrypt_iv512`] steps the following sectors of a
+    /// multi-sector buffer the same way. `sector` lies inside the payload,
+    /// so the product stays below `payload_size / 512`.
+    fn iv_sector(&self, sector: u64) -> u64 {
+        sector * (self.cipher.sector_size() as u64 / 512).max(1)
+    }
+
+    /// The IV sector of payload sector `sector` under
+    /// [`IvNumbering::Legacy`].
+    fn legacy_iv_sector(&self, sector: u64) -> Result<u64> {
+        self.iv_tweak.checked_add(sector).ok_or_else(|| {
+            crate::Error::InvalidImage(format!(
+                "luks: iv_tweak {} + sector {sector} overflows",
+                self.iv_tweak
+            ))
+        })
+    }
+
+    /// Decrypt whole sectors starting at payload sector `sector`.
+    fn decrypt_sectors(&self, sector: u64, buf: &mut [u8]) -> Result<()> {
+        match self.iv_numbering {
+            IvNumbering::DmCrypt => self.cipher.decrypt_iv512(self.iv_sector(sector), buf),
+            IvNumbering::Legacy => self.cipher.decrypt(self.legacy_iv_sector(sector)?, buf),
+        }
+    }
+
+    /// Encrypt whole sectors starting at payload sector `sector`.
+    fn encrypt_sectors(&self, sector: u64, buf: &mut [u8]) -> Result<()> {
+        match self.iv_numbering {
+            IvNumbering::DmCrypt => self.cipher.encrypt_iv512(self.iv_sector(sector), buf),
+            IvNumbering::Legacy => self.cipher.encrypt(self.legacy_iv_sector(sector)?, buf),
+        }
+    }
+
+    /// Refuse any write while no numbering was picked and the two give
+    /// some payload sector different IVs: written under the wrong one,
+    /// the volume would hold sectors of both numberings, and neither would
+    /// read it whole. Under either numbering a sector's IV is a one-to-one
+    /// function of a value affine in the sector number, modulo 2^64 (2^32
+    /// for `plain`; `benbi` shifts it first), so two numberings that agree
+    /// on sectors 0 and 1 agree on every sector. A volume with one sector
+    /// has only sector 0 to compare.
+    fn check_write(&self) -> Result<()> {
+        if self.iv_numbering_chosen {
+            return Ok(());
+        }
+        let sectors = self.payload_size / self.cipher.sector_size() as u64;
+        let differ = (0..sectors.min(2)).any(|s| match self.legacy_iv_sector(s) {
+            Ok(legacy) => !self.cipher.same_iv_as_iv512(legacy, self.iv_sector(s)),
+            Err(_) => true,
+        });
+        if !differ {
+            return Ok(());
+        }
+        Err(crate::Error::Unsupported(
+            "luks: on this volume fstool 0.6.1 and earlier numbered the payload IVs \
+             differently from dm-crypt, and nothing in the header says which wrote it; a \
+             write under the wrong numbering would leave sectors of both. Call \
+             LuksBackend::set_iv_numbering before writing (IvNumbering::DmCrypt for a \
+             volume Linux or a newer fstool wrote, IvNumbering::Legacy for older fstool \
+             data; `--luks-iv-numbering dm-crypt|legacy` on the fstool command line)"
+                .into(),
+        ))
+    }
+
     /// Read and decrypt the single sector `sector` into `scratch[..ss]`.
     fn read_sector_to_scratch(&mut self, sector: u64) -> Result<()> {
         let ss = self.cipher.sector_size() as usize;
@@ -604,7 +773,10 @@ impl<B: BlockDevice> LuksBackend<B> {
         self.scratch(ss);
         let scratch = &mut self.scratch[..ss];
         self.inner.read_at(at, scratch)?;
-        self.cipher.decrypt(self.iv_tweak + sector, scratch)
+        let mut sector_buf = std::mem::take(&mut self.scratch);
+        let r = self.decrypt_sectors(sector, &mut sector_buf[..ss]);
+        self.scratch = sector_buf;
+        r
     }
 
     /// Decrypt `[offset, offset + buf.len())` of the payload into `buf`.
@@ -634,7 +806,7 @@ impl<B: BlockDevice> LuksBackend<B> {
                 let n = left - left % ss as usize;
                 let out = &mut buf[done..done + n];
                 self.inner.read_at(self.payload_offset + sector * ss, out)?;
-                self.cipher.decrypt(self.iv_tweak + sector, out)?;
+                self.decrypt_sectors(sector, out)?;
                 done += n;
             }
         }
@@ -659,6 +831,7 @@ impl<B: BlockDevice> LuksBackend<B> {
             )));
         }
         self.bounds(offset, buf.len() as u64)?;
+        self.check_write()?;
         let ss = self.cipher.sector_size() as u64;
         let mut done = 0usize;
         while done < buf.len() {
@@ -668,7 +841,8 @@ impl<B: BlockDevice> LuksBackend<B> {
             let left = buf.len() - done;
             let at = self.payload_offset + sector * ss;
             let take = if skew != 0 || (left as u64) < ss {
-                // Read-modify-write of one partial sector.
+                // Read-modify-write of one partial sector, the first or
+                // the last.
                 self.read_sector_to_scratch(sector)?;
                 let take = (ss as usize - skew).min(left);
                 self.scratch[skew..skew + take].copy_from_slice(&buf[done..done + take]);
@@ -681,9 +855,12 @@ impl<B: BlockDevice> LuksBackend<B> {
                 n
             };
             let span = (take + skew).div_ceil(ss as usize) * ss as usize;
-            let scratch = &mut self.scratch[..span];
-            self.cipher.encrypt(self.iv_tweak + sector, scratch)?;
-            self.inner.write_at(at, scratch)?;
+            let mut scratch = std::mem::take(&mut self.scratch);
+            let r = self
+                .encrypt_sectors(sector, &mut scratch[..span])
+                .and_then(|()| self.inner.write_at(at, &scratch[..span]));
+            self.scratch = scratch;
+            r?;
             done += take;
         }
         Ok(())
@@ -839,6 +1016,181 @@ mod tests {
         let mut opts = FormatOpts::fast_for_tests();
         opts.sector_size = 4096;
         round_trip(opts, "hunter2");
+    }
+
+    /// dm-crypt numbers IVs in 512-byte units even for 4096-byte sectors
+    /// (cryptsetup never sets `iv_large_sectors` for LUKS), so payload
+    /// sector 1 of a 4096-byte-sector volume is encrypted with IV 8.
+    #[test]
+    fn large_sectors_use_512_byte_iv_units_like_dm_crypt() {
+        let mut opts = FormatOpts::fast_for_tests();
+        opts.sector_size = 4096;
+        let mut vol = format(MemoryBackend::new(8 * 1024 * 1024), "pw", &opts).unwrap();
+        let plain: Vec<u8> = (0..4096).map(|i| (i * 7 % 256) as u8).collect();
+        vol.write_at(4096, &plain).unwrap();
+        let off = vol.payload_offset();
+        let mk = vol.master_key().as_bytes().to_vec();
+        let mut dev = vol.into_inner();
+        let mut raw = vec![0u8; 4096];
+        dev.read_at(off + 4096, &mut raw).unwrap();
+        let spec = crypt::CipherSpec::parse("aes-xts-plain64", mk.len()).unwrap();
+        let c = SectorCipher::new(spec, &mk, 4096).unwrap();
+        // Through the plain sector-numbered path too (the one the IEEE
+        // 1619 vectors pin): a single sector with plain64 IV 8.
+        let mut again = raw.clone();
+        c.decrypt(8, &mut again).unwrap();
+        assert_eq!(again, plain);
+        c.decrypt_iv512(8, &mut raw).unwrap();
+        assert_eq!(raw, plain);
+    }
+
+    /// A LUKS2 segment's `iv_tweak` is not added: cryptsetup activates an
+    /// at-rest volume with dm-crypt `iv_offset` 0. Data written before the
+    /// header is given `iv_tweak = 8` reads back unchanged afterwards.
+    #[test]
+    fn a_segment_iv_tweak_is_not_added() {
+        let mut opts = FormatOpts::fast_for_tests();
+        opts.sector_size = 4096;
+        let mut vol = format(MemoryBackend::new(8 * 1024 * 1024), "pw", &opts).unwrap();
+        let plain: Vec<u8> = (0..8192).map(|i| (i * 5 % 256) as u8).collect();
+        vol.write_at(4096, &plain).unwrap();
+        let mut dev = vol.into_inner();
+        set_segment_iv_tweak(&mut dev, 8);
+        let mut vol = LuksBackend::open(dev, "pw").unwrap();
+        let mut back = vec![0u8; 8192];
+        vol.read_at(4096, &mut back).unwrap();
+        assert_eq!(back, plain);
+    }
+
+    /// Rewrite both LUKS2 header copies with the segment's `iv_tweak`.
+    fn set_segment_iv_tweak(dev: &mut MemoryBackend, iv_tweak: u64) {
+        let mut at = 0u64;
+        for _ in 0..2 {
+            let mut region = vec![0u8; v2::DEFAULT_HDR_BYTES as usize];
+            dev.read_at(at, &mut region).unwrap();
+            let bin = v2::BinHeader::decode(&region).unwrap();
+            let mut meta = v2::Metadata::parse(v2::json_text(&region).unwrap()).unwrap();
+            for seg in meta.segments.values_mut() {
+                seg.iv_tweak = iv_tweak;
+            }
+            let sealed = v2::seal(&bin, &meta.to_json().unwrap()).unwrap();
+            dev.write_at(at, &sealed).unwrap();
+            at += bin.hdr_size;
+        }
+    }
+
+    /// A 4096-byte-sector volume with `iv_tweak` 3 whose payload sectors 1
+    /// and 2 hold `plain`, encrypted as fstool 0.6.1 did: IV sectors
+    /// `3 + 1` and `3 + 2`. Returns the reopened volume (no numbering
+    /// picked) and `plain`.
+    fn volume_written_by_0_6_1() -> (LuksBackend<MemoryBackend>, Vec<u8>) {
+        let mut opts = FormatOpts::fast_for_tests();
+        opts.sector_size = 4096;
+        let vol = format(MemoryBackend::new(8 * 1024 * 1024), "pw", &opts).unwrap();
+        let off = vol.payload_offset();
+        let mk = vol.master_key().as_bytes().to_vec();
+        let mut dev = vol.into_inner();
+        set_segment_iv_tweak(&mut dev, 3);
+        let plain: Vec<u8> = (0..8192).map(|i| (i * 11 % 256) as u8).collect();
+        let spec = crypt::CipherSpec::parse("aes-xts-plain64", mk.len()).unwrap();
+        let mut ct = plain.clone();
+        SectorCipher::new(spec, &mk, 4096)
+            .unwrap()
+            .encrypt(3 + 1, &mut ct)
+            .unwrap();
+        dev.write_at(off + 4096, &ct).unwrap();
+        (LuksBackend::open(dev, "pw").unwrap(), plain)
+    }
+
+    /// `IvNumbering::Legacy` reads what fstool 0.6.1 wrote; the default
+    /// dm-crypt numbering does not.
+    #[test]
+    fn legacy_numbering_reads_what_0_6_1_wrote() {
+        let (mut vol, plain) = volume_written_by_0_6_1();
+        assert_eq!(vol.iv_numbering(), IvNumbering::DmCrypt);
+        let mut back = vec![0u8; 8192];
+        vol.read_at(4096, &mut back).unwrap();
+        assert_ne!(back, plain);
+        vol.set_iv_numbering(IvNumbering::Legacy);
+        vol.read_at(4096, &mut back).unwrap();
+        assert_eq!(back, plain);
+        // And writes back the same way, a partial sector included.
+        vol.write_at(4096 + 100, &[0xEE; 50]).unwrap();
+        vol.read_at(4096, &mut back).unwrap();
+        let mut want = plain.clone();
+        want[100..150].fill(0xEE);
+        assert_eq!(back, want);
+    }
+
+    /// Until a numbering is picked, every write is refused where the two
+    /// numberings differ, whole sectors included, and leaves the volume
+    /// byte for byte as it was: written under the wrong numbering, the
+    /// volume would hold sectors of both. Reads, and volumes where the two
+    /// agree, are not affected.
+    #[test]
+    fn writes_need_a_numbering_where_the_two_differ() {
+        let raw = |vol: &mut LuksBackend<MemoryBackend>| {
+            let mut raw = vec![0u8; 8 * 1024 * 1024];
+            vol.inner.read_at(0, &mut raw).unwrap();
+            raw
+        };
+        let (mut vol, plain) = volume_written_by_0_6_1();
+        let before = raw(&mut vol);
+        let refused = |r: Result<()>| {
+            let err = r.unwrap_err();
+            assert!(matches!(err, crate::Error::Unsupported(_)), "{err}");
+        };
+        refused(vol.write_at(4096, &[0xEE; 4096]));
+        refused(vol.write_at(4096 + 100, &[0xEE; 50]));
+        refused(vol.zero_range(4096, CHUNK_BYTES + 100));
+        assert!(
+            raw(&mut vol) == before,
+            "a refused write changed the volume"
+        );
+        let mut back = vec![0u8; 8192];
+        vol.read_at(4096, &mut back).unwrap();
+
+        // Picking the numbering that wrote the data makes every write safe.
+        vol.set_iv_numbering(IvNumbering::Legacy);
+        vol.write_at(4096 + 100, &[0xEE; 50]).unwrap();
+        vol.read_at(4096, &mut back).unwrap();
+        assert_eq!(&back[..100], &plain[..100]);
+        assert_eq!(&back[150..], &plain[150..]);
+
+        // So does picking dm-crypt's, on a fresh reopen; and without
+        // iv_tweak, 4096-byte sectors still number differently from sector
+        // 1 on.
+        let mut opts = FormatOpts::fast_for_tests();
+        opts.sector_size = 4096;
+        let vol = format(MemoryBackend::new(8 * 1024 * 1024), "pw", &opts).unwrap();
+        let mut vol = LuksBackend::open(vol.into_inner(), "pw").unwrap();
+        refused(vol.write_at(0, &[3; 4096]));
+        vol.set_iv_numbering(IvNumbering::DmCrypt);
+        vol.write_at(4096, &[3; 4096]).unwrap();
+        let mut sector = vec![0u8; 4096];
+        vol.read_at(4096, &mut sector).unwrap();
+        assert!(sector.iter().all(|&b| b == 3));
+
+        // A 4096-byte-sector volume with one payload sector has only sector
+        // 0, which both number 0: no choice is needed.
+        let offset = vol.payload_offset();
+        let vol = format(MemoryBackend::new(offset + 4096), "pw", &opts).unwrap();
+        let mut vol = LuksBackend::open(vol.into_inner(), "pw").unwrap();
+        assert_eq!(vol.total_size(), 4096);
+        vol.write_at(100, &[5; 50]).unwrap();
+        vol.read_at(0, &mut sector).unwrap();
+        assert!(sector[100..150].iter().all(|&b| b == 5));
+
+        // With 512-byte sectors the two numberings agree everywhere.
+        let vol = format(
+            MemoryBackend::new(8 * 1024 * 1024),
+            "pw",
+            &FormatOpts::fast_for_tests(),
+        )
+        .unwrap();
+        let mut vol = LuksBackend::open(vol.into_inner(), "pw").unwrap();
+        vol.write_at(4096 + 100, &[4; 50]).unwrap();
+        vol.zero_range(0, 4096).unwrap();
     }
 
     #[test]
