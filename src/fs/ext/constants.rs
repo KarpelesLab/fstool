@@ -151,6 +151,24 @@ pub mod feature {
         | INCOMPAT_LARGEDIR
         | INCOMPAT_CSUM_SEED;
 
+    /// The incompat features a volume may carry and still be read: an
+    /// incompat bit says the on-disk layout differs in a way an
+    /// implementation must know of, so any bit outside this set,
+    /// including one this module has no name for, is refused by
+    /// `Ext::open`.
+    ///
+    /// Beyond [`WRITABLE_INCOMPAT`] that is `mmp` (multi-mount
+    /// protection only guards writers), `casefold` (names are stored as
+    /// given, and a lookup of the exact bytes falls back to the linear
+    /// scan) and `encrypt` (unencrypted files and directories read as
+    /// usual; an encrypted file's content is refused when it is opened).
+    ///
+    /// Left out: `compression` (never defined on disk), `dirdata` (extra
+    /// bytes inside directory entries) and `journal_dev` (the volume is
+    /// an external journal, not a filesystem).
+    pub const READABLE_INCOMPAT: u32 =
+        WRITABLE_INCOMPAT | INCOMPAT_MMP | INCOMPAT_ENCRYPT | INCOMPAT_CASEFOLD;
+
     /// The ro_compat features the writer keeps consistent; as for
     /// [`WRITABLE_INCOMPAT`], any other bit makes the volume read-only
     /// here, which is what ro_compat asks of an implementation that does
@@ -207,6 +225,11 @@ pub mod feature {
 /// Inode flag `EXT4_EXTENTS_FL` — set on inodes whose `i_block` array
 /// holds an ext4 extent tree rather than direct/indirect block pointers.
 pub const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
+
+/// Inode flag `EXT4_ENCRYPT_FL` — the inode's content (and, for a
+/// directory, the names in it) is encrypted with a key this
+/// implementation never has.
+pub const EXT4_ENCRYPT_FL: u32 = 0x0000_0800;
 
 /// Inode flag `EXT4_INDEX_FL` — set on directory inodes whose first
 /// data block is an HTree root (dx_root) and whose subsequent blocks

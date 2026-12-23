@@ -120,6 +120,19 @@ impl Superblock {
             .then(|| read_u32(&self.raw, 0x104))
     }
 
+    /// `s_blocks_count_hi` (offset 0x150): the upper 32 bits of the block
+    /// count, meaningful only with `INCOMPAT_64BIT`; 0 without it.
+    /// `blocks_count` holds the low half alone, so a non-zero value here
+    /// means a volume of 2^32 blocks or more, which this implementation
+    /// does not address.
+    pub fn blocks_count_hi(&self) -> u32 {
+        if self.feature_incompat & super::constants::feature::INCOMPAT_64BIT != 0 {
+            read_u32(&self.raw, 0x150)
+        } else {
+            0
+        }
+    }
+
     pub fn group_desc_size(&self) -> usize {
         if self.desc_size == 0 {
             32

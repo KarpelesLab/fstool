@@ -2040,7 +2040,7 @@ impl Ext {
         // Append to the LAST leaf block (the only candidate with room
         // under the streaming-build workload).
         let last_idx = indices.last().copied().unwrap();
-        let last_leaf_phys = last_idx.leaf as u32;
+        let last_leaf_phys = last_idx.child_block()?;
         self.ensure_block_staged(dev, last_leaf_phys)?;
         self.track_extent_leaf_block(last_leaf_phys, inode_no);
 
@@ -2163,7 +2163,10 @@ impl Ext {
             )));
         }
         let (_, mut top) = extent::decode_idx_iblock(&iblock)?;
-        let rightmost = top.last().expect("depth ≥ 2 root has ≥ 1 idx").leaf as u32;
+        let rightmost = top
+            .last()
+            .expect("depth ≥ 2 root has ≥ 1 idx")
+            .child_block()?;
 
         // Recurse into the rightmost subtree (an on-disk index block).
         match self.append_into_node(dev, inode_no, rightmost, depth - 1, new_logical, new_phys)? {
@@ -2250,7 +2253,7 @@ impl Ext {
             .ok_or_else(|| {
                 crate::Error::InvalidImage("ext4: extent index node has no entries".into())
             })?
-            .leaf as u32;
+            .child_block()?;
 
         // The new child to splice into this node (a fresh leaf when this is
         // a depth-1 node, or a fresh sibling bubbled up from below) along
@@ -4504,6 +4507,7 @@ impl Ext {
         let header = extent::decode_header(&iblock[..12])?;
         if header.depth == 0 {
             let (_, runs) = extent::decode_depth0_iblock(&iblock)?;
+            extent::check_runs_32bit(&runs)?;
             return Ok((runs, Vec::new()));
         }
         let (_, indices) = extent::decode_idx_iblock(&iblock)?;
@@ -4515,8 +4519,8 @@ impl Ext {
         let mut stack: Vec<(u32, u16)> = indices
             .iter()
             .rev()
-            .map(|i| (i.leaf as u32, header.depth - 1))
-            .collect();
+            .map(|i| Ok((i.child_block()?, header.depth - 1)))
+            .collect::<Result<_>>()?;
         let mut buf = vec![0u8; bs];
         while let Some((blk, depth)) = stack.pop() {
             if !visited.insert(blk) {
@@ -4535,6 +4539,7 @@ impl Ext {
             }
             if h.depth == 0 {
                 let (_, mut leaf_runs) = extent::decode_leaf_block(&buf)?;
+                extent::check_runs_32bit(&leaf_runs)?;
                 runs.append(&mut leaf_runs);
                 continue;
             }
@@ -4547,7 +4552,7 @@ impl Ext {
             for i in (0..h.entries as usize).rev() {
                 let off = 12 + i * 12;
                 let idx = extent::decode_idx(&buf[off..off + 12]);
-                stack.push((idx.leaf as u32, h.depth - 1));
+                stack.push((idx.child_block()?, h.depth - 1));
             }
         }
         Ok((runs, nodes))
@@ -5111,6 +5116,25 @@ impl Ext {
                 )));
             }
         }
+        // An incompat feature changes the layout in a way a reader has
+        // to know of: one this module does not implement (or has never
+        // heard of) means the structures below cannot be trusted to mean
+        // what they are read as. Unknown ro_compat bits are fine to read.
+        let unreadable = sb.feature_incompat & !constants::feature::READABLE_INCOMPAT;
+        if unreadable != 0 {
+            let names: Vec<String> = (0..32)
+                .map(|i| 1u32 << i)
+                .filter(|b| unreadable & b != 0)
+                .map(|b| match constants::feature::name(b, false) {
+                    Some(n) => n.to_string(),
+                    None => format!("unknown incompat {b:#x}"),
+                })
+                .collect();
+            return Err(crate::Error::Unsupported(format!(
+                "ext: volume has incompat feature(s) fstool does not read: {}",
+                names.join(", ")
+            )));
+        }
         // The device bounds the group count before any per-group
         // allocation is sized from the superblock.
         let mut layout = layout::from_superblock_on(&sb, dev.total_size())?;
@@ -5248,6 +5272,15 @@ impl Ext {
             out.copy_from_slice(&self.data_blocks[pos].1);
             return Ok(());
         }
+        // A pointer past the volume (an indirect block, an extent tree
+        // node) is damage, not a block to fetch from whatever follows the
+        // filesystem on the device.
+        if blk >= self.layout.blocks_count {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: block {blk} is past the volume's {} blocks",
+                self.layout.blocks_count
+            )));
+        }
         let bs = self.layout.block_size as u64;
         dev.read_at(blk as u64 * bs, out)?;
         Ok(())
@@ -5259,7 +5292,16 @@ impl Ext {
     /// otherwise → direct + single + double + triple indirect, matching
     /// the writer's `fill_block_pointers_indirect`. Returns `0` for a
     /// hole at any level (`mke2fs`-style sparse files).
+    ///
+    /// A mapping to a block at or past `s_blocks_count` is refused as
+    /// [`crate::Error::InvalidImage`].
     pub fn file_block(&self, dev: &mut dyn BlockDevice, ino: &Inode, n: u32) -> Result<u32> {
+        let phys = self.file_block_unchecked(dev, ino, n)?;
+        let run = self.run_in_volume(n, map::BlockRun { phys, len: 1 })?;
+        Ok(run.phys)
+    }
+
+    fn file_block_unchecked(&self, dev: &mut dyn BlockDevice, ino: &Inode, n: u32) -> Result<u32> {
         if ino.flags & constants::EXT4_EXTENTS_FL != 0 {
             return self.file_block_extent(dev, ino, n);
         }
@@ -5794,6 +5836,13 @@ impl Ext {
                 "ext: inode {ino} is not a regular file"
             )));
         }
+        // An encrypted file's blocks hold ciphertext; handing that out as
+        // the file's content would be silently wrong data.
+        if inode.flags & constants::EXT4_ENCRYPT_FL != 0 {
+            return Err(crate::Error::Unsupported(format!(
+                "ext: inode {ino} is encrypted (fscrypt); its content cannot be read"
+            )));
+        }
         // Inline-data files: the body is the first 60 bytes of `i_block`
         // followed by the `system.data` xattr value. Assemble it once
         // here so `read` never indexes `i_block` past its 60 bytes.
@@ -5889,7 +5938,15 @@ impl<'a> Read for FileReader<'a> {
             return Ok(n);
         }
         let bs = self.ext.layout.block_size as u64;
-        let block_idx = (self.pos / bs) as u32;
+        // Logical block numbers are 32-bit on disk; a forged 64-bit size
+        // can put `pos` past the last one, where a cut to 32 bits would
+        // wrap around and serve the start of the file again.
+        let block_idx = u32::try_from(self.pos / bs).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "ext: read past the last logical block a file can map",
+            )
+        })?;
         let block_off = (self.pos % bs) as usize;
         let remaining_in_file = total - self.pos;
         // Bulk path: a block-aligned read that covers at least one whole
@@ -6086,6 +6143,30 @@ fn load_group_states(
     for i in 0..layout.groups.len() {
         let off = i * desc_size;
         let mut desc = GroupDesc::decode(&gdt[off..off + constants::GROUP_DESC_SIZE]);
+        // `GroupDesc` holds the low 32 bits of each location. A 64-byte
+        // descriptor carries the upper halves at 0x20..0x2C, and the
+        // volume has fewer than 2^32 blocks, so a non-zero one points
+        // outside it; so does a low half at or past `blocks_count`.
+        // Followed as they are, the bitmaps and inodes would be read from
+        // unrelated blocks.
+        let hi = desc_size >= constants::GROUP_DESC_SIZE_64
+            && gdt[off + 0x20..off + 0x2C].iter().any(|&b| b != 0);
+        let table_end = desc.inode_table as u64 + layout.inode_table_blocks as u64;
+        if hi
+            || desc.block_bitmap >= layout.blocks_count
+            || desc.inode_bitmap >= layout.blocks_count
+            || table_end > layout.blocks_count as u64
+        {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: group {i} keeps its bitmaps or inode table past the volume's {} \
+                 blocks (block bitmap {}, inode bitmap {}, inode table {}{})",
+                layout.blocks_count,
+                desc.block_bitmap,
+                desc.inode_bitmap,
+                desc.inode_table,
+                if hi { ", upper halves set" } else { "" }
+            )));
+        }
         // The metadata positions in `layout.groups[i]` were *computed*
         // assuming the classic contiguous layout. With flex_bg (and in
         // general for any third-party writer) the descriptor is the

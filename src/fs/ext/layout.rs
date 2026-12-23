@@ -785,6 +785,16 @@ fn layout_from_superblock(
             )));
         }
     }
+    // Block numbers are 32-bit throughout this implementation. A 64bit
+    // volume of 2^32 blocks or more keeps the rest of its count in
+    // `s_blocks_count_hi`; going by the low half alone would read it as a
+    // much smaller volume with the same first groups.
+    if sb.blocks_count_hi() != 0 {
+        return Err(crate::Error::Unsupported(format!(
+            "ext: volume has {} blocks; volumes of 2^32 blocks or more are not supported",
+            ((sb.blocks_count_hi() as u64) << 32) | sb.blocks_count as u64
+        )));
+    }
     // `first_data_block` must lie strictly within the volume; otherwise the
     // subtraction below underflows and yields a huge group count → OOM.
     let group_input_blocks = sb

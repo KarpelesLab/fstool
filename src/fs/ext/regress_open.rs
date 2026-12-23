@@ -4,10 +4,30 @@
 //! crate's own formatter and then patched into the shape under test, so
 //! nothing here needs e2fsprogs.
 
+use std::io::Read as _;
+
 use super::constants::{self, INO_ROOT_DIR, SUPERBLOCK_OFFSET, SUPERBLOCK_SIZE};
-use super::{Ext, FormatOpts};
+use super::{Ext, FormatOpts, FsKind};
 use crate::block::{BlockDevice, MemoryBackend};
 use crate::fs::FileMeta;
+
+fn add_file(ext: &mut Ext, dev: &mut MemoryBackend, name: &[u8], body: &[u8]) -> u32 {
+    ext.add_file_to_streaming(
+        dev,
+        INO_ROOT_DIR,
+        name,
+        &mut std::io::Cursor::new(body.to_vec()),
+        body.len() as u64,
+        FileMeta::with_mode(0o644),
+    )
+    .expect("add file")
+}
+
+fn read_ino(ext: &Ext, dev: &mut MemoryBackend, ino: u32) -> crate::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    ext.open_file_reader(dev, ino)?.read_to_end(&mut out)?;
+    Ok(out)
+}
 
 /// Rewrite the primary superblock through `patch`, re-stamping its
 /// checksum when the (patched) superblock has `metadata_csum`.
@@ -32,6 +52,17 @@ fn inode_offset(ext: &Ext, ino: u32) -> u64 {
     let (g, idx) = ext.inode_location(ino);
     ext.layout.groups[g as usize].inode_table as u64 * ext.layout.block_size as u64
         + idx as u64 * ext.layout.inode_size as u64
+}
+
+fn ext4_opts() -> FormatOpts {
+    FormatOpts {
+        kind: FsKind::Ext4,
+        block_size: 4096,
+        blocks_count: 4096,
+        inodes_count: 64,
+        sparse_super: true,
+        ..FormatOpts::default()
+    }
 }
 
 // ───────────────────────── group count vs. the device ─────────────────────────
@@ -111,5 +142,260 @@ fn symlink_with_a_forged_size_high_is_refused() {
     assert!(matches!(
         ext.read_symlink_target(&mut dev, ino),
         Err(crate::Error::InvalidImage(_))
+    ));
+}
+
+// ───────────────────── block numbers past 32 bits or the volume ─────────────────────
+
+/// An ext4 volume of `blocks_count` blocks on a device twice that size,
+/// so a block number just past the volume still names readable bytes.
+fn ext4_on_a_larger_device(opts: &FormatOpts) -> (MemoryBackend, Ext) {
+    let size = opts.blocks_count as u64 * opts.block_size as u64;
+    let mut dev = MemoryBackend::new(2 * size);
+    let ext = Ext::format_with(&mut dev, opts).unwrap();
+    (dev, ext)
+}
+
+/// `s_blocks_count_hi` was never read: a 64bit volume of 2^32 blocks or
+/// more opened as one with only the low half of its count.
+#[test]
+fn a_volume_of_more_than_32_bit_blocks_is_refused() {
+    let opts = FormatOpts {
+        use_64bit: true,
+        ..ext4_opts()
+    };
+    let (mut dev, mut ext) = ext4_on_a_larger_device(&opts);
+    ext.flush(&mut dev).unwrap();
+    Ext::open(&mut dev).expect("the unpatched image opens");
+    patch_sb(&mut dev, |sb| put32(sb, 0x150, 1));
+    match Ext::open(&mut dev) {
+        Err(crate::Error::Unsupported(m)) => assert!(m.contains("2^32"), "{m}"),
+        other => panic!("expected Unsupported, got {:?}", other.map(|_| ())),
+    }
+}
+
+/// The upper halves of a 64-byte descriptor's locations were ignored,
+/// and the lower halves never compared with the block count: bitmaps
+/// and inodes were read from wherever the low 32 bits pointed.
+#[test]
+fn group_descriptor_locations_outside_the_volume_are_refused() {
+    let opts = FormatOpts {
+        use_64bit: true,
+        ..ext4_opts()
+    };
+    let (mut dev, mut ext) = ext4_on_a_larger_device(&opts);
+    ext.flush(&mut dev).unwrap();
+    assert_eq!(ext.layout.desc_size, 64);
+    let gdt = ext.layout.gdt_block_locations(0)[0] as u64 * 4096;
+    let pristine = dev.as_slice().to_vec();
+
+    // bg_inode_table_hi = 1: the table "is" 2^32 blocks further on.
+    dev.write_at(gdt + 0x28, &1u32.to_le_bytes()).unwrap();
+    assert!(matches!(
+        Ext::open(&mut dev),
+        Err(crate::Error::InvalidImage(_))
+    ));
+
+    // bg_inode_bitmap_lo just past the last block of the volume.
+    let mut dev = MemoryBackend::from_bytes(pristine);
+    dev.write_at(gdt + 4, &opts.blocks_count.to_le_bytes())
+        .unwrap();
+    assert!(matches!(
+        Ext::open(&mut dev),
+        Err(crate::Error::InvalidImage(_))
+    ));
+}
+
+/// Overwrite the 60-byte `i_block` of `ino` on disk.
+fn write_iblock(ext: &Ext, dev: &mut MemoryBackend, ino: u32, iblock: &[u8; 60]) {
+    dev.write_at(inode_offset(ext, ino) + 0x28, iblock).unwrap();
+}
+
+/// An index entry's 48-bit child pointer was cut to 32 bits, so a
+/// pointer 2^32 blocks past a real leaf read that leaf with no error.
+#[test]
+fn extent_index_child_past_32_bit_block_numbers_is_refused() {
+    use super::extent::{self, ExtentIdx};
+    let (mut dev, mut ext) = ext4_on_a_larger_device(&ext4_opts());
+    let body = vec![0x5Au8; 4096];
+    let ino = add_file(&mut ext, &mut dev, b"f", &body);
+    ext.flush(&mut dev).unwrap();
+    let ext = Ext::open(&mut dev).unwrap();
+    let inode = ext.read_inode(&mut dev, ino).unwrap();
+
+    // Turn the depth-0 tree into a depth-1 one by hand: the inode's
+    // extents move to a leaf in the volume's (free) last block.
+    let iblock = extent::iblock_to_bytes(&inode.block);
+    let (_, runs) = extent::decode_depth0_iblock(&iblock).unwrap();
+    assert_eq!(runs.len(), 1);
+    let leaf_blk = ext.layout.blocks_count - 1;
+    let mut leaf = vec![0u8; 4096];
+    leaf[..12].copy_from_slice(&extent::encode_header(1, 340, 0));
+    leaf[12..24].copy_from_slice(&extent::encode_leaf(runs[0]));
+    dev.write_at(leaf_blk as u64 * 4096, &leaf).unwrap();
+    let idx = |leaf: u64| extent::encode_idx_iblock(&[ExtentIdx { block: 0, leaf }], 1);
+    write_iblock(&ext, &mut dev, ino, &idx(leaf_blk as u64));
+    assert_eq!(read_ino(&ext, &mut dev, ino).unwrap(), body);
+
+    write_iblock(&ext, &mut dev, ino, &idx((1 << 32) | leaf_blk as u64));
+    assert!(read_ino(&ext, &mut dev, ino).is_err());
+    let inode = ext.read_inode(&mut dev, ino).unwrap();
+    assert!(matches!(
+        ext.file_block(&mut dev, &inode, 0),
+        Err(crate::Error::InvalidImage(_))
+    ));
+}
+
+/// A block number below 2^32 but at or past `s_blocks_count` was
+/// followed: the file read whatever the device holds after the volume.
+#[test]
+fn block_pointers_past_the_volume_are_refused() {
+    use super::extent::{self, ExtentRun};
+    // Extent-mapped (ext4).
+    let (mut dev, mut ext) = ext4_on_a_larger_device(&ext4_opts());
+    let ino = add_file(&mut ext, &mut dev, b"f", &[0x5Au8; 4096]);
+    ext.flush(&mut dev).unwrap();
+    let ext = Ext::open(&mut dev).unwrap();
+    let past = ext.layout.blocks_count + 5;
+    dev.write_at(past as u64 * 4096, &[0xEEu8; 4096]).unwrap();
+    for physical in [past as u64, (1 << 32) | 7] {
+        let run = ExtentRun {
+            logical: 0,
+            len: 1,
+            physical,
+        };
+        let iblock = extent::pack_into_iblock(&[run]).unwrap();
+        write_iblock(&ext, &mut dev, ino, &iblock);
+        assert!(
+            read_ino(&ext, &mut dev, ino).is_err(),
+            "extent at {physical}"
+        );
+        let inode = ext.read_inode(&mut dev, ino).unwrap();
+        assert!(matches!(
+            ext.file_block(&mut dev, &inode, 0),
+            Err(crate::Error::InvalidImage(_))
+        ));
+    }
+
+    // Indirect-mapped (ext2): a direct pointer, then an indirect block.
+    let opts = FormatOpts {
+        blocks_count: 1024,
+        ..FormatOpts::default()
+    };
+    let (mut dev, mut ext) = ext4_on_a_larger_device(&opts);
+    let ino = add_file(&mut ext, &mut dev, b"f", &vec![0x5Au8; 13 * 1024]);
+    ext.flush(&mut dev).unwrap();
+    let ext = Ext::open(&mut dev).unwrap();
+    let inode = ext.read_inode(&mut dev, ino).unwrap();
+    let past = ext.layout.blocks_count + 5;
+    dev.write_at(past as u64 * 1024, &[0xEEu8; 1024]).unwrap();
+    let mut iblock = extent::iblock_to_bytes(&inode.block);
+    put32(&mut iblock, 0, past);
+    write_iblock(&ext, &mut dev, ino, &iblock);
+    assert!(read_ino(&ext, &mut dev, ino).is_err());
+    // The single-indirect block itself.
+    let mut iblock = extent::iblock_to_bytes(&inode.block);
+    put32(&mut iblock, 4 * constants::IDX_INDIRECT, past);
+    write_iblock(&ext, &mut dev, ino, &iblock);
+    let inode = ext.read_inode(&mut dev, ino).unwrap();
+    assert!(matches!(
+        ext.file_block(&mut dev, &inode, 12),
+        Err(crate::Error::InvalidImage(_))
+    ));
+    assert!(read_ino(&ext, &mut dev, ino).is_err());
+}
+
+/// `FileReader` cut `pos / block_size` to 32 bits: past the last logical
+/// block a file can map, a forged size made it wrap around and serve the
+/// start of the file again.
+#[test]
+fn reading_past_the_last_logical_block_does_not_wrap() {
+    use std::io::{Seek as _, SeekFrom};
+    let mut dev = MemoryBackend::new(1024 * 1024);
+    let mut ext = Ext::format_with(&mut dev, &FormatOpts::default()).unwrap();
+    let ino = add_file(&mut ext, &mut dev, b"f", &[0x5Au8; 1024]);
+    ext.flush(&mut dev).unwrap();
+    let ext = Ext::open(&mut dev).unwrap();
+    // 2^32 blocks of 1 KiB and one more: i_size_high = 1024.
+    dev.write_at(inode_offset(&ext, ino) + 0x6C, &1024u32.to_le_bytes())
+        .unwrap();
+    let mut r = ext.open_file_reader(&mut dev, ino).unwrap();
+    r.seek(SeekFrom::Start(1 << 42)).unwrap();
+    let mut buf = [0u8; 1024];
+    assert!(r.read(&mut buf).is_err());
+    let mut byte = [0u8; 1];
+    assert!(r.read(&mut byte).is_err());
+}
+
+// ───────────────────────── incompat features at open ─────────────────────────
+
+/// `Ext::open` read a volume whatever incompat bits it carried, though
+/// such a bit says the layout is not what a reader without it expects.
+#[test]
+fn open_refuses_incompat_features_it_does_not_read() {
+    use constants::feature as f;
+    let mut dev = MemoryBackend::new(16 * 1024 * 1024);
+    let mut ext = Ext::format_with(&mut dev, &ext4_opts()).unwrap();
+    let ino = add_file(&mut ext, &mut dev, b"f", b"plain");
+    ext.flush(&mut dev).unwrap();
+    let pristine = dev.as_slice().to_vec();
+    let with = |bits: u32| {
+        let mut dev = MemoryBackend::from_bytes(pristine.clone());
+        patch_sb(&mut dev, |sb| {
+            let cur = u32::from_le_bytes(sb[96..100].try_into().unwrap());
+            put32(sb, 96, cur | bits);
+        });
+        dev
+    };
+
+    for (bits, name) in [
+        (f::INCOMPAT_DIRDATA, "dirdata"),
+        (f::INCOMPAT_COMPRESSION, "compression"),
+        (f::INCOMPAT_JOURNAL_DEV, "journal_dev"),
+        (0x8000_0000, "unknown incompat 0x80000000"),
+    ] {
+        match Ext::open(&mut with(bits)) {
+            Err(crate::Error::Unsupported(m)) => assert!(m.contains(name), "{m}"),
+            other => panic!("{name}: expected Unsupported, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    // Features that leave what is read here as it was: still opened,
+    // still not written.
+    for bits in [f::INCOMPAT_MMP, f::INCOMPAT_CASEFOLD, f::INCOMPAT_ENCRYPT] {
+        let mut dev = with(bits);
+        let ext = Ext::open(&mut dev).unwrap_or_else(|e| panic!("{bits:#x}: {e}"));
+        assert_eq!(read_ino(&ext, &mut dev, ino).unwrap(), b"plain");
+        assert!(ext.check_writable().is_err(), "{bits:#x}");
+    }
+}
+
+/// On an `encrypt` volume an encrypted file's blocks are ciphertext:
+/// it stays listed, but its content is refused rather than returned.
+#[test]
+fn an_encrypted_file_is_listed_but_not_read() {
+    let mut dev = MemoryBackend::new(16 * 1024 * 1024);
+    let mut ext = Ext::format_with(&mut dev, &ext4_opts()).unwrap();
+    let ino = add_file(&mut ext, &mut dev, b"secret", &[0x5Au8; 4096]);
+    ext.flush(&mut dev).unwrap();
+    patch_sb(&mut dev, |sb| {
+        let cur = u32::from_le_bytes(sb[96..100].try_into().unwrap());
+        put32(sb, 96, cur | constants::feature::INCOMPAT_ENCRYPT);
+    });
+    let ext = Ext::open(&mut dev).unwrap();
+    let inode = ext.read_inode(&mut dev, ino).unwrap();
+    let flags = inode.flags | constants::EXT4_ENCRYPT_FL;
+    dev.write_at(inode_offset(&ext, ino) + 0x20, &flags.to_le_bytes())
+        .unwrap();
+    let names: Vec<String> = ext
+        .list_inode(&mut dev, INO_ROOT_DIR)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert!(names.iter().any(|n| n == "secret"), "{names:?}");
+    assert!(matches!(
+        ext.open_file_reader(&mut dev, ino).map(|_| ()),
+        Err(crate::Error::Unsupported(_))
     ));
 }

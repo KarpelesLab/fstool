@@ -75,6 +75,27 @@ impl ExtentRun {
     }
 }
 
+/// Refuse extents that reach past 32-bit block numbers.
+///
+/// `ee_start` is 48 bits on disk, but block numbers are 32-bit
+/// everywhere in this implementation (and a volume with more than 2^32
+/// blocks is refused when opened), so such an extent points outside the
+/// volume. Callers that go on to use `physical` as a `u32` check the
+/// runs with this first rather than cut them to their low 32 bits.
+pub(crate) fn check_runs_32bit(runs: &[ExtentRun]) -> crate::Result<()> {
+    for r in runs {
+        let end = r.physical + r.actual_len() as u64;
+        if end > u32::MAX as u64 + 1 {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext4: extent at logical block {} maps blocks {}..{end}, past 32-bit \
+                 block numbers",
+                r.logical, r.physical
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// One internal-node entry in the extent tree. Points at a child node
 /// (another idx block at depth > 1, or a leaf block at depth == 1).
 #[derive(Debug, Clone, Copy)]
@@ -83,6 +104,22 @@ pub struct ExtentIdx {
     pub block: u32,
     /// Physical block holding the child node (extent_header + entries).
     pub leaf: u64,
+}
+
+impl ExtentIdx {
+    /// The child node's block as the 32-bit block number this
+    /// implementation works in. `ei_leaf` is 48 bits on disk; one past
+    /// 2^32 points outside any volume this opens, and is refused rather
+    /// than cut to its low 32 bits, which would name an unrelated block.
+    pub fn child_block(&self) -> crate::Result<u32> {
+        u32::try_from(self.leaf).map_err(|_| {
+            crate::Error::InvalidImage(format!(
+                "ext4: extent index for logical block {} points at block {}, past \
+                 32-bit block numbers",
+                self.block, self.leaf
+            ))
+        })
+    }
 }
 
 /// Number of extent records (leaf or idx) that fit in a single

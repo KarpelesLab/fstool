@@ -268,6 +268,7 @@ impl<'a> Ext2FileHandle<'a> {
         let header = extent::decode_header(&bytes[..12])?;
         if header.depth == 0 {
             let (_, runs) = extent::decode_depth0_iblock(&bytes)?;
+            extent::check_runs_32bit(&runs)?;
             return Ok(ExtentTreeState {
                 runs,
                 meta_blocks: Vec::new(),
@@ -287,7 +288,7 @@ impl<'a> Ext2FileHandle<'a> {
             crate::Error::InvalidImage("ext4: depth ≥ 1 root with depth 0 header".into())
         })?;
         for idx in &indices {
-            self.collect_extent_tree(idx.leaf as u32, child_depth, &mut runs, &mut meta_blocks)?;
+            self.collect_extent_tree(idx.child_block()?, child_depth, &mut runs, &mut meta_blocks)?;
         }
         Ok(ExtentTreeState { runs, meta_blocks })
     }
@@ -328,6 +329,7 @@ impl<'a> Ext2FileHandle<'a> {
         meta_blocks.push(blk);
         if header.depth == 0 {
             let (_, mut leaf_runs) = extent::decode_leaf_block(&buf[..bs])?;
+            extent::check_runs_32bit(&leaf_runs)?;
             runs.append(&mut leaf_runs);
         } else {
             // Each idx entry reads `buf[off..off+12]`; bound the count to the
@@ -343,7 +345,7 @@ impl<'a> Ext2FileHandle<'a> {
             for i in 0..header.entries as usize {
                 let off = 12 + i * 12;
                 let idx = extent::decode_idx(&buf[off..off + 12]);
-                self.collect_extent_tree(idx.leaf as u32, child_depth, runs, meta_blocks)?;
+                self.collect_extent_tree(idx.child_block()?, child_depth, runs, meta_blocks)?;
             }
         }
         Ok(())

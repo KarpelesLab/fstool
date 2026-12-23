@@ -133,11 +133,14 @@ pub(crate) fn run_in_extents(runs: &[extent::ExtentRun], n: u32, limit: u64) -> 
 /// first entry past `n` (exactly as the per-block lookup does). Returns
 /// the child and the first block of that stopping entry, which bounds
 /// the child's logical range.
-fn pick_child(entries: impl Iterator<Item = extent::ExtentIdx>, n: u32) -> (Option<u32>, u64) {
+fn pick_child(
+    entries: impl Iterator<Item = extent::ExtentIdx>,
+    n: u32,
+) -> (Option<extent::ExtentIdx>, u64) {
     let mut chosen = None;
     for idx in entries {
         if idx.block <= n {
-            chosen = Some(idx.leaf as u32);
+            chosen = Some(idx);
         } else {
             return (chosen, idx.block as u64);
         }
@@ -150,6 +153,38 @@ impl Ext {
     /// [`Ext::file_block`]`(n + k)` is [`BlockRun::phys_at`]`(k)` for every
     /// `k < len`. Costs one tree walk, like a single `file_block` call.
     pub(crate) fn file_block_run(
+        &self,
+        dev: &mut dyn BlockDevice,
+        ino: &Inode,
+        n: u32,
+    ) -> Result<BlockRun> {
+        let run = self.file_block_run_unchecked(dev, ino, n)?;
+        self.run_in_volume(n, run)
+    }
+
+    /// Refuse a mapping that leaves the volume, and cut a run at its
+    /// last block. A block pointer or extent at or past `s_blocks_count`
+    /// is damage (the kernel's `ext4_inode_block_valid` refuses it too);
+    /// followed, it would read whatever lies after the filesystem on the
+    /// device, or fail with a bare I/O error.
+    pub(crate) fn run_in_volume(&self, n: u32, run: BlockRun) -> Result<BlockRun> {
+        if run.phys == 0 {
+            return Ok(run);
+        }
+        let blocks = self.layout.blocks_count;
+        if run.phys >= blocks {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: logical block {n} maps to block {}, past the volume's {blocks} blocks",
+                run.phys
+            )));
+        }
+        Ok(BlockRun {
+            phys: run.phys,
+            len: run.len.min(blocks - run.phys),
+        })
+    }
+
+    fn file_block_run_unchecked(
         &self,
         dev: &mut dyn BlockDevice,
         ino: &Inode,
@@ -249,9 +284,10 @@ impl Ext {
         // Pick the child subtree from the inline (`i_block`) index node.
         let (_, indices) = extent::decode_idx_iblock(&iblock)?;
         let (chosen, mut limit) = pick_child(indices.iter().copied(), n);
-        let Some(mut child) = chosen else {
+        let Some(chosen) = chosen else {
             return Ok(BlockRun::hole(limit - n as u64));
         };
+        let mut child = chosen.child_block()?;
 
         // A malicious image can craft an extent tree whose internal nodes
         // don't decrease in depth (or that points back at an ancestor
@@ -303,7 +339,7 @@ impl Ext {
             let (chosen, node_limit) = pick_child(entries, n);
             limit = limit.min(node_limit);
             match chosen {
-                Some(c) => child = c,
+                Some(c) => child = c.child_block()?,
                 None => return Ok(BlockRun::hole(limit - n as u64)),
             }
             parent_depth = h.depth;
