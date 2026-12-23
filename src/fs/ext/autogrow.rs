@@ -1103,6 +1103,70 @@ mod tests {
         assert_eq!(read_all(&ext, &mut dev, "/big"), body);
     }
 
+    /// A volume that grows on demand is always as good as full, so a
+    /// file written after a removal in the same transaction finds no
+    /// block but the ones held back. It commits and takes those, rather
+    /// than growing the volume past blocks it is about to have free.
+    #[test]
+    fn a_create_reuses_blocks_freed_in_the_open_transaction_before_growing() {
+        use super::super::regress::assert_e2fsck_clean;
+        use crate::fs::{Filesystem, OpenFlags};
+        use std::path::Path;
+        for (kind, through_handle) in [
+            (FsKind::Ext3, false),
+            (FsKind::Ext3, true),
+            (FsKind::Ext4, false),
+            (FsKind::Ext4, true),
+        ] {
+            let case = format!("{kind:?}, through a handle: {through_handle}");
+            let mut dev = GrowDev::default();
+            let mut ext = Ext::format_with(&mut dev, &journaled_opts(kind)).unwrap();
+            ext.attach_external_journal(&mut dev, jdev(4096, 0x44))
+                .unwrap();
+            put(&mut ext, &mut dev, "keep", &[0x4B; 5000]);
+            let old = vec![0x11u8; 3 << 20];
+            put(&mut ext, &mut dev, "big", &old);
+            ext.flush(&mut dev).unwrap();
+            let (blocks, bytes) = (ext.sb.blocks_count, dev.total_size());
+
+            let new: Vec<u8> = (0..3u32 << 20).map(|i| (i % 253) as u8).collect();
+            if through_handle {
+                let flags = OpenFlags {
+                    truncate: true,
+                    ..OpenFlags::default()
+                };
+                let mut h = ext
+                    .open_file_rw(&mut dev, Path::new("/big"), flags, None)
+                    .unwrap();
+                for chunk in new.chunks(100_000) {
+                    h.write_all(chunk).unwrap();
+                }
+            } else {
+                Filesystem::remove(&mut ext, &mut dev, Path::new("/big")).unwrap();
+                put(&mut ext, &mut dev, "big", &new);
+            }
+            assert_eq!(
+                (ext.layout.blocks_count, dev.total_size()),
+                (blocks, bytes),
+                "{case}: the volume grew past the blocks it had just freed"
+            );
+            ext.flush(&mut dev).unwrap();
+            assert_eq!((ext.sb.blocks_count, dev.total_size()), (blocks, bytes));
+            check_consistent(&mut ext, &dev);
+            drop(ext.detach_external_journal(&mut dev).unwrap());
+            let mut re = Ext::open(&mut dev).unwrap();
+            assert!(read_all(&re, &mut dev, "/big") == new, "{case}");
+            assert_eq!(read_all(&re, &mut dev, "/keep"), vec![0x4B; 5000]);
+            assert_e2fsck_clean(&mut dev, &case);
+
+            // With nothing freed, a write still grows the volume.
+            put(&mut re, &mut dev, "more", &[0x21; 2 << 20]);
+            re.flush(&mut dev).unwrap();
+            assert!(re.sb.blocks_count > blocks, "{case}");
+            check_consistent(&mut re, &dev);
+        }
+    }
+
     /// Shrinking a file frees its old block map and builds a new one. On
     /// a full volume that grows on demand the new map takes a block the
     /// shrink freed: the volume must not grow.

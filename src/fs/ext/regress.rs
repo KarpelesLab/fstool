@@ -3527,6 +3527,403 @@ fn a_failed_flush_holds_back_the_blocks_it_may_have_committed() {
     assert_eq!(read_path(&re, &mut dev, "/c"), body);
 }
 
+// ───── blocks freed in the open transaction, needed before its commit ─────
+
+/// Blocks in `/big` on a [`nearly_full_volume`].
+const BIG: u64 = 300;
+
+/// `blocks` 4 KiB blocks with no zero byte, different for each `seed`.
+fn pattern(blocks: u64, seed: u8) -> Vec<u8> {
+    (0..blocks * 4096)
+        .map(|i| ((i / 4096) as u8 ^ seed) | 1)
+        .collect()
+}
+
+/// A journalled volume, reopened, with `/keep` (8 blocks), `/big`
+/// ([`BIG`] blocks) and a `/fill` that leaves at most 24 blocks free.
+fn nearly_full_volume(kind: FsKind) -> (Ext, MemoryBackend) {
+    let opts = FormatOpts {
+        blocks_count: 4096,
+        ..journalled_opts(kind)
+    };
+    let mut dev = MemoryBackend::new(opts.blocks_count as u64 * opts.block_size as u64);
+    let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+    add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"keep", &pattern(8, 0x4B));
+    add_file(
+        &mut ext,
+        &mut dev,
+        INO_ROOT_DIR,
+        b"big",
+        &pattern(BIG, 0x11),
+    );
+    ext.recompute_free_counts();
+    let fill = ext.sb.free_blocks_count as u64 - 24;
+    add_file(
+        &mut ext,
+        &mut dev,
+        INO_ROOT_DIR,
+        b"fill",
+        &pattern(fill, 0x99),
+    );
+    ext.flush(&mut dev).unwrap();
+    let ext = Ext::open(&mut dev).unwrap();
+    let free = ext.sb.free_blocks_count;
+    assert!((8..=24).contains(&free), "{kind:?}: {free} blocks free");
+    (ext, dev)
+}
+
+/// The volume as a crash at this point would leave it: what is on the
+/// device, opened afresh.
+fn crashed_copy(dev: &MemoryBackend) -> (Ext, MemoryBackend) {
+    let mut copy = MemoryBackend::from_bytes(dev.as_slice().to_vec());
+    let ext = Ext::open(&mut copy).unwrap();
+    (ext, copy)
+}
+
+/// The crate's own check and, where installed, `e2fsck -fn` find nothing
+/// wrong with the volume on `dev`.
+fn assert_volume_clean(dev: &mut MemoryBackend, case: &str) {
+    let report = super::verify::verify(dev, &Default::default()).unwrap();
+    assert!(report.is_clean(), "{case}: {:?}", report.diagnostics);
+    assert_e2fsck_clean(dev, case);
+}
+
+/// On a nearly full volume the only room for a new file is what a
+/// removal earlier in the same transaction freed, and those blocks are
+/// held back until the commit. The create commits first, as the kernel
+/// does when an allocation fails over such blocks, and then has them. A
+/// crash right after leaves the removal committed and nothing else.
+#[test]
+fn a_create_on_a_nearly_full_volume_commits_the_frees_it_needs() {
+    for kind in [FsKind::Ext3, FsKind::Ext4] {
+        let case = format!("{kind:?}");
+        let (mut ext, mut dev) = nearly_full_volume(kind);
+        let keep = read_path(&ext, &mut dev, "/keep");
+        let old_blocks = file_blocks(&ext, &mut dev, "/big");
+        ext.remove_path(&mut dev, "/big").unwrap();
+        assert!(ext.held_block_count() >= BIG, "{case}");
+        // The removal alone commits nothing.
+        let (crashed, mut copy) = crashed_copy(&dev);
+        assert_eq!(read_path(&crashed, &mut copy, "/big"), pattern(BIG, 0x11));
+
+        let new = pattern(BIG, 0x22);
+        ext.add_file_to_streaming(
+            &mut dev,
+            INO_ROOT_DIR,
+            b"new",
+            &mut &new[..],
+            new.len() as u64,
+            FileMeta::with_mode(0o644),
+        )
+        .unwrap_or_else(|e| panic!("{case}: no room for /new after removing /big: {e}"));
+        assert_eq!(ext.held_block_count(), 0, "{case}");
+        let new_blocks = file_blocks(&ext, &mut dev, "/new");
+        assert!(
+            new_blocks.iter().any(|b| old_blocks.contains(b)),
+            "{case}: /new did not reuse the blocks of /big"
+        );
+
+        // A crash before the next flush: the removal is committed, /new
+        // is not there yet, and no committed file lost a block to it.
+        let (crashed, mut copy) = crashed_copy(&dev);
+        assert!(crashed.path_to_inode(&mut copy, "/big").is_err(), "{case}");
+        assert!(crashed.path_to_inode(&mut copy, "/new").is_err(), "{case}");
+        assert_eq!(read_path(&crashed, &mut copy, "/keep"), keep, "{case}");
+        let fill = pattern(crashed.sb.blocks_count as u64, 0x99);
+        let on_disk = read_path(&crashed, &mut copy, "/fill");
+        assert!(on_disk == fill[..on_disk.len()], "{case}: /fill is damaged");
+        assert_volume_clean(&mut copy, &format!("{case}, crashed"));
+
+        ext.flush(&mut dev).unwrap();
+        let re = Ext::open(&mut dev).unwrap();
+        assert_eq!(read_path(&re, &mut dev, "/new"), new, "{case}");
+        assert_eq!(read_path(&re, &mut dev, "/keep"), keep, "{case}");
+        assert_volume_clean(&mut dev, &case);
+    }
+}
+
+/// The same through the `Filesystem` trait, as the CLI, the shell and a
+/// tree sync run several operations on one handle: every create that
+/// needs blocks freed since the last commit gets them.
+#[test]
+fn creates_through_the_trait_reuse_blocks_freed_on_the_same_handle() {
+    use crate::fs::{FileSource, Filesystem};
+    use std::path::Path;
+    fn create(fs: &mut dyn Filesystem, dev: &mut MemoryBackend, path: &str, body: &[u8]) {
+        let src = FileSource::Reader {
+            reader: Box::new(std::io::Cursor::new(body.to_vec())),
+            len: body.len() as u64,
+        };
+        fs.create_file(dev, Path::new(path), src, FileMeta::with_mode(0o644))
+            .unwrap_or_else(|e| panic!("create {path}: {e}"));
+    }
+    for kind in [FsKind::Ext3, FsKind::Ext4] {
+        let case = format!("{kind:?}");
+        let (mut ext, mut dev) = nearly_full_volume(kind);
+        let fs: &mut dyn Filesystem = &mut ext;
+        fs.remove(&mut dev, Path::new("/big")).unwrap();
+        create(fs, &mut dev, "/a", &pattern(BIG / 2, 0x31));
+        fs.create_dir(&mut dev, Path::new("/d"), FileMeta::with_mode(0o755))
+            .unwrap();
+        create(fs, &mut dev, "/d/b", &pattern(BIG / 2 - 8, 0x32));
+        // Twice more, each time out of what the one before gave back.
+        fs.remove(&mut dev, Path::new("/a")).unwrap();
+        create(fs, &mut dev, "/c", &pattern(BIG / 2, 0x33));
+        fs.remove(&mut dev, Path::new("/d/b")).unwrap();
+        let target = "t".repeat(200);
+        fs.create_symlink(
+            &mut dev,
+            Path::new("/d/link"),
+            Path::new(&target),
+            FileMeta::with_mode(0o777),
+        )
+        .unwrap();
+        create(fs, &mut dev, "/d/e", &pattern(BIG / 2 - 16, 0x34));
+        fs.flush(&mut dev).unwrap();
+
+        let re = Ext::open(&mut dev).unwrap();
+        assert_eq!(read_path(&re, &mut dev, "/c"), pattern(BIG / 2, 0x33));
+        assert_eq!(
+            read_path(&re, &mut dev, "/d/e"),
+            pattern(BIG / 2 - 16, 0x34),
+            "{case}"
+        );
+        assert_eq!(read_path(&re, &mut dev, "/keep"), pattern(8, 0x4B));
+        assert_volume_clean(&mut dev, &case);
+    }
+}
+
+/// A file handle between two calls is at a point where the transaction
+/// can commit, so a write that needs held-back blocks commits there:
+/// truncating a file and writing it again, with or without `set_len`,
+/// needs no sync in between.
+#[test]
+fn a_rewrite_through_a_handle_reuses_the_blocks_it_truncated() {
+    use crate::fs::{Filesystem as _, OpenFlags};
+    use std::io::Write as _;
+    use std::path::Path;
+    for (kind, by_flag) in [
+        (FsKind::Ext3, false),
+        (FsKind::Ext3, true),
+        (FsKind::Ext4, false),
+        (FsKind::Ext4, true),
+    ] {
+        let case = format!("{kind:?}, truncated at open: {by_flag}");
+        let (mut ext, mut dev) = nearly_full_volume(kind);
+        let flags = OpenFlags {
+            truncate: by_flag,
+            ..OpenFlags::default()
+        };
+        let mut h = ext
+            .open_file_rw(&mut dev, Path::new("/big"), flags, None)
+            .unwrap();
+        if !by_flag {
+            h.set_len(0).unwrap();
+        }
+        let new = pattern(BIG, 0x22);
+        for chunk in new.chunks(10 * 4096 + 100) {
+            h.write_all(chunk)
+                .unwrap_or_else(|e| panic!("{case}: rewrite ran out of room: {e}"));
+        }
+        drop(h);
+
+        // What a crash leaves now is a file on its way to the new
+        // contents, and a consistent volume.
+        let (crashed, mut copy) = crashed_copy(&dev);
+        let partial = read_path(&crashed, &mut copy, "/big");
+        assert!(partial == new[..partial.len()], "{case}");
+        assert_eq!(read_path(&crashed, &mut copy, "/keep"), pattern(8, 0x4B));
+        assert_volume_clean(&mut copy, &format!("{case}, crashed"));
+
+        ext.flush(&mut dev).unwrap();
+        let re = Ext::open(&mut dev).unwrap();
+        assert_eq!(read_path(&re, &mut dev, "/big"), new, "{case}");
+        assert_volume_clean(&mut dev, &case);
+    }
+}
+
+/// What a FUSE mount does for `rm big; cp new` (or an append): it opens
+/// a handle for every write request and flushes only on fsync. A file
+/// growing that way into the room a removal left finds it, as does a
+/// `set_len` that grows one.
+#[test]
+fn a_file_grows_through_handles_into_blocks_freed_on_the_same_mount() {
+    use crate::fs::{Filesystem as _, OpenFlags};
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    use std::path::Path;
+    for (kind, by_set_len) in [
+        (FsKind::Ext3, false),
+        (FsKind::Ext3, true),
+        (FsKind::Ext4, false),
+        (FsKind::Ext4, true),
+    ] {
+        let case = format!("{kind:?}, by set_len: {by_set_len}");
+        let (mut ext, mut dev) = nearly_full_volume(kind);
+        ext.remove(&mut dev, Path::new("/big")).unwrap();
+        // /keep is 8 blocks; overwrite its tail and go on past its end.
+        let start = 6 * 4096 + 17;
+        let more = pattern(BIG - 8, 0x22);
+        let mut want = pattern(8, 0x4B);
+        if by_set_len {
+            let mut h = ext
+                .open_file_rw(&mut dev, Path::new("/keep"), OpenFlags::default(), None)
+                .unwrap();
+            h.set_len(BIG * 4096)
+                .unwrap_or_else(|e| panic!("{case}: no room to grow: {e}"));
+            want.resize((BIG * 4096) as usize, 0);
+        } else {
+            for (k, chunk) in more.chunks(32 * 4096).enumerate() {
+                let mut h = ext
+                    .open_file_rw(&mut dev, Path::new("/keep"), OpenFlags::default(), None)
+                    .unwrap();
+                h.seek(SeekFrom::Start((start + k * 32 * 4096) as u64))
+                    .unwrap();
+                h.write_all(chunk)
+                    .unwrap_or_else(|e| panic!("{case}: write {k} ran out of room: {e}"));
+            }
+            want.truncate(start);
+            want.extend_from_slice(&more);
+        }
+        let (_, mut copy) = crashed_copy(&dev);
+        assert_volume_clean(&mut copy, &format!("{case}, crashed"));
+
+        ext.flush(&mut dev).unwrap();
+        let re = Ext::open(&mut dev).unwrap();
+        assert!(read_path(&re, &mut dev, "/keep") == want, "{case}");
+        assert_volume_clean(&mut dev, &case);
+    }
+}
+
+/// A volume that is simply full still says so, and a create that fails
+/// for it leaves nothing behind: with nothing freed there is no commit,
+/// and with too little freed the commit happens before the create has
+/// allocated anything.
+#[test]
+fn a_create_that_does_not_fit_even_after_the_commit_leaves_nothing_behind() {
+    for kind in [FsKind::Ext3, FsKind::Ext4] {
+        let case = format!("{kind:?}");
+        let (mut ext, mut dev) = nearly_full_volume(kind);
+        let before = dev.as_slice().to_vec();
+        let free = ext.sb.free_blocks_count;
+        let huge = pattern(BIG, 0x22);
+        let create = |ext: &mut Ext, dev: &mut MemoryBackend| {
+            ext.add_file_to_streaming(
+                dev,
+                INO_ROOT_DIR,
+                b"huge",
+                &mut &huge[..],
+                huge.len() as u64,
+                FileMeta::with_mode(0o644),
+            )
+        };
+        let err = create(&mut ext, &mut dev).expect_err("a full volume took the file");
+        assert!(err.to_string().contains("no free data blocks"), "{err}");
+        // No commit: the metadata on the device is untouched.
+        let (crashed, copy) = crashed_copy(&dev);
+        assert_eq!(crashed.sb.free_blocks_count, free, "{case}");
+        assert!(
+            copy.as_slice()[..4096 * 64] == before[..4096 * 64],
+            "{case}"
+        );
+        ext.flush(&mut dev).unwrap();
+        assert_eq!(ext.sb.free_blocks_count, free, "{case}");
+        assert!(ext.path_to_inode(&mut dev, "/huge").is_err());
+        assert_volume_clean(&mut dev, &format!("{case}, nothing freed"));
+
+        // Eight blocks freed are not enough either.
+        ext.remove_path(&mut dev, "/keep").unwrap();
+        let err = create(&mut ext, &mut dev).expect_err("a full volume took the file");
+        assert!(err.to_string().contains("no free data blocks"), "{err}");
+        ext.flush(&mut dev).unwrap();
+        assert_eq!(ext.sb.free_blocks_count, free + 8, "{case}");
+        let re = Ext::open(&mut dev).unwrap();
+        assert!(re.path_to_inode(&mut dev, "/huge").is_err());
+        assert!(re.path_to_inode(&mut dev, "/keep").is_err());
+        assert_eq!(read_path(&re, &mut dev, "/big"), pattern(BIG, 0x11));
+        assert_volume_clean(&mut dev, &format!("{case}, too little freed"));
+    }
+}
+
+/// The commit a create runs for itself is an ordinary flush: where the
+/// flush fails the create fails with its error and has changed nothing,
+/// the freed blocks stay held back, and a handle left stale by a replay
+/// is refused as everywhere else.
+#[test]
+fn the_commit_before_a_create_fails_as_a_flush_does() {
+    let (mut ext, mut dev) = nearly_full_volume(FsKind::Ext4);
+    ext.remove_path(&mut dev, "/big").unwrap();
+    let held = ext.held_block_count();
+    let new = pattern(BIG, 0x22);
+    let create = |ext: &mut Ext, dev: &mut MemoryBackend| {
+        ext.add_file_to_streaming(
+            dev,
+            INO_ROOT_DIR,
+            b"new",
+            &mut &new[..],
+            new.len() as u64,
+            FileMeta::with_mode(0o644),
+        )
+    };
+
+    // An unreadable journal superblock fails the flush.
+    let jinode = ext.read_inode(&mut dev, ext.sb.journal_inum).unwrap();
+    let jsb = ext.file_block(&mut dev, &jinode, 0).unwrap() as u64 * 4096;
+    let mut saved = vec![0u8; 4096];
+    dev.read_at(jsb, &mut saved).unwrap();
+    dev.write_at(jsb, &[0u8; 4096]).unwrap();
+    let flush_err = ext.flush(&mut dev).unwrap_err().to_string();
+    let err = create(&mut ext, &mut dev).expect_err("created without its commit");
+    assert_eq!(err.to_string(), flush_err);
+    assert!(ext.path_to_inode(&mut dev, "/new").is_err());
+    assert_eq!(ext.held_block_count(), held);
+    dev.write_at(jsb, &saved).unwrap();
+
+    // A stale handle neither commits nor creates.
+    let image = dev.as_slice().to_vec();
+    ext.stale_after_replay = Some("test".into());
+    let err = create(&mut ext, &mut dev).expect_err("a stale handle created a file");
+    assert!(err.to_string().contains("open the volume again"), "{err}");
+    assert!(dev.as_slice() == &image[..], "a stale handle wrote");
+    ext.stale_after_replay = None;
+
+    // With the journal readable again the same create goes through.
+    create(&mut ext, &mut dev).unwrap();
+    ext.flush(&mut dev).unwrap();
+    let re = Ext::open(&mut dev).unwrap();
+    assert_eq!(read_path(&re, &mut dev, "/new"), new);
+    assert_volume_clean(&mut dev, "after a failed commit");
+}
+
+/// The commit is only for blocks that are held back. A volume without a
+/// journal holds none, and a transaction that freed nothing has none:
+/// neither is ever asked to commit, however short of room it is. With
+/// room to spare a journalled volume is not either (the removal below
+/// stays uncommitted through the create that follows it).
+#[test]
+fn nothing_commits_early_without_held_blocks_or_with_room_to_spare() {
+    let opts = FormatOpts {
+        kind: FsKind::Ext2,
+        ..ext4_opts()
+    };
+    let mut dev = MemoryBackend::new(opts.blocks_count as u64 * opts.block_size as u64);
+    let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+    add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"a", &pattern(16, 1));
+    ext.flush(&mut dev).unwrap();
+    ext.remove_path(&mut dev, "/a").unwrap();
+    assert_eq!(ext.held_block_count(), 0);
+    assert!(!ext.should_commit_before_allocating(u64::MAX));
+
+    let (mut ext, mut dev) = nearly_full_volume(FsKind::Ext4);
+    assert!(!ext.should_commit_before_allocating(u64::MAX));
+    ext.remove_path(&mut dev, "/big").unwrap();
+    assert!(ext.should_commit_before_allocating(BIG));
+    assert!(!ext.should_commit_before_allocating(8));
+    add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"small", &pattern(1, 3));
+    assert!(ext.held_block_count() >= BIG);
+    let (crashed, mut copy) = crashed_copy(&dev);
+    assert_eq!(read_path(&crashed, &mut copy, "/big"), pattern(BIG, 0x11));
+}
+
 // ─────────── the HTree insert route checks the on-disk index ───────────
 
 /// An indexed directory (dx_root in logical block 0, one leaf in

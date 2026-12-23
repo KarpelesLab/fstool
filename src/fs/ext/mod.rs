@@ -428,7 +428,9 @@ struct GroupState {
     /// commit, so reusing a block the committed metadata still points at
     /// would overwrite a live file if that commit never happens. A block
     /// the open transaction allocated itself is not set in it, and is
-    /// reusable as soon as it is freed.
+    /// reusable as soon as it is freed. An operation that needs the
+    /// blocks held back here commits before it starts (see
+    /// [`Ext::commit_before_allocating`]).
     held: Option<Vec<u8>>,
 }
 
@@ -570,6 +572,12 @@ pub struct Ext {
     /// an image file gives their storage back to the host.
     freed_blocks: Vec<u32>,
 }
+
+/// At most how many blocks a new directory entry takes, where it does not
+/// fit the directory as it is: a directory block, an HTree node, and the
+/// nodes a deeper map of the directory needs. An over-estimate, used only
+/// by [`Ext::commit_before_allocating`].
+const NEW_ENTRY_BLOCKS: u64 = 8;
 
 /// Most directory paths [`Ext::path_cache`] holds before it starts over.
 const PATH_CACHE_MAX: usize = 1 << 16;
@@ -2704,6 +2712,105 @@ impl Ext {
         }
     }
 
+    /// How many blocks the open transaction has freed and holds back:
+    /// free in the bitmap, but not handed out for file data until the
+    /// next flush has landed (see [`Self::flush`]). Always 0 on a volume
+    /// without a journal.
+    pub fn held_block_count(&self) -> u64 {
+        let mut n = 0u64;
+        for g in &self.groups {
+            if let Some(held) = g.held.as_deref() {
+                for (h, b) in held.iter().zip(&g.block_bitmap) {
+                    n += u64::from((h & !b).count_ones());
+                }
+            }
+        }
+        n
+    }
+
+    /// Count the blocks [`Self::alloc_data_block`] can hand out without
+    /// growing the volume, stopping at the end of the first group in
+    /// which the count reaches `want`. It looks where the allocator
+    /// looks, from its cursors on, so with room ahead it reads little
+    /// more of the bitmaps than `want` bits.
+    fn allocatable_blocks(&self, want: u64) -> u64 {
+        let mut n = 0u64;
+        let first = self.alloc_group_hint.min(self.layout.groups.len());
+        for gi in first..self.layout.groups.len() {
+            let layout_g = self.layout.groups[gi];
+            let group_blocks = layout_g.end_block - layout_g.start_block + 1;
+            let g = &self.groups[gi];
+            let (bitmap, held) = (&g.block_bitmap, g.held.as_deref());
+            let mut bit = g
+                .next_free_block_bit
+                .max(layout_g.data_start - layout_g.start_block);
+            while bit < group_blocks {
+                if bit.is_multiple_of(8) && bit + 8 <= group_blocks {
+                    let byte = (bit / 8) as usize;
+                    let used = bitmap[byte] | held.map_or(0, |h| h[byte]);
+                    n += u64::from(used.count_zeros());
+                    bit += 8;
+                } else {
+                    if !test_bit(bitmap, bit) && !held.is_some_and(|h| test_bit(h, bit)) {
+                        n += 1;
+                    }
+                    bit += 1;
+                }
+            }
+            if n >= want {
+                break;
+            }
+        }
+        n
+    }
+
+    /// Whether an operation about to allocate up to `need` blocks should
+    /// have the open transaction committed first: there are fewer than
+    /// `need` blocks to hand out, and blocks this transaction freed that
+    /// only a commit releases. Never true on a volume that holds nothing
+    /// back (no journal, or still in the flush of its format), nor in a
+    /// transaction that has freed nothing, and those two are all it
+    /// looks at there.
+    pub(crate) fn should_commit_before_allocating(&self, need: u64) -> bool {
+        self.holds_freed_blocks()
+            && !self.freed_blocks.is_empty()
+            && self.allocatable_blocks(need) < need
+            && self.held_block_count() > 0
+    }
+
+    /// Commit the open transaction if that is what gives an operation
+    /// about to allocate up to `need` blocks its room (see
+    /// [`Self::should_commit_before_allocating`]). Linux does the same
+    /// when an allocation fails while a transaction holds freed blocks
+    /// (`ext4_should_retry_alloc`): it forces a commit and tries again.
+    ///
+    /// Only for the start of an operation, before it has allocated or
+    /// staged anything: the commit is then the flush its caller could
+    /// have issued between two operations. In the middle of one it would
+    /// commit an inode that no directory names yet, or blocks that no
+    /// inode maps. On a volume that grows on demand this comes before
+    /// the growth, which would otherwise leave the freed blocks unused.
+    ///
+    /// `need` may be more than the operation ends up allocating. The
+    /// cost of that is a commit that was not needed, on a volume that
+    /// is nearly full.
+    fn commit_before_allocating(&mut self, dev: &mut dyn BlockDevice, need: u64) -> Result<()> {
+        if self.should_commit_before_allocating(need) {
+            // A handle left stale by a replay is refused by the flush.
+            self.flush(dev)?;
+        }
+        Ok(())
+    }
+
+    /// At most how many blocks a file of `data_blocks` data blocks takes
+    /// together with its block map and the directory entry naming it.
+    /// The map is counted at one extent per block, which also covers the
+    /// indirect blocks of an ext2/3 file.
+    pub(crate) fn blocks_to_allocate_for(&self, data_blocks: u64) -> u64 {
+        let per_leaf = u64::from((self.layout.block_size - 12) / 12).max(1);
+        data_blocks + data_blocks.div_ceil(per_leaf) + NEW_ENTRY_BLOCKS
+    }
+
     /// Refuse to use the block bitmaps on a `bigalloc` volume, where
     /// they (and the descriptors' free counts) are in clusters. Everything
     /// here that allocates, frees or counts indexes them by block, which
@@ -3438,6 +3545,9 @@ impl Ext {
         // the name is inserted: a name that cannot be inserted must be
         // refused first.
         self.check_dir_entry_fits(dev, parent_ino, name)?;
+        // Nothing is allocated yet: the last point at which blocks freed
+        // earlier in this transaction can be committed, and so reused.
+        self.commit_before_allocating(dev, self.blocks_to_allocate_for(n_data_blocks_u64))?;
         // Files > 4 GiB ride the RO_COMPAT_LARGE_FILE layout: the
         // upper 32 bits of size live in i_size_high (the
         // `size_hi_or_dir_acl` field for regular files), and the
@@ -3521,43 +3631,56 @@ impl Ext {
         let mut remaining = len;
         let mut allocated_data = 0u32;
         let mut blocks_left = n_data_blocks as usize;
-        while blocks_left > 0 {
-            let nb = blocks_left.min(chunk_cap);
-            let chunk_bytes = remaining.min((nb * bsz) as u64) as usize;
-            let chunk = &mut buf[..nb * bsz];
-            chunk[chunk_bytes..].fill(0);
-            reader.read_exact(&mut chunk[..chunk_bytes])?;
-            // Pending run: (first physical block, first block index in chunk).
-            let mut run: Option<(u32, usize)> = None;
-            for k in 0..nb {
-                let block = &chunk[k * bsz..(k + 1) * bsz];
-                let phys = if self.sparse && block.iter().all(|&b| b == 0) {
-                    0
-                } else {
-                    allocated_data += 1;
-                    let blk = self.alloc_data_block()?;
-                    // The block may lie past the device's old end.
-                    self.autogrow_sync_dev(dev)?;
-                    blk
-                };
-                data_blocks.push(phys);
-                let extends = matches!(run, Some((p, from)) if phys != 0
-                    && p.checked_add((k - from) as u32) == Some(phys));
-                if !extends {
-                    if let Some((p, from)) = run.take() {
-                        let end = (k * bsz).min(chunk_bytes);
-                        dev.write_at(p as u64 * bs as u64, &chunk[from * bsz..end])?;
-                    }
-                    if phys != 0 {
-                        run = Some((phys, k));
+        let mut stream = || -> Result<()> {
+            while blocks_left > 0 {
+                let nb = blocks_left.min(chunk_cap);
+                let chunk_bytes = remaining.min((nb * bsz) as u64) as usize;
+                let chunk = &mut buf[..nb * bsz];
+                chunk[chunk_bytes..].fill(0);
+                reader.read_exact(&mut chunk[..chunk_bytes])?;
+                // Pending run: (first physical block, first block index in chunk).
+                let mut run: Option<(u32, usize)> = None;
+                for k in 0..nb {
+                    let block = &chunk[k * bsz..(k + 1) * bsz];
+                    let phys = if self.sparse && block.iter().all(|&b| b == 0) {
+                        0
+                    } else {
+                        allocated_data += 1;
+                        let blk = self.alloc_data_block()?;
+                        // The block may lie past the device's old end.
+                        self.autogrow_sync_dev(dev)?;
+                        blk
+                    };
+                    data_blocks.push(phys);
+                    let extends = matches!(run, Some((p, from)) if phys != 0
+                        && p.checked_add((k - from) as u32) == Some(phys));
+                    if !extends {
+                        if let Some((p, from)) = run.take() {
+                            let end = (k * bsz).min(chunk_bytes);
+                            dev.write_at(p as u64 * bs as u64, &chunk[from * bsz..end])?;
+                        }
+                        if phys != 0 {
+                            run = Some((phys, k));
+                        }
                     }
                 }
+                if let Some((p, from)) = run {
+                    dev.write_at(p as u64 * bs as u64, &chunk[from * bsz..chunk_bytes])?;
+                }
+                remaining -= chunk_bytes as u64;
+                blocks_left -= nb;
             }
-            if let Some((p, from)) = run {
-                dev.write_at(p as u64 * bs as u64, &chunk[from * bsz..chunk_bytes])?;
+            Ok(())
+        };
+        if let Err(e) = stream() {
+            // Out of room, or out of input: give back what the file had
+            // taken, so the failure leaves no block or inode in use that
+            // nothing owns.
+            for &blk in data_blocks.iter().filter(|&&b| b != 0) {
+                self.free_block(blk);
             }
-            remaining -= chunk_bytes as u64;
-            blocks_left -= nb;
+            self.free_inode(ino);
+            return Err(e);
         }
         debug_assert_eq!(remaining, 0);
 
@@ -3587,6 +3710,7 @@ impl Ext {
         self.check_parent_dir(dev, parent_ino)?;
         let bs = self.layout.block_size;
         self.check_not_stale_after_replay()?;
+        self.commit_before_allocating(dev, self.blocks_to_allocate_for(1))?;
         let ino = self.alloc_inode()?;
         let blk = match self.alloc_data_block() {
             Ok(b) => b,
@@ -3652,6 +3776,7 @@ impl Ext {
         let bs = self.layout.block_size;
         let csum_tail = self.has_metadata_csum();
         let with_filetype = self.has_filetype();
+        self.commit_before_allocating(dev, self.blocks_to_allocate_for(u64::from(n_blocks)))?;
         let ino = self.alloc_inode()?;
         // Allocate the dir's blocks back-to-back. With the sequential
         // bitmap allocator this is a contiguous run within a group, so
@@ -3792,6 +3917,7 @@ impl Ext {
         };
 
         let total_blocks = 1 + n_nodes + n_leaves; // dx_root + dx_nodes + leaves
+        self.commit_before_allocating(dev, self.blocks_to_allocate_for(total_blocks as u64))?;
         let ino = self.alloc_inode()?;
         let mut blocks = Vec::with_capacity(total_blocks);
         for _ in 0..total_blocks {
@@ -4014,6 +4140,7 @@ impl Ext {
         self.check_dir_entry_fits(dev, parent_ino, name)?;
         let bs = self.layout.block_size;
         self.check_not_stale_after_replay()?;
+        self.commit_before_allocating(dev, self.blocks_to_allocate_for(1))?;
         let ino = self.alloc_inode()?;
         let mut inode = Inode::symlink(
             target.len() as u32,
@@ -4072,6 +4199,7 @@ impl Ext {
     ) -> Result<u32> {
         self.check_parent_dir(dev, parent_ino)?;
         self.check_dir_entry_fits(dev, parent_ino, name)?;
+        self.commit_before_allocating(dev, NEW_ENTRY_BLOCKS)?;
         let ino = self.alloc_inode()?;
         let special = match kind {
             DeviceKind::Char => SpecialKind::Char,
@@ -4138,6 +4266,7 @@ impl Ext {
             _ => 0,
         };
         self.check_dir_entry_fits(dev, parent_ino, name)?;
+        self.commit_before_allocating(dev, NEW_ENTRY_BLOCKS)?;
         self.patch_inode(dev, target_ino, |i| {
             i.links_count = i.links_count.saturating_add(1);
         })?;
@@ -4447,6 +4576,7 @@ impl Ext {
             _ => 0,
         };
 
+        self.commit_before_allocating(dev, NEW_ENTRY_BLOCKS)?;
         // Add the new dirent first so a partial-success crash leaves
         // the file findable under SOME name (matches kernel rename
         // semantics — better to have a duplicate than to lose the
@@ -4924,6 +5054,15 @@ impl Ext {
 
     /// Persist all staged metadata (bitmaps, inode table, dir blocks,
     /// superblock) to the device. The primary superblock is written last.
+    ///
+    /// On a journalled volume this is the commit of the open transaction.
+    /// It is not only run when called: blocks the transaction has freed
+    /// cannot take file data before it commits (the data is written at
+    /// once, and the last commit still maps those blocks), so an
+    /// operation that finds too few other blocks commits first, before it
+    /// changes anything, as if this had been called between it and the
+    /// operation before. [`Self::held_block_count`] tells how many blocks
+    /// are waiting for it.
     pub fn flush(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
         self.check_not_stale_after_replay()?;
         // A flush rewrites every group's bitmap and descriptor.
@@ -6084,6 +6223,7 @@ impl Ext {
         }
         let bs = self.layout.block_size;
         let mut block = xattr::encode_block(xattrs, bs as usize)?;
+        self.commit_before_allocating(dev, 1)?;
         let block_num = self.alloc_data_block()?;
         self.autogrow_sync_dev(dev)?;
         if self.has_metadata_csum() {

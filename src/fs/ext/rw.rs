@@ -1128,6 +1128,21 @@ impl<'a> Ext2FileHandle<'a> {
         Ok(())
     }
 
+    /// Before a write or a grow that may allocate up to `data_blocks`
+    /// data blocks: if the volume is short of them and the open
+    /// transaction holds freed blocks back, commit it, as
+    /// [`Ext::flush`] describes. Between two calls on the handle the
+    /// file is whole once its extent tree is packed, which
+    /// [`FileHandle::sync`] does first; in the middle of one, blocks
+    /// would be committed that the inode does not map yet.
+    fn commit_before_allocating(&mut self, data_blocks: u64) -> Result<()> {
+        let need = self.ext.blocks_to_allocate_for(data_blocks);
+        if self.ext.should_commit_before_allocating(need) {
+            self.sync()?;
+        }
+        Ok(())
+    }
+
     /// Overwrite an entire data block with zeros. Used right after
     /// alloc_data_block so the next RMW reads a deterministic value.
     fn zero_block_on_disk(&mut self, blk: u32) -> Result<()> {
@@ -1175,6 +1190,8 @@ impl<'a> Ext2FileHandle<'a> {
                 "ext: write exceeds maximum file length".into(),
             ));
         }
+        let blocks = (pos + data.len() as u64).div_ceil(bs) - pos / bs;
+        self.commit_before_allocating(blocks)?;
         let mut written = 0u64;
         let mut cur_pos = pos;
         // Whole blocks landing on consecutive physical blocks are merged
@@ -1298,6 +1315,7 @@ impl<'a> Ext2FileHandle<'a> {
                 "ext: resize exceeds maximum file length".into(),
             ));
         }
+        self.commit_before_allocating(new_len.div_ceil(bs) - old_len.div_ceil(bs))?;
         // If the old length didn't fill its last block, the trailing
         // bytes of that block must read as zero. The freshly-allocated
         // tail blocks are already zeroed by `zero_block_on_disk`, but
