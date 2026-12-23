@@ -3421,3 +3421,208 @@ fn journalled_syncs_reuse_cached_metadata() {
         ro.lookup_path(&mut dev, &format!("/d/f{i:04}")).unwrap();
     }
 }
+
+// ---------------------------------------------------------------------
+// Reader regressions on hand-built volumes: malformed metadata and
+// layouts the writer never produces. Everything is assembled in memory
+// from the fixture helpers at the top of this file.
+// ---------------------------------------------------------------------
+
+/// A hand-built volume whose `$MFT` follows an arbitrary run list, so
+/// records can be placed anywhere — including across a fragment boundary.
+struct MiniVol {
+    dev: MemoryBackend,
+    cluster_size: u64,
+    mft_runs: Vec<Extent>,
+}
+
+impl MiniVol {
+    /// `spc_byte` is the raw BPB sectors-per-cluster byte, `mft_runs` the
+    /// `(lcn, clusters)` extents of `$MFT`. Record 0 is written; the
+    /// caller adds the rest.
+    fn new(spc_byte: u8, cluster_size: u64, total_clusters: u64, mft_runs: &[(u64, u64)]) -> Self {
+        let mut dev = MemoryBackend::new(total_clusters * cluster_size);
+        let mut boot = fake_boot(BPS, spc_byte, mft_runs[0].0, -10);
+        boot[0x44] = (-12i8) as u8; // 4 KiB index blocks
+        dev.write_at(0, &boot).unwrap();
+        let mut vol = Self {
+            dev,
+            cluster_size,
+            mft_runs: mft_runs
+                .iter()
+                .map(|&(lcn, length)| Extent {
+                    lcn: Some(lcn),
+                    length,
+                })
+                .collect(),
+        };
+        let clusters: u64 = mft_runs.iter().map(|r| r.1).sum();
+        let bytes = clusters * cluster_size;
+        let data = build_non_resident_attr(
+            TYPE_DATA,
+            &[],
+            &format::encode_run_list(mft_runs),
+            0,
+            clusters - 1,
+            bytes,
+            bytes,
+            bytes,
+            2,
+        );
+        vol.put_record(
+            0,
+            &build_record(
+                REC_SIZE as usize,
+                mft::RecordHeader::FLAG_IN_USE,
+                vec![mini_si(), data],
+            ),
+        );
+        vol
+    }
+
+    /// The 4 KiB-cluster layout of `build_tiny_image`: `$MFT` is clusters
+    /// 4..6 (8 records) of a 32-cluster volume.
+    fn basic() -> Self {
+        Self::new(SPC, 4096, 32, &[(4, 2)])
+    }
+
+    /// Write MFT record `rec_no` through the `$MFT` run list.
+    fn put_record(&mut self, rec_no: u64, rec: &[u8]) {
+        writer::write_alloc_bytes(
+            &mut self.dev,
+            &self.mft_runs,
+            self.cluster_size,
+            rec_no * REC_SIZE as u64,
+            rec,
+        )
+        .unwrap();
+    }
+
+    /// Write the root directory (record 5) with `attrs` after its
+    /// `$STANDARD_INFORMATION` and `$FILE_NAME`.
+    fn put_root_attrs(&mut self, attrs: Vec<Vec<u8>>) {
+        let fname = build_file_name_value(
+            5,
+            ".",
+            FileName::FLAG_DIRECTORY,
+            0,
+            FileName::NAMESPACE_WIN32,
+        );
+        let mut all = vec![
+            mini_si(),
+            build_resident_attr(TYPE_FILE_NAME, &[], &fname, 1),
+        ];
+        all.extend(attrs);
+        let rec = build_record(
+            REC_SIZE as usize,
+            mft::RecordHeader::FLAG_IN_USE | mft::RecordHeader::FLAG_DIRECTORY,
+            all,
+        );
+        self.put_record(5, &rec);
+    }
+
+    /// Write the root directory with a small (`$INDEX_ROOT`-only) index
+    /// holding `entries`; the terminator is appended here.
+    fn put_root(&mut self, mut entries: Vec<Vec<u8>>) {
+        entries.push(build_terminator_entry(None));
+        let root = build_index_root_value(&entries);
+        self.put_root_attrs(vec![build_resident_attr(
+            TYPE_INDEX_ROOT,
+            &utf16_le("$I30"),
+            &root,
+            2,
+        )]);
+    }
+
+    /// Write file record `rec_no` named `name` with `attrs` after its
+    /// `$STANDARD_INFORMATION` and `$FILE_NAME`.
+    fn put_file(&mut self, rec_no: u64, name: &str, attrs: Vec<Vec<u8>>) {
+        let fname = build_file_name_value(5, name, 0, 0, FileName::NAMESPACE_WIN32);
+        let mut all = vec![
+            mini_si(),
+            build_resident_attr(TYPE_FILE_NAME, &[], &fname, 1),
+        ];
+        all.extend(attrs);
+        let rec = build_record(REC_SIZE as usize, mft::RecordHeader::FLAG_IN_USE, all);
+        self.put_record(rec_no, &rec);
+    }
+
+    fn open(&mut self) -> Ntfs {
+        Ntfs::open(&mut self.dev).unwrap()
+    }
+
+    /// Read `path`'s unnamed `$DATA` to the end.
+    fn read(&mut self, path: &str) -> Result<Vec<u8>> {
+        let mut ntfs = self.open();
+        let mut reader = ntfs.open_file_reader(&mut self.dev, path)?;
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+}
+
+fn mini_si() -> Vec<u8> {
+    build_resident_attr(TYPE_STANDARD_INFORMATION, &[], &[0u8; 48], 0)
+}
+
+/// Root-index entry naming record `rec_no` (sequence 1) as `name`.
+fn mini_entry(rec_no: u64, name: &str, size: u64, namespace: u8) -> Vec<u8> {
+    let fname = build_file_name_value(5, name, 0, size, namespace);
+    build_index_entry(rec_no | (1u64 << 48), &fname, 0, None)
+}
+
+/// One unnamed-attribute `$ATTRIBUTE_LIST` row.
+fn mini_alist_entry(type_code: u32, starting_vcn: u64, mft_ref: u64, attr_id: u16) -> Vec<u8> {
+    let mut e = Vec::with_capacity(0x20);
+    e.extend_from_slice(&type_code.to_le_bytes());
+    e.extend_from_slice(&0x20u16.to_le_bytes()); // entry length
+    e.push(0); // name length
+    e.push(0x1A); // name offset
+    e.extend_from_slice(&starting_vcn.to_le_bytes());
+    e.extend_from_slice(&mft_ref.to_le_bytes());
+    e.extend_from_slice(&attr_id.to_le_bytes());
+    e.resize(0x20, 0);
+    e
+}
+
+fn assert_invalid_image<T>(res: Result<T>, what: &str) {
+    match res {
+        Err(crate::Error::InvalidImage(_)) => {}
+        Err(other) => panic!("{what}: expected InvalidImage, got {other:?}"),
+        Ok(_) => panic!("{what}: expected InvalidImage, got Ok"),
+    }
+}
+
+/// Record 0 whose `$DATA` maps nothing, with an `$ATTRIBUTE_LIST` naming a
+/// `$DATA` piece in another record: that record can only be reached
+/// through runs record 0 itself provides. The bootstrap used to publish
+/// the empty run list and call `read_mft_record`, which re-entered the
+/// bootstrap until the stack overflowed.
+#[test]
+fn self_referring_mft_is_an_error_not_a_stack_overflow() {
+    let mut vol = MiniVol::basic();
+    vol.put_root(vec![mini_entry(6, "a.txt", 0, FileName::NAMESPACE_WIN32)]);
+    vol.put_file(
+        6,
+        "a.txt",
+        vec![build_resident_attr(TYPE_DATA, &[], b"a", 2)],
+    );
+    let alist = mini_alist_entry(TYPE_DATA, 0, 7 | (1u64 << 48), 0);
+    let empty_data = build_non_resident_attr(TYPE_DATA, &[], &[0u8], 0, 0, 0, 0, 0, 3);
+    let rec0 = build_record(
+        REC_SIZE as usize,
+        mft::RecordHeader::FLAG_IN_USE,
+        vec![
+            mini_si(),
+            build_resident_attr(TYPE_ATTRIBUTE_LIST, &[], &alist, 2),
+            empty_data,
+        ],
+    );
+    // Record 0 is read straight from the BPB's `$MFT` LCN.
+    vol.dev.write_at(4 * vol.cluster_size, &rec0).unwrap();
+
+    let mut ntfs = vol.open();
+    assert_invalid_image(ntfs.read_directory(&mut vol.dev, 5), "read_directory");
+    assert_invalid_image(ntfs.list_path(&mut vol.dev, "/"), "list_path");
+    assert_invalid_image(vol.read("/a.txt"), "read");
+}

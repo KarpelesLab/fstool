@@ -534,8 +534,17 @@ impl Ntfs {
             ));
         }
         // Publish what record 0 knows so the extension records — which
-        // sit inside $MFT itself — can be mapped.
-        self.mft_runs = RunMap::new(Self::concat_segments(&mut segments))?;
+        // sit inside $MFT itself — can be mapped. Record 0 must map at
+        // least itself: with nothing published, reading an extension
+        // record below would re-enter this bootstrap and recurse until
+        // the stack overflows.
+        let head = RunMap::new(Self::concat_segments(&mut segments))?;
+        if head.total_clusters() == 0 {
+            return Err(crate::Error::InvalidImage(
+                "ntfs: $MFT $DATA in record 0 has no runs".into(),
+            ));
+        }
+        self.mft_runs = head;
 
         if let Some(alist) = self.read_attribute_list(dev, &rec0)? {
             let mut seen = std::collections::HashSet::from([0u64]);
