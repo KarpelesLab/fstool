@@ -174,7 +174,7 @@ pub(super) fn verify_inner(
         );
         return Ok(c.finish());
     }
-    let mut layout = match layout::from_superblock(&sb) {
+    let mut layout = match layout::from_superblock_on(&sb, dev.total_size()) {
         Ok(layout) => layout,
         Err(e) => {
             c.error(Code::HeaderFieldInvalid, sb_loc, e.to_string());

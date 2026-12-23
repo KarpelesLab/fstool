@@ -700,7 +700,33 @@ pub fn plan_layout_sized(
 /// Build a [`Layout`] from a parsed [`super::superblock::Superblock`]. Used
 /// by [`super::Ext::open`] to reconstruct the geometry of an existing image
 /// without re-running the planner's defaulting heuristics.
+///
+/// Nothing here knows how large the device is, so the group count is
+/// bounded only by what the superblock says of itself. A caller holding
+/// the device should use [`from_superblock_on`].
 pub fn from_superblock(sb: &super::superblock::Superblock) -> crate::Result<Layout> {
+    layout_from_superblock(sb, None)
+}
+
+/// [`from_superblock`] for a volume on a device of `device_size` bytes:
+/// the group descriptor table the superblock implies must fit on the
+/// device, and so must two bitmap blocks per group. Both are checked before
+/// anything is allocated per group, so a superblock claiming billions
+/// of groups on a small image is refused rather than sized for.
+///
+/// The device may still be shorter than `blocks_count` blocks (a
+/// truncated image, or a volume whose device is about to be grown).
+pub fn from_superblock_on(
+    sb: &super::superblock::Superblock,
+    device_size: u64,
+) -> crate::Result<Layout> {
+    layout_from_superblock(sb, Some(device_size))
+}
+
+fn layout_from_superblock(
+    sb: &super::superblock::Superblock,
+    device_size: Option<u64>,
+) -> crate::Result<Layout> {
     // `block_size()` shifts `1024 << log_block_size`; a hostile value would
     // overflow the shift (panic in debug, wrap in release). The on-disk max
     // is 6 (64 KiB). Reject anything that can't yield a sane block size.
@@ -820,6 +846,33 @@ pub fn from_superblock(sb: &super::superblock::Superblock) -> crate::Result<Layo
         (sb.inodes_per_group as u64 * sb.inode_size as u64).div_ceil(block_size as u64) as u32;
     let desc_size = sb.group_desc_size();
     let gdt_blocks = (num_groups as u64 * desc_size as u64).div_ceil(block_size as u64) as u32;
+
+    // `num_groups <= blocks_count` above still lets `blocks_per_group` 1
+    // claim 2^32 groups, and the per-group vector below would then ask
+    // for 128 GiB. Every group has two bitmap blocks and an inode table
+    // of its own somewhere on the volume, and the descriptor table is
+    // there too, so a real volume has room for all of them.
+    let meta_blocks = num_groups as u64 * (2 + inode_table_blocks as u64) + gdt_blocks as u64;
+    if meta_blocks > sb.blocks_count as u64 {
+        return Err(crate::Error::InvalidImage(format!(
+            "ext: {num_groups} groups need {meta_blocks} blocks of bitmaps, inode tables \
+             and descriptors, more than blocks_count {}",
+            sb.blocks_count
+        )));
+    }
+    // That bounds the groups by the volume the superblock claims, which
+    // costs an image nothing. The device is what was actually supplied:
+    // the descriptor table is read from it whole, and so are two bitmap
+    // blocks for each group.
+    if let Some(device_size) = device_size {
+        let gdt_bytes = num_groups as u64 * desc_size as u64;
+        if gdt_bytes > device_size || 2 * num_groups as u64 > device_size / block_size as u64 {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: {num_groups} groups ({gdt_bytes} bytes of descriptors) cannot fit \
+                 on a device of {device_size} bytes"
+            )));
+        }
+    }
     // Reserved GDT blocks (`resize_inode`) sit right after the live GDT in
     // every group that carries a superblock backup; they are metadata,
     // not data. Saturate: the field is untrusted and only bounds
@@ -855,7 +908,15 @@ pub fn from_superblock(sb: &super::superblock::Superblock) -> crate::Result<Layo
             ))
         })?;
 
-    let mut groups: Vec<GroupLayout> = Vec::with_capacity(num_groups as usize);
+    // Without a device the count is bounded by `blocks_count` alone,
+    // which an image sets freely: fail the reservation instead of
+    // aborting on it.
+    let mut groups: Vec<GroupLayout> = Vec::new();
+    groups.try_reserve_exact(num_groups as usize).map_err(|_| {
+        crate::Error::InvalidImage(format!(
+            "ext: cannot hold the layout of {num_groups} groups in memory"
+        ))
+    })?;
     for g in 0..num_groups {
         // Group bounds in u64: `first_data_block + g * blocks_per_group`
         // and `+ blocks_per_group - 1` overflow u32 when `blocks_count`
@@ -1301,6 +1362,39 @@ mod tests {
         let last = layout.groups.last().unwrap();
         assert_eq!(last.end_block, u32::MAX - 1);
         assert!(last.start_block <= last.end_block);
+    }
+
+    /// `blocks_per_group` 1 with `blocks_count` near 2^32 is four billion
+    /// groups: it passed `num_groups <= blocks_count` and the layout then
+    /// reserved 128 GiB for them. No group can be smaller than its own
+    /// bitmaps and inode table.
+    #[test]
+    fn rejects_more_groups_than_the_volume_has_room_for() {
+        let mut sb = valid_sb();
+        sb.blocks_count = u32::MAX;
+        sb.blocks_per_group = 1;
+        assert!(matches!(
+            from_superblock(&sb),
+            Err(crate::Error::InvalidImage(_))
+        ));
+    }
+
+    /// A superblock consistent with itself can still claim far more
+    /// groups than the device it sits on could describe.
+    #[test]
+    fn rejects_more_groups_than_the_device_has_room_for() {
+        let mut sb = valid_sb();
+        assert!(from_superblock_on(&sb, 1024 * 1024).is_ok());
+        // A device shorter than the volume is not, by itself, refused.
+        assert!(from_superblock_on(&sb, 512 * 1024).is_ok());
+        sb.blocks_count = u32::MAX;
+        sb.blocks_per_group = 8;
+        sb.inodes_per_group = 8;
+        // 2^29 groups: 16 GiB of descriptors on a 256 KiB device.
+        assert!(matches!(
+            from_superblock_on(&sb, 256 * 1024),
+            Err(crate::Error::InvalidImage(_))
+        ));
     }
 
     #[test]

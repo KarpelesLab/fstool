@@ -43,6 +43,8 @@ mod map;
 mod perf_tests;
 #[cfg(test)]
 mod regress;
+#[cfg(test)]
+mod regress_open;
 
 pub use build_plan::BuildPlan;
 
@@ -5109,7 +5111,9 @@ impl Ext {
                 )));
             }
         }
-        let mut layout = layout::from_superblock(&sb)?;
+        // The device bounds the group count before any per-group
+        // allocation is sized from the superblock.
+        let mut layout = layout::from_superblock_on(&sb, dev.total_size())?;
 
         let bs = layout.block_size as u64;
         // Each group costs at least two bitmap blocks we read below; reject a
