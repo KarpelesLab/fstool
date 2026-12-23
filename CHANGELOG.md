@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2](https://github.com/KarpelesLab/fstool/compare/v0.6.1...v0.6.2) - 2026-12-23
+
+### Added
+
+- *(decmpfs)* decode LZVN and LZFSE compressed files on APFS and HFS+
+
+### Fixed
+
+- *(ext)* build without the ext feature and on non-Unix targets
+- *(ext)* commit the open transaction when an operation needs the blocks it freed
+- *(ext)* keep non-UTF-8 symlink targets, list past a non-UTF-8 xattr name
+- *(ext)* read inline-data directories and symlinks, EA-inode xattrs
+- *(ext)* do not replay an internal journal without needs_recovery
+- *(ext)* open bigalloc volumes again, with cluster-granular bitmaps
+- *(ext)* refuse block numbers and incompat features the reader cannot follow
+- *(ext)* cap a symlink target on its full 64-bit size
+- *(ext)* bound the group count by the device before sizing the layout
+- *(luks)* number payload IVs in 512-byte units, as dm-crypt does ([#89](https://github.com/KarpelesLab/fstool/pull/89))
+- *(ext)* hold blocks freed in a transaction back until it commits ([#94](https://github.com/KarpelesLab/fstool/pull/94))
+- *(ext)* mark a pending journal with no committed transaction clean ([#85](https://github.com/KarpelesLab/fstool/pull/85))
+- *(ext)* set needs_recovery while an internal-journal checkpoint runs ([#87](https://github.com/KarpelesLab/fstool/pull/87))
+- *(ext)* refuse writes on a handle whose post-replay re-read failed ([#93](https://github.com/KarpelesLab/fstool/pull/93))
+- *(ext)* check that an htree leaf has room before creating an entry ([#90](https://github.com/KarpelesLab/fstool/pull/90))
+- *(ext)* check the journal inode's block map before using it ([#88](https://github.com/KarpelesLab/fstool/pull/88))
+- *(ext)* refuse an inline-data directory instead of walking i_block ([#92](https://github.com/KarpelesLab/fstool/pull/92))
+- *(ext)* check the journal ring bounds before using them ([#86](https://github.com/KarpelesLab/fstool/pull/86))
+- *(ext)* check the htree index before routing an insert through it ([#91](https://github.com/KarpelesLab/fstool/pull/91))
+- *(ext)* flush replayed blocks before marking the journal clean ([#83](https://github.com/KarpelesLab/fstool/pull/83))
+- *(ext)* do not stop the descriptor tag walk at a tag for block 0 ([#84](https://github.com/KarpelesLab/fstool/pull/84))
+- *(ntfs)* place each LZNT1 chunk at its 4 KiB block boundary
+- *(ntfs)* cap the compression-unit size the LZNT1 reader buffers
+- *(ntfs)* size the index root's entries from first_entry_offset
+- *(ntfs)* read index blocks and MFT records across run boundaries
+- *(ntfs)* open volumes with clusters over 64 KiB
+- *(ntfs)* refuse a stream stored twice or with non-contiguous pieces
+- *(ntfs)* check $ATTRIBUTE_LIST records point back at their base file
+- *(ntfs)* keep every hard-link name when listing a directory
+- *(ntfs)* refuse a $MFT whose record 0 maps no clusters
+- *(ntfs)* reject resident attributes shorter than their header
+- *(dmg)* grow chunk buffers as the decoder fills them, cap compressed chunks
+- *(apfs)* test the sealed-volume flag as 0x20, not 0x80
+- *(apfs)* read compressed files and data-stream xattrs
+- *(hfs+)* read the decmpfs magic little-endian ("fpmc" on disk)
+- *(hfs+)* read catalog and attributes files that continue in the extents-overflow file
+- *(hfs+)* bound a fork's claimed size by its extents before allocating
+
+### Other
+
+- *(udf)* diagnose macOS fixture creation and write failures
+
 ## [0.6.1](https://github.com/KarpelesLab/fstool/compare/v0.6.0...v0.6.1) - 2026-12-13
 
 ### Added
