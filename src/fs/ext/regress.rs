@@ -2474,6 +2474,348 @@ fn removed_file_blocks_are_discarded_after_flush() {
     assert_eq!(read_path(&ext, &mut dev.inner, "/b"), body);
 }
 
+// ───────── blocks freed in the open transaction, before its commit ─────────
+
+fn journalled_opts(kind: FsKind) -> FormatOpts {
+    FormatOpts {
+        kind,
+        journal_blocks: 1024,
+        ..ext4_opts()
+    }
+}
+
+/// Write to a new file `/fill` until the volume has no free block left.
+pub(super) fn fill_volume(ext: &mut Ext, dev: &mut dyn BlockDevice) {
+    use crate::fs::{Filesystem as _, OpenFlags};
+    use std::io::Write as _;
+    let flags = OpenFlags {
+        create: true,
+        ..OpenFlags::default()
+    };
+    let block = vec![0x99u8; ext.layout.block_size as usize];
+    let meta = FileMeta::with_mode(0o644);
+    let mut h = ext
+        .open_file_rw(dev, std::path::Path::new("/fill"), flags, Some(meta))
+        .unwrap();
+    while h.write_all(&block).is_ok() {}
+    h.sync().unwrap();
+    drop(h);
+    assert_eq!(ext.sb.free_blocks_count, 0, "blocks left after the fill");
+}
+
+/// Every other block of `blocks` written, the rest holes: the map of such
+/// a file does not fit the inode from a dozen blocks on.
+pub(super) fn striped(blocks: u64, block_size: usize) -> Vec<u8> {
+    (0..blocks)
+        .flat_map(|n| vec![if n % 2 == 0 { n as u8 + 1 } else { 0 }; block_size])
+        .collect()
+}
+
+/// Create `path` as [`striped`].
+pub(super) fn put_striped(ext: &mut Ext, dev: &mut dyn BlockDevice, path: &str, blocks: u64) {
+    use crate::fs::{Filesystem as _, OpenFlags};
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    let flags = OpenFlags {
+        create: true,
+        ..OpenFlags::default()
+    };
+    let bs = ext.layout.block_size as usize;
+    let meta = FileMeta::with_mode(0o644);
+    let mut h = ext
+        .open_file_rw(dev, std::path::Path::new(path), flags, Some(meta))
+        .unwrap();
+    for (n, block) in striped(blocks, bs).chunks(bs).enumerate().step_by(2) {
+        h.seek(SeekFrom::Start((n * bs) as u64)).unwrap();
+        h.write_all(block).unwrap();
+    }
+    h.set_len(blocks * bs as u64).unwrap();
+    h.sync().unwrap();
+}
+
+/// Shrink `path` through a file handle, or by path.
+pub(super) fn shrink(
+    ext: &mut Ext,
+    dev: &mut dyn BlockDevice,
+    path: &str,
+    len: u64,
+    through_handle: bool,
+) {
+    use crate::fs::{Filesystem, OpenFlags};
+    let path = std::path::Path::new(path);
+    if through_handle {
+        let mut h = ext
+            .open_file_rw(dev, path, OpenFlags::default(), None)
+            .unwrap();
+        h.set_len(len).unwrap();
+    } else {
+        Filesystem::truncate(ext, dev, path, len).unwrap();
+    }
+}
+
+/// `e2fsck -fn` finds nothing wrong with the volume on `dev`. Does nothing
+/// where e2fsck is not installed.
+pub(super) fn assert_e2fsck_clean(dev: &mut dyn BlockDevice, case: &str) {
+    use std::process::Command;
+    if Command::new("e2fsck").arg("-V").output().is_err() {
+        eprintln!("skipping the e2fsck check: not installed");
+        return;
+    }
+    let mut image = vec![0u8; dev.total_size() as usize];
+    dev.read_at(0, &mut image).unwrap();
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), &image).unwrap();
+    let out = Command::new("e2fsck")
+        .arg("-fn")
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{case}: e2fsck -fn:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// File data is written when its blocks are allocated, before the flush
+/// commits the transaction. A block the last commit left in use and the
+/// open transaction freed must therefore not take new file data until
+/// that commit: if it never happens (a crash, a failed flush), the
+/// committed inode still points at the block. Once the flush has landed,
+/// the block is free for anything.
+#[test]
+fn a_block_freed_in_the_open_transaction_is_not_reused_before_the_commit() {
+    use crate::fs::Filesystem as _;
+    use std::path::Path;
+    let opts = journalled_opts(FsKind::Ext4);
+    let mut dev = MemoryBackend::new(opts.blocks_count as u64 * opts.block_size as u64);
+    let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+    let old = vec![0x11u8; 16 * 4096];
+    add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"old", &old);
+    ext.flush(&mut dev).unwrap();
+
+    let mut ext = Ext::open(&mut dev).unwrap();
+    let old_blocks = file_blocks(&ext, &mut dev, "/old");
+    assert_eq!(old_blocks.len(), 16);
+    ext.remove(&mut dev, Path::new("/old")).unwrap();
+    let new = vec![0x22u8; 16 * 4096];
+    add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"new", &new);
+    let new_blocks = file_blocks(&ext, &mut dev, "/new");
+    assert!(
+        new_blocks.iter().all(|b| !old_blocks.contains(b)),
+        "new file data went to blocks of the committed /old: {new_blocks:?} vs {old_blocks:?}"
+    );
+
+    // Without the commit, the volume is what the last flush left: /old.
+    let crashed = Ext::open(&mut dev).unwrap();
+    assert_eq!(read_path(&crashed, &mut dev, "/old"), old);
+    assert!(crashed.path_to_inode(&mut dev, "/new").is_err());
+
+    // After the commit the freed blocks are reused.
+    ext.flush(&mut dev).unwrap();
+    let again = vec![0x33u8; 16 * 4096];
+    add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"again", &again);
+    let again_blocks = file_blocks(&ext, &mut dev, "/again");
+    assert_eq!(
+        again_blocks, old_blocks,
+        "freed blocks not reused after the commit"
+    );
+    ext.flush(&mut dev).unwrap();
+    let re = Ext::open(&mut dev).unwrap();
+    assert!(re.path_to_inode(&mut dev, "/old").is_err());
+    assert_eq!(read_path(&re, &mut dev, "/new"), new);
+    assert_eq!(read_path(&re, &mut dev, "/again"), again);
+}
+
+/// A shrink rebuilds the file's block map after freeing the old one. The
+/// new map takes a free block while there is one, even though the shrink
+/// has just freed others that are held back. On a full volume the only
+/// room is a held-back block: the map (staged, and written only by the
+/// flush) takes that one, so the shrink and its flush succeed.
+#[test]
+fn a_shrink_on_a_full_volume_still_finds_room_for_its_block_map() {
+    for (kind, through_handle) in [
+        (FsKind::Ext3, false),
+        (FsKind::Ext3, true),
+        (FsKind::Ext4, false),
+        (FsKind::Ext4, true),
+    ] {
+        let case = format!("{kind:?}, through a handle: {through_handle}");
+        let opts = FormatOpts {
+            blocks_count: 4096,
+            ..journalled_opts(kind)
+        };
+        let mut dev = MemoryBackend::new(opts.blocks_count as u64 * opts.block_size as u64);
+        let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+        ext.flush(&mut dev).unwrap();
+        put_striped(&mut ext, &mut dev, "/f", 40);
+
+        let mut ext = Ext::open(&mut dev).unwrap();
+        let blocks = |ext: &Ext, dev: &mut MemoryBackend| {
+            let ino = ext.path_to_inode(dev, "/f").unwrap();
+            let inode = ext.read_inode(dev, ino).unwrap();
+            let map = ext.collect_map_meta_blocks(dev, &inode).unwrap()[0] as u64;
+            (file_blocks(ext, dev, "/f"), map)
+        };
+        let (mut committed, map) = blocks(&ext, &mut dev);
+        committed.push(map);
+        // Through a handle, ext3 keeps the indirect block it has.
+        let rebuilds = !(kind == FsKind::Ext3 && through_handle);
+        shrink(&mut ext, &mut dev, "/f", 35 * 4096, through_handle);
+        if rebuilds {
+            let (_, map) = blocks(&ext, &mut dev);
+            assert!(
+                !committed.contains(&map),
+                "{case}: the map went to {map}, in use at the last commit: {committed:?}"
+            );
+        }
+        ext.flush(&mut dev).unwrap();
+
+        fill_volume(&mut ext, &mut dev);
+        shrink(&mut ext, &mut dev, "/f", 30 * 4096, through_handle);
+        ext.flush(&mut dev).unwrap();
+        let re = Ext::open(&mut dev).unwrap();
+        assert_eq!(read_path(&re, &mut dev, "/f"), striped(30, 4096), "{case}");
+        assert_e2fsck_clean(&mut dev, &case);
+    }
+}
+
+/// The map a shrink rebuilds can have more blocks than the journal. On a
+/// full volume they all sit on held-back blocks; the flush must still
+/// land, written in place like any other that does not fit the journal.
+#[test]
+fn a_shrink_whose_map_is_larger_than_the_journal_can_be_flushed() {
+    use crate::fs::{Filesystem as _, OpenFlags};
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    // One written block under each of 1100 indirect blocks.
+    const STRIDE: u64 = 256 * 1024;
+    const COUNT: u64 = 1100;
+    let stripe = |n: u64| [(n % 255) as u8 + 1; 1024];
+    let opts = FormatOpts {
+        block_size: 1024,
+        blocks_count: 8192,
+        ..journalled_opts(FsKind::Ext3)
+    };
+    let mut dev = MemoryBackend::new(opts.blocks_count as u64 * 1024);
+    let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+    ext.flush(&mut dev).unwrap();
+    let path = std::path::Path::new("/f");
+    let flags = OpenFlags {
+        create: true,
+        ..OpenFlags::default()
+    };
+    let meta = FileMeta::with_mode(0o644);
+    let mut h = ext.open_file_rw(&mut dev, path, flags, Some(meta)).unwrap();
+    for n in 0..COUNT {
+        h.seek(SeekFrom::Start(n * STRIDE)).unwrap();
+        h.write_all(&stripe(n)).unwrap();
+    }
+    h.sync().unwrap();
+    drop(h);
+    fill_volume(&mut ext, &mut dev);
+
+    let len = (COUNT - 1) * STRIDE;
+    shrink(&mut ext, &mut dev, "/f", len, false);
+    let ino = ext.path_to_inode(&mut dev, "/f").unwrap();
+    let inode = ext.read_inode(&mut dev, ino).unwrap();
+    let map = ext.collect_map_meta_blocks(&mut dev, &inode).unwrap();
+    assert!(map.len() > 1024, "the map fits the journal: {}", map.len());
+    ext.flush(&mut dev).unwrap();
+
+    let mut re = Ext::open(&mut dev).unwrap();
+    let mut h = re
+        .open_file_rw(&mut dev, path, OpenFlags::default(), None)
+        .unwrap();
+    assert_eq!(h.len(), len);
+    for n in 0..COUNT - 1 {
+        let mut block = [0u8; 1024];
+        h.seek(SeekFrom::Start(n * STRIDE)).unwrap();
+        h.read_exact(&mut block).unwrap();
+        assert!(block == stripe(n), "stripe {n} is damaged");
+    }
+    drop(h);
+    assert_e2fsck_clean(&mut dev, "ext3");
+}
+
+/// Only blocks the last commit left in use are held back. A `set_len`
+/// that runs out of space gives back the blocks it had allocated, and
+/// those were never in use on disk, so a smaller one can have them at
+/// once, without a sync in between.
+#[test]
+fn a_failed_set_len_leaves_its_blocks_to_a_smaller_retry() {
+    use crate::fs::{Filesystem as _, OpenFlags};
+    use std::path::Path;
+    for kind in [FsKind::Ext3, FsKind::Ext4] {
+        let opts = journalled_opts(kind);
+        let mut dev = MemoryBackend::new(opts.blocks_count as u64 * opts.block_size as u64);
+        let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+        let body = vec![0x5Au8; 4096];
+        add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"f", &body);
+        // Leave 20 blocks free, in the committed state.
+        ext.recompute_free_counts();
+        for _ in 20..ext.sb.free_blocks_count {
+            ext.alloc_data_block().unwrap();
+        }
+        ext.flush(&mut dev).unwrap();
+
+        let mut ext = Ext::open(&mut dev).unwrap();
+        assert_eq!(ext.sb.free_blocks_count, 20);
+        let mut h = ext
+            .open_file_rw(&mut dev, Path::new("/f"), OpenFlags::default(), None)
+            .unwrap();
+        assert!(h.set_len(41 * 4096).is_err(), "{kind:?}");
+        assert_eq!(h.len(), 4096);
+        // 19 more data blocks, plus the indirect block on ext3.
+        h.set_len(20 * 4096)
+            .unwrap_or_else(|e| panic!("{kind:?}: smaller retry failed: {e}"));
+        h.sync().unwrap();
+        drop(h);
+        let re = Ext::open(&mut dev).unwrap();
+        let back = read_path(&re, &mut dev, "/f");
+        assert_eq!(back.len(), 20 * 4096);
+        assert_eq!(&back[..4096], &body[..]);
+        assert!(back[4096..].iter().all(|&b| b == 0));
+    }
+}
+
+/// A flush that fails may have committed its transaction to the log
+/// already, so the blocks that transaction allocated are held back as
+/// well once it has failed.
+#[test]
+fn a_failed_flush_holds_back_the_blocks_it_may_have_committed() {
+    use crate::fs::Filesystem as _;
+    use std::path::Path;
+    let opts = journalled_opts(FsKind::Ext4);
+    let mut dev = MemoryBackend::new(opts.blocks_count as u64 * opts.block_size as u64);
+    let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+    ext.flush(&mut dev).unwrap();
+
+    let body = vec![0x11u8; 16 * 4096];
+    add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"a", &body);
+    let a = file_blocks(&ext, &mut dev, "/a");
+    // An unreadable journal superblock fails the flush.
+    let jinode = ext.read_inode(&mut dev, ext.sb.journal_inum).unwrap();
+    let jsb = ext.file_block(&mut dev, &jinode, 0).unwrap() as u64 * 4096;
+    let mut saved = vec![0u8; 4096];
+    dev.read_at(jsb, &mut saved).unwrap();
+    dev.write_at(jsb, &[0u8; 4096]).unwrap();
+    assert!(ext.flush(&mut dev).is_err());
+    dev.write_at(jsb, &saved).unwrap();
+
+    ext.remove(&mut dev, Path::new("/a")).unwrap();
+    add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"b", &body);
+    let b = file_blocks(&ext, &mut dev, "/b");
+    assert!(b.iter().all(|blk| !a.contains(blk)), "{b:?} vs {a:?}");
+    // A flush that lands releases them.
+    ext.flush(&mut dev).unwrap();
+    add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"c", &body);
+    assert_eq!(file_blocks(&ext, &mut dev, "/c"), a);
+    ext.flush(&mut dev).unwrap();
+    let re = Ext::open(&mut dev).unwrap();
+    assert_eq!(read_path(&re, &mut dev, "/b"), body);
+    assert_eq!(read_path(&re, &mut dev, "/c"), body);
+}
+
 // ─────────── the HTree insert route checks the on-disk index ───────────
 
 /// An indexed directory (dx_root in logical block 0, one leaf in
