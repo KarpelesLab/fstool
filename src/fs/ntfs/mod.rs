@@ -1108,8 +1108,16 @@ impl Ntfs {
         stream_name: &str,
     ) -> Result<NtfsSeekableReader<'a>> {
         // Gather every $DATA segment matching the requested name across
-        // all records in the set. For non-resident attributes we'll merge
-        // their run lists; for resident ones we expect exactly one match.
+        // all records in the set. A stream is either one resident
+        // attribute or a chain of non-resident pieces whose VCN ranges
+        // follow each other; anything else stores it twice (or leaves a
+        // hole) and reading one copy would disagree with the sizes the
+        // directory lists, so it is refused.
+        let duplicated = || {
+            crate::Error::InvalidImage(format!(
+                "ntfs: stream {stream_name:?} of record {rec_no} is stored more than once"
+            ))
+        };
         let mut resident_bytes: Option<Vec<u8>> = None;
         // (starting_vcn, last_vcn, allocated, real, initialized, comp_unit, runs)
         type Segment = (u64, u64, u64, u64, u64, u8, Vec<Extent>);
@@ -1134,6 +1142,9 @@ impl Ntfs {
                 }
                 match attr.kind {
                     AttributeKind::Resident { value, .. } => {
+                        if resident_bytes.is_some() {
+                            return Err(duplicated());
+                        }
                         resident_bytes = Some(value.to_vec());
                     }
                     AttributeKind::NonResident {
@@ -1166,6 +1177,9 @@ impl Ntfs {
         }
 
         if let Some(bytes) = resident_bytes {
+            if !segments.is_empty() {
+                return Err(duplicated());
+            }
             return Ok(NtfsSeekableReader::Resident(ResidentReader {
                 bytes,
                 pos: 0,
@@ -1180,13 +1194,36 @@ impl Ntfs {
 
         // Sort and merge segments by starting_vcn. The first segment's
         // header carries the canonical real_size / initialized_size /
-        // compression_unit; later segments only contribute runs.
+        // compression_unit; later segments only contribute runs. Each
+        // piece must start at the VCN the previous one ended on (the
+        // first at 0): an overlap or a gap would splice the run lists
+        // into a mapping no piece describes.
         segments.sort_by_key(|s| s.0);
         let real_size = segments[0].3;
         let initialized_size = segments[0].4;
         let compression_unit = segments[0].5;
         let mut runs: Vec<Extent> = Vec::new();
+        let mut next_vcn: u64 = 0;
         for seg in &segments {
+            let clusters = seg
+                .6
+                .iter()
+                .try_fold(0u64, |acc, ext| acc.checked_add(ext.length))
+                .and_then(|n| Some((n, next_vcn.checked_add(n)?)));
+            let Some((clusters, end_vcn)) = clusters else {
+                return Err(crate::Error::InvalidImage(
+                    "ntfs: run-list VCN length overflow".into(),
+                ));
+            };
+            // An empty piece next to another would hide a duplicate.
+            if seg.0 != next_vcn || (clusters == 0 && segments.len() > 1) {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ntfs: stream {stream_name:?} of record {rec_no} has a piece at VCN {} \
+                     where VCN {next_vcn} should follow",
+                    seg.0
+                )));
+            }
+            next_vcn = end_vcn;
             runs.extend(seg.6.iter().copied());
         }
 

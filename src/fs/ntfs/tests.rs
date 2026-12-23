@@ -3747,3 +3747,104 @@ fn attribute_list_naming_a_foreign_record_is_rejected() {
     let mut vol = alist_volume(6 | (1u64 << 48), 9);
     assert_invalid_image(vol.read("/mtime.txt"), "stale list sequence");
 }
+
+/// A non-resident unnamed `$DATA` piece of `clusters` clusters at `lcn`,
+/// covering VCNs from `starting_vcn`, with stream size `size`.
+fn mini_data_piece(starting_vcn: u64, lcn: u64, clusters: u64, size: u64, attr_id: u16) -> Vec<u8> {
+    build_non_resident_attr(
+        TYPE_DATA,
+        &[],
+        &format::encode_run_list(&[(lcn, clusters)]),
+        starting_vcn,
+        starting_vcn + clusters - 1,
+        size,
+        size,
+        size,
+        attr_id,
+    )
+}
+
+/// `/random.bin` (record 6) on a volume whose clusters 10..16 hold the
+/// bytes `b'0' + (cluster - 10)`, with `data_attrs` as its `$DATA`.
+fn stream_volume(data_attrs: Vec<Vec<u8>>) -> MiniVol {
+    let mut vol = MiniVol::basic();
+    for k in 0..6u64 {
+        vol.dev
+            .write_at((10 + k) * 4096, &[b'0' + k as u8; 4096])
+            .unwrap();
+    }
+    vol.put_root(vec![mini_entry(
+        6,
+        "random.bin",
+        2 * 4096,
+        FileName::NAMESPACE_WIN32,
+    )]);
+    vol.put_file(6, "random.bin", data_attrs);
+    vol
+}
+
+/// A stream stored twice — resident and non-resident, or twice resident
+/// — or whose non-resident pieces overlap or leave a gap is refused. The
+/// reader used to return whichever copy it preferred, so the bytes read
+/// did not match the size the directory lists.
+#[test]
+fn stream_stored_twice_or_with_vcn_gaps_is_rejected() {
+    let size = 2 * 4096;
+    // Control: two pieces that follow each other, listed out of order.
+    let mut vol = stream_volume(vec![
+        mini_data_piece(1, 13, 1, size, 3),
+        mini_data_piece(0, 10, 1, size, 2),
+    ]);
+    let got = vol.read("/random.bin").unwrap();
+    assert_eq!(got.len(), size as usize);
+    assert!(got[..4096].iter().all(|&b| b == b'0'));
+    assert!(got[4096..].iter().all(|&b| b == b'3'));
+
+    let cases: [(&str, Vec<Vec<u8>>); 6] = [
+        (
+            "non-resident then resident",
+            vec![
+                mini_data_piece(0, 10, 2, size, 2),
+                build_resident_attr(TYPE_DATA, &[], b"12345", 3),
+            ],
+        ),
+        (
+            "resident twice",
+            vec![
+                build_resident_attr(TYPE_DATA, &[], b"12345", 2),
+                build_resident_attr(TYPE_DATA, &[], b"678", 3),
+            ],
+        ),
+        (
+            "same VCN twice",
+            vec![
+                mini_data_piece(0, 10, 2, size, 2),
+                mini_data_piece(0, 12, 2, size, 3),
+            ],
+        ),
+        (
+            "overlapping pieces",
+            vec![
+                mini_data_piece(0, 10, 2, size, 2),
+                mini_data_piece(1, 12, 1, size, 3),
+            ],
+        ),
+        (
+            "gap between pieces",
+            vec![
+                mini_data_piece(0, 10, 1, size, 2),
+                mini_data_piece(3, 12, 1, size, 3),
+            ],
+        ),
+        (
+            "no piece at VCN 0",
+            vec![mini_data_piece(1, 10, 2, size, 2)],
+        ),
+    ];
+    for (what, attrs) in cases {
+        let mut vol = stream_volume(attrs);
+        assert_invalid_image(vol.read("/random.bin"), what);
+        let mut ntfs = vol.open();
+        assert_invalid_image(ntfs.open_file_seekable(&mut vol.dev, "/random.bin"), what);
+    }
+}
