@@ -218,6 +218,37 @@ fn read_index_block(
     Ok(())
 }
 
+/// Check that `ext` — the record an `$ATTRIBUTE_LIST` row of base record
+/// `base_no` (bytes `base`) names through `entry_ref` — is an extension
+/// record of that file. Its base-record reference must point back at the
+/// base record, and the sequence numbers in both references must match
+/// the records they name (a zero sequence in a reference is not checked,
+/// as in ntfs-3g). Without this a damaged or crafted list could name
+/// another file's record and have its attributes read as this file's.
+fn check_extension_record(base_no: u64, base: &[u8], entry_ref: u64, ext: &[u8]) -> Result<()> {
+    const RECORD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+    let ext_no = entry_ref & RECORD_MASK;
+    let back = mft::RecordHeader::parse(ext)?.base_record_ref;
+    // A zero reference marks a base record, never an extension.
+    if back == 0 || back & RECORD_MASK != base_no {
+        return Err(crate::Error::InvalidImage(format!(
+            "ntfs: record {ext_no}, named by record {base_no}'s $ATTRIBUTE_LIST, \
+             is not an extension of it"
+        )));
+    }
+    // (reference sequence, record it names, that record's bytes)
+    for (ref_seq, rec_no, rec) in [(back >> 48, base_no, base), (entry_ref >> 48, ext_no, ext)] {
+        let seq = u64::from(u16::from_le_bytes([rec[0x10], rec[0x11]]));
+        if ref_seq != 0 && ref_seq != seq {
+            return Err(crate::Error::InvalidImage(format!(
+                "ntfs: stale reference to record {rec_no} in record {base_no}'s \
+                 $ATTRIBUTE_LIST (sequence {ref_seq}, record has {seq})"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Validate an attribute's `compression_unit` exponent and return the number
 /// of clusters per compression unit (`1 << compression_unit`). Real NTFS uses
 /// 4 (16-cluster units); we accept up to 16 and reject anything larger so the
@@ -558,6 +589,7 @@ impl Ntfs {
                 }
                 let mut buf = vec![0u8; rec_size];
                 self.read_mft_record(dev, ext_rec, &mut buf)?;
+                check_extension_record(MFT_RECORD_MFT, &rec0, entry.mft_reference, &buf)?;
                 segments.extend(Self::data_segments(&buf)?);
             }
             self.mft_runs = RunMap::new(Self::concat_segments(&mut segments))?;
@@ -655,6 +687,7 @@ impl Ntfs {
             }
             let mut buf = vec![0u8; rec_size];
             self.read_mft_record(dev, extension_rec, &mut buf)?;
+            check_extension_record(rec_no, &records[0].1, entry.mft_reference, &buf)?;
             records.push((extension_rec, buf));
         }
         Ok(records)

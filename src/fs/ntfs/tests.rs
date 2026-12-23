@@ -289,6 +289,8 @@ fn build_record(record_size: usize, flags: u16, attrs: Vec<Vec<u8>>) -> Vec<u8> 
     let sectors = record_size / BPS as usize;
     let usa_size = (sectors + 1) as u16;
     rec[6..8].copy_from_slice(&usa_size.to_le_bytes());
+    // Sequence number 1 — the fixtures' MFT references all carry it.
+    rec[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
     // first_attr_offset = aligned past USA. USA occupies 0x2A..(0x2A + usa_size*2).
     let usa_end = 0x2A + usa_size as usize * 2;
     let first_attr_off = ((usa_end + 7) & !7) as u16; // align to 8
@@ -2416,6 +2418,9 @@ fn mft_bootstrap_follows_attribute_list_on_record_zero() {
         1,
     )
     .unwrap();
+    // An extension record points back at its base: record 0, sequence 1.
+    // (0x20 is clear of the fixup's sector tails.)
+    ext[0x20..0x28].copy_from_slice(&(1u64 << 48).to_le_bytes());
     dev.write_at(base_off + ext_rec * rec_size as u64, &ext)
         .unwrap();
 
@@ -3676,4 +3681,69 @@ fn hard_link_names_in_one_directory_are_all_listed() {
     // Both hard-link names resolve to the same file.
     assert_eq!(vol.read("/readme.txt").unwrap(), b"hi\n");
     assert_eq!(vol.read("/hard-readme.txt").unwrap(), b"hi\n");
+}
+
+/// Build the volume for the `$ATTRIBUTE_LIST` back-reference tests:
+/// `mtime.txt` (record 6) has no `$DATA` of its own and lists one in
+/// record 7. `ext_base_ref` is record 7's base-record reference and
+/// `list_seq` the sequence its list row carries.
+fn alist_volume(ext_base_ref: u64, list_seq: u64) -> MiniVol {
+    let mut vol = MiniVol::basic();
+    vol.put_root(vec![
+        mini_entry(6, "mtime.txt", 12, FileName::NAMESPACE_WIN32),
+        mini_entry(7, "random.bin", 6, FileName::NAMESPACE_WIN32),
+    ]);
+    let alist = mini_alist_entry(TYPE_DATA, 0, 7 | (list_seq << 48), 2);
+    vol.put_file(
+        6,
+        "mtime.txt",
+        vec![build_resident_attr(TYPE_ATTRIBUTE_LIST, &[], &alist, 3)],
+    );
+    let fname = build_file_name_value(5, "random.bin", 0, 6, FileName::NAMESPACE_WIN32);
+    let mut rec7 = build_record(
+        REC_SIZE as usize,
+        mft::RecordHeader::FLAG_IN_USE,
+        vec![
+            mini_si(),
+            build_resident_attr(TYPE_FILE_NAME, &[], &fname, 1),
+            build_resident_attr(TYPE_DATA, &[], b"RANDOM", 2),
+        ],
+    );
+    // 0x20 is clear of the fixup's sector tails.
+    rec7[0x20..0x28].copy_from_slice(&ext_base_ref.to_le_bytes());
+    vol.put_record(7, &rec7);
+    vol
+}
+
+/// An `$ATTRIBUTE_LIST` row must name an extension record of the same
+/// file. A list naming another file's base record used to have that
+/// file's `$DATA` read as this file's.
+#[test]
+fn attribute_list_naming_a_foreign_record_is_rejected() {
+    // Control: record 7 is a proper extension of record 6.
+    let mut vol = alist_volume(6 | (1u64 << 48), 1);
+    assert_eq!(vol.read("/mtime.txt").unwrap(), b"RANDOM");
+
+    // Record 7 is another file's base record (base reference 0).
+    let mut vol = alist_volume(0, 1);
+    assert_eq!(vol.read("/random.bin").unwrap(), b"RANDOM");
+    assert_invalid_image(vol.read("/mtime.txt"), "foreign base record");
+    let mut ntfs = vol.open();
+    assert_invalid_image(
+        ntfs.read_xattrs(&mut vol.dev, "/mtime.txt"),
+        "foreign base record (xattrs)",
+    );
+
+    // Record 7 is an extension — of some other file.
+    let mut vol = alist_volume(3 | (1u64 << 48), 1);
+    assert_invalid_image(vol.read("/mtime.txt"), "extension of another file");
+
+    // Right record number, but the base reference is for an earlier
+    // incarnation of record 6 ...
+    let mut vol = alist_volume(6 | (9u64 << 48), 1);
+    assert_invalid_image(vol.read("/mtime.txt"), "stale base sequence");
+
+    // ... or the list row is for an earlier incarnation of record 7.
+    let mut vol = alist_volume(6 | (1u64 << 48), 9);
+    assert_invalid_image(vol.read("/mtime.txt"), "stale list sequence");
 }
