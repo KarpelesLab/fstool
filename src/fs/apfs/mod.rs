@@ -30,8 +30,10 @@
 //!    The [`crate::fs::Filesystem`] trait is also wired up via
 //!    [`Apfs::format`]: `format → create_dir / create_file /
 //!    create_symlink → flush` materialises an image and transitions
-//!    the [`Apfs`] to read mode. After flush the volume is sealed
-//!    (no further mutation), matching the writer's single-pass model.
+//!    the [`Apfs`] to read mode. After flush that handle takes no
+//!    further mutation, matching the writer's single-pass model (this
+//!    is unrelated to APFS *sealed volumes*, which the writer never
+//!    produces).
 //!
 //! ## Honest limitations
 //!
@@ -47,8 +49,9 @@
 //!   omap to the snapshot's xid.
 //! - **No encryption.** Encrypted volumes are detected via `apfs_fs_flags`
 //!   and refused with `Unsupported`.
-//! - **No sealed-volume hashes / integrity tree.** Sealed volumes are
-//!   detected via `APFS_INCOMPAT_SEALED_VOLUME` and refused.
+//! - **No sealed volumes.** A sealed volume (`APFS_INCOMPAT_SEALED_VOLUME`,
+//!   0x20) keeps its file extents in a file-extent tree and carries
+//!   integrity hashes; neither is read, so such a volume is refused.
 //! - **No FusionDrive tiering** (the secondary `nx_efi_jumpstart`
 //!   structures, tier-2 omap, etc.).
 //! - **Xattrs:** [`Apfs::read_xattrs`] surfaces embedded xattrs and
@@ -325,6 +328,12 @@ const APFS_INCOMPAT_CASE_INSENSITIVE: u64 = 0x0000_0001;
 /// layout (`j_drec_hashed_key_t`); otherwise the plain
 /// layout (`j_drec_key_t`) is in use.
 const APFS_INCOMPAT_NORMALIZATION_INSENSITIVE: u64 = 0x0000_0008;
+
+/// `APFS_INCOMPAT_SEALED_VOLUME` — the volume is sealed: its content is
+/// covered by integrity hashes and its file extents live in the
+/// file-extent tree. (0x40 is the next, reserved, bit; 0x80 is not this
+/// flag.)
+const APFS_INCOMPAT_SEALED_VOLUME: u64 = 0x0000_0020;
 
 /// Whether a volume with these `apfs_incompatible_features` stores its
 /// directory entries with `j_drec_hashed_key_t`. Per the Apple File
@@ -792,11 +801,14 @@ impl Apfs {
                 "apfs: encrypted volumes are not supported (read)".into(),
             ));
         }
-        // Sealed-volume integrity hashes are not honoured.
-        const APFS_INCOMPAT_SEALED_VOLUME: u64 = 0x0000_0080;
+        // A sealed volume (a signed system volume) keeps its file extents
+        // in a separate file-extent tree (`apfs_fext_tree_oid`), not in
+        // the fs-tree this reader walks: read as an ordinary volume, every
+        // file would come back as zeros. Refuse it.
         if apsb.incompatible_features & APFS_INCOMPAT_SEALED_VOLUME != 0 {
             return Err(crate::Error::Unsupported(
-                "apfs: sealed volumes (integrity hashes) are not supported".into(),
+                "apfs: sealed volumes (file-extent tree, integrity hashes) are not supported"
+                    .into(),
             ));
         }
 
@@ -4974,5 +4986,46 @@ mod tests {
             Err(crate::Error::Unsupported(_))
         ));
         assert_eq!(read_c(&mut dev, &mut apfs).unwrap(), b"abc");
+    }
+
+    /// Issue #110: `APFS_INCOMPAT_SEALED_VOLUME` is 0x20. The reader
+    /// tested 0x80, so a sealed volume opened and — its extents being in
+    /// the file-extent tree — every file read as zeros. It is refused;
+    /// the crate's own volumes carry no such flag and keep opening.
+    #[test]
+    fn sealed_volume_is_refused() {
+        use crate::fs::Filesystem;
+
+        let mut dev = MemoryBackend::new(512 * 4096);
+        let mut apfs = Apfs::format(&mut dev, 512, 4096, "Sealed").unwrap();
+        apfs.flush(&mut dev).unwrap();
+        let mut apfs = Apfs::open_writable(&mut dev).unwrap();
+        apfs.create_file_at(&mut dev, "/f", b"not zeros", 0o644, 0)
+            .unwrap();
+        drop(apfs);
+
+        // Every volume superblock on the image, by its magic.
+        let mut img = dev.as_slice().to_vec();
+        let apsb: Vec<usize> = (0..img.len())
+            .step_by(4096)
+            .filter(|&b| img[b + 32..b + 36] == *b"APSB")
+            .collect();
+        assert!(!apsb.is_empty());
+        for &b in &apsb {
+            let incompat = u64::from_le_bytes(img[b + 56..b + 64].try_into().unwrap());
+            assert_eq!(incompat & 0xe0, 0, "writer set a sealed/unknown bit");
+        }
+        Apfs::open(&mut dev).unwrap();
+
+        for &b in &apsb {
+            img[b + 56] |= 0x20;
+        }
+        let mut sealed = MemoryBackend::from_bytes(img);
+        for r in [Apfs::open(&mut sealed), Apfs::open_writable(&mut sealed)] {
+            match r {
+                Err(crate::Error::Unsupported(why)) => assert!(why.contains("sealed"), "{why}"),
+                other => panic!("sealed volume was not refused: {other:?}"),
+            }
+        }
     }
 }
