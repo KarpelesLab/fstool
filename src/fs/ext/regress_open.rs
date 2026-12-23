@@ -399,3 +399,227 @@ fn an_encrypted_file_is_listed_but_not_read() {
         Err(crate::Error::Unsupported(_))
     ));
 }
+
+// ───────────────────────────────── bigalloc ─────────────────────────────────
+
+const BIGALLOC_CLUSTER_BITS: u32 = 4;
+
+/// A file's inode number and content.
+type FileBody = (u32, Vec<u8>);
+
+/// A one-group ext4 volume turned into the `bigalloc` shape
+/// `mke2fs -O bigalloc -C 65536 -b 4096` gives: 16-block clusters, 32768
+/// clusters and so 524288 blocks per group, a block bitmap with one bit
+/// per cluster, and descriptor / superblock free counts to match. The
+/// formatter does not write bigalloc, so its image is converted in
+/// place; `flags` is OR-ed into the group's `bg_flags`. Returns the
+/// device, the cluster bitmap written, and the two files' inodes and
+/// bodies.
+fn bigalloc_image(flags: u16) -> (MemoryBackend, Vec<u8>, [FileBody; 2]) {
+    use constants::feature as f;
+    let bs = 4096u32;
+    let mut dev = MemoryBackend::new(16 * 1024 * 1024);
+    let mut ext = Ext::format_with(&mut dev, &ext4_opts()).unwrap();
+    let small = b"hello bigalloc\n".to_vec();
+    // Anything not constant, a few hundred KiB of it.
+    let large: Vec<u8> = (0..300_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    let files = [
+        (add_file(&mut ext, &mut dev, b"a.txt", &small), small),
+        (add_file(&mut ext, &mut dev, b"r.bin", &large), large),
+    ];
+    ext.flush(&mut dev).unwrap();
+    assert_eq!(ext.layout.num_groups(), 1);
+    assert_eq!(ext.layout.desc_size, 32);
+    let blocks = ext.layout.blocks_count;
+    let clusters = blocks >> BIGALLOC_CLUSTER_BITS;
+    let g = ext.layout.groups[0];
+
+    // Block bitmap → cluster bitmap: a cluster is in use when any of its
+    // blocks is; the bits past the last cluster are padding.
+    let mut by_block = vec![0u8; bs as usize];
+    dev.read_at(g.block_bitmap as u64 * bs as u64, &mut by_block)
+        .unwrap();
+    let mut by_cluster = vec![0u8; bs as usize];
+    for blk in 0..blocks {
+        if super::group::test_bit(&by_block, blk) {
+            super::group::set_bit(&mut by_cluster, blk >> BIGALLOC_CLUSTER_BITS);
+        }
+    }
+    let used = (0..clusters)
+        .filter(|&c| super::group::test_bit(&by_cluster, c))
+        .count() as u32;
+    for bit in clusters..bs * 8 {
+        super::group::set_bit(&mut by_cluster, bit);
+    }
+    dev.write_at(g.block_bitmap as u64 * bs as u64, &by_cluster)
+        .unwrap();
+
+    // Descriptor: free clusters, flags, bitmap and descriptor checksums.
+    let seed = ext.csum_seed();
+    let gdt = ext.layout.gdt_block_locations(0)[0] as u64 * bs as u64;
+    let mut desc = [0u8; 32];
+    dev.read_at(gdt, &mut desc).unwrap();
+    desc[12..14].copy_from_slice(&((clusters - used) as u16).to_le_bytes());
+    let bg_flags = u16::from_le_bytes(desc[18..20].try_into().unwrap()) | flags;
+    desc[18..20].copy_from_slice(&bg_flags.to_le_bytes());
+    let bbm = super::csum::bitmap(seed, &by_cluster[..(clusters / 8) as usize]);
+    desc[0x18..0x1A].copy_from_slice(&(bbm as u16).to_le_bytes());
+    desc[0x1E..0x20].fill(0);
+    let bg = super::csum::group_desc(seed, 0, &desc);
+    desc[0x1E..0x20].copy_from_slice(&bg.to_le_bytes());
+    dev.write_at(gdt, &desc).unwrap();
+
+    patch_sb(&mut dev, |sb| {
+        let log_block_size = u32::from_le_bytes(sb[24..28].try_into().unwrap());
+        let ro = u32::from_le_bytes(sb[100..104].try_into().unwrap());
+        put32(sb, 100, ro | f::RO_COMPAT_BIGALLOC);
+        put32(sb, 28, log_block_size + BIGALLOC_CLUSTER_BITS); // s_log_cluster_size
+        put32(sb, 36, 8 * bs); // s_clusters_per_group
+        put32(sb, 32, (8 * bs) << BIGALLOC_CLUSTER_BITS); // s_blocks_per_group
+        put32(sb, 12, (clusters - used) << BIGALLOC_CLUSTER_BITS); // free blocks
+    });
+    (dev, by_cluster, files)
+}
+
+/// 0.6 checked `blocks_per_group` against the bits of one bitmap block
+/// on every volume. With `bigalloc` the bitmap counts clusters, so a
+/// group has `clusters_per_group` times the cluster's blocks: every
+/// such volume with clusters larger than a block was refused at open.
+#[test]
+fn a_bigalloc_volume_opens_and_reads() {
+    let (mut dev, by_cluster, files) = bigalloc_image(0);
+    let ext = Ext::open(&mut dev).expect("a bigalloc volume opens");
+    assert_eq!(ext.layout.blocks_per_group, 524_288);
+    assert_eq!(ext.sb.cluster_bits(), BIGALLOC_CLUSTER_BITS);
+    assert_eq!(ext.layout.num_groups(), 1);
+    assert_eq!(ext.groups[0].block_bitmap, by_cluster);
+    for (ino, body) in &files {
+        assert_eq!(&read_ino(&ext, &mut dev, *ino).unwrap(), body);
+    }
+    let by_path = ext.path_to_inode(&mut dev, "/a.txt").unwrap();
+    assert_eq!(by_path, files[0].0);
+}
+
+/// Reading a bigalloc volume must stay all that happens to it: its
+/// bitmaps and free counts are in clusters, and every writer here works
+/// in blocks. None of them may touch it, or index past a bitmap.
+#[test]
+fn a_bigalloc_volume_is_never_modified() {
+    use crate::fs::Filesystem as _;
+    let (mut dev, by_cluster, files) = bigalloc_image(0);
+    let pristine = dev.as_slice().to_vec();
+    let mut ext = Ext::open(&mut dev).unwrap();
+    assert!(matches!(
+        ext.check_writable(),
+        Err(crate::Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        ext.create_dir(&mut dev, "/d".as_ref(), FileMeta::with_mode(0o755)),
+        Err(crate::Error::Unsupported(_))
+    ));
+    // The inherent entry points, which do not go through check_writable.
+    assert!(matches!(
+        ext.alloc_data_block(),
+        Err(crate::Error::Unsupported(_))
+    ));
+    assert!(
+        ext.add_file_to_streaming(
+            &mut dev,
+            INO_ROOT_DIR,
+            b"new",
+            &mut std::io::Cursor::new(vec![1u8; 9000]),
+            9000,
+            FileMeta::with_mode(0o644),
+        )
+        .is_err()
+    );
+    // A block far enough into the group that its offset is past the
+    // cluster bitmap's bits on a volume with larger groups; here just
+    // one whose cluster must stay marked.
+    let inode = ext.read_inode(&mut dev, files[1].0).unwrap();
+    let blk = ext.file_block(&mut dev, &inode, 0).unwrap();
+    ext.free_block(blk);
+    assert!(!ext.block_is_free(blk));
+    assert_eq!(ext.groups[0].block_bitmap, by_cluster);
+    let free = (
+        ext.sb.free_blocks_count,
+        ext.groups[0].desc.free_blocks_count,
+    );
+    ext.statfs(&mut dev).unwrap();
+    assert!(matches!(
+        ext.flush(&mut dev),
+        Err(crate::Error::Unsupported(_))
+    ));
+    assert_eq!(
+        (
+            ext.sb.free_blocks_count,
+            ext.groups[0].desc.free_blocks_count
+        ),
+        free
+    );
+    assert_eq!(dev.as_slice(), &pristine[..]);
+
+    // Resize and verify refuse it rather than read its bitmaps as blocks.
+    let plan = super::resize::plan_resize(&mut dev, 32 * 1024 * 1024, &Default::default()).unwrap();
+    assert!(!plan.is_feasible());
+    let report = super::verify::verify(&mut dev, &Default::default()).unwrap();
+    assert!(!report.is_clean());
+    assert_eq!(dev.as_slice(), &pristine[..]);
+}
+
+/// A `BLOCK_UNINIT` group's bitmap is synthesised at open. That set
+/// bits by block offset in what, with bigalloc, is a bitmap of clusters:
+/// the wrong bits, and past the end of the bitmap for metadata lying
+/// `8 * block_size` blocks or more into the group.
+#[test]
+fn block_uninit_bitmap_of_a_bigalloc_group_is_in_clusters() {
+    use super::group::{BG_BLOCK_UNINIT, GroupDesc, test_bit};
+    let (mut dev, _, files) = bigalloc_image(BG_BLOCK_UNINIT);
+    let ext = Ext::open(&mut dev).expect("opens");
+    let g = ext.layout.groups[0];
+    let bm = &ext.groups[0].block_bitmap;
+    let clusters = ext.layout.blocks_count >> BIGALLOC_CLUSTER_BITS;
+    let mut expect = vec![false; clusters as usize];
+    let meta = (0..ext.layout.base_meta_blocks(0))
+        .chain([g.block_bitmap, g.inode_bitmap])
+        .chain(g.inode_table..g.inode_table + ext.layout.inode_table_blocks);
+    for blk in meta {
+        expect[(blk >> BIGALLOC_CLUSTER_BITS) as usize] = true;
+    }
+    for c in 0..clusters {
+        assert_eq!(test_bit(bm, c), expect[c as usize], "cluster {c}");
+    }
+    assert!((clusters..8 * 4096).all(|bit| test_bit(bm, bit)));
+    for (ino, body) in &files {
+        assert_eq!(&read_ino(&ext, &mut dev, *ino).unwrap(), body);
+    }
+
+    // Metadata far into a large group: 1 KiB blocks, 16-block clusters,
+    // 131072 blocks in the group and a bitmap of 8192 bits. Block offset
+    // 9000 is cluster 562; as a bit index it is past the bitmap.
+    let mut sb = super::superblock::Superblock::ext2_default();
+    sb.feature_ro_compat = constants::feature::RO_COMPAT_BIGALLOC;
+    sb.log_block_size = 0;
+    sb.log_frag_size = BIGALLOC_CLUSTER_BITS;
+    sb.frags_per_group = 8192;
+    sb.blocks_per_group = 8192 << BIGALLOC_CLUSTER_BITS;
+    sb.blocks_count = sb.blocks_per_group;
+    sb.inodes_per_group = 16;
+    sb.inodes_count = 16;
+    sb.inode_size = 128;
+    let layout = super::layout::from_superblock(&sb).unwrap();
+    let desc = GroupDesc {
+        block_bitmap: 9000,
+        inode_bitmap: 9001,
+        inode_table: 9002,
+        ..GroupDesc::default()
+    };
+    let bm = super::synth_block_bitmap(&layout, 0, &desc, sb.cluster_bits());
+    assert_eq!(bm.len(), 1024);
+    assert!(test_bit(&bm, 9000 >> BIGALLOC_CLUSTER_BITS));
+    assert!(!test_bit(&bm, (9000 >> BIGALLOC_CLUSTER_BITS) + 1));
+    assert!(test_bit(&bm, 0), "superblock and descriptors");
+    assert!(!test_bit(&bm, 8191), "the last cluster is inside the group");
+}

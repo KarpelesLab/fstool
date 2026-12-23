@@ -133,6 +133,25 @@ impl Superblock {
         }
     }
 
+    /// Whether the volume allocates in clusters (`RO_COMPAT_BIGALLOC`):
+    /// each bit of a block bitmap, and each unit of a descriptor's free
+    /// count, then stands for `1 << cluster_bits()` blocks.
+    pub fn is_bigalloc(&self) -> bool {
+        self.feature_ro_compat & super::constants::feature::RO_COMPAT_BIGALLOC != 0
+    }
+
+    /// Base-2 logarithm of the blocks per cluster: `s_log_cluster_size`
+    /// (which shares its offset, and so the `log_frag_size` field, with
+    /// the obsolete fragment size) less `s_log_block_size`. 0 without
+    /// `bigalloc`, where a cluster is a block whatever that field holds.
+    pub fn cluster_bits(&self) -> u32 {
+        if self.is_bigalloc() {
+            self.log_frag_size.saturating_sub(self.log_block_size)
+        } else {
+            0
+        }
+    }
+
     pub fn group_desc_size(&self) -> usize {
         if self.desc_size == 0 {
             32

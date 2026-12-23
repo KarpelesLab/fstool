@@ -2532,6 +2532,7 @@ impl Ext {
     pub(crate) fn alloc_data_block(&mut self) -> Result<u32> {
         // A stale bitmap would hand out blocks the replay put in use.
         self.check_not_stale_after_replay()?;
+        self.check_block_granular_bitmaps()?;
         let first = self.alloc_group_hint.min(self.layout.groups.len());
         for gi in first..self.layout.groups.len() {
             let layout_g = self.layout.groups[gi];
@@ -2671,7 +2672,29 @@ impl Ext {
         }
     }
 
+    /// Refuse to use the block bitmaps on a `bigalloc` volume, where
+    /// they (and the descriptors' free counts) are in clusters. Everything
+    /// here that allocates, frees or counts indexes them by block, which
+    /// on such a volume is the wrong bit or past the bitmap's end.
+    /// [`Self::check_writable`] already keeps the `Filesystem` entry
+    /// points off such a volume; this covers the inherent ones.
+    fn check_block_granular_bitmaps(&self) -> Result<()> {
+        if self.sb.is_bigalloc() {
+            return Err(crate::Error::Unsupported(
+                "ext: not modifying a volume with bigalloc: fstool can read it but does \
+                 not maintain cluster bitmaps"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn recompute_free_counts(&mut self) {
+        // Cluster-granular bitmaps: the counts on disk stay as they are
+        // (see `check_block_granular_bitmaps`).
+        if self.sb.is_bigalloc() {
+            return;
+        }
         let mut total_free_blocks = 0u64;
         let mut total_free_inodes = 0u64;
         for (i, g) in self.layout.groups.iter().enumerate() {
@@ -4713,6 +4736,11 @@ impl Ext {
             self.dx_root_blocks.retain(|&(block, _, _)| block != blk);
             self.dx_node_blocks.retain(|&(block, _, _)| block != blk);
         }
+        // Cluster-granular bitmaps are never changed (and never flushed):
+        // `bit` below would be the wrong one, or past the bitmap.
+        if self.sb.is_bigalloc() {
+            return;
+        }
         for (gi, g) in self.layout.groups.iter().enumerate() {
             if blk >= g.start_block && blk <= g.end_block {
                 let bit = blk - g.start_block;
@@ -4858,6 +4886,8 @@ impl Ext {
     /// superblock) to the device. The primary superblock is written last.
     pub fn flush(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
         self.check_not_stale_after_replay()?;
+        // A flush rewrites every group's bitmap and descriptor.
+        self.check_block_granular_bitmaps()?;
         self.recompute_free_counts();
         if let Err(e) = self.flush_metadata(dev) {
             self.hold_blocks_in_use();
@@ -4913,6 +4943,7 @@ impl Ext {
         };
         let gi = (rel / self.layout.blocks_per_group.max(1)) as usize;
         match self.layout.groups.get(gi) {
+            _ if self.sb.is_bigalloc() => false,
             Some(g) if blk >= g.start_block && blk <= g.end_block => {
                 !group::test_bit(&self.groups[gi].block_bitmap, blk - g.start_block)
             }
@@ -6193,7 +6224,7 @@ fn load_group_states(
         let mut inode_bitmap = vec![0u8; bs as usize];
         let mut zero_itable_from = None;
         if group_csum && desc.flags & group::BG_BLOCK_UNINIT != 0 {
-            block_bitmap = synth_block_bitmap(layout, i, &desc);
+            block_bitmap = synth_block_bitmap(layout, i, &desc, sb.cluster_bits());
             desc.flags &= !group::BG_BLOCK_UNINIT;
         } else {
             dev.read_at(desc.block_bitmap as u64 * bs, &mut block_bitmap)?;
@@ -6241,27 +6272,38 @@ fn load_group_states(
 /// block bitmap, inode bitmap and inode table when they lie inside the
 /// group (with flex_bg they may live in the flex leader, whose bitmap
 /// mke2fs always writes), and every bit past the group's last block.
-fn synth_block_bitmap(layout: &Layout, gi: usize, desc: &GroupDesc) -> Vec<u8> {
+///
+/// With `bigalloc` the bitmap has a bit per cluster of
+/// `1 << cluster_bits` blocks (0 otherwise): a block marks the cluster
+/// it lies in, and the padding starts after the group's last cluster.
+/// Indexing the bitmap by block offset there ran past its end as soon
+/// as a group's metadata lay `8 * block_size` blocks into the group.
+fn synth_block_bitmap(layout: &Layout, gi: usize, desc: &GroupDesc, cluster_bits: u32) -> Vec<u8> {
     let bs = layout.block_size;
     let g = layout.groups[gi];
     let mut bm = vec![0u8; bs as usize];
     let group_blocks = g.end_block - g.start_block + 1;
     let in_group = |blk: u32| blk >= g.start_block && blk <= g.end_block;
-    for bit in 0..layout.base_meta_blocks(gi as u32).min(group_blocks) {
-        set_bit(&mut bm, bit);
+    // The layout checks let a group hold at most `8 * bs` clusters, so a
+    // block inside the group always has a bit; `min` keeps that true of
+    // whatever geometry gets here.
+    let mut mark = |off: u32| set_bit(&mut bm, (off >> cluster_bits).min(bs * 8 - 1));
+    for off in 0..layout.base_meta_blocks(gi as u32).min(group_blocks) {
+        mark(off);
     }
     for blk in [desc.block_bitmap, desc.inode_bitmap] {
         if in_group(blk) {
-            set_bit(&mut bm, blk - g.start_block);
+            mark(blk - g.start_block);
         }
     }
     for k in 0..layout.inode_table_blocks {
         let blk = desc.inode_table.saturating_add(k);
         if in_group(blk) {
-            set_bit(&mut bm, blk - g.start_block);
+            mark(blk - g.start_block);
         }
     }
-    for bit in group_blocks..(bs * 8) {
+    let group_clusters = group_blocks.div_ceil(1 << cluster_bits);
+    for bit in group_clusters..(bs * 8) {
         set_bit(&mut bm, bit);
     }
     bm

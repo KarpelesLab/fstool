@@ -75,7 +75,18 @@ impl Layout {
             self.reserved_gdt_blocks,
             self.first_meta_bg,
             self.descs_per_block(),
-        )
+        ) + self.superblock_block_in_group(g)
+    }
+
+    /// Offset of group `g`'s superblock copy from the group's first
+    /// block. 0, except in group 0 of a volume with 1 KiB blocks whose
+    /// `s_first_data_block` is 0, which is what `bigalloc` makes of 1 KiB
+    /// blocks: the primary superblock is at byte 1024 whatever the block
+    /// size, so there it is block 1, and group 0's descriptors start at
+    /// block 2 (`ext2fs_super_and_bgd_loc2`; the kernel takes the
+    /// descriptors from `logical_sb_block + 1`).
+    fn superblock_block_in_group(&self, g: u32) -> u32 {
+        (g == 0 && self.block_size == 1024 && self.first_data_block == 0) as u32
     }
 
     /// Every block holding a copy of GDT block `i`, primary first.
@@ -95,7 +106,9 @@ impl Layout {
                 let mut out = Vec::with_capacity(3);
                 for g in [g0, g0 + 1, g0 + dpb - 1] {
                     if let Some(gl) = self.groups.get(g as usize) {
-                        let blk = gl.start_block + gl.has_superblock as u32;
+                        let blk = gl.start_block
+                            + self.superblock_block_in_group(g)
+                            + gl.has_superblock as u32;
                         if !out.contains(&blk) {
                             out.push(blk);
                         }
@@ -106,8 +119,9 @@ impl Layout {
             _ => self
                 .groups
                 .iter()
-                .filter(|g| g.has_superblock)
-                .map(|g| g.start_block + 1 + i)
+                .enumerate()
+                .filter(|(_, g)| g.has_superblock)
+                .map(|(n, g)| g.start_block + self.superblock_block_in_group(n as u32) + 1 + i)
                 .collect(),
         }
     }
@@ -751,7 +765,35 @@ fn layout_from_superblock(
             "ext: blocks_per_group is zero".into(),
         ));
     }
-    if sb.blocks_per_group > 8 * block_size {
+    if sb.is_bigalloc() {
+        // The block bitmap has a bit per cluster, so it is the clusters
+        // per group (`s_clusters_per_group`, where `s_frags_per_group`
+        // used to be) that one bitmap block bounds; a group's blocks are
+        // that many whole clusters. A cluster is a power-of-two number of
+        // blocks, at most 1 GiB (`EXT4_MAX_CLUSTER_LOG_SIZE`).
+        let clusters_per_group = sb.frags_per_group;
+        if sb.log_frag_size < sb.log_block_size || sb.log_frag_size > 20 {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: bad log_cluster_size {} (log_block_size {})",
+                sb.log_frag_size, sb.log_block_size
+            )));
+        }
+        if clusters_per_group == 0 || clusters_per_group > 8 * block_size {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: clusters_per_group {clusters_per_group} is zero or exceeds bitmap \
+                 capacity {}",
+                8 * block_size
+            )));
+        }
+        if sb.blocks_per_group as u64 != (clusters_per_group as u64) << sb.cluster_bits() {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: blocks_per_group {} is not clusters_per_group {clusters_per_group} \
+                 times the {} blocks of a cluster",
+                sb.blocks_per_group,
+                1u64 << sb.cluster_bits()
+            )));
+        }
+    } else if sb.blocks_per_group > 8 * block_size {
         return Err(crate::Error::InvalidImage(format!(
             "ext: blocks_per_group {} exceeds bitmap capacity {}",
             sb.blocks_per_group,
@@ -1405,6 +1447,78 @@ mod tests {
             from_superblock_on(&sb, 256 * 1024),
             Err(crate::Error::InvalidImage(_))
         ));
+    }
+
+    /// With `bigalloc` a bitmap block bounds the clusters per group, not
+    /// the blocks: 0.6 applied the block bound to every volume and so
+    /// refused each bigalloc one whose clusters are larger than a block.
+    #[test]
+    fn bigalloc_bounds_clusters_per_group_not_blocks() {
+        let bigalloc = super::super::constants::feature::RO_COMPAT_BIGALLOC;
+        // What `mke2fs -O bigalloc -C 65536 -b 4096` writes for 64 MiB.
+        let mut sb = valid_sb();
+        sb.feature_ro_compat = bigalloc;
+        sb.log_block_size = 2;
+        sb.log_frag_size = 6; // s_log_cluster_size: 64 KiB
+        sb.first_data_block = 0;
+        sb.blocks_count = 16384;
+        sb.blocks_per_group = 524_288;
+        sb.frags_per_group = 32768; // s_clusters_per_group
+        sb.inodes_per_group = 4096;
+        sb.inodes_count = 4096;
+        sb.inode_size = 256;
+        let layout = from_superblock(&sb).expect("a bigalloc geometry is accepted");
+        assert_eq!(layout.num_groups(), 1);
+        assert_eq!(layout.groups[0].end_block, 16383);
+
+        let bad = |patch: fn(&mut super::super::superblock::Superblock)| {
+            let mut sb = sb.clone();
+            patch(&mut sb);
+            matches!(from_superblock(&sb), Err(crate::Error::InvalidImage(_)))
+        };
+        // More clusters than the bitmap has bits.
+        assert!(bad(|sb| {
+            sb.frags_per_group = 32769;
+            sb.blocks_per_group = 32769 << 4;
+        }));
+        assert!(bad(|sb| sb.frags_per_group = 0));
+        // A group that is not a whole number of clusters.
+        assert!(bad(|sb| sb.blocks_per_group = 524_288 - 16));
+        assert!(bad(|sb| sb.blocks_per_group = 32768));
+        // A cluster smaller than a block, or absurdly large.
+        assert!(bad(|sb| sb.log_frag_size = 1));
+        assert!(bad(|sb| sb.log_frag_size = 21));
+        // Without the feature the block bound is what it was.
+        assert!(bad(|sb| sb.feature_ro_compat = 0));
+    }
+
+    /// With 1 KiB blocks bigalloc sets `s_first_data_block` to 0, but
+    /// the primary superblock stays at byte 1024: block 1, with group
+    /// 0's descriptors from block 2 on, not block 1.
+    #[test]
+    fn bigalloc_with_1k_blocks_keeps_group_0_descriptors_after_block_1() {
+        let mut sb = valid_sb();
+        sb.feature_ro_compat = super::super::constants::feature::RO_COMPAT_BIGALLOC
+            | super::super::constants::feature::RO_COMPAT_SPARSE_SUPER;
+        sb.log_frag_size = 4; // 16 KiB clusters
+        sb.first_data_block = 0;
+        sb.frags_per_group = 8192;
+        sb.blocks_per_group = 131_072;
+        sb.blocks_count = 2 * 131_072;
+        sb.inodes_per_group = 16;
+        sb.inodes_count = 32;
+        let layout = from_superblock(&sb).unwrap();
+        assert_eq!(layout.num_groups(), 2);
+        // Primary after the superblock in block 1; the backup right after
+        // its superblock copy at the start of group 1.
+        assert_eq!(layout.gdt_block_locations(0), vec![2, 131_072 + 1]);
+        assert_eq!(layout.base_meta_blocks(0), 3);
+        assert_eq!(layout.base_meta_blocks(1), 2);
+        // 1 KiB blocks without bigalloc start at block 1 as ever.
+        assert_eq!(
+            from_superblock(&valid_sb()).unwrap().gdt_block_locations(0),
+            vec![1 + 1]
+        );
     }
 
     #[test]
