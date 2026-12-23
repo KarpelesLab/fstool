@@ -102,6 +102,13 @@ const MAX_SECURITY_DESCRIPTOR_BYTES: u64 = 64 * 1024;
 /// huge backing devices (e.g. a 4 GiB `real_size` on a 1 TiB image).
 const MAX_UNTRUSTED_ALLOC: u64 = 256 * 1024 * 1024;
 
+/// Largest compression unit (bytes) the LZNT1 reader will buffer. It
+/// keeps two buffers of this size per open stream. Windows only
+/// compresses with 16-cluster units on clusters up to 4 KiB — 64 KiB —
+/// so this leaves a wide margin while keeping a crafted
+/// `compression_unit` from reserving hundreds of megabytes.
+const MAX_COMPRESSION_UNIT_BYTES: u64 = 1024 * 1024;
+
 /// Directory MFT records kept by [`Ntfs`]'s record cache (the root is
 /// never evicted). Bounded so a walk over a huge tree stays O(1) memory.
 const MFT_CACHE_RECORDS: usize = 64;
@@ -216,6 +223,67 @@ fn read_index_block(
     mft::apply_fixup(buf, mft::NTFS_BLOCK_SIZE)?;
     cache.insert(phys, buf.to_vec());
     Ok(())
+}
+
+/// Check that `ext` — the record an `$ATTRIBUTE_LIST` row of base record
+/// `base_no` (bytes `base`) names through `entry_ref` — is an extension
+/// record of that file. Its base-record reference must point back at the
+/// base record, and the sequence numbers in both references must match
+/// the records they name (a zero sequence in a reference is not checked,
+/// as in ntfs-3g). Without this a damaged or crafted list could name
+/// another file's record and have its attributes read as this file's.
+fn check_extension_record(base_no: u64, base: &[u8], entry_ref: u64, ext: &[u8]) -> Result<()> {
+    const RECORD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+    let ext_no = entry_ref & RECORD_MASK;
+    let back = mft::RecordHeader::parse(ext)?.base_record_ref;
+    // A zero reference marks a base record, never an extension.
+    if back == 0 || back & RECORD_MASK != base_no {
+        return Err(crate::Error::InvalidImage(format!(
+            "ntfs: record {ext_no}, named by record {base_no}'s $ATTRIBUTE_LIST, \
+             is not an extension of it"
+        )));
+    }
+    // (reference sequence, record it names, that record's bytes)
+    for (ref_seq, rec_no, rec) in [(back >> 48, base_no, base), (entry_ref >> 48, ext_no, ext)] {
+        let seq = u64::from(u16::from_le_bytes([rec[0x10], rec[0x11]]));
+        if ref_seq != 0 && ref_seq != seq {
+            return Err(crate::Error::InvalidImage(format!(
+                "ntfs: stale reference to record {rec_no} in record {base_no}'s \
+                 $ATTRIBUTE_LIST (sequence {ref_seq}, record has {seq})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Read the INDX block at child pointer `vcn` of the `$INDEX_ALLOCATION`
+/// with run list `alloc_runs` into `buf` and apply its fixup.
+///
+/// A block lying inside one extent is served through `cache`. When
+/// clusters are smaller than index blocks, a fragmented allocation can
+/// split a block across extents; reading it as one span from its first
+/// byte would take the tail from the wrong clusters, so such a block is
+/// gathered extent by extent (uncached, like the writer's
+/// `read_alloc_block`).
+fn read_index_block_vcn(
+    cache: &mut cache::IndexBlockCache,
+    dev: &mut dyn BlockDevice,
+    alloc_runs: &[Extent],
+    vcn: u64,
+    vcn_unit: u64,
+    cluster_size: u64,
+    buf: &mut [u8],
+) -> Result<()> {
+    let phys = index_vcn_offset(alloc_runs, vcn, vcn_unit, cluster_size)?;
+    // `index_vcn_offset` has checked this product.
+    let byte_off = vcn * vcn_unit;
+    match writer::alloc_byte_to_disk(alloc_runs, cluster_size, byte_off) {
+        Some((_, left)) if left < buf.len() as u64 => {
+            writer::read_alloc_bytes(dev, alloc_runs, cluster_size, byte_off, buf)?;
+            mft::apply_fixup(buf, mft::NTFS_BLOCK_SIZE)
+        }
+        _ => read_index_block(cache, dev, phys, buf),
+    }
 }
 
 /// Validate an attribute's `compression_unit` exponent and return the number
@@ -352,6 +420,10 @@ impl Ntfs {
         self.boot.bytes_per_sector
     }
 
+    /// The raw BPB sectors-per-cluster byte; values above 0x80 are the
+    /// negative form for clusters over 64 KiB (see
+    /// [`BootSector::sectors_in_cluster`]). Use [`Self::cluster_size`]
+    /// for the cluster size.
     pub fn sectors_per_cluster(&self) -> u8 {
         self.boot.sectors_per_cluster
     }
@@ -433,31 +505,44 @@ impl Ntfs {
 
         // For all other records, map record `rec` through the MFT $DATA
         // run list. `mft_runs` is in clusters; the record offset within
-        // the MFT (in bytes) is `rec * rec_size`.
+        // the MFT (in bytes) is `rec * rec_size`. With clusters smaller
+        // than a record, a fragmented $MFT can split a record across two
+        // runs, so it is gathered run by run rather than as one span from
+        // its first byte.
         let mft_byte_offset = rec
             .checked_mul(rec_size as u64)
             .ok_or_else(|| crate::Error::InvalidImage("ntfs: MFT offset overflow".into()))?;
         let cluster_size = u64::from(self.boot.cluster_size());
-        let vcn = mft_byte_offset / cluster_size;
-        let in_cluster = mft_byte_offset % cluster_size;
-        let Some((ext, local)) = self.mft_runs.lookup(vcn) else {
-            return Err(crate::Error::InvalidImage(format!(
-                "ntfs: MFT record {rec} is past the end of $MFT"
-            )));
-        };
-        let Some(lcn) = ext.lcn else {
-            return Err(crate::Error::InvalidImage(
-                "ntfs: requested MFT record sits in a sparse run".into(),
-            ));
-        };
-        let phys = lcn
-            .checked_add(local)
-            .and_then(|c| c.checked_mul(cluster_size))
-            .and_then(|b| b.checked_add(in_cluster))
-            .ok_or_else(|| {
-                crate::Error::InvalidImage("ntfs: MFT record byte offset overflow".into())
-            })?;
-        dev.read_at(phys, out)?;
+        let mut done = 0usize;
+        while done < rec_size {
+            let byte = mft_byte_offset
+                .checked_add(done as u64)
+                .ok_or_else(|| crate::Error::InvalidImage("ntfs: MFT offset overflow".into()))?;
+            let vcn = byte / cluster_size;
+            let in_cluster = byte % cluster_size;
+            let Some((ext, local)) = self.mft_runs.lookup(vcn) else {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ntfs: MFT record {rec} is past the end of $MFT"
+                )));
+            };
+            let Some(lcn) = ext.lcn else {
+                return Err(crate::Error::InvalidImage(
+                    "ntfs: requested MFT record sits in a sparse run".into(),
+                ));
+            };
+            let phys = lcn
+                .checked_add(local)
+                .and_then(|c| c.checked_mul(cluster_size))
+                .and_then(|b| b.checked_add(in_cluster))
+                .ok_or_else(|| {
+                    crate::Error::InvalidImage("ntfs: MFT record byte offset overflow".into())
+                })?;
+            // Bytes left in this run from `byte` on (at least one).
+            let left = (ext.length - local).saturating_mul(cluster_size) - in_cluster;
+            let n = (rec_size - done).min(usize::try_from(left).unwrap_or(usize::MAX));
+            dev.read_at(phys, &mut out[done..done + n])?;
+            done += n;
+        }
         let usn = mft::record_usn(out);
         mft::apply_fixup(out, mft::NTFS_BLOCK_SIZE)?;
         if self.writer.is_some() {
@@ -534,8 +619,17 @@ impl Ntfs {
             ));
         }
         // Publish what record 0 knows so the extension records — which
-        // sit inside $MFT itself — can be mapped.
-        self.mft_runs = RunMap::new(Self::concat_segments(&mut segments))?;
+        // sit inside $MFT itself — can be mapped. Record 0 must map at
+        // least itself: with nothing published, reading an extension
+        // record below would re-enter this bootstrap and recurse until
+        // the stack overflows.
+        let head = RunMap::new(Self::concat_segments(&mut segments))?;
+        if head.total_clusters() == 0 {
+            return Err(crate::Error::InvalidImage(
+                "ntfs: $MFT $DATA in record 0 has no runs".into(),
+            ));
+        }
+        self.mft_runs = head;
 
         if let Some(alist) = self.read_attribute_list(dev, &rec0)? {
             let mut seen = std::collections::HashSet::from([0u64]);
@@ -549,6 +643,7 @@ impl Ntfs {
                 }
                 let mut buf = vec![0u8; rec_size];
                 self.read_mft_record(dev, ext_rec, &mut buf)?;
+                check_extension_record(MFT_RECORD_MFT, &rec0, entry.mft_reference, &buf)?;
                 segments.extend(Self::data_segments(&buf)?);
             }
             self.mft_runs = RunMap::new(Self::concat_segments(&mut segments))?;
@@ -646,6 +741,7 @@ impl Ntfs {
             }
             let mut buf = vec![0u8; rec_size];
             self.read_mft_record(dev, extension_rec, &mut buf)?;
+            check_extension_record(rec_no, &records[0].1, entry.mft_reference, &buf)?;
             records.push((extension_rec, buf));
         }
         Ok(records)
@@ -661,8 +757,8 @@ impl Ntfs {
     ) -> Result<Vec<IndexEntry>> {
         let (root_value, alloc_runs) = self.load_dir_index(dev, dir_rec)?;
         let root_hdr = index::IndexRootHeader::parse(&root_value)?;
-        let entries_start = root_hdr.header_offset + root_hdr.first_entry_offset as usize;
-        let entries_len = (root_hdr.bytes_in_use as usize).saturating_sub(16);
+        let entries_start = root_hdr.entries_start();
+        let entries_len = root_hdr.entries_byte_len();
 
         let mut out = Vec::new();
         let mut visited_blocks = std::collections::HashSet::<u64>::new();
@@ -741,39 +837,24 @@ impl Ntfs {
 
     /// Drop DOS-namespace index entries whose file also has a Win32 name.
     fn dedup_dos_entries(out: Vec<IndexEntry>) -> Result<Vec<IndexEntry>> {
-        // Dedup DOS-namespace duplicates: NTFS stores a separate index
-        // entry for the DOS short name when the file has both Win32 and
-        // DOS names. The same `file_ref` shows up twice in that case;
-        // we drop the DOS-namespace one and keep the Win32 long name.
-        let mut seen_refs = std::collections::HashMap::<u64, usize>::new();
-        let mut filtered: Vec<IndexEntry> = Vec::new();
-        for entry in out.into_iter() {
-            let key = entry.file_ref;
-            let is_dos = entry
-                .file_name
-                .as_ref()
-                .map(|fn_| fn_.namespace == FileName::NAMESPACE_DOS)
-                .unwrap_or(false);
-            if is_dos && seen_refs.contains_key(&key) {
-                continue;
-            }
-            if let Some(&idx) = seen_refs.get(&key) {
-                // If we already kept a DOS entry but now get a Win32 one,
-                // replace it.
-                let prior_is_dos = filtered[idx]
-                    .file_name
-                    .as_ref()
-                    .map(|fn_| fn_.namespace == FileName::NAMESPACE_DOS)
-                    .unwrap_or(false);
-                if prior_is_dos && !is_dos {
-                    filtered[idx] = entry;
-                }
-                continue;
-            }
-            seen_refs.insert(key, filtered.len());
-            filtered.push(entry);
-        }
-        Ok(filtered)
+        // NTFS stores a separate index entry for the DOS short name when
+        // a file's long name is not 8.3-clean: a Win32 entry and a DOS
+        // entry with the same `file_ref`. Only that DOS entry is a
+        // duplicate. Every other name of the file — a hard link in the
+        // same directory, whatever its namespace — is a real entry, so
+        // the namespace decides, not a repeated `file_ref`.
+        let namespace = |e: &IndexEntry| e.file_name.as_ref().map(|f| f.namespace);
+        let has_win32: std::collections::HashSet<u64> = out
+            .iter()
+            .filter(|e| namespace(e) == Some(FileName::NAMESPACE_WIN32))
+            .map(|e| e.file_ref)
+            .collect();
+        Ok(out
+            .into_iter()
+            .filter(|e| {
+                namespace(e) != Some(FileName::NAMESPACE_DOS) || !has_win32.contains(&e.file_ref)
+            })
+            .collect())
     }
 
     fn descend_index(
@@ -801,8 +882,15 @@ impl Ntfs {
                     "ntfs: cycle in $INDEX_ALLOCATION tree".into(),
                 ));
             }
-            let phys = index_vcn_offset(alloc_runs, vcn, vcn_unit, cluster_size)?;
-            read_index_block(&mut self.indx_cache, dev, phys, &mut block_buf)?;
+            read_index_block_vcn(
+                &mut self.indx_cache,
+                dev,
+                alloc_runs,
+                vcn,
+                vcn_unit,
+                cluster_size,
+                &mut block_buf,
+            )?;
             let blk_hdr = index::IndexBlockHeader::parse(&block_buf)?;
             let entries_start = blk_hdr.entries_start();
             let entries_len = blk_hdr.entries_byte_len();
@@ -837,8 +925,8 @@ impl Ntfs {
         let key = upcase.fold_str(name);
         let fold = |u: u16| upcase.fold_unit(u);
         let root_hdr = index::IndexRootHeader::parse(&root_value)?;
-        let entries_start = root_hdr.header_offset + root_hdr.first_entry_offset as usize;
-        let entries_len = (root_hdr.bytes_in_use as usize).saturating_sub(16);
+        let entries_start = root_hdr.entries_start();
+        let entries_len = root_hdr.entries_byte_len();
         let mut step =
             index::search_index_node(&root_value, entries_start, entries_len, &key, fold)?;
         let Some(runs) = alloc_runs else {
@@ -864,8 +952,15 @@ impl Ntfs {
                     "ntfs: cycle in $INDEX_ALLOCATION tree".into(),
                 ));
             }
-            let phys = index_vcn_offset(&runs, vcn, vcn_unit, cluster_size)?;
-            read_index_block(&mut self.indx_cache, dev, phys, &mut block_buf)?;
+            read_index_block_vcn(
+                &mut self.indx_cache,
+                dev,
+                &runs,
+                vcn,
+                vcn_unit,
+                cluster_size,
+                &mut block_buf,
+            )?;
             let blk_hdr = index::IndexBlockHeader::parse(&block_buf)?;
             step = index::search_index_node(
                 &block_buf,
@@ -1081,8 +1176,16 @@ impl Ntfs {
         stream_name: &str,
     ) -> Result<NtfsSeekableReader<'a>> {
         // Gather every $DATA segment matching the requested name across
-        // all records in the set. For non-resident attributes we'll merge
-        // their run lists; for resident ones we expect exactly one match.
+        // all records in the set. A stream is either one resident
+        // attribute or a chain of non-resident pieces whose VCN ranges
+        // follow each other; anything else stores it twice (or leaves a
+        // hole) and reading one copy would disagree with the sizes the
+        // directory lists, so it is refused.
+        let duplicated = || {
+            crate::Error::InvalidImage(format!(
+                "ntfs: stream {stream_name:?} of record {rec_no} is stored more than once"
+            ))
+        };
         let mut resident_bytes: Option<Vec<u8>> = None;
         // (starting_vcn, last_vcn, allocated, real, initialized, comp_unit, runs)
         type Segment = (u64, u64, u64, u64, u64, u8, Vec<Extent>);
@@ -1107,6 +1210,9 @@ impl Ntfs {
                 }
                 match attr.kind {
                     AttributeKind::Resident { value, .. } => {
+                        if resident_bytes.is_some() {
+                            return Err(duplicated());
+                        }
                         resident_bytes = Some(value.to_vec());
                     }
                     AttributeKind::NonResident {
@@ -1139,6 +1245,9 @@ impl Ntfs {
         }
 
         if let Some(bytes) = resident_bytes {
+            if !segments.is_empty() {
+                return Err(duplicated());
+            }
             return Ok(NtfsSeekableReader::Resident(ResidentReader {
                 bytes,
                 pos: 0,
@@ -1153,23 +1262,52 @@ impl Ntfs {
 
         // Sort and merge segments by starting_vcn. The first segment's
         // header carries the canonical real_size / initialized_size /
-        // compression_unit; later segments only contribute runs.
+        // compression_unit; later segments only contribute runs. Each
+        // piece must start at the VCN the previous one ended on (the
+        // first at 0): an overlap or a gap would splice the run lists
+        // into a mapping no piece describes.
         segments.sort_by_key(|s| s.0);
         let real_size = segments[0].3;
         let initialized_size = segments[0].4;
         let compression_unit = segments[0].5;
         let mut runs: Vec<Extent> = Vec::new();
+        let mut next_vcn: u64 = 0;
         for seg in &segments {
+            let clusters = seg
+                .6
+                .iter()
+                .try_fold(0u64, |acc, ext| acc.checked_add(ext.length))
+                .and_then(|n| Some((n, next_vcn.checked_add(n)?)));
+            let Some((clusters, end_vcn)) = clusters else {
+                return Err(crate::Error::InvalidImage(
+                    "ntfs: run-list VCN length overflow".into(),
+                ));
+            };
+            // An empty piece next to another would hide a duplicate.
+            if seg.0 != next_vcn || (clusters == 0 && segments.len() > 1) {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ntfs: stream {stream_name:?} of record {rec_no} has a piece at VCN {} \
+                     where VCN {next_vcn} should follow",
+                    seg.0
+                )));
+            }
+            next_vcn = end_vcn;
             runs.extend(seg.6.iter().copied());
         }
 
         let cluster_size = self.boot.cluster_size() as u64;
         if is_compressed && compression_unit > 0 {
             let cu_clusters = validate_compression_unit(compression_unit)?;
-            // Bound the decode buffers (2 * cu_size) against the device.
+            // Bound the decode buffers (2 * cu_size) against the device
+            // and the largest unit a real volume can carry.
             let cu_size = cluster_size.checked_mul(cu_clusters).ok_or_else(|| {
                 crate::Error::InvalidImage("ntfs: compression-unit size overflow".into())
             })?;
+            if cu_size > MAX_COMPRESSION_UNIT_BYTES {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ntfs: implausible compression unit of {cu_size} bytes"
+                )));
+            }
             checked_alloc_len(cu_size, dev.total_size(), "compression unit")?;
             return Ok(NtfsSeekableReader::Compressed(CompressedReader::new(
                 dev,
@@ -1533,8 +1671,8 @@ impl Ntfs {
             return Ok(HashMap::new());
         };
         let root_hdr = index::IndexRootHeader::parse(&root_value)?;
-        let entries_start = root_hdr.header_offset + root_hdr.first_entry_offset as usize;
-        let entries_len = (root_hdr.bytes_in_use as usize).saturating_sub(16);
+        let entries_start = root_hdr.entries_start();
+        let entries_len = root_hdr.entries_byte_len();
         let mut cache = HashMap::new();
         // Guard the slice: a malicious $SII root can set first_entry_offset
         // past the end of the resident value. Mirror index::walk_index_node.
@@ -1560,48 +1698,49 @@ impl Ntfs {
             // oversized block size aborts the walk rather than erroring.
             let block_size =
                 checked_alloc_len(u64::from(index_block_size), dev.total_size(), "$SII block")?;
-            let mut visited = std::collections::HashSet::<u64>::new();
             // Iterate every block in the run list rather than tree-
             // descending — $SII isn't deep in practice and a flat
-            // scan keeps the cache builder simple.
-            let mut walked: u64 = 0;
-            for ext in &runs {
-                let Some(span) = ext.length.checked_mul(cluster_size) else {
+            // scan keeps the cache builder simple. Blocks are addressed
+            // by their byte offset in the allocation and read through
+            // the run list, so one that straddles two extents is still
+            // read whole.
+            let alloc_bytes = runs.iter().try_fold(0u64, |acc, ext| {
+                acc.checked_add(ext.length.checked_mul(cluster_size)?)
+            });
+            let mut blk = vec![0u8; block_size];
+            // Device offsets already scanned, so runs that alias the same
+            // clusters cannot make the walk re-read them.
+            let mut visited = std::collections::HashSet::<u64>::new();
+            let mut off: u64 = 0;
+            while let Some(end) = off.checked_add(block_size as u64)
+                && alloc_bytes.is_some_and(|total| end <= total)
+            {
+                // A block the device cannot supply (sparse, or past its
+                // end) ends the walk: nothing readable follows a bogus
+                // run, and its length may be astronomically large.
+                let Some((phys, _)) = writer::alloc_byte_to_disk(&runs, cluster_size, off) else {
                     break;
                 };
-                if let Some(lcn) = ext.lcn {
-                    let mut local: u64 = 0;
-                    while local < span {
-                        let Some(phys) = lcn
-                            .checked_mul(cluster_size)
-                            .and_then(|b| b.checked_add(local))
-                        else {
-                            break;
-                        };
-                        if visited.insert(phys) {
-                            let mut blk = vec![0u8; block_size];
-                            if dev.read_at(phys, &mut blk).is_ok()
-                                && mft::apply_fixup(&mut blk, mft::NTFS_BLOCK_SIZE).is_ok()
-                                && let Ok(blk_hdr) = index::IndexBlockHeader::parse(&blk)
-                            {
-                                let s = blk_hdr.entries_start();
-                                let l = blk_hdr.entries_byte_len();
-                                if s + l <= blk.len() {
-                                    let entries = &blk[s..s + l];
-                                    if let Ok(rows) = secure::walk_sii_node(entries) {
-                                        for r in rows {
-                                            cache.insert(r.security_id, (r.sds_offset, r.sds_size));
-                                        }
-                                    }
-                                }
+                if visited.insert(phys) {
+                    if writer::read_alloc_bytes(dev, &runs, cluster_size, off, &mut blk).is_err() {
+                        break;
+                    }
+                    if mft::apply_fixup(&mut blk, mft::NTFS_BLOCK_SIZE).is_ok()
+                        && let Ok(blk_hdr) = index::IndexBlockHeader::parse(&blk)
+                    {
+                        let s = blk_hdr.entries_start();
+                        let l = blk_hdr.entries_byte_len();
+                        if s + l <= blk.len()
+                            && let Ok(rows) = secure::walk_sii_node(&blk[s..s + l])
+                        {
+                            for r in rows {
+                                cache.insert(r.security_id, (r.sds_offset, r.sds_size));
                             }
                         }
-                        local += block_size as u64;
                     }
                 }
-                walked = walked.saturating_add(span);
+                off = end;
             }
-            let _ = walked;
         }
         Ok(cache)
     }

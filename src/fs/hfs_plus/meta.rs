@@ -645,8 +645,8 @@ impl HfsPlus {
                 let Some((file_id, fork)) = rsrc_fork_from_body(&body) else {
                     return Ok(None);
                 };
-                let len = super::cap_alloc(dev, fork.logical_size, "resource fork")?;
                 let reader = self.rsrc_reader(dev, &fork, file_id)?;
+                let len = super::fork_alloc_len(dev, &fork, &reader, "resource fork")?;
                 let mut buf = vec![0u8; len];
                 reader.read(dev, 0, &mut buf)?;
                 Ok(Some(buf))
@@ -1276,6 +1276,82 @@ mod tests {
         assert!(
             lazy.writer.get().is_none(),
             "reads must not load writer state"
+        );
+    }
+
+    /// Overwrite every on-disk `HFSPlusForkData` whose `logicalSize` is
+    /// `from` and whose `totalBlocks` is `blocks` so it claims `to` bytes.
+    fn patch_fork_logical_size(img: &mut [u8], from: u64, blocks: u32, to: u64) -> usize {
+        let mut hits = 0;
+        for at in 0..img.len().saturating_sub(16) {
+            if img[at..at + 8] == from.to_be_bytes()
+                && img[at + 12..at + 16] == blocks.to_be_bytes()
+            {
+                img[at..at + 8].copy_from_slice(&to.to_be_bytes());
+                hits += 1;
+            }
+        }
+        hits
+    }
+
+    /// A fork-backed attribute (and a resource fork) whose `logicalSize`
+    /// claims far more than its extents hold is refused before anything
+    /// is allocated for it, on eager and lazy handles alike.
+    #[test]
+    fn oversized_fork_logical_size_is_refused_before_allocating() {
+        use crate::fs::Filesystem;
+        let mut dev = MemoryBackend::new(64 * 1024 * 1024);
+        let mut hfs = HfsPlus::format(&mut dev, &FormatOpts::default()).unwrap();
+        file(&mut hfs, &mut dev, "/f", b"x");
+        // 8000 / 7777 bytes: two 4 KiB allocation blocks each.
+        hfs.set_xattr(&mut dev, "/f", "big", &[7u8; 8000]).unwrap();
+        let rsrc = [9u8; 7777];
+        hfs.write_resource_fork(&mut dev, "/f", &mut &rsrc[..], rsrc.len() as u64)
+            .unwrap();
+        hfs.flush(&mut dev).unwrap();
+        drop(hfs);
+        let pristine = dev.as_slice().to_vec();
+
+        // Sanity: the untouched image reads back.
+        let mut dev = MemoryBackend::from_bytes(pristine.clone());
+        let hfs = HfsPlus::open_lazy(&mut dev).unwrap();
+        assert_eq!(
+            hfs.get_xattr(&mut dev, "/f", "big").unwrap().unwrap(),
+            [7u8; 8000]
+        );
+
+        // Within the device (so the old device-size bound let it through),
+        // far past the fork's two blocks.
+        let claim = 48u64 << 20;
+        let refused = |e: crate::Error| {
+            let msg = e.to_string();
+            assert!(msg.contains("its extents hold only 8192"), "{msg}");
+        };
+
+        let mut img = pristine.clone();
+        assert!(patch_fork_logical_size(&mut img, 8000, 2, claim) >= 1);
+        let mut dev = MemoryBackend::from_bytes(img);
+        let lazy = HfsPlus::open_lazy(&mut dev).unwrap();
+        refused(lazy.get_xattr(&mut dev, "/f", "big").unwrap_err());
+        let eager = HfsPlus::open(&mut dev).unwrap();
+        refused(eager.get_xattr(&mut dev, "/f", "big").unwrap_err());
+
+        let mut img = pristine;
+        assert!(patch_fork_logical_size(&mut img, 7777, 2, claim) >= 1);
+        let mut dev = MemoryBackend::from_bytes(img);
+        let mut lazy = HfsPlus::open_lazy(&mut dev).unwrap();
+        refused(
+            lazy.get_xattr(&mut dev, "/f", XATTR_RESOURCE_FORK)
+                .unwrap_err(),
+        );
+        refused(
+            Filesystem::list_xattrs(&mut lazy, &mut dev, std::path::Path::new("/f")).unwrap_err(),
+        );
+        let eager = HfsPlus::open(&mut dev).unwrap();
+        refused(
+            eager
+                .get_xattr(&mut dev, "/f", XATTR_RESOURCE_FORK)
+                .unwrap_err(),
         );
     }
 

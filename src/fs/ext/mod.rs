@@ -1612,6 +1612,14 @@ impl Ext {
         }
     }
 
+    /// Refuse a parent directory whose entries are inline (see
+    /// [`reject_inline_dir`]). Everything that adds an entry calls this
+    /// before it allocates or stages anything: a new inode that then got
+    /// no entry would be written by the next flush, owned by nothing.
+    fn check_parent_dir(&self, dev: &mut dyn BlockDevice, parent_ino: u32) -> Result<()> {
+        reject_inline_dir(&self.read_inode(dev, parent_ino)?, parent_ino)
+    }
+
     /// Refuse a new entry `name` that [`Self::add_entry_to_dir_block_for`]
     /// could not place in directory `dir_inode`, before the caller
     /// allocates or writes anything for it. In an HTree-indexed directory
@@ -1661,6 +1669,7 @@ impl Ext {
         // of scanning linearly. The leaf is always non-block-0 (block 0
         // is the dx_root and never holds real entries).
         let inode_copy = self.inodes[self.inode_pos(dir_inode).unwrap()].1;
+        reject_inline_dir(&inode_copy, dir_inode)?;
         if inode_copy.flags & constants::EXT4_INDEX_FL != 0 {
             let logical_leaf = self.dx_route_logical_leaf(dev, dir_inode, name)?;
             let phys = self.file_block(dev, &inode_copy, logical_leaf)?;
@@ -2934,6 +2943,7 @@ impl Ext {
         // `data_blocks` (first flush after format) — consult that cache
         // before falling back to the device.
         let journal_inode = self.read_inode(dev, jino)?;
+        jbd2::check_journal_map(self, dev, &journal_inode)?;
         let jsb_phys = self.file_block(dev, &journal_inode, 0)?;
         if jsb_phys == 0 {
             return Err(crate::Error::InvalidImage(
@@ -2949,6 +2959,9 @@ impl Ext {
                 jsb.blocksize
             )));
         }
+        // The transaction goes at `s_first` and must fit `s_first..s_maxlen`
+        // (below); both have to describe a ring inside the journal.
+        jsb.check_ring(journal_inode.file_size() / bs as u64)?;
         // `s_start != 0` means the log holds committed transactions that
         // have not been checkpointed to their home blocks — the image
         // crashed, or was detached mid-commit. We lay our transaction
@@ -3153,6 +3166,7 @@ impl Ext {
         len: u64,
         meta: FileMeta,
     ) -> Result<u32> {
+        self.check_parent_dir(dev, parent_ino)?;
         let bs = self.layout.block_size;
         // Cap at u32 logical blocks — this is well beyond the
         // triple-indirect addressing range at every block size we
@@ -3315,6 +3329,7 @@ impl Ext {
         name: &[u8],
         meta: FileMeta,
     ) -> Result<u32> {
+        self.check_parent_dir(dev, parent_ino)?;
         let bs = self.layout.block_size;
         let ino = self.alloc_inode()?;
         let blk = match self.alloc_data_block() {
@@ -3374,6 +3389,7 @@ impl Ext {
         meta: FileMeta,
         n_blocks: u32,
     ) -> Result<u32> {
+        self.check_parent_dir(dev, parent_ino)?;
         self.check_dir_entry_fits(dev, parent_ino, name)?;
         let n_blocks = n_blocks.max(1);
         let bs = self.layout.block_size;
@@ -3451,6 +3467,7 @@ impl Ext {
                 "ext: HTree (DIR_INDEX) requires ext4".into(),
             ));
         }
+        self.check_parent_dir(dev, parent_ino)?;
         self.check_dir_entry_fits(dev, parent_ino, name)?;
         let bs = self.layout.block_size;
         let csum_tail = self.has_metadata_csum();
@@ -3653,8 +3670,35 @@ impl Ext {
         name: &[u8],
     ) -> Result<u32> {
         let inode_copy = *self.staged_inode(dir_inode).unwrap();
+        let n_blocks = inode_copy.size.div_ceil(self.layout.block_size);
+        // The index is read from disk and not trusted: every block it
+        // names must be a mapped block of this directory, past the root
+        // (and the node it came through). A hole would otherwise resolve
+        // to physical block 0 and be staged and written as a directory
+        // block, and a route back to the root or a node would append the
+        // entry into the index itself.
+        let checked = |this: &Self, dev: &mut dyn BlockDevice, logical: u32, node: u32| {
+            if logical == 0 || logical == node || logical >= n_blocks {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ext4: HTree of dir {dir_inode} routes to logical block {logical} \
+                     (directory has {n_blocks}, root 0, index node {node})"
+                )));
+            }
+            let phys = this.file_block(dev, &inode_copy, logical)?;
+            if phys == 0 {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ext4: HTree of dir {dir_inode} routes to unmapped logical block {logical}"
+                )));
+            }
+            Ok(phys)
+        };
         // Read dx_root from logical block 0.
         let dx_root_blk = self.file_block(dev, &inode_copy, 0)?;
+        if dx_root_blk == 0 {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext4: HTree root of dir {dir_inode} is unmapped"
+            )));
+        }
         self.ensure_block_staged(dev, dx_root_blk)?;
         let root_buf = self.data_blocks[self
             .data_block_pos(dx_root_blk)
@@ -3670,6 +3714,7 @@ impl Ext {
         let next_logical = dx_lookup_logical(&root_buf, htree::DX_ROOT_HEADER_LEN, hash)?;
 
         if indirect_levels == 0 {
+            checked(self, dev, next_logical, 0)?;
             return Ok(next_logical);
         }
         if indirect_levels != 1 {
@@ -3679,7 +3724,7 @@ impl Ext {
         }
         // Depth-1: next_logical is the logical block of a dx_node.
         // Read it and walk its dx_entry table to find the leaf.
-        let dx_node_phys = self.file_block(dev, &inode_copy, next_logical)?;
+        let dx_node_phys = checked(self, dev, next_logical, 0)?;
         self.ensure_block_staged(dev, dx_node_phys)?;
         let node_buf = self.data_blocks[self
             .data_block_pos(dx_node_phys)
@@ -3687,6 +3732,7 @@ impl Ext {
         .1
         .clone();
         let leaf_logical = dx_lookup_logical(&node_buf, htree::DX_NODE_HEADER_LEN, hash)?;
+        checked(self, dev, leaf_logical, next_logical)?;
         Ok(leaf_logical)
     }
 
@@ -3701,6 +3747,7 @@ impl Ext {
         target: &[u8],
         meta: FileMeta,
     ) -> Result<u32> {
+        self.check_parent_dir(dev, parent_ino)?;
         if target.len() > 4095 {
             return Err(crate::Error::Unsupported(
                 "ext: symlink target > 4095 bytes".into(),
@@ -3764,6 +3811,7 @@ impl Ext {
         minor: u32,
         meta: FileMeta,
     ) -> Result<u32> {
+        self.check_parent_dir(dev, parent_ino)?;
         self.check_dir_entry_fits(dev, parent_ino, name)?;
         let ino = self.alloc_inode()?;
         let special = match kind {
@@ -3807,6 +3855,7 @@ impl Ext {
         name: &[u8],
         target_ino: u32,
     ) -> Result<()> {
+        self.check_parent_dir(dev, parent_ino)?;
         self.ensure_inode_staged(dev, target_ino)?;
         let target = *self.staged_inode(target_ino).unwrap();
         let mode_type = target.mode & constants::S_IFMT;
@@ -4097,6 +4146,12 @@ impl Ext {
             })?;
         let target_inode = self.read_inode(dev, target_ino)?;
         let is_dir = target_inode.mode & constants::S_IFMT == constants::S_IFDIR;
+        // A move to another parent rewrites the directory's `..`, which
+        // an inline directory keeps in `i_block`, not in a block. Refused
+        // before either parent is changed.
+        if is_dir && old_parent_ino != new_parent_ino {
+            reject_inline_dir(&target_inode, target_ino)?;
+        }
 
         // Ensure new_name doesn't already exist in new_parent_ino.
         if self
@@ -4501,6 +4556,7 @@ impl Ext {
         self.invalidate_path_cache();
         self.ensure_inode_staged(dev, dir_inode)?;
         let inode_copy = *self.staged_inode(dir_inode).unwrap();
+        reject_inline_dir(&inode_copy, dir_inode)?;
         let bs = self.layout.block_size;
         // Scan EVERY directory block, not just the first. A directory with
         // more than ~one block of names keeps entries in later blocks
@@ -5078,6 +5134,7 @@ impl Ext {
                 "ext: inode {ino} is not a directory"
             )));
         }
+        reject_inline_dir(&inode, ino)?;
         let bs = self.layout.block_size;
         // A forged directory inode can claim a multi-gigabyte `i_size`, making
         // the scan loop iterate billions of times (CPU DoS). A directory can
@@ -5290,6 +5347,7 @@ impl Ext {
                 "ext: inode {dir_ino} is not a directory"
             )));
         }
+        reject_inline_dir(&inode, dir_ino)?;
         let bs = self.layout.block_size;
         // Same clamp as `list_inode`: a forged `i_size` must not send the
         // scan past the end of the volume.
@@ -5734,6 +5792,21 @@ fn dirent_area(buf: &[u8], dx_root: bool, metadata_csum: bool) -> &[u8] {
     } else {
         buf
     }
+}
+
+/// An `EXT4_INLINE_DATA_FL` directory keeps its entries in `i_block`
+/// (after the parent's inode number) and the `system.data` attribute,
+/// not in blocks. Walked as a block map, its entry bytes would be read
+/// as block numbers, and an entry added would be written into whatever
+/// block they name. Such a directory is refused instead.
+fn reject_inline_dir(inode: &Inode, ino: u32) -> Result<()> {
+    if inode.flags & constants::EXT4_INLINE_DATA_FL != 0 {
+        return Err(crate::Error::Unsupported(format!(
+            "ext: directory inode {ino} keeps its entries inline (inline_data); \
+             inline directories are not supported"
+        )));
+    }
+    Ok(())
 }
 
 /// Read the whole group descriptor table, `gdt_blocks` blocks, each from
@@ -6582,6 +6655,14 @@ fn dx_lookup_logical(buf: &[u8], header_len: usize, target: u32) -> Result<u32> 
             "ext4: HTree dx_entry count {count} exceeds block capacity {max_slots}"
         )));
     }
+    // Linux's `dx_probe` refuses an empty table (slot 0 always counts)
+    // and a count above the stored limit.
+    let limit = (cl_hash & 0xFFFF) as usize;
+    if count == 0 || count > limit {
+        return Err(crate::Error::InvalidImage(format!(
+            "ext4: HTree dx_entry count {count} outside 1..={limit}"
+        )));
+    }
     let mut chosen_slot = 0usize;
     for slot in 1..count {
         let off = header_len + slot * htree::DX_ENTRY_LEN;
@@ -6593,9 +6674,9 @@ fn dx_lookup_logical(buf: &[u8], header_len: usize, target: u32) -> Result<u32> 
         }
     }
     let block_off = header_len + chosen_slot * htree::DX_ENTRY_LEN + 4;
-    Ok(u32::from_le_bytes(
-        buf[block_off..block_off + 4].try_into().unwrap(),
-    ))
+    // Linux's `dx_get_block` keeps the low 28 bits; the top four are
+    // reserved.
+    Ok(u32::from_le_bytes(buf[block_off..block_off + 4].try_into().unwrap()) & 0x0FFF_FFFF)
 }
 
 #[cfg(test)]

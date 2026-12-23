@@ -379,6 +379,32 @@ impl JournalSuperblock {
             uuid,
         })
     }
+
+    /// Check the log ring against a journal `journal_blocks` long before
+    /// anything walks it, as the kernel's `journal_check_superblock` and
+    /// `journal_reset` do: `s_maxlen` may not exceed the journal ("journal
+    /// file too short"), `s_first` may not be 0, the superblock's own
+    /// block ("Invalid start block of journal"), and the ring must not be
+    /// empty, `s_first` at or past `s_maxlen` ("Journal too short").
+    /// The ring is `s_first..s_maxlen` (see [`ring_next`]); without this
+    /// a transaction could start on the journal superblock, a ring could
+    /// wrap onto it, or run past the journal into blocks it does not own.
+    pub(crate) fn check_ring(&self, journal_blocks: u64) -> Result<()> {
+        if self.maxlen as u64 > journal_blocks {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: journal superblock claims {} blocks (s_maxlen) but the journal has \
+                 {journal_blocks}",
+                self.maxlen
+            )));
+        }
+        if self.first == 0 || self.first >= self.maxlen {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: journal log start s_first = {} is outside the ring (1..{})",
+                self.first, self.maxlen
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Encode a 12-byte journal block header.
@@ -890,6 +916,147 @@ fn first_bad_data_block(
     Ok(None)
 }
 
+/// Most lookups [`check_journal_map`] makes in a journal's block map, one
+/// per run of contiguous blocks or of holes. e2fsprogs makes journals of
+/// at most `JBD2_MAX_JOURNAL_BLOCKS` (10,240,000) blocks (e2fsprogs 1.47.4
+/// `lib/ext2fs/kernel-jbd.h:61`, `misc/util.c:292-297`). An
+/// indirect-mapped one breaks into a run per indirect block, about 40,000
+/// at most with 1 KiB blocks; mke2fs lays an extent-mapped one out in a
+/// few hundred extents at most. The cap leaves room for a journal added
+/// to fragmented free space, and bounds the walk to that many lookups and
+/// the set of runs it keeps to that many entries, however large the
+/// filesystem or the journal inode claims to be.
+pub(crate) const MAX_JOURNAL_MAP_RUNS: usize = 1 << 18;
+
+/// Check the block map of the internal journal `inode` before anything
+/// reads or writes through it, as the kernel does at mount: its extent
+/// and indirect checks (`ext4_inode_block_valid`) refuse a block at or
+/// below `s_first_data_block` or past the end of the filesystem, and
+/// `ext4_setup_system_zone` (`ext4_protect_reserved_inode`) refuses a
+/// journal block that is group metadata or that the journal maps twice.
+/// Without this, the commit and the replay write wherever a damaged map
+/// points: past the filesystem, over the bitmaps and inode tables the
+/// journal is protecting, or onto another of the journal's own blocks.
+///
+/// Each run is checked as the walk reaches it, so the first bad block
+/// stops the walk, and a map that breaks into more than
+/// [`MAX_JOURNAL_MAP_RUNS`] runs is refused when it gets there.
+///
+/// Holes are left alone here, as the kernel leaves them to the lookup
+/// that uses one (`jbd2_journal_bmap`); `JournalTarget::run` refuses
+/// them the same way.
+pub(crate) fn check_journal_map(
+    ext: &super::Ext,
+    dev: &mut dyn BlockDevice,
+    inode: &super::Inode,
+) -> Result<()> {
+    check_journal_map_within(ext, dev, inode, MAX_JOURNAL_MAP_RUNS)
+}
+
+/// [`check_journal_map`] with at most `max_runs` map lookups.
+pub(crate) fn check_journal_map_within(
+    ext: &super::Ext,
+    dev: &mut dyn BlockDevice,
+    inode: &super::Inode,
+    max_runs: usize,
+) -> Result<()> {
+    let layout = &ext.layout;
+    let bs = layout.block_size as u64;
+    let fs_blocks = layout.blocks_count as u64;
+    // Every journal block is a distinct filesystem block, so a journal is
+    // never larger than its filesystem. Refusing one that claims to be
+    // leaves no part of the map unchecked.
+    let n = inode.file_size().div_ceil(bs);
+    if n > fs_blocks {
+        return Err(crate::Error::InvalidImage(format!(
+            "ext: the journal inode is {n} blocks long, larger than the filesystem \
+             ({fs_blocks} blocks)"
+        )));
+    }
+    // The blocks mapped so far, as disjoint ranges `start -> end`
+    // (exclusive), touching ones merged: one entry for a contiguous
+    // journal.
+    let mut mapped: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    let mut lookups = 0usize;
+    let mut lblk = 0u64;
+    while lblk < n {
+        lookups += 1;
+        if lookups > max_runs {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: the journal's block map breaks into more than {max_runs} runs \
+                 before journal block {lblk} of {n}"
+            )));
+        }
+        let run = ext.file_block_run(dev, inode, lblk as u32)?;
+        let len = (run.len as u64).min(n - lblk);
+        if run.phys != 0 {
+            let start = run.phys as u64;
+            let end = start + len;
+            if start <= layout.first_data_block as u64 || end > fs_blocks {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ext: journal blocks {lblk}..{} map to blocks {start}..{end}, outside the \
+                     filesystem ({fs_blocks} blocks)",
+                    lblk + len,
+                )));
+            }
+            // The ranges are disjoint and sorted, so only the last one
+            // starting before `end` can reach into `start..end`.
+            let below = mapped.range(..end).next_back().map(|(&s, &e)| (s, e));
+            if let Some((s, _)) = below.filter(|&(_, e)| e > start) {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ext: the journal maps block {} twice",
+                    s.max(start)
+                )));
+            }
+            let mut merged = (start, end);
+            if let Some((s, _)) = below.filter(|&(_, e)| e == start) {
+                mapped.remove(&s);
+                merged.0 = s;
+            }
+            if let Some(e) = mapped.remove(&end) {
+                merged.1 = e;
+            }
+            mapped.insert(merged.0, merged.1);
+        }
+        lblk += len;
+    }
+
+    // Does any journal block lie in `start..start+len`?
+    let hits = |start: u64, len: u64| {
+        mapped
+            .range(..start + len)
+            .next_back()
+            .is_some_and(|(_, &e)| e > start)
+    };
+    let refuse = |what: String, start: u64| {
+        crate::Error::InvalidImage(format!(
+            "ext: the journal maps {what} (block {start}) as a journal block"
+        ))
+    };
+    for (gi, g) in layout.groups.iter().enumerate() {
+        // The superblock copy, descriptor blocks and reserved GDT blocks at
+        // the start of the group: the kernel's system zone takes the same
+        // `ext4_num_base_meta_blocks` count from each group's first block.
+        let base = layout.base_meta_blocks(gi as u32);
+        if base > 0 && hits(g.start_block as u64, base as u64) {
+            return Err(refuse(
+                format!("group {gi}'s superblock or descriptor blocks"),
+                g.start_block as u64,
+            ));
+        }
+        for (what, start, len) in [
+            ("block bitmap", g.block_bitmap, 1),
+            ("inode bitmap", g.inode_bitmap, 1),
+            ("inode table", g.inode_table, layout.inode_table_blocks),
+        ] {
+            if hits(start as u64, len as u64) {
+                return Err(refuse(format!("group {gi}'s {what}"), start as u64));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Replay any committed-but-not-checkpointed transactions in the journal.
 /// On clean exit (`s_start == 0`) this is a no-op.
 ///
@@ -986,6 +1153,15 @@ pub(crate) fn replay_journal_from(
         )));
     }
     let fmt = LogFormat::check(&jsb_buf)?;
+    // The internal journal's ring must lie inside the journal inode.
+    if let JournalTarget::Inode(inode) = &*jt {
+        jsb.check_ring(inode.file_size() / bs as u64)?;
+    }
+    // Only a dirty log is read or written through the internal journal's
+    // map; a clean one uses nothing past its superblock.
+    if let JournalTarget::Inode(inode) = &*jt {
+        check_journal_map(ext, dev, inode)?;
+    }
 
     // -- pass 1: scan ---------------------------------------------------
     //
@@ -1275,6 +1451,14 @@ pub(crate) fn replay_journal_from(
     }
 
     if replayed {
+        // Every replayed block must be on disk before the journal stops
+        // pointing at it: once the clean mark is durable nothing replays
+        // those blocks again, so a crash that kept the mark but lost a
+        // home write would lose that write for good. The kernel's
+        // `jbd2_journal_recover` ends with the same flush. It is the
+        // filesystem device that needs it; an external journal is
+        // flushed separately below.
+        dev.sync()?;
         // Mark the journal clean: s_start = 0, s_sequence = next-expected
         // tid (so the next mutation reuses a fresh sequence). Clear the
         // FS-level INCOMPAT_RECOVER if it was set (we have, in fact, done
@@ -1283,6 +1467,12 @@ pub(crate) fn replay_journal_from(
         set_start(&mut jsb_new, 0);
         set_sequence(&mut jsb_new, expected_tid);
         jt.write_block(ext, dev, sb_idx, &jsb_new)?;
+        // And the clean mark is durable before the log is reused: the
+        // next commit overwrites it from `s_first`, and a crash that kept
+        // the old `s_start` would then replay a damaged log over blocks
+        // already home. The kernel writes it with `REQ_FUA`
+        // (`journal_reset`) for the same reason.
+        jt.sync(dev)?;
     }
     Ok(replayed)
 }
@@ -1311,17 +1501,15 @@ pub(crate) fn parse_descriptor_tags(
 ) -> Result<(Vec<ParsedTag>, usize)> {
     let mut out = Vec::new();
     let mut off = 12usize;
-    let mut first = true;
     // Stop when a whole tag no longer fits, exactly as the kernel does —
     // a short trailing slot is the end of the array, not a corrupt journal.
+    // Nothing else ends the walk but `LAST_TAG`: a first tag for block 0
+    // with no flags is a real tag (the kernel logs block 0, which holds
+    // the superblock on a 4 KiB volume), as in the kernel's `count_tags`.
     let limit = descriptor_payload_len(block_size, feature_incompat).min(buf.len());
     let tag_bytes = journal_tag_bytes(feature_incompat);
     while off + tag_bytes <= limit {
         let (fs_block, flags, sz) = decode_tag(&buf[off..], feature_incompat)?;
-        if fs_block == 0 && flags == 0 && first {
-            // Empty descriptor — bail.
-            break;
-        }
         let csum = if feature_incompat & JBD2_FEATURE_INCOMPAT_CSUM_V3 != 0 {
             // journal_block_tag3_t: {blocknr, flags, blocknr_high, checksum}.
             u32::from_be_bytes(buf[off + 12..off + 16].try_into().unwrap())
@@ -1337,7 +1525,6 @@ pub(crate) fn parse_descriptor_tags(
             csum,
         });
         off += sz;
-        first = false;
         if flags & JBD2_FLAG_LAST_TAG != 0 {
             break;
         }
@@ -2142,6 +2329,99 @@ mod revoke_tests {
         assert!(writes <= 4, "replay issued {writes} writes");
     }
 
+    /// Forwards to a [`MemoryBackend`], recording each positional write
+    /// (by its first block) and each `sync`, in order.
+    struct OrderLog {
+        inner: MemoryBackend,
+        bs: u64,
+        log: Vec<String>,
+    }
+
+    impl crate::io::Read for OrderLog {
+        fn read(&mut self, buf: &mut [u8]) -> crate::io::Result<usize> {
+            crate::io::Read::read(&mut self.inner, buf)
+        }
+    }
+
+    impl crate::io::Write for OrderLog {
+        fn write(&mut self, buf: &[u8]) -> crate::io::Result<usize> {
+            self.log.push("stream write".into());
+            crate::io::Write::write(&mut self.inner, buf)
+        }
+        fn flush(&mut self) -> crate::io::Result<()> {
+            crate::io::Write::flush(&mut self.inner)
+        }
+    }
+
+    impl crate::io::Seek for OrderLog {
+        fn seek(&mut self, pos: crate::io::SeekFrom) -> crate::io::Result<u64> {
+            crate::io::Seek::seek(&mut self.inner, pos)
+        }
+    }
+
+    impl BlockDevice for OrderLog {
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+        fn total_size(&self) -> u64 {
+            self.inner.total_size()
+        }
+        fn sync(&mut self) -> Result<()> {
+            self.log.push("sync".into());
+            self.inner.sync()
+        }
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
+            self.log.push(format!("write {}", offset / self.bs));
+            self.inner.write_at(offset, buf)
+        }
+    }
+
+    /// Replay flushes the filesystem device after writing the replayed
+    /// blocks home and before marking the log clean, then flushes the
+    /// clean mark. Without the first flush a crash can make the clean
+    /// mark durable while a home write is still lost, and the next open
+    /// sees a clean log with nothing to replay.
+    #[test]
+    fn replay_flushes_home_blocks_before_marking_the_log_clean() {
+        let mut h = harness();
+        h.set_fs_block(TARGET, 0x55);
+        h.set_fs_block(UNTOUCHED, 0x55);
+        let (a, b) = (fill(&h, 0xAA), fill(&h, 0xBB));
+        let blocks = vec![(TARGET as u32, a), (UNTOUCHED as u32, b)];
+        log(&mut h, &[(100, 1, blocks)]);
+        let jinode = h.journal_inode;
+        let jsb_block = h.ext.file_block(&mut h.dev, &jinode, 0).unwrap() as u64;
+
+        let inner = std::mem::replace(&mut h.dev, MemoryBackend::new(0));
+        let mut dev = OrderLog {
+            inner,
+            bs: h.bs as u64,
+            log: Vec::new(),
+        };
+        assert!(replay_journal(&h.ext, &mut dev).unwrap());
+        let order = std::mem::take(&mut dev.log);
+        h.dev = dev.inner;
+
+        // TARGET and UNTOUCHED are consecutive: one merged home write.
+        assert_eq!(
+            order,
+            [
+                format!("write {TARGET}"),
+                "sync".to_string(),
+                format!("write {jsb_block}"),
+                "sync".to_string(),
+            ],
+            "home writes, flush, clean mark, flush"
+        );
+        assert_eq!(h.fs_block(TARGET)[0], 0xAA);
+        assert_eq!(h.fs_block(UNTOUCHED)[0], 0xBB);
+        let jsb = jsb_now(&mut h);
+        assert_eq!((jsb.start, jsb.sequence), (0, 101));
+    }
+
     #[test]
     fn tid_geq_handles_the_32_bit_wrap() {
         assert!(tid_geq(5, 5));
@@ -2290,6 +2570,36 @@ mod revoke_tests {
         assert_eq!(JournalSuperblock::decode(&sb).unwrap().start, 0);
         assert_eq!(JournalSuperblock::decode(&sb).unwrap().sequence, 102);
         LogFormat::check(&sb).expect("the reset superblock keeps a valid checksum");
+    }
+
+    /// A transaction whose first logged block is filesystem block 0 (the
+    /// kernel logs it: on a 4 KiB volume it holds the superblock) starts
+    /// its descriptor with a tag for block 0 and no flags. That is a tag
+    /// like any other: the transaction and the ones after it replay.
+    #[test]
+    fn a_first_tag_for_block_zero_is_replayed() {
+        let mut h = harness();
+        set_format(&mut h, 0, V3);
+        h.set_fs_block(TARGET, 0x55);
+        h.set_fs_block(UNTOUCHED, 0x55);
+        let (z, a, b) = (fill(&h, 0x11), fill(&h, 0xAA), fill(&h, 0xBB));
+        let placed = log(
+            &mut h,
+            &[
+                (100, 1, vec![(0, z.clone()), (TARGET as u32, a)]),
+                (101, 2, vec![(UNTOUCHED as u32, b)]),
+            ],
+        );
+        let desc = get(&mut h, placed[0].desc);
+        let (first_block, first_flags, _) = decode_tag(&desc[12..], V3).unwrap();
+        assert_eq!((first_block, first_flags), (0, 0));
+
+        assert!(replay(&mut h).unwrap());
+        assert_eq!(h.fs_block(0), z);
+        assert_eq!(h.fs_block(TARGET)[0], 0xAA);
+        assert_eq!(h.fs_block(UNTOUCHED)[0], 0xBB);
+        let jsb = jsb_now(&mut h);
+        assert_eq!((jsb.start, jsb.sequence), (0, 102));
     }
 
     /// A payload that starts with the JBD2 magic is escaped in the log,
@@ -2579,5 +2889,85 @@ mod revoke_tests {
         );
         assert_eq!(h.fs_block(TARGET)[0], 0x55);
         assert_eq!(h.fs_block(UNTOUCHED)[0], 0x55);
+    }
+
+    // ── ring bounds in the journal superblock ──
+
+    /// Store `v` in the journal superblock field at `off` (big-endian).
+    fn put_jsb(h: &mut Harness, off: usize, v: u32) {
+        let mut sb = h.jsb_buf.clone();
+        sb[off..off + 4].copy_from_slice(&v.to_be_bytes());
+        h.put(0, &sb);
+    }
+
+    /// A flush with something to commit is refused, and writes nothing.
+    fn assert_flush_refused_without_writing(h: &mut Harness) {
+        let mut ext = Ext::open(&mut h.dev).unwrap();
+        ext.add_file_to_streaming(
+            &mut h.dev,
+            crate::fs::ext::constants::INO_ROOT_DIR,
+            b"f",
+            &mut std::io::Cursor::new(b"data".to_vec()),
+            4,
+            crate::fs::FileMeta::default(),
+        )
+        .unwrap();
+        let mut before = h.dev.clone();
+        let err = ext.flush(&mut h.dev).unwrap_err();
+        assert!(matches!(err, crate::Error::InvalidImage(_)), "{err:?}");
+        assert_same_bytes(&mut before, &mut h.dev, "the refused flush wrote");
+    }
+
+    fn assert_same_bytes(a: &mut MemoryBackend, b: &mut MemoryBackend, why: &str) {
+        let mut x = vec![0u8; a.total_size() as usize];
+        let mut y = vec![0u8; b.total_size() as usize];
+        a.read_at(0, &mut x).unwrap();
+        b.read_at(0, &mut y).unwrap();
+        assert!(x == y, "{why}");
+    }
+
+    /// `s_first = 0` puts the log on the journal superblock: the commit
+    /// used to write its descriptor over it.
+    #[test]
+    fn a_log_starting_on_the_journal_superblock_is_refused() {
+        let mut h = harness();
+        put_jsb(&mut h, JSB_OFF_FIRST, 0);
+        assert_flush_refused_without_writing(&mut h);
+    }
+
+    /// `s_first = s_maxlen` leaves an empty ring: the commit used to find
+    /// no room in it and write the update straight to its home blocks,
+    /// with no journal protection.
+    #[test]
+    fn a_log_starting_past_its_ring_is_refused() {
+        let mut h = harness();
+        let maxlen = h.jsb.maxlen;
+        put_jsb(&mut h, JSB_OFF_FIRST, maxlen);
+        assert_flush_refused_without_writing(&mut h);
+    }
+
+    /// `s_maxlen` one block longer than the journal inode: the ring would
+    /// run past the journal. Linux refuses it ("journal file too short").
+    #[test]
+    fn a_ring_longer_than_the_journal_is_refused() {
+        let mut h = harness();
+        let len = (h.journal_inode.file_size() / h.bs as u64) as u32;
+        assert_eq!(h.jsb.maxlen, len);
+        put_jsb(&mut h, JSB_OFF_MAXLEN, len + 1);
+        assert_flush_refused_without_writing(&mut h);
+    }
+
+    /// Replay checks the ring before walking a dirty log.
+    #[test]
+    fn replay_refuses_a_log_starting_on_the_journal_superblock() {
+        let mut h = harness();
+        h.arm(h.jsb.first, h.jsb.sequence);
+        let mut sb = read_journal_block(&h.ext, &mut h.dev, &h.journal_inode, 0).unwrap();
+        sb[JSB_OFF_FIRST..JSB_OFF_FIRST + 4].copy_from_slice(&0u32.to_be_bytes());
+        h.put(0, &sb);
+        let mut before = h.dev.clone();
+        let err = replay(&mut h).unwrap_err();
+        assert!(matches!(err, crate::Error::InvalidImage(_)), "{err:?}");
+        assert_same_bytes(&mut before, &mut h.dev, "the refused replay wrote");
     }
 }

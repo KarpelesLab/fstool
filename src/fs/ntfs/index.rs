@@ -105,6 +105,20 @@ impl IndexRootHeader {
     pub fn has_index_allocation(&self) -> bool {
         self.flags & 0x01 != 0
     }
+
+    /// Offset within the root attribute value where the entry stream
+    /// begins.
+    pub fn entries_start(&self) -> usize {
+        self.header_offset + self.first_entry_offset as usize
+    }
+
+    /// Total bytes the walker should scan starting at `entries_start()`.
+    /// `bytes_in_use` is measured from the index header start and so
+    /// includes everything up to the first entry — 16 bytes on volumes
+    /// Windows writes, but `first_entry_offset` is what says so.
+    pub fn entries_byte_len(&self) -> usize {
+        (self.bytes_in_use as usize).saturating_sub(self.first_entry_offset as usize)
+    }
 }
 
 /// One decoded entry from an index node.
