@@ -4122,3 +4122,47 @@ fn index_root_with_padded_first_entry_offset_lists() {
     // And through the B-tree search path.
     assert_eq!(vol.read("/a.txt").unwrap(), b"A");
 }
+
+/// A compressed `$DATA` (record 6, `/lz.dat`) with the given
+/// `compression_unit` exponent on a 4 MiB volume of 4 KiB clusters.
+fn compressed_volume(compression_unit: u8) -> MiniVol {
+    let mut vol = MiniVol::new(SPC, 4096, 1024, &[(4, 2)]);
+    // One LZNT1 chunk decoding to "ABCABC" (see compression::tests).
+    vol.dev
+        .write_at(20 * 4096, &[0x05, 0xB0, 0x08, b'A', b'B', b'C', 0x00, 0x20])
+        .unwrap();
+    vol.put_root(vec![mini_entry(6, "lz.dat", 6, FileName::NAMESPACE_WIN32)]);
+    // One real cluster, the rest of the unit sparse.
+    let cu_clusters = 1u64 << compression_unit;
+    let sparse = ((cu_clusters - 1) as u16).to_le_bytes();
+    // 1 cluster at LCN 20, then a sparse run with a 2-byte length.
+    let runs = [0x11, 0x01, 0x14, 0x02, sparse[0], sparse[1], 0x00];
+    let mut data = build_non_resident_attr(
+        TYPE_DATA,
+        &[],
+        &runs,
+        0,
+        cu_clusters - 1,
+        cu_clusters * 4096,
+        6,
+        6,
+        2,
+    );
+    data[12..14].copy_from_slice(&ATTR_FLAG_COMPRESSED.to_le_bytes());
+    data[0x22] = compression_unit;
+    vol.put_file(6, "lz.dat", vec![data]);
+    vol
+}
+
+/// The LZNT1 reader keeps two buffers of one compression unit each. A
+/// unit far larger than any real volume carries (Windows: 64 KiB) is
+/// refused rather than allocated; units of up to 2^16 clusters used to
+/// be accepted, bounded only by the 256 MiB allocation ceiling.
+#[test]
+fn oversized_compression_unit_is_rejected() {
+    // Control: the standard 16-cluster unit, and the 1 MiB ceiling.
+    assert_eq!(compressed_volume(4).read("/lz.dat").unwrap(), b"ABCABC");
+    assert_eq!(compressed_volume(8).read("/lz.dat").unwrap(), b"ABCABC");
+    // 2^9 clusters = 2 MiB: fits the device, but no volume has it.
+    assert_invalid_image(compressed_volume(9).read("/lz.dat"), "2 MiB unit");
+}

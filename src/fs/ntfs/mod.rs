@@ -102,6 +102,13 @@ const MAX_SECURITY_DESCRIPTOR_BYTES: u64 = 64 * 1024;
 /// huge backing devices (e.g. a 4 GiB `real_size` on a 1 TiB image).
 const MAX_UNTRUSTED_ALLOC: u64 = 256 * 1024 * 1024;
 
+/// Largest compression unit (bytes) the LZNT1 reader will buffer. It
+/// keeps two buffers of this size per open stream. Windows only
+/// compresses with 16-cluster units on clusters up to 4 KiB — 64 KiB —
+/// so this leaves a wide margin while keeping a crafted
+/// `compression_unit` from reserving hundreds of megabytes.
+const MAX_COMPRESSION_UNIT_BYTES: u64 = 1024 * 1024;
+
 /// Directory MFT records kept by [`Ntfs`]'s record cache (the root is
 /// never evicted). Bounded so a walk over a huge tree stays O(1) memory.
 const MFT_CACHE_RECORDS: usize = 64;
@@ -1291,10 +1298,16 @@ impl Ntfs {
         let cluster_size = self.boot.cluster_size() as u64;
         if is_compressed && compression_unit > 0 {
             let cu_clusters = validate_compression_unit(compression_unit)?;
-            // Bound the decode buffers (2 * cu_size) against the device.
+            // Bound the decode buffers (2 * cu_size) against the device
+            // and the largest unit a real volume can carry.
             let cu_size = cluster_size.checked_mul(cu_clusters).ok_or_else(|| {
                 crate::Error::InvalidImage("ntfs: compression-unit size overflow".into())
             })?;
+            if cu_size > MAX_COMPRESSION_UNIT_BYTES {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ntfs: implausible compression unit of {cu_size} bytes"
+                )));
+            }
             checked_alloc_len(cu_size, dev.total_size(), "compression unit")?;
             return Ok(NtfsSeekableReader::Compressed(CompressedReader::new(
                 dev,
