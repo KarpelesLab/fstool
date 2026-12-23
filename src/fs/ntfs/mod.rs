@@ -249,6 +249,36 @@ fn check_extension_record(base_no: u64, base: &[u8], entry_ref: u64, ext: &[u8])
     Ok(())
 }
 
+/// Read the INDX block at child pointer `vcn` of the `$INDEX_ALLOCATION`
+/// with run list `alloc_runs` into `buf` and apply its fixup.
+///
+/// A block lying inside one extent is served through `cache`. When
+/// clusters are smaller than index blocks, a fragmented allocation can
+/// split a block across extents; reading it as one span from its first
+/// byte would take the tail from the wrong clusters, so such a block is
+/// gathered extent by extent (uncached, like the writer's
+/// `read_alloc_block`).
+fn read_index_block_vcn(
+    cache: &mut cache::IndexBlockCache,
+    dev: &mut dyn BlockDevice,
+    alloc_runs: &[Extent],
+    vcn: u64,
+    vcn_unit: u64,
+    cluster_size: u64,
+    buf: &mut [u8],
+) -> Result<()> {
+    let phys = index_vcn_offset(alloc_runs, vcn, vcn_unit, cluster_size)?;
+    // `index_vcn_offset` has checked this product.
+    let byte_off = vcn * vcn_unit;
+    match writer::alloc_byte_to_disk(alloc_runs, cluster_size, byte_off) {
+        Some((_, left)) if left < buf.len() as u64 => {
+            writer::read_alloc_bytes(dev, alloc_runs, cluster_size, byte_off, buf)?;
+            mft::apply_fixup(buf, mft::NTFS_BLOCK_SIZE)
+        }
+        _ => read_index_block(cache, dev, phys, buf),
+    }
+}
+
 /// Validate an attribute's `compression_unit` exponent and return the number
 /// of clusters per compression unit (`1 << compression_unit`). Real NTFS uses
 /// 4 (16-cluster units); we accept up to 16 and reject anything larger so the
@@ -468,31 +498,44 @@ impl Ntfs {
 
         // For all other records, map record `rec` through the MFT $DATA
         // run list. `mft_runs` is in clusters; the record offset within
-        // the MFT (in bytes) is `rec * rec_size`.
+        // the MFT (in bytes) is `rec * rec_size`. With clusters smaller
+        // than a record, a fragmented $MFT can split a record across two
+        // runs, so it is gathered run by run rather than as one span from
+        // its first byte.
         let mft_byte_offset = rec
             .checked_mul(rec_size as u64)
             .ok_or_else(|| crate::Error::InvalidImage("ntfs: MFT offset overflow".into()))?;
         let cluster_size = u64::from(self.boot.cluster_size());
-        let vcn = mft_byte_offset / cluster_size;
-        let in_cluster = mft_byte_offset % cluster_size;
-        let Some((ext, local)) = self.mft_runs.lookup(vcn) else {
-            return Err(crate::Error::InvalidImage(format!(
-                "ntfs: MFT record {rec} is past the end of $MFT"
-            )));
-        };
-        let Some(lcn) = ext.lcn else {
-            return Err(crate::Error::InvalidImage(
-                "ntfs: requested MFT record sits in a sparse run".into(),
-            ));
-        };
-        let phys = lcn
-            .checked_add(local)
-            .and_then(|c| c.checked_mul(cluster_size))
-            .and_then(|b| b.checked_add(in_cluster))
-            .ok_or_else(|| {
-                crate::Error::InvalidImage("ntfs: MFT record byte offset overflow".into())
-            })?;
-        dev.read_at(phys, out)?;
+        let mut done = 0usize;
+        while done < rec_size {
+            let byte = mft_byte_offset
+                .checked_add(done as u64)
+                .ok_or_else(|| crate::Error::InvalidImage("ntfs: MFT offset overflow".into()))?;
+            let vcn = byte / cluster_size;
+            let in_cluster = byte % cluster_size;
+            let Some((ext, local)) = self.mft_runs.lookup(vcn) else {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ntfs: MFT record {rec} is past the end of $MFT"
+                )));
+            };
+            let Some(lcn) = ext.lcn else {
+                return Err(crate::Error::InvalidImage(
+                    "ntfs: requested MFT record sits in a sparse run".into(),
+                ));
+            };
+            let phys = lcn
+                .checked_add(local)
+                .and_then(|c| c.checked_mul(cluster_size))
+                .and_then(|b| b.checked_add(in_cluster))
+                .ok_or_else(|| {
+                    crate::Error::InvalidImage("ntfs: MFT record byte offset overflow".into())
+                })?;
+            // Bytes left in this run from `byte` on (at least one).
+            let left = (ext.length - local).saturating_mul(cluster_size) - in_cluster;
+            let n = (rec_size - done).min(usize::try_from(left).unwrap_or(usize::MAX));
+            dev.read_at(phys, &mut out[done..done + n])?;
+            done += n;
+        }
         let usn = mft::record_usn(out);
         mft::apply_fixup(out, mft::NTFS_BLOCK_SIZE)?;
         if self.writer.is_some() {
@@ -832,8 +875,15 @@ impl Ntfs {
                     "ntfs: cycle in $INDEX_ALLOCATION tree".into(),
                 ));
             }
-            let phys = index_vcn_offset(alloc_runs, vcn, vcn_unit, cluster_size)?;
-            read_index_block(&mut self.indx_cache, dev, phys, &mut block_buf)?;
+            read_index_block_vcn(
+                &mut self.indx_cache,
+                dev,
+                alloc_runs,
+                vcn,
+                vcn_unit,
+                cluster_size,
+                &mut block_buf,
+            )?;
             let blk_hdr = index::IndexBlockHeader::parse(&block_buf)?;
             let entries_start = blk_hdr.entries_start();
             let entries_len = blk_hdr.entries_byte_len();
@@ -895,8 +945,15 @@ impl Ntfs {
                     "ntfs: cycle in $INDEX_ALLOCATION tree".into(),
                 ));
             }
-            let phys = index_vcn_offset(&runs, vcn, vcn_unit, cluster_size)?;
-            read_index_block(&mut self.indx_cache, dev, phys, &mut block_buf)?;
+            read_index_block_vcn(
+                &mut self.indx_cache,
+                dev,
+                &runs,
+                vcn,
+                vcn_unit,
+                cluster_size,
+                &mut block_buf,
+            )?;
             let blk_hdr = index::IndexBlockHeader::parse(&block_buf)?;
             step = index::search_index_node(
                 &block_buf,
@@ -1628,48 +1685,49 @@ impl Ntfs {
             // oversized block size aborts the walk rather than erroring.
             let block_size =
                 checked_alloc_len(u64::from(index_block_size), dev.total_size(), "$SII block")?;
-            let mut visited = std::collections::HashSet::<u64>::new();
             // Iterate every block in the run list rather than tree-
             // descending — $SII isn't deep in practice and a flat
-            // scan keeps the cache builder simple.
-            let mut walked: u64 = 0;
-            for ext in &runs {
-                let Some(span) = ext.length.checked_mul(cluster_size) else {
+            // scan keeps the cache builder simple. Blocks are addressed
+            // by their byte offset in the allocation and read through
+            // the run list, so one that straddles two extents is still
+            // read whole.
+            let alloc_bytes = runs.iter().try_fold(0u64, |acc, ext| {
+                acc.checked_add(ext.length.checked_mul(cluster_size)?)
+            });
+            let mut blk = vec![0u8; block_size];
+            // Device offsets already scanned, so runs that alias the same
+            // clusters cannot make the walk re-read them.
+            let mut visited = std::collections::HashSet::<u64>::new();
+            let mut off: u64 = 0;
+            while let Some(end) = off.checked_add(block_size as u64)
+                && alloc_bytes.is_some_and(|total| end <= total)
+            {
+                // A block the device cannot supply (sparse, or past its
+                // end) ends the walk: nothing readable follows a bogus
+                // run, and its length may be astronomically large.
+                let Some((phys, _)) = writer::alloc_byte_to_disk(&runs, cluster_size, off) else {
                     break;
                 };
-                if let Some(lcn) = ext.lcn {
-                    let mut local: u64 = 0;
-                    while local < span {
-                        let Some(phys) = lcn
-                            .checked_mul(cluster_size)
-                            .and_then(|b| b.checked_add(local))
-                        else {
-                            break;
-                        };
-                        if visited.insert(phys) {
-                            let mut blk = vec![0u8; block_size];
-                            if dev.read_at(phys, &mut blk).is_ok()
-                                && mft::apply_fixup(&mut blk, mft::NTFS_BLOCK_SIZE).is_ok()
-                                && let Ok(blk_hdr) = index::IndexBlockHeader::parse(&blk)
-                            {
-                                let s = blk_hdr.entries_start();
-                                let l = blk_hdr.entries_byte_len();
-                                if s + l <= blk.len() {
-                                    let entries = &blk[s..s + l];
-                                    if let Ok(rows) = secure::walk_sii_node(entries) {
-                                        for r in rows {
-                                            cache.insert(r.security_id, (r.sds_offset, r.sds_size));
-                                        }
-                                    }
-                                }
+                if visited.insert(phys) {
+                    if writer::read_alloc_bytes(dev, &runs, cluster_size, off, &mut blk).is_err() {
+                        break;
+                    }
+                    if mft::apply_fixup(&mut blk, mft::NTFS_BLOCK_SIZE).is_ok()
+                        && let Ok(blk_hdr) = index::IndexBlockHeader::parse(&blk)
+                    {
+                        let s = blk_hdr.entries_start();
+                        let l = blk_hdr.entries_byte_len();
+                        if s + l <= blk.len()
+                            && let Ok(rows) = secure::walk_sii_node(&blk[s..s + l])
+                        {
+                            for r in rows {
+                                cache.insert(r.security_id, (r.sds_offset, r.sds_size));
                             }
                         }
-                        local += block_size as u64;
                     }
                 }
-                walked = walked.saturating_add(span);
+                off = end;
             }
-            let _ = walked;
         }
         Ok(cache)
     }

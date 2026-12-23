@@ -3922,3 +3922,163 @@ fn volume_with_clusters_over_64k_reads() {
         assert_eq!(&big[cluster_size as usize..], b"tail!");
     }
 }
+
+/// 512-byte clusters with a `$MFT` in two fragments, 13 and 7 clusters:
+/// 1 KiB record 6 has its first half in the last cluster of the first
+/// fragment and its second half at the start of the other.
+fn small_cluster_volume() -> MiniVol {
+    MiniVol::new(1, 512, 128, &[(8, 13), (40, 7)])
+}
+
+/// An MFT record that straddles two `$MFT` runs is gathered from both.
+/// `read_mft_record` used to read the whole record from its first
+/// cluster's offset, taking the second half from whatever follows the
+/// first fragment on disk.
+#[test]
+fn mft_record_spanning_two_runs_is_read_whole() {
+    let mut vol = small_cluster_volume();
+    // Decoy: what the old single-span read found after the first half —
+    // the record's own tail with a different payload.
+    vol.put_file(
+        6,
+        "split.txt",
+        vec![build_resident_attr(TYPE_DATA, &[], &[b'X'; 600], 2)],
+    );
+    let mut decoy = vec![0u8; 512];
+    vol.dev.read_at(40 * 512, &mut decoy).unwrap();
+    vol.dev.write_at(21 * 512, &decoy).unwrap();
+
+    let body: Vec<u8> = (0..600u32).map(|i| (i % 251) as u8).collect();
+    vol.put_root(vec![mini_entry(
+        6,
+        "split.txt",
+        600,
+        FileName::NAMESPACE_WIN32,
+    )]);
+    vol.put_file(
+        6,
+        "split.txt",
+        vec![build_resident_attr(TYPE_DATA, &[], &body, 2)],
+    );
+    assert_eq!(vol.read("/split.txt").unwrap(), body);
+
+    // A record whose second half lies past the last run is an error.
+    let mut ntfs = vol.open();
+    let mut buf = vec![0u8; REC_SIZE as usize];
+    assert_invalid_image(
+        ntfs.read_mft_record(&mut vol.dev, 10, &mut buf),
+        "record past $MFT",
+    );
+}
+
+/// A 4 KiB INDX block for the hand-built volumes: `entries` plus a
+/// childless terminator, fixup installed.
+fn mini_indx_block(vcn: u64, entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut b = vec![0u8; 4096];
+    b[0..4].copy_from_slice(b"INDX");
+    b[4..6].copy_from_slice(&0x28u16.to_le_bytes()); // USA offset
+    b[6..8].copy_from_slice(&9u16.to_le_bytes()); // USN + 8 sectors
+    b[0x10..0x18].copy_from_slice(&vcn.to_le_bytes());
+    let entries_start = 0x40usize; // past the USA, 8-byte aligned
+    let mut cursor = entries_start;
+    for e in entries.iter().chain([&build_terminator_entry(None)]) {
+        b[cursor..cursor + e.len()].copy_from_slice(e);
+        cursor += e.len();
+    }
+    b[0x18..0x1C].copy_from_slice(&((entries_start - 0x18) as u32).to_le_bytes());
+    b[0x1C..0x20].copy_from_slice(&((cursor - 0x18) as u32).to_le_bytes());
+    b[0x20..0x24].copy_from_slice(&((4096 - 0x18) as u32).to_le_bytes());
+    mft::install_fixup(&mut b, BPS as usize, 1);
+    b
+}
+
+/// An INDX block that straddles two runs of a fragmented
+/// `$INDEX_ALLOCATION` (clusters smaller than the 4 KiB block) is
+/// gathered from both, for a full listing and for the B-tree search.
+/// It used to be read as one span from its first byte, so its fixups
+/// failed and the directory was unreadable.
+#[test]
+fn index_block_spanning_two_runs_is_read_whole() {
+    let mut vol = small_cluster_volume();
+    // The root's only node is INDX block 0: 8 clusters, 3 at LCN 60 and
+    // 5 at LCN 80.
+    let alloc = [(60u64, 3u64), (80, 5)];
+    let block = mini_indx_block(
+        0,
+        &[
+            mini_entry(6, "a.txt", 1, FileName::NAMESPACE_WIN32),
+            mini_entry(7, "b.txt", 1, FileName::NAMESPACE_WIN32),
+        ],
+    );
+    let extents: Vec<Extent> = alloc
+        .iter()
+        .map(|&(lcn, length)| Extent {
+            lcn: Some(lcn),
+            length,
+        })
+        .collect();
+    writer::write_alloc_bytes(&mut vol.dev, &extents, 512, 0, &block).unwrap();
+
+    let mut root = build_index_root_value(&[build_terminator_entry(Some(0))]);
+    root[8..12].copy_from_slice(&4096u32.to_le_bytes()); // index block size
+    root[12] = 8; // clusters per index block
+    root[16 + 12] = 0x01; // INDEX_LARGE
+    let i30 = utf16_le("$I30");
+    vol.put_root_attrs(vec![
+        build_resident_attr(TYPE_INDEX_ROOT, &i30, &root, 2),
+        build_non_resident_attr(
+            TYPE_INDEX_ALLOCATION,
+            &i30,
+            &format::encode_run_list(&alloc),
+            0,
+            7,
+            4096,
+            4096,
+            4096,
+            3,
+        ),
+    ]);
+    vol.put_file(
+        6,
+        "a.txt",
+        vec![build_resident_attr(TYPE_DATA, &[], b"A", 2)],
+    );
+    vol.put_file(
+        7,
+        "b.txt",
+        vec![build_resident_attr(TYPE_DATA, &[], b"B", 2)],
+    );
+
+    let mut ntfs = vol.open();
+    let names: Vec<String> = ntfs
+        .list_path(&mut vol.dev, "/")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, ["a.txt", "b.txt"]);
+    // Path lookup goes through `search_directory`.
+    assert_eq!(vol.read("/b.txt").unwrap(), b"B");
+
+    // A block whose tail falls off the run list is an error, not a read
+    // of whatever follows the last run.
+    let mut vol2 = small_cluster_volume();
+    let short = [(60u64, 3u64)];
+    vol2.dev.write_at(60 * 512, &block).unwrap();
+    vol2.put_root_attrs(vec![
+        build_resident_attr(TYPE_INDEX_ROOT, &i30, &root, 2),
+        build_non_resident_attr(
+            TYPE_INDEX_ALLOCATION,
+            &i30,
+            &format::encode_run_list(&short),
+            0,
+            2,
+            4096,
+            4096,
+            4096,
+            3,
+        ),
+    ]);
+    let mut ntfs = vol2.open();
+    assert_invalid_image(ntfs.list_path(&mut vol2.dev, "/"), "truncated allocation");
+}
