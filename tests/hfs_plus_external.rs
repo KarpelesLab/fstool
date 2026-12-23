@@ -1203,3 +1203,50 @@ fn fragmented_allocation_file_round_trips() {
         eprintln!("skipping fsck oracle: not installed");
     }
 }
+
+#[cfg(target_os = "macos")]
+#[path = "decmpfs_common/macos.rs"]
+mod decmpfs_macos;
+
+/// Issue #96 — every file on an HFS+ volume macOS formatted and
+/// compressed itself reads back byte for byte: generated content of each
+/// shape the compressor treats differently, compressed by `ditto
+/// --hfsCompression` (LZVN in the resource fork, type 8, on current
+/// macOS), and files the system keeps compressed, copied with their
+/// compression type preserved (LZVN inline, type 7; stored inline, type
+/// 9). The types covered are printed; LZVN used to be `Unsupported`.
+#[cfg(target_os = "macos")]
+#[test]
+fn hfs_plus_reads_files_macos_compressed() {
+    if which("hdiutil").is_none() || which("ditto").is_none() {
+        eprintln!("skipping: needs macOS hdiutil and ditto");
+        return;
+    }
+    let vol = match decmpfs_macos::build("HFS+") {
+        Ok(v) => v,
+        Err(why) => {
+            eprintln!("skipping: {why}");
+            return;
+        }
+    };
+    let mut dev = FileBackend::open(&vol.image).unwrap();
+    let hfs = HfsPlus::open(&mut dev).expect("open hdiutil HFS+ image");
+    let seen = decmpfs_macos::check("hfs+", &vol, |name| {
+        let path = format!("/{name}");
+        let mut bytes = Vec::new();
+        hfs.open_file_reader(&mut dev, &path)
+            .map_err(|e| format!("open_file_reader: {e}"))?
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("read: {e}"))?;
+        let mut attr = |name: &str| {
+            hfs.get_xattr(&mut dev, &path, name)
+                .map_err(|e| format!("get_xattr {name}: {e}"))
+        };
+        Ok(decmpfs_macos::Found {
+            bytes,
+            decmpfs: attr("com.apple.decmpfs")?,
+            resource_fork: attr("com.apple.ResourceFork")?,
+        })
+    });
+    assert!(!seen.is_empty(), "no compressed file was exercised");
+}

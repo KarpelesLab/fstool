@@ -2463,10 +2463,9 @@ fn apfs_open_writable_refuses_multi_volume_container() {
 /// Issue #58 — verify native APFS file sizes in listings and `getattr`.
 /// Ordinary files store their size in DSTREAM and must read back byte
 /// for byte. A decmpfs file should report its uncompressed size and
-/// (issue #96) read back as its uncompressed bytes: one small enough to
-/// sit inline in `com.apple.decmpfs`, one whose blocks go to
-/// `com.apple.ResourceFork` in a data stream. Only a codec the crate has
-/// no decoder for (LZVN / LZFSE) may answer `Unsupported`.
+/// (issue #96) read back as its uncompressed bytes, whichever codec
+/// macOS chose: one whose compressed form is a few hundred bytes, one
+/// whose blocks fill a `com.apple.ResourceFork` kept in a data stream.
 #[cfg(target_os = "macos")]
 #[test]
 fn apfs_native_list_sizes_match_getattr_and_bytes() {
@@ -2616,15 +2615,9 @@ fn apfs_native_list_sizes_match_getattr_and_bytes() {
         let attrs = apfs.getattr(&mut dev, Path::new(&path)).unwrap();
         assert_eq!(e.size, attrs.size, "{name}: listed size vs getattr");
         assert_eq!(e.size, expected.len() as u64, "{name}: logical size");
-        let reader = match apfs.read_file(&mut dev, Path::new(&path)) {
-            Ok(r) => r,
-            // A decmpfs codec without a decoder here (LZVN / LZFSE).
-            Err(fstool::Error::Unsupported(why)) if compressed => {
-                eprintln!("note: {name}: compressed with an unsupported codec: {why}");
-                return;
-            }
-            Err(e) => panic!("{name}: read_file failed: {e}"),
-        };
+        let reader = apfs
+            .read_file(&mut dev, Path::new(&path))
+            .unwrap_or_else(|e| panic!("{name}: read_file failed: {e}"));
         let mut body = Vec::new();
         { reader }.read_to_end(&mut body).unwrap();
         assert!(body == expected, "{name}: content differs");
@@ -2651,4 +2644,56 @@ fn apfs_native_list_sizes_match_getattr_and_bytes() {
     } else {
         eprintln!("note: ditto --hfsCompression failed; compressed case not exercised");
     }
+}
+
+#[cfg(target_os = "macos")]
+#[path = "decmpfs_common/macos.rs"]
+mod decmpfs_macos;
+
+/// Issue #96 — every file on a volume macOS formatted and compressed
+/// itself reads back byte for byte: generated content of each shape the
+/// compressor treats differently (empty, tiny, one block, many blocks, a
+/// block that cannot shrink, noise), compressed by `ditto
+/// --hfsCompression` (LZVN in the resource fork, type 8, on current
+/// macOS), and files the system keeps compressed, copied with their
+/// compression type preserved — which is where LZVN inline (type 7) and
+/// stored inline (type 9) come from. The types covered are printed; they
+/// used to be `Unsupported`.
+#[cfg(target_os = "macos")]
+#[test]
+fn apfs_reads_files_macos_compressed() {
+    use fstool::fs::Filesystem;
+    use std::io::Read;
+    use std::path::Path;
+
+    if which("hdiutil").is_none() || !hdiutil_usable() || which("ditto").is_none() {
+        eprintln!("skipping: hdiutil / ditto not usable");
+        return;
+    }
+    let vol = match decmpfs_macos::build("APFS") {
+        Ok(v) => v,
+        Err(why) => {
+            eprintln!("skipping: {why}");
+            return;
+        }
+    };
+    let mut dev = FileBackend::open(&vol.image).expect("FileBackend::open");
+    let mut apfs = Apfs::open(&mut dev).expect("Apfs::open on native image");
+    let seen = decmpfs_macos::check("apfs", &vol, |name| {
+        let path = format!("/{name}");
+        let mut bytes = Vec::new();
+        apfs.read_file(&mut dev, Path::new(&path))
+            .map_err(|e| format!("read_file: {e}"))?
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("read: {e}"))?;
+        let mut xs = apfs
+            .read_xattrs(&mut dev, &path)
+            .map_err(|e| format!("read_xattrs: {e}"))?;
+        Ok(decmpfs_macos::Found {
+            bytes,
+            decmpfs: xs.remove("com.apple.decmpfs"),
+            resource_fork: xs.remove("com.apple.ResourceFork"),
+        })
+    });
+    assert!(!seen.is_empty(), "no compressed file was exercised");
 }

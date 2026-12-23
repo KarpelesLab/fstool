@@ -153,7 +153,7 @@ alloc = []
 #
 # which drops `clap` and `rustyline` (and their ~30 transitive crates)
 # while keeping every format.
-codecs = ["gzip", "xz", "lzma", "lz4", "zstd", "lzo", "bzip2", "deflate64", "zip-legacy", "zip-aes", "cab", "amiga-lzx", "lha", "arc", "sit", "sevenz", "sevenz-aes", "sevenz-write", "rar", "dmg-bzip2", "dmg-lzfse", "dmg-write-zlib", "dmg-write-bzip2", "dmg-write-lzma", "dmg-write-lzfse"]
+codecs = ["gzip", "xz", "lzma", "lz4", "zstd", "lzo", "bzip2", "deflate64", "zip-legacy", "zip-aes", "cab", "amiga-lzx", "lha", "arc", "sit", "sevenz", "sevenz-aes", "sevenz-write", "rar", "lzfse", "dmg-bzip2", "dmg-lzfse", "dmg-write-zlib", "dmg-write-bzip2", "dmg-write-lzma", "dmg-write-lzfse"]
 
 # ---------------------------------------------------------------------
 # Filesystems. One feature per backend, every one on by default through
@@ -420,6 +420,11 @@ zstd = ["std", "dep:compcol", "compcol/zstd"]
 lzo = ["std", "dep:compcol", "compcol/lzo"]
 # bzip2: `.tar.bz2` streaming I/O and zip method 12, read and write.
 bzip2 = ["std", "dep:compcol", "compcol/bzip2"]
+# LZFSE decoder (compcol). Reads the LZFSE-compressed files of HFS+ and
+# APFS volumes (decmpfs types 11 and 12) and, with `dmg-lzfse`, ULFO disk
+# images. The LZVN that decmpfs types 7 and 8 use is decoded in the crate
+# and needs no feature.
+lzfse = ["std", "dep:compcol", "compcol/lzfse"]
 # Deflate64 (PKWARE "enhanced deflate", zip method 9), read and write.
 # Only zip uses it, hence the `archive` dependency.
 deflate64 = ["archive", "dep:compcol", "compcol/deflate64"]
@@ -443,7 +448,7 @@ sevenz-aes = ["sevenz", "dep:purecrypto"]
 # drop them. (`lzfse_rust` is a dev-dependency used only to generate the
 # lzfse test vector.)
 dmg-bzip2 = ["dmg", "dep:compcol", "compcol/bzip2"]
-dmg-lzfse = ["dmg", "dep:compcol", "compcol/lzfse"]
+dmg-lzfse = ["dmg", "lzfse"]
 # UDIF (.dmg) writing: `block::dmg::UdifWriter` encodes a sector stream
 # (a `BlockDevice` or a `Read` of known length) into a caller-owned
 # `Write + Seek` sink. The base feature carries UDRO (raw), UDCO (ADC,

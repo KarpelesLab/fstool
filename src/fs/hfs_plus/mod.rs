@@ -45,9 +45,10 @@
 //!   the writer creates it on demand or at format time
 //!   ([`writer::FormatOpts::attributes_nodes`]).
 //! * HFSCompression (`UF_COMPRESSED` + `com.apple.decmpfs`) is decoded
-//!   for compression types 1, 3, and 4 (uncompressed inline, zlib
-//!   inline, zlib in the resource fork); LZVN (7, 8) and LZFSE
-//!   (11, 12) return [`crate::Error::Unsupported`].
+//!   for compression types 1 and 9 (uncompressed inline), 3 and 4 (zlib,
+//!   inline and in the resource fork; `gzip` feature), 7 and 8 (LZVN,
+//!   what current macOS writes) and 11 and 12 (LZFSE; `lzfse` feature).
+//!   Other types return [`crate::Error::Unsupported`].
 //! * HFS+ name decomposition is a port of the macOS kernel's, on its own
 //!   Unicode 3.2 tables (see [`unicode`]).
 //!
@@ -1248,7 +1249,7 @@ impl HfsPlus {
     /// here; the reader then decodes one 64 KiB block at a time, straight
     /// into the caller's buffer when a read covers a whole block, so the
     /// file is never held in memory and seeks cost one block. The small
-    /// inline payloads (types 1 / 3) are inflated up front.
+    /// inline payloads (types 1 / 3 / 7 / 9 / 11) are decoded up front.
     fn open_decmpfs_reader<'a>(
         &self,
         dev: &'a mut dyn BlockDevice,
@@ -4479,15 +4480,6 @@ mod tests {
     /// and the resource-fork length.
     #[cfg(feature = "gzip")]
     fn decmpfs_type4_volume(blocks: &[(Vec<u8>, bool)]) -> (MemoryBackend, Vec<u8>, usize) {
-        let mut dev = crate::block::MemoryBackend::new(16 * 1024 * 1024);
-        let opts = writer::FormatOpts::default();
-        let mut hfs = HfsPlus::format(&mut dev, &opts).unwrap();
-
-        let mut empty = std::io::Cursor::new(Vec::<u8>::new());
-        let cnid = hfs
-            .create_file(&mut dev, "/big.bin", &mut empty, 0, 0o644, 0, 0, 0)
-            .unwrap();
-
         let plain: Vec<u8> = blocks.iter().flat_map(|(b, _)| b.clone()).collect();
         let encoded: Vec<Vec<u8>> = blocks
             .iter()
@@ -4528,8 +4520,22 @@ mod tests {
         rf.resize(data_offset as usize, 0);
         rf.extend_from_slice(&rdata);
 
-        // decmpfs xattr: header only (type 4 = data in resource fork).
-        let xattr = make_decmpfs_header(4, plain.len() as u64).to_vec();
+        let xattr = make_decmpfs_header(4, plain.len() as u64);
+        (decmpfs_volume(&xattr, &rf), plain, rf.len())
+    }
+
+    /// Build a volume holding `/big.bin`, an HFS-compressed file: empty
+    /// data fork, `UF_COMPRESSED`, `xattr` as its `com.apple.decmpfs`
+    /// attribute and `rf` (may be empty) as its resource fork.
+    fn decmpfs_volume(xattr: &[u8], rf: &[u8]) -> MemoryBackend {
+        let mut dev = crate::block::MemoryBackend::new(16 * 1024 * 1024);
+        let opts = writer::FormatOpts::default();
+        let mut hfs = HfsPlus::format(&mut dev, &opts).unwrap();
+
+        let mut empty = std::io::Cursor::new(Vec::<u8>::new());
+        let cnid = hfs
+            .create_file(&mut dev, "/big.bin", &mut empty, 0, 0o644, 0, 0, 0)
+            .unwrap();
 
         // Layout:
         //   - allocate blocks for the attributes B-tree (2 nodes)
@@ -4541,7 +4547,10 @@ mod tests {
         let rf_blocks = u32::try_from((rf.len() as u64).div_ceil(u64::from(block_size))).unwrap();
         let w = hfs.writer.get_mut().unwrap();
         let attr_start = w.allocate(attr_blocks).unwrap();
-        let rf_start = w.allocate(rf_blocks).unwrap();
+        let rf_start = match rf_blocks {
+            0 => 0,
+            n => w.allocate(n).unwrap(),
+        };
 
         // Attributes-file fork.
         let mut attr_fork = ForkData {
@@ -4577,12 +4586,98 @@ mod tests {
 
         // Write the synthesized attribute tree and resource-fork bytes
         // to the allocated blocks.
-        let attr_tree = synth_attributes_btree(node_size, cnid, &xattr);
+        let attr_tree = synth_attributes_btree(node_size, cnid, xattr);
         let attr_off = u64::from(attr_start) * u64::from(block_size);
         dev.write_at(attr_off, &attr_tree).unwrap();
-        let rf_off = u64::from(rf_start) * u64::from(block_size);
-        dev.write_at(rf_off, &rf).unwrap();
-        (dev, plain, rf.len())
+        if !rf.is_empty() {
+            let rf_off = u64::from(rf_start) * u64::from(block_size);
+            dev.write_at(rf_off, rf).unwrap();
+        }
+        dev
+    }
+
+    /// `/big.bin` of a [`decmpfs_volume`], read whole.
+    fn read_big(dev: &mut MemoryBackend) -> Result<Vec<u8>> {
+        let hfs = HfsPlus::open(dev)?;
+        let mut r = hfs.open_file_reader(dev, "/big.bin")?;
+        let mut got = Vec::new();
+        std::io::Read::read_to_end(&mut r, &mut got)?;
+        Ok(got)
+    }
+
+    /// Issue #96: the LZVN types macOS writes today read back — type 7
+    /// from the attribute, type 8 from the resource fork's offset table
+    /// (one block stored as is behind the 0x06 marker), with seeks.
+    #[test]
+    fn read_decmpfs_lzvn() {
+        use decmpfs::test_vectors::{header, lzvn_fork, lzvn_macos};
+        use std::io::{Read, Seek, SeekFrom};
+
+        let (plain, z) = lzvn_macos();
+        let xattr = [header(7, plain.len() as u64), z].concat();
+        assert_eq!(read_big(&mut decmpfs_volume(&xattr, &[])).unwrap(), plain);
+
+        // Type 9: the bytes themselves after a marker byte.
+        let xattr = [header(9, 5), b"\xccplain".to_vec()].concat();
+        assert_eq!(
+            read_big(&mut decmpfs_volume(&xattr, &[])).unwrap(),
+            b"plain"
+        );
+
+        let (plain, rf) = lzvn_fork();
+        let mut dev = decmpfs_volume(&header(8, plain.len() as u64), &rf);
+        assert!(read_big(&mut dev).unwrap() == plain);
+        let hfs = HfsPlus::open(&mut dev).unwrap();
+        let mut r = hfs.open_file_reader(&mut dev, "/big.bin").unwrap();
+        for pos in [131_000usize, 65_530, 0, plain.len() - 10] {
+            r.seek(SeekFrom::Start(pos as u64)).unwrap();
+            let want = (plain.len() - pos).min(300);
+            let mut b = vec![0u8; want];
+            r.read_exact(&mut b).unwrap();
+            assert!(b == plain[pos..pos + want], "at {pos}");
+        }
+
+        // A stream that stops short of the file's size is an error.
+        let xattr = [header(7, 4), b"\xe2ab\x06\0\0\0\0\0\0\0".to_vec()].concat();
+        assert!(matches!(
+            read_big(&mut decmpfs_volume(&xattr, &[])),
+            Err(crate::Error::InvalidImage(_))
+        ));
+        // So is a fork whose offset table points past its end.
+        let mut bad = rf.clone();
+        bad[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(read_big(&mut decmpfs_volume(&header(8, plain.len() as u64), &bad)).is_err());
+    }
+
+    /// Issue #96: the LZFSE types, 11 (inline) and 12 (resource fork).
+    /// With the `lzfse` feature they read back; without it they are
+    /// `Unsupported` and the error names the feature.
+    #[test]
+    fn read_decmpfs_lzfse_or_names_the_feature() {
+        use decmpfs::test_vectors::{LZFSE_MACOS, header, lzfse_macos_plain};
+
+        let check = |got: Result<Vec<u8>>, plain: &[u8]| {
+            if cfg!(feature = "lzfse") {
+                assert!(got.unwrap() == plain);
+            } else {
+                match got {
+                    Err(crate::Error::Unsupported(why)) => {
+                        assert!(why.contains("`lzfse`"), "{why}")
+                    }
+                    other => panic!("expected Unsupported, got {other:?}"),
+                }
+            }
+        };
+        let plain = lzfse_macos_plain();
+        let xattr = [header(11, plain.len() as u64), LZFSE_MACOS.to_vec()].concat();
+        check(read_big(&mut decmpfs_volume(&xattr, &[])), &plain);
+
+        #[cfg(feature = "lzfse")]
+        let (plain, rf) = decmpfs::test_vectors::lzfse_fork();
+        #[cfg(not(feature = "lzfse"))]
+        let rf = decmpfs::test_vectors::offset_fork(&[LZFSE_MACOS.to_vec()]);
+        let mut dev = decmpfs_volume(&header(12, plain.len() as u64), &rf);
+        check(read_big(&mut dev), &plain);
     }
 
     #[cfg(feature = "gzip")]
@@ -4714,54 +4809,14 @@ mod tests {
 
     #[test]
     fn read_decmpfs_unsupported_codec_errors_clearly() {
-        // A file marked UF_COMPRESSED whose xattr advertises an
-        // LZVN/LZFSE codec should produce a clear `Unsupported` error
-        // rather than data corruption. We exercise this with type 7
-        // (LZVN inline).
-        let mut dev = crate::block::MemoryBackend::new(8 * 1024 * 1024);
-        let opts = writer::FormatOpts::default();
-        let mut hfs = HfsPlus::format(&mut dev, &opts).unwrap();
-        let mut empty = std::io::Cursor::new(Vec::<u8>::new());
-        let cnid = hfs
-            .create_file(&mut dev, "/lzvn.bin", &mut empty, 0, 0o644, 0, 0, 0)
-            .unwrap();
-
-        // decmpfs header advertises type 7 (LZVN inline), but we ship
-        // no payload — the test only checks the codec dispatch path.
-        let xattr = make_decmpfs_header(7, 4).to_vec();
-
-        let block_size = hfs.volume_header.block_size;
-        let node_size = opts.node_size;
-        let attr_bytes_needed = (2 * node_size) as u64;
-        let attr_blocks = u32::try_from(attr_bytes_needed.div_ceil(u64::from(block_size))).unwrap();
-        let w = hfs.writer.get_mut().unwrap();
-        let attr_start = w.allocate(attr_blocks).unwrap();
-        let mut attr_fork = ForkData {
-            logical_size: attr_bytes_needed,
-            clump_size: node_size,
-            total_blocks: attr_blocks,
-            extents: Default::default(),
-        };
-        attr_fork.extents[0] = volume_header::ExtentDescriptor {
-            start_block: attr_start,
-            block_count: attr_blocks,
-        };
-        w.attributes_file = attr_fork;
-        hfs.volume_header.attributes_file = attr_fork;
-        {
-            let body = find_root_file_body_mut(w, "lzvn.bin");
-            body[41] |= decmpfs::UF_COMPRESSED;
-        }
-        hfs.flush(&mut dev).unwrap();
-        let attr_tree = synth_attributes_btree(node_size, cnid, &xattr);
-        let attr_off = u64::from(attr_start) * u64::from(block_size);
-        dev.write_at(attr_off, &attr_tree).unwrap();
-
-        let hfs = HfsPlus::open(&mut dev).unwrap();
-        let err = hfs.open_file_reader(&mut dev, "/lzvn.bin").err().unwrap();
+        // A file marked UF_COMPRESSED whose xattr advertises a codec
+        // there is no decoder for should produce a clear `Unsupported`
+        // error rather than data corruption. Type 13 is LZBITMAP.
+        let xattr = make_decmpfs_header(13, 4);
+        let err = read_big(&mut decmpfs_volume(&xattr, &[])).unwrap_err();
         assert!(
             matches!(err, crate::Error::Unsupported(_)),
-            "LZVN should surface as Unsupported, got {err:?}"
+            "an unknown codec should surface as Unsupported, got {err:?}"
         );
     }
 

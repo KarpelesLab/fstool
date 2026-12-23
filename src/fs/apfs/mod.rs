@@ -59,8 +59,9 @@
 //!   `com.apple.ResourceFork`), the latter up to 256 MiB per call.
 //!   Writing a dstream-backed xattr is refused.
 //! - **Compressed files** (`UF_COMPRESSED`, decmpfs) are decoded on read
-//!   for the stored and zlib types (1, 3, 4) through the HFS+ decmpfs
-//!   decoder; the LZVN / LZFSE types (7, 8, 11, 12) return
+//!   through the HFS+ decmpfs decoder: the stored types (1, 9), zlib (3,
+//!   4; `gzip` feature), LZVN (7, 8 — what current macOS writes) and
+//!   LZFSE (11, 12; `lzfse` feature). Other types return
 //!   `Error::Unsupported`. They cannot be opened for writing.
 //! - **No clones**.
 //! - **Fletcher-64 checksum is computed but not enforced** by default —
@@ -1207,21 +1208,11 @@ impl Apfs {
                 loaded: None,
             }))
         } else {
-            let tail = &attr[decmpfs::DecmpfsHeader::SIZE..];
-            // An inline payload is one deflate stream at best, and deflate
-            // cannot expand past 1032:1 — a header claiming more from a
-            // few bytes is malformed, not a reason to allocate.
-            let plausible = (tail.len() as u64).saturating_mul(1032).saturating_add(64);
-            if header.uncompressed_size > plausible {
-                return Err(crate::Error::InvalidImage(format!(
-                    "apfs: {path:?} decmpfs claims {} bytes from a {}-byte inline payload",
-                    header.uncompressed_size,
-                    tail.len()
-                )));
-            }
+            // `decompress_inline` refuses an uncompressed size the payload
+            // could not decode to before it allocates for it.
             ReaderBody::Memory(decmpfs::decompress_inline(
                 ctype,
-                tail,
+                &attr[decmpfs::DecmpfsHeader::SIZE..],
                 header.uncompressed_size,
             )?)
         };
@@ -4784,10 +4775,14 @@ mod tests {
                 volume_with_xattrs(Some(4), &[("com.apple.decmpfs", TestXattr::Embedded(x))]);
             read_c(&mut dev, &mut apfs)
         };
-        // LZVN inline: no decoder.
-        let mut x = decmpfs_header(7, 4);
+        // A type with no decoder.
+        let mut x = decmpfs_header(13, 4);
         x.extend_from_slice(&[0u8; 4]);
         assert!(matches!(read(&x), Err(crate::Error::Unsupported(_))));
+        // An LZVN stream that stops short of the file's size.
+        let mut x = decmpfs_header(7, 4);
+        x.extend_from_slice(b"\xe2ab\x06\0\0\0\0\0\0\0");
+        assert!(matches!(read(&x), Err(crate::Error::InvalidImage(_))));
         // "cmpf" is not the on-disk magic.
         let mut x = decmpfs_header(1, 4);
         x[0..4].copy_from_slice(b"cmpf");
@@ -4808,6 +4803,117 @@ mod tests {
             read(&decmpfs_header(4, 4)),
             Err(crate::Error::InvalidImage(_))
         ));
+    }
+
+    /// Issue #96: the LZVN types, which are what macOS writes today.
+    /// Type 7 keeps the stream in the `com.apple.decmpfs` xattr, type 8
+    /// in `com.apple.ResourceFork` behind a table of block offsets — one
+    /// block here stored as is behind the 0x06 marker. Both used to be
+    /// `Unsupported`.
+    #[test]
+    fn decmpfs_lzvn_reads_back_and_seeks() {
+        use crate::fs::Filesystem;
+        use decmpfs::test_vectors::{lzvn_fork, lzvn_macos};
+        use std::io::{Read, Seek, SeekFrom};
+
+        let (plain, z) = lzvn_macos();
+        let mut x = decmpfs_header(7, plain.len() as u64);
+        x.extend_from_slice(&z);
+        let (mut dev, mut apfs) = volume_with_xattrs(
+            Some(plain.len() as u64),
+            &[("com.apple.decmpfs", TestXattr::Embedded(&x))],
+        );
+        assert_eq!(read_c(&mut dev, &mut apfs).unwrap(), plain);
+
+        // Type 9: the bytes themselves after a marker byte.
+        let mut x = decmpfs_header(9, 5);
+        x.extend_from_slice(b"\xccplain");
+        let (mut dev, mut apfs) =
+            volume_with_xattrs(Some(5), &[("com.apple.decmpfs", TestXattr::Embedded(&x))]);
+        assert_eq!(read_c(&mut dev, &mut apfs).unwrap(), b"plain");
+
+        let (plain, rf) = lzvn_fork();
+        assert!(rf.len() > 2 * 65536, "fork must need a data stream");
+        let hdr = decmpfs_header(8, plain.len() as u64);
+        let (mut dev, mut apfs) = volume_with_xattrs(
+            Some(plain.len() as u64),
+            &[
+                ("com.apple.decmpfs", TestXattr::Embedded(&hdr)),
+                (
+                    "com.apple.ResourceFork",
+                    TestXattr::Stream(&rf, rf.len() as u64),
+                ),
+            ],
+        );
+        assert!(read_c(&mut dev, &mut apfs).unwrap() == plain);
+        let mut h = apfs
+            .open_file_ro(&mut dev, std::path::Path::new("/c"))
+            .unwrap();
+        assert_eq!(h.len(), plain.len() as u64);
+        for pos in [131_000u64, 65_530, 0, plain.len() as u64 - 10] {
+            h.seek(SeekFrom::Start(pos)).unwrap();
+            let want = (plain.len() as u64 - pos).min(300) as usize;
+            let mut b = vec![0u8; want];
+            h.read_exact(&mut b).unwrap();
+            assert!(b == plain[pos as usize..pos as usize + want], "at {pos}");
+        }
+        drop(h);
+
+        // A fork cut inside its offset table is an error.
+        let (mut dev, mut apfs) = volume_with_xattrs(
+            Some(plain.len() as u64),
+            &[
+                ("com.apple.decmpfs", TestXattr::Embedded(&hdr)),
+                ("com.apple.ResourceFork", TestXattr::Embedded(&rf[..10])),
+            ],
+        );
+        assert!(read_c(&mut dev, &mut apfs).is_err());
+    }
+
+    /// Issue #96: the LZFSE types, 11 (inline) and 12 (resource fork).
+    /// With the `lzfse` feature they read back; without it they are
+    /// `Unsupported` and the error names the feature.
+    #[test]
+    fn decmpfs_lzfse_reads_back_or_names_the_feature() {
+        use decmpfs::test_vectors::{LZFSE_MACOS, lzfse_macos_plain};
+
+        let check = |got: Result<Vec<u8>>, plain: &[u8]| {
+            if cfg!(feature = "lzfse") {
+                assert!(got.unwrap() == plain);
+            } else {
+                match got {
+                    Err(crate::Error::Unsupported(why)) => {
+                        assert!(why.contains("`lzfse`"), "{why}")
+                    }
+                    other => panic!("expected Unsupported, got {other:?}"),
+                }
+            }
+        };
+        let plain = lzfse_macos_plain();
+        let mut x = decmpfs_header(11, plain.len() as u64);
+        x.extend_from_slice(&LZFSE_MACOS);
+        let (mut dev, mut apfs) = volume_with_xattrs(
+            Some(plain.len() as u64),
+            &[("com.apple.decmpfs", TestXattr::Embedded(&x))],
+        );
+        check(read_c(&mut dev, &mut apfs), &plain);
+
+        #[cfg(feature = "lzfse")]
+        let (plain, rf) = decmpfs::test_vectors::lzfse_fork();
+        #[cfg(not(feature = "lzfse"))]
+        let rf = decmpfs::test_vectors::offset_fork(&[LZFSE_MACOS.to_vec()]);
+        let hdr = decmpfs_header(12, plain.len() as u64);
+        let (mut dev, mut apfs) = volume_with_xattrs(
+            Some(plain.len() as u64),
+            &[
+                ("com.apple.decmpfs", TestXattr::Embedded(&hdr)),
+                (
+                    "com.apple.ResourceFork",
+                    TestXattr::Stream(&rf, rf.len() as u64),
+                ),
+            ],
+        );
+        check(read_c(&mut dev, &mut apfs), &plain);
     }
 
     /// A resource fork for decmpfs type 4: the 256-byte resource header,
