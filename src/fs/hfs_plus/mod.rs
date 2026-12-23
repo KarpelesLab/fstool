@@ -4276,10 +4276,11 @@ mod tests {
     //      decmpfs payload and returns logical bytes.
 
     /// Build the 16-byte decmpfs header for `compression_type` /
-    /// `uncompressed_size`. Magic is big-endian, the rest little-endian.
+    /// `uncompressed_size` as macOS writes it: little-endian throughout,
+    /// so the magic's bytes are "fpmc".
     fn make_decmpfs_header(compression_type: u32, uncompressed_size: u64) -> [u8; 16] {
         let mut hdr = [0u8; 16];
-        hdr[0..4].copy_from_slice(&decmpfs::DECMPFS_MAGIC.to_be_bytes());
+        hdr[0..4].copy_from_slice(&decmpfs::DECMPFS_MAGIC.to_le_bytes());
         hdr[4..8].copy_from_slice(&compression_type.to_le_bytes());
         hdr[8..16].copy_from_slice(&uncompressed_size.to_le_bytes());
         hdr

@@ -11,15 +11,15 @@
 //!
 //! ```text
 //! offset  size  field                 endianness
-//! 0       4     compression_magic     BE ("fpmc" = 0x66 0x70 0x6D 0x63)
+//! 0       4     compression_magic     LE (bytes "fpmc" = 0x66 0x70 0x6D 0x63)
 //! 4       4     compression_type      LE
 //! 8       8     uncompressed_size     LE
 //! 16      ...   optional inline data
 //! ```
 //!
-//! The magic spells "cmpf" big-endian; the rest of the struct is
-//! little-endian. Type field identifies the codec and where the data
-//! lives:
+//! The whole struct is little-endian, magic included: XNU defines
+//! `DECMPFS_MAGIC` as `0x636d7066` (`'cmpf'`), so the bytes on disk read
+//! "fpmc". Type field identifies the codec and where the data lives:
 //!
 //! | type | codec  | location           |
 //! |-----:|--------|--------------------|
@@ -66,7 +66,8 @@
 
 use crate::Result;
 
-/// "fpmc" — big-endian "cmpf" magic at the head of the decmpfs header.
+/// The decmpfs magic, `'cmpf'` as XNU's `DECMPFS_MAGIC` spells it. The
+/// header stores it little-endian, so the bytes on disk are "fpmc".
 pub const DECMPFS_MAGIC: u32 = 0x636d_7066;
 
 /// The `UF_COMPRESSED` bit in `HFSPlusBSDInfo.ownerFlags`, indicating
@@ -146,7 +147,8 @@ impl DecmpfsHeader {
                 "hfs+: decmpfs xattr shorter than 16-byte header".into(),
             ));
         }
-        let magic = u32::from_be_bytes(buf[0..4].try_into().unwrap());
+        // Little-endian like the fields after it: "fpmc" on disk.
+        let magic = u32::from_le_bytes(buf[0..4].try_into().unwrap());
         if magic != DECMPFS_MAGIC {
             return Err(crate::Error::InvalidImage(format!(
                 "hfs+: decmpfs bad magic {magic:#010x} (expected {DECMPFS_MAGIC:#010x})"
@@ -494,16 +496,33 @@ mod tests {
 
     #[test]
     fn header_decode_type_3() {
-        // Magic big-endian "cmpf" = 0x636d7066 -> bytes 0x63 6D 70 66
-        // when read big-endian. The header carries the magic at offset
-        // 0 in big-endian, followed by type+size little-endian.
+        // The header is little-endian throughout, magic included.
         let mut buf = [0u8; 16];
-        buf[0..4].copy_from_slice(&DECMPFS_MAGIC.to_be_bytes());
+        buf[0..4].copy_from_slice(&DECMPFS_MAGIC.to_le_bytes());
         buf[4..8].copy_from_slice(&3u32.to_le_bytes());
         buf[8..16].copy_from_slice(&1234u64.to_le_bytes());
         let h = DecmpfsHeader::decode(&buf).unwrap();
         assert_eq!(h.compression_type, CompressionType::ZlibAttr);
         assert_eq!(h.uncompressed_size, 1234);
+    }
+
+    /// Issue #95: macOS writes the magic little-endian, so a real
+    /// header starts with the bytes "fpmc". "cmpf" (the magic read
+    /// big-endian) is not something macOS writes and is rejected.
+    #[test]
+    fn header_decode_magic_is_fpmc_on_disk() {
+        let mut buf = b"fpmc".to_vec();
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&760u64.to_le_bytes());
+        let h = DecmpfsHeader::decode(&buf).unwrap();
+        assert_eq!(h.compression_type, CompressionType::ZlibAttr);
+        assert_eq!(h.uncompressed_size, 760);
+
+        buf[0..4].copy_from_slice(b"cmpf");
+        assert!(matches!(
+            DecmpfsHeader::decode(&buf),
+            Err(crate::Error::InvalidImage(_))
+        ));
     }
 
     #[test]
