@@ -69,6 +69,14 @@ const INLINE_DATA_XATTR: &str = "system.data";
 /// `system.data` xattr value takes over.
 const INLINE_DATA_IBLOCK_BYTES: usize = 60;
 
+/// Inode flag `EXT4_EA_INODE_FL`: the inode's data is the value of an
+/// extended attribute (`e_value_inum` names it).
+const EXT4_EA_INODE_FL: u32 = 0x0020_0000;
+
+/// The largest value an EA inode can hold, the kernel's
+/// `EXT4_XATTR_SIZE_MAX`.
+const EA_INODE_VALUE_MAX: u32 = 1 << 24;
+
 /// Hard cap on ext4 extent-tree depth. Real ext4 trees never exceed depth 5
 /// (the inline root plus on-disk index levels); a larger declared `eh_depth`
 /// is a forged image and would drive recursive descent/append to overflow
@@ -4147,6 +4155,8 @@ impl Ext {
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("ext: non-UTF-8 path".into()))?;
         let parent_ino = self.path_to_inode(dev, parent_str)?;
+        // An inline parent can be searched but not changed.
+        self.check_parent_dir(dev, parent_ino)?;
 
         // Locate the target entry in the parent directory: a names-only
         // lookup (HTree-routed on an indexed directory), not a full
@@ -4157,6 +4167,7 @@ impl Ext {
         let target = self.read_inode(dev, target_ino)?;
         let is_dir = target.mode & constants::S_IFMT == constants::S_IFDIR;
         if is_dir {
+            reject_inline_dir(&target, target_ino)?;
             let children = self.list_inode(dev, target_ino)?;
             let non_self = children
                 .iter()
@@ -4392,6 +4403,10 @@ impl Ext {
         new_name: &[u8],
     ) -> Result<()> {
         self.check_not_stale_after_replay()?;
+        // An inline directory can be searched but not changed: refuse
+        // before the new entry is added, not at the removal after it.
+        self.check_parent_dir(dev, old_parent_ino)?;
+        self.check_parent_dir(dev, new_parent_ino)?;
         // Look up the source (names only: no per-sibling inode reads).
         let target_ino = self
             .lookup_dir_entry(dev, old_parent_ino, old_name)?
@@ -5450,7 +5465,6 @@ impl Ext {
                 "ext: inode {ino} is not a directory"
             )));
         }
-        reject_inline_dir(&inode, ino)?;
         let bs = self.layout.block_size;
         // A forged directory inode can claim a multi-gigabyte `i_size`, making
         // the scan loop iterate billions of times (CPU DoS). A directory can
@@ -5464,6 +5478,17 @@ impl Ext {
             self.sb.feature_ro_compat & constants::feature::RO_COMPAT_METADATA_CSUM != 0;
         let indexed = inode.flags & constants::EXT4_INDEX_FL != 0;
         let mut itable = dirscan::InodeBlockCache::default();
+        if inode.flags & constants::EXT4_INLINE_DATA_FL != 0 {
+            // An inline directory stores neither `.` nor `..` as entries;
+            // list them first, where a directory block has them.
+            let inline = self.inline_dir(dev, ino, &inode)?;
+            out.push(self.listed_entry(dev, &mut itable, b".", ino));
+            out.push(self.listed_entry(dev, &mut itable, b"..", inline.parent));
+            for region in &inline.regions {
+                self.decode_directory_entries(region, with_filetype, dev, &mut itable, &mut out)?;
+            }
+            return Ok(out);
+        }
         self.for_each_dir_block(dev, &inode, n_blocks, |dev, n, block| {
             let data = dirent_area(block, indexed && n == 0, metadata_csum);
             self.decode_directory_entries(data, with_filetype, dev, &mut itable, &mut out)?;
@@ -5497,40 +5522,170 @@ impl Ext {
                 off += entry.rec_len;
                 continue;
             }
-            // A damaged entry — an inode number past the table, or an
-            // inode that cannot be read — is still listed, as `Unknown`,
-            // rather than failing the listing of every sibling with it
-            // (the kernel's readdir returns such names too). Opening it
-            // then reports the actual problem.
-            let child = if entry.inode > self.sb.inodes_count {
-                None
-            } else {
-                self.read_inode_cached(dev, entry.inode, itable).ok()
-            };
-            let (kind, size) = match child {
-                Some(child) => {
-                    let kind = kind_from_mode(child.mode);
-                    let size = if matches!(kind, crate::fs::EntryKind::Regular) {
-                        child.file_size()
-                    } else {
-                        0
-                    };
-                    (kind, size)
-                }
-                None => (crate::fs::EntryKind::Unknown, 0),
-            };
-            out.push(crate::fs::DirEntry {
-                name: String::from_utf8_lossy(entry.name).into_owned(),
-                inode: entry.inode,
-                kind,
-                size,
-            });
+            out.push(self.listed_entry(dev, itable, entry.name, entry.inode));
             if entry.rec_len == 0 {
                 break;
             }
             off += entry.rec_len;
         }
         Ok(())
+    }
+
+    /// The [`crate::fs::DirEntry`] for the name `name` of inode `inode`,
+    /// with the kind and size read from that inode.
+    fn listed_entry(
+        &self,
+        dev: &mut dyn BlockDevice,
+        itable: &mut dirscan::InodeBlockCache,
+        name: &[u8],
+        inode: u32,
+    ) -> crate::fs::DirEntry {
+        // A damaged entry — an inode number past the table, or an
+        // inode that cannot be read — is still listed, as `Unknown`,
+        // rather than failing the listing of every sibling with it
+        // (the kernel's readdir returns such names too). Opening it
+        // then reports the actual problem.
+        let child = if inode > self.sb.inodes_count {
+            None
+        } else {
+            self.read_inode_cached(dev, inode, itable).ok()
+        };
+        let (kind, size) = match child {
+            Some(child) => {
+                let kind = kind_from_mode(child.mode);
+                let size = if matches!(kind, crate::fs::EntryKind::Regular) {
+                    child.file_size()
+                } else {
+                    0
+                };
+                (kind, size)
+            }
+            None => (crate::fs::EntryKind::Unknown, 0),
+        };
+        crate::fs::DirEntry {
+            name: String::from_utf8_lossy(name).into_owned(),
+            inode,
+            kind,
+            size,
+        }
+    }
+
+    /// The parent and the entry regions of the inline directory `ino`
+    /// (`EXT4_INLINE_DATA_FL`): `i_block` holds the parent's inode number
+    /// in its first four bytes and entries in the other 56, and the
+    /// `system.data` attribute's value, when it has one, is a second
+    /// region of entries. Neither `.` nor `..` is stored as an entry.
+    ///
+    /// Each region must be a whole chain of entries, every `rec_len` and
+    /// name inside it, as the kernel leaves them; anything else is an
+    /// error, so the regions returned can be walked as directory blocks.
+    fn inline_dir(&self, dev: &mut dyn BlockDevice, ino: u32, inode: &Inode) -> Result<InlineDir> {
+        let body = extent::iblock_to_bytes(&inode.block);
+        let parent = u32::from_le_bytes(body[0..4].try_into().unwrap());
+        if parent == 0 || parent > self.sb.inodes_count {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: inline directory inode {ino} names parent inode {parent}, \
+                 which does not exist"
+            )));
+        }
+        let regions = [
+            body[INLINE_DIR_PARENT_BYTES..].to_vec(),
+            self.inline_data_tail(dev, ino)?.unwrap_or_default(),
+        ];
+        let with_filetype = self.has_filetype();
+        for region in &regions {
+            let mut off = 0usize;
+            while off < region.len() {
+                let Some(entry) = dir::decode_entry(&region[off..], with_filetype) else {
+                    return Err(crate::Error::InvalidImage(format!(
+                        "ext: inline directory inode {ino} has a malformed entry at \
+                         byte {off} of a {}-byte region",
+                        region.len()
+                    )));
+                };
+                off += entry.rec_len;
+            }
+        }
+        Ok(InlineDir { parent, regions })
+    }
+
+    /// The entries of the directory inode `ino` with each name as the
+    /// bytes on disk, which need not be UTF-8: [`Self::list_inode`] turns
+    /// names into `String`s lossily, so two such names can list alike
+    /// and neither can be spelled back exactly. A name from here goes to
+    /// [`Self::lookup_dir_entry`] as it is. `.` and `..` are included,
+    /// and no entry's inode is read.
+    pub fn list_inode_raw(&self, dev: &mut dyn BlockDevice, ino: u32) -> Result<Vec<RawDirEntry>> {
+        let inode = self.read_inode(dev, ino)?;
+        if inode.mode & constants::S_IFMT != constants::S_IFDIR {
+            return Err(crate::Error::InvalidArgument(format!(
+                "ext: inode {ino} is not a directory"
+            )));
+        }
+        let with_filetype = self.has_filetype();
+        let mut out = Vec::new();
+        if inode.flags & constants::EXT4_INLINE_DATA_FL != 0 {
+            let inline = self.inline_dir(dev, ino, &inode)?;
+            for (name, inode) in [(&b"."[..], ino), (&b".."[..], inline.parent)] {
+                out.push(RawDirEntry {
+                    name: name.to_vec(),
+                    inode,
+                });
+            }
+            for region in &inline.regions {
+                raw_dir_entries(region, with_filetype, &mut out);
+            }
+            return Ok(out);
+        }
+        // Same clamp as `list_inode`.
+        let bs = self.layout.block_size;
+        let device_blocks = self.sb.blocks_count as u64;
+        let n_blocks = (inode.size.div_ceil(bs) as u64).min(device_blocks) as u32;
+        let metadata_csum = self.has_metadata_csum();
+        let indexed = inode.flags & constants::EXT4_INDEX_FL != 0;
+        self.for_each_dir_block(dev, &inode, n_blocks, |_, n, block| {
+            let data = dirent_area(block, indexed && n == 0, metadata_csum);
+            raw_dir_entries(data, with_filetype, &mut out);
+            Ok(true)
+        })?;
+        Ok(out)
+    }
+
+    /// [`Self::lookup_dir_entry`] for one component of a path given as a
+    /// `&str`. A name that is not UTF-8 cannot be spelled in one; it is
+    /// listed with U+FFFD in place of each bad sequence
+    /// ([`Self::list_inode`]). So that every listed name can be opened,
+    /// a component that matches no entry exactly and contains U+FFFD
+    /// also matches the entry whose name lists as it, when there is
+    /// exactly one; several are an error rather than a guess.
+    fn lookup_component(
+        &self,
+        dev: &mut dyn BlockDevice,
+        dir_ino: u32,
+        comp: &str,
+    ) -> Result<Option<u32>> {
+        if let Some(ino) = self.lookup_dir_entry(dev, dir_ino, comp.as_bytes())? {
+            return Ok(Some(ino));
+        }
+        if !comp.contains(char::REPLACEMENT_CHARACTER) {
+            return Ok(None);
+        }
+        let entries = self.list_inode_raw(dev, dir_ino)?;
+        let mut hits = entries.iter().filter(|e| {
+            std::str::from_utf8(&e.name).is_err() && String::from_utf8_lossy(&e.name) == comp
+        });
+        match (hits.next(), hits.next()) {
+            (None, _) => Ok(None),
+            (Some(e), None) if e.inode <= self.sb.inodes_count => Ok(Some(e.inode)),
+            (Some(e), None) => Err(crate::Error::InvalidImage(format!(
+                "ext: directory entry references inode {} beyond inode count {}",
+                e.inode, self.sb.inodes_count
+            ))),
+            (Some(_), Some(_)) => Err(crate::Error::InvalidArgument(format!(
+                "ext: {comp:?} stands for more than one non-UTF-8 name in directory \
+                 {dir_ino}; use Ext::list_inode_raw and Ext::lookup_dir_entry"
+            ))),
+        }
     }
 
     /// Drop every cached path resolution ([`Self::path_cache`],
@@ -5608,11 +5763,9 @@ impl Ext {
         for i in done..ends.len() {
             let start = if i == 0 { 1 } else { ends[i - 1] + 1 };
             let comp = &key[start..ends[i]];
-            cur = self
-                .lookup_dir_entry(dev, cur, comp.as_bytes())?
-                .ok_or_else(|| {
-                    crate::Error::InvalidArgument(format!("ext: no such entry {comp:?} in path"))
-                })?;
+            cur = self.lookup_component(dev, cur, comp)?.ok_or_else(|| {
+                crate::Error::InvalidArgument(format!("ext: no such entry {comp:?} in path"))
+            })?;
             // Every component but the last is a directory the walk went
             // through; the leaf may be anything, so it isn't cached.
             if i + 1 < ends.len() {
@@ -5632,11 +5785,9 @@ impl Ext {
         }
         let mut cur = constants::INO_ROOT_DIR;
         for comp in path.split('/').filter(|c| !c.is_empty()) {
-            cur = self
-                .lookup_dir_entry(dev, cur, comp.as_bytes())?
-                .ok_or_else(|| {
-                    crate::Error::InvalidArgument(format!("ext: no such entry {comp:?} in path"))
-                })?;
+            cur = self.lookup_component(dev, cur, comp)?.ok_or_else(|| {
+                crate::Error::InvalidArgument(format!("ext: no such entry {comp:?} in path"))
+            })?;
         }
         Ok(cur)
     }
@@ -5663,7 +5814,21 @@ impl Ext {
                 "ext: inode {dir_ino} is not a directory"
             )));
         }
-        reject_inline_dir(&inode, dir_ino)?;
+        if inode.flags & constants::EXT4_INLINE_DATA_FL != 0 {
+            let inline = self.inline_dir(dev, dir_ino, &inode)?;
+            match name {
+                b"." => return Ok(Some(dir_ino)),
+                b".." => return Ok(Some(inline.parent)),
+                _ => {}
+            }
+            for region in &inline.regions {
+                let found = self.find_name_in_dir_block(region, self.has_filetype(), name)?;
+                if found.is_some() {
+                    return Ok(found);
+                }
+            }
+            return Ok(None);
+        }
         let bs = self.layout.block_size;
         // Same clamp as `list_inode`: a forged `i_size` must not send the
         // scan past the end of the volume.
@@ -5731,7 +5896,49 @@ impl Ext {
     /// first to match the kernel's ordering.
     ///
     /// The per-block CRC32C isn't validated here.
+    ///
+    /// A value kept in an EA inode (`ea_inode`) is read from that inode.
+    /// The call is all or nothing: an attribute whose name is not UTF-8,
+    /// or whose EA inode cannot be read, fails it, so that a caller
+    /// copying the attributes never drops one without knowing.
+    /// [`Self::read_xattrs_raw`] returns the others.
     pub fn read_xattrs(&self, dev: &mut dyn BlockDevice, ino: u32) -> Result<Vec<xattr::Xattr>> {
+        let mut out = Vec::new();
+        for x in self.stored_xattrs(dev, ino)? {
+            let name = x.utf8_name()?;
+            let value = self.xattr_value(dev, ino, x.value)?;
+            out.push(xattr::Xattr { name, value });
+        }
+        Ok(out)
+    }
+
+    /// [`Self::read_xattrs`] with each name as the bytes on disk (a name
+    /// need not be UTF-8) and each value read on its own: an attribute
+    /// whose value cannot be read (a damaged EA inode) carries that
+    /// error, and the others are returned with it. The call itself
+    /// fails only when the attribute block or the inode's attribute area
+    /// cannot be decoded.
+    pub fn read_xattrs_raw(
+        &self,
+        dev: &mut dyn BlockDevice,
+        ino: u32,
+    ) -> Result<Vec<xattr::RawXattr>> {
+        let mut out = Vec::new();
+        for x in self.stored_xattrs(dev, ino)? {
+            let name = x.full_name();
+            let value = self.xattr_value(dev, ino, x.value);
+            out.push(xattr::RawXattr { name, value });
+        }
+        Ok(out)
+    }
+
+    /// The attributes of `ino` as their entries store them: in-inode
+    /// ones first, then the external block's.
+    fn stored_xattrs(
+        &self,
+        dev: &mut dyn BlockDevice,
+        ino: u32,
+    ) -> Result<Vec<xattr::StoredXattr>> {
         let mut out = Vec::new();
         // Inline xattrs only exist when the on-disk inode is bigger than
         // the classic 128 bytes.
@@ -5743,16 +5950,81 @@ impl Ext {
             let bs = self.layout.block_size as usize;
             let mut block = vec![0u8; bs];
             dev.read_at(inode.file_acl as u64 * bs as u64, &mut block)?;
-            out.extend(xattr::decode_block(&block)?);
+            out.extend(xattr::decode_block_stored(&block)?);
         }
         Ok(out)
+    }
+
+    /// The value of one attribute of inode `owner`, fetched from its EA
+    /// inode when it is kept in one.
+    fn xattr_value(
+        &self,
+        dev: &mut dyn BlockDevice,
+        owner: u32,
+        value: xattr::StoredValue,
+    ) -> Result<Vec<u8>> {
+        use std::io::Read as _;
+        let (inum, size) = match value {
+            xattr::StoredValue::Here(value) => return Ok(value),
+            xattr::StoredValue::Inode { inum, size } => (inum, size),
+        };
+        let bad = |why: &str| {
+            crate::Error::InvalidImage(format!(
+                "ext: inode {owner} keeps an xattr value in EA inode {inum}: {why}"
+            ))
+        };
+        if self.sb.feature_incompat & constants::feature::INCOMPAT_EA_INODE == 0 {
+            return Err(bad("the volume does not have the ea_inode feature"));
+        }
+        if inum == 0 || inum > self.layout.inodes_count {
+            return Err(bad("no such inode"));
+        }
+        // The entry's size is untrusted and sizes the buffer below: it
+        // must be within the format's limit and be the EA inode's own.
+        if size > EA_INODE_VALUE_MAX {
+            return Err(bad("the value is larger than an xattr can be"));
+        }
+        let inode = self.read_inode(dev, inum)?;
+        if inode.mode & constants::S_IFMT != constants::S_IFREG
+            || inode.flags & EXT4_EA_INODE_FL == 0
+        {
+            return Err(bad("it is not an EA inode"));
+        }
+        if inode.file_size() != size as u64 {
+            return Err(bad("its size is not the value's"));
+        }
+        let mut value = vec![0u8; size as usize];
+        self.open_file_reader(dev, inum)?.read_exact(&mut value)?;
+        Ok(value)
+    }
+
+    /// The value of the `system.data` attribute of `ino`: what an
+    /// `EXT4_INLINE_DATA_FL` inode holds past its `i_block`. `None` when
+    /// the inode has no such attribute. Only this attribute is resolved,
+    /// so another one that cannot be read does not get in the way.
+    fn inline_data_tail(&self, dev: &mut dyn BlockDevice, ino: u32) -> Result<Option<Vec<u8>>> {
+        for x in self.stored_xattrs(dev, ino)? {
+            if x.full_name() == INLINE_DATA_XATTR.as_bytes() {
+                return match x.value {
+                    xattr::StoredValue::Here(value) => Ok(Some(value)),
+                    xattr::StoredValue::Inode { .. } => Err(crate::Error::InvalidImage(format!(
+                        "ext: inode {ino} keeps its inline data in an EA inode"
+                    ))),
+                };
+            }
+        }
+        Ok(None)
     }
 
     /// Read inline xattrs from the extended-inode area. `read_inode`
     /// only returns the 128-byte base struct, so this re-reads the full
     /// on-disk inode (`layout.inode_size` bytes) and walks anything past
     /// the standard fields + `i_extra_isize`.
-    fn read_inline_xattrs(&self, dev: &mut dyn BlockDevice, ino: u32) -> Result<Vec<xattr::Xattr>> {
+    fn read_inline_xattrs(
+        &self,
+        dev: &mut dyn BlockDevice,
+        ino: u32,
+    ) -> Result<Vec<xattr::StoredXattr>> {
         let (group, idx) = self.inode_location(ino);
         if group as usize >= self.layout.groups.len() {
             return Err(crate::Error::InvalidImage(format!(
@@ -5775,7 +6047,7 @@ impl Ext {
         if inline_start >= buf.len() {
             return Ok(Vec::new());
         }
-        xattr::decode_inline(&buf[inline_start..])
+        xattr::decode_inline_stored(&buf[inline_start..])
     }
 
     /// Attach the given extended attributes to a freshly-staged inode.
@@ -5858,6 +6130,15 @@ impl Ext {
             }
             return Ok(String::from_utf8_lossy(&bytes[..size]).into_owned());
         }
+        // An inline-data symlink keeps its target as an inline file keeps
+        // its body: the first 60 bytes in `i_block`, the rest in the
+        // `system.data` attribute. Up to 60 bytes it reads as a fast
+        // symlink above; past that it is not one, and `i_block` is not a
+        // block map either.
+        if inode.flags & constants::EXT4_INLINE_DATA_FL != 0 {
+            let body = self.inline_data_body(dev, ino, &inode)?;
+            return Ok(String::from_utf8_lossy(&body).into_owned());
+        }
         // Slow symlink: stored in data blocks, same as a regular file's body.
         // Spoof the mode bits so open_file_reader accepts it.
         let mut reg_inode = inode;
@@ -5936,12 +6217,7 @@ impl Ext {
         let head = (size as usize).min(INLINE_DATA_IBLOCK_BYTES);
         let mut body = iblock[..head].to_vec();
         if size as usize > head {
-            let tail = self
-                .read_xattrs(dev, ino)?
-                .into_iter()
-                .find(|x| x.name == INLINE_DATA_XATTR)
-                .map(|x| x.value)
-                .unwrap_or_default();
+            let tail = self.inline_data_tail(dev, ino)?.unwrap_or_default();
             let need = size as usize - head;
             if tail.len() < need {
                 return Err(crate::Error::InvalidImage(format!(
@@ -6135,15 +6411,60 @@ fn dirent_area(buf: &[u8], dx_root: bool, metadata_csum: bool) -> &[u8] {
 /// (after the parent's inode number) and the `system.data` attribute,
 /// not in blocks. Walked as a block map, its entry bytes would be read
 /// as block numbers, and an entry added would be written into whatever
-/// block they name. Such a directory is refused instead.
+/// block they name. Such a directory is read ([`Ext::inline_dir`]) but
+/// never changed: everything that would add, remove or rewrite one of
+/// its entries refuses it here.
 fn reject_inline_dir(inode: &Inode, ino: u32) -> Result<()> {
     if inode.flags & constants::EXT4_INLINE_DATA_FL != 0 {
         return Err(crate::Error::Unsupported(format!(
             "ext: directory inode {ino} keeps its entries inline (inline_data); \
-             inline directories are not supported"
+             changing an inline directory is not supported"
         )));
     }
     Ok(())
+}
+
+/// Bytes of an inline directory's `i_block` taken by the parent's inode
+/// number, before its first entry.
+const INLINE_DIR_PARENT_BYTES: usize = 4;
+
+/// An inline directory as [`Ext::inline_dir`] reads it.
+struct InlineDir {
+    /// The inode `..` names.
+    parent: u32,
+    /// The entry regions: the rest of `i_block`, then the `system.data`
+    /// value (empty when there is none). Each is a checked chain of
+    /// entries.
+    regions: [Vec<u8>; 2],
+}
+
+/// A directory entry with its name as the bytes on disk. See
+/// [`Ext::list_inode_raw`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RawDirEntry {
+    /// The name, which need not be UTF-8.
+    pub name: Vec<u8>,
+    /// The inode the entry names. Not checked against the inode count.
+    pub inode: u32,
+}
+
+/// Append the live entries of one directory block (or inline region) to
+/// `out`, skipping free slots as [`Ext::decode_directory_entries`] does.
+fn raw_dir_entries(bytes: &[u8], with_filetype: bool, out: &mut Vec<RawDirEntry>) {
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let Some(entry) = dir::decode_entry(&bytes[off..], with_filetype) else {
+            break;
+        };
+        if entry.inode != 0 && !entry.name.is_empty() {
+            out.push(RawDirEntry {
+                name: entry.name.to_vec(),
+                inode: entry.inode,
+            });
+        }
+        off += entry.rec_len;
+    }
 }
 
 /// Read the whole group descriptor table, `gdt_blocks` blocks, each from

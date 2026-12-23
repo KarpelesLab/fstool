@@ -6,6 +6,8 @@
 //! supported in this v1 — the block format covers ~1 KiB to 1 MiB of
 //! xattr payload, which fits virtually every real use case (SELinux
 //! labels, capabilities, POSIX ACLs, small user-namespace metadata).
+//! Both are read: [`super::Ext::read_xattrs`] decodes the inode body's
+//! attributes too, and fetches a value kept in an EA inode.
 //!
 //! Layout — one filesystem block:
 //!
@@ -226,6 +228,69 @@ pub fn encode_block(xattrs: &[Xattr], block_size: usize) -> Result<Vec<u8>> {
 /// `value_offs` is from the block start. Returns an empty vec if the
 /// magic isn't present (no inline xattrs).
 pub fn decode_inline(inline_area: &[u8]) -> Result<Vec<Xattr>> {
+    resolve_stored(decode_inline_stored(inline_area)?)
+}
+
+/// Decode an xattr block into a list of [`Xattr`]s. Validates the magic
+/// but does NOT validate the per-block CRC32C — the caller is expected
+/// to do that against the volume UUID + block number when
+/// `metadata_csum` is active.
+pub fn decode_block(block: &[u8]) -> Result<Vec<Xattr>> {
+    resolve_stored(decode_block_stored(block)?)
+}
+
+/// One attribute as its entry stores it: the name not yet checked for
+/// UTF-8, and a value kept in an EA inode not yet fetched.
+pub(crate) struct StoredXattr {
+    pub(crate) name_index: u8,
+    /// The name after its namespace prefix, as on disk.
+    pub(crate) suffix: Vec<u8>,
+    pub(crate) value: StoredValue,
+}
+
+/// Where a [`StoredXattr`]'s value is.
+pub(crate) enum StoredValue {
+    /// Next to the entry, in the block or the inode.
+    Here(Vec<u8>),
+    /// The data of inode `inum` (`e_value_inum`, with `ea_inode`),
+    /// `size` bytes of it.
+    Inode { inum: u32, size: u32 },
+}
+
+impl StoredXattr {
+    /// The full name, namespace prefix included, as bytes.
+    pub(crate) fn full_name(&self) -> Vec<u8> {
+        let mut name = rejoin_name(self.name_index, "").into_bytes();
+        // Indices 2 and 3 are full names with no suffix.
+        if !matches!(self.name_index, 2 | 3) {
+            name.extend_from_slice(&self.suffix);
+        }
+        name
+    }
+
+    /// The full name as a `String`; an error when it is not UTF-8.
+    pub(crate) fn utf8_name(&self) -> Result<String> {
+        let suffix = std::str::from_utf8(&self.suffix)
+            .map_err(|_| crate::Error::InvalidImage("ext: xattr name is not valid UTF-8".into()))?;
+        Ok(rejoin_name(self.name_index, suffix))
+    }
+}
+
+/// An extended attribute with its name as the bytes on disk, and a value
+/// that was read or failed on its own. See
+/// [`super::Ext::read_xattrs_raw`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct RawXattr {
+    /// The full name (`user.foo`), which need not be UTF-8.
+    pub name: Vec<u8>,
+    /// The value, or why this one attribute's value could not be read
+    /// (a value kept in an EA inode that is damaged).
+    pub value: Result<Vec<u8>>,
+}
+
+/// [`decode_inline`] without resolving names or EA-inode values.
+pub(crate) fn decode_inline_stored(inline_area: &[u8]) -> Result<Vec<StoredXattr>> {
     if inline_area.len() < 4 {
         return Ok(Vec::new());
     }
@@ -239,11 +304,8 @@ pub fn decode_inline(inline_area: &[u8]) -> Result<Vec<Xattr>> {
     decode_payload(payload, payload)
 }
 
-/// Decode an xattr block into a list of [`Xattr`]s. Validates the magic
-/// but does NOT validate the per-block CRC32C — the caller is expected
-/// to do that against the volume UUID + block number when
-/// `metadata_csum` is active.
-pub fn decode_block(block: &[u8]) -> Result<Vec<Xattr>> {
+/// [`decode_block`] without resolving names or EA-inode values.
+pub(crate) fn decode_block_stored(block: &[u8]) -> Result<Vec<StoredXattr>> {
     if block.len() < HEADER_SIZE {
         return Err(crate::Error::InvalidImage(
             "ext: xattr block shorter than header".into(),
@@ -260,9 +322,28 @@ pub fn decode_block(block: &[u8]) -> Result<Vec<Xattr>> {
     decode_payload(&block[HEADER_SIZE..], block)
 }
 
+/// The attributes of a decoded block or inode area as [`Xattr`]s, for a
+/// caller with no filesystem to fetch an EA-inode value from: such a
+/// value is an error, and so is a name that is not UTF-8.
+fn resolve_stored(stored: Vec<StoredXattr>) -> Result<Vec<Xattr>> {
+    stored
+        .into_iter()
+        .map(|x| {
+            let name = x.utf8_name();
+            let StoredValue::Here(value) = x.value else {
+                return Err(crate::Error::Unsupported(
+                    "ext: EA-inode xattr values are not supported".into(),
+                ));
+            };
+            Ok(Xattr { name: name?, value })
+        })
+        .collect()
+}
+
 /// Shared core: walk entries in `entries` (terminated by a zero-byte
-/// name_len) and resolve each entry's value via `value_base[value_offs..]`.
-fn decode_payload(entries: &[u8], value_base: &[u8]) -> Result<Vec<Xattr>> {
+/// name_len), checking that each lies inside `entries`, and take each
+/// value stored here from `value_base[value_offs..]`.
+fn decode_payload(entries: &[u8], value_base: &[u8]) -> Result<Vec<StoredXattr>> {
     let mut out = Vec::new();
     let mut pos = 0;
     while pos + ENTRY_HEADER_SIZE <= entries.len() {
@@ -273,29 +354,33 @@ fn decode_payload(entries: &[u8], value_base: &[u8]) -> Result<Vec<Xattr>> {
         let name_index = entries[pos + 1];
         let value_offs = u16::from_le_bytes(entries[pos + 2..pos + 4].try_into().unwrap()) as usize;
         let value_inum = u32::from_le_bytes(entries[pos + 4..pos + 8].try_into().unwrap());
-        let value_size =
-            u32::from_le_bytes(entries[pos + 8..pos + 12].try_into().unwrap()) as usize;
-        if value_inum != 0 {
-            return Err(crate::Error::Unsupported(
-                "ext: EA-inode xattr values are not supported".into(),
-            ));
-        }
+        let value_size = u32::from_le_bytes(entries[pos + 8..pos + 12].try_into().unwrap());
         if pos + ENTRY_HEADER_SIZE + name_len > entries.len() {
             return Err(crate::Error::InvalidImage(
                 "ext: xattr entry header runs past end of payload".into(),
             ));
         }
-        let name_bytes = &entries[pos + ENTRY_HEADER_SIZE..pos + ENTRY_HEADER_SIZE + name_len];
-        let suffix = std::str::from_utf8(name_bytes)
-            .map_err(|_| crate::Error::InvalidImage("ext: xattr name is not valid UTF-8".into()))?;
-        if value_offs + value_size > value_base.len() {
-            return Err(crate::Error::InvalidImage(
-                "ext: xattr value range out of bounds".into(),
-            ));
-        }
-        let value = value_base[value_offs..value_offs + value_size].to_vec();
-        out.push(Xattr {
-            name: rejoin_name(name_index, suffix),
+        let suffix = entries[pos + ENTRY_HEADER_SIZE..pos + ENTRY_HEADER_SIZE + name_len].to_vec();
+        let value = if value_inum != 0 {
+            StoredValue::Inode {
+                inum: value_inum,
+                size: value_size,
+            }
+        } else {
+            let value_size = value_size as usize;
+            if value_offs
+                .checked_add(value_size)
+                .is_none_or(|end| end > value_base.len())
+            {
+                return Err(crate::Error::InvalidImage(
+                    "ext: xattr value range out of bounds".into(),
+                ));
+            }
+            StoredValue::Here(value_base[value_offs..value_offs + value_size].to_vec())
+        };
+        out.push(StoredXattr {
+            name_index,
+            suffix,
             value,
         });
         pos += (ENTRY_HEADER_SIZE + name_len).next_multiple_of(PAD);

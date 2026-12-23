@@ -367,11 +367,37 @@ fn inline_data_oversized_claim_is_an_error_not_a_panic() {
     assert!(matches!(err, crate::Error::InvalidImage(_)), "{err:?}");
 }
 
+/// One directory entry `name` -> `ino` taking `rec_len` bytes, as a
+/// volume with `filetype` stores it.
+fn dirent(ino: u32, name: &[u8], rec_len: u16) -> Vec<u8> {
+    let mut e = vec![0u8; rec_len as usize];
+    e[0..4].copy_from_slice(&ino.to_le_bytes());
+    e[4..6].copy_from_slice(&rec_len.to_le_bytes());
+    e[6] = name.len() as u8;
+    e[7] = constants::DENT_REG;
+    e[8..8 + name.len()].copy_from_slice(name);
+    e
+}
+
+/// The `i_block` of an inline directory: the parent's inode number, then
+/// `entries` (at most 56 bytes of them).
+fn inline_dir_iblock(parent: u32, entries: &[u8]) -> [u8; 60] {
+    let mut body = [0u8; 60];
+    body[0..4].copy_from_slice(&parent.to_le_bytes());
+    body[4..4 + entries.len()].copy_from_slice(entries);
+    body
+}
+
+/// What an inline directory fixture holds: its `i_block`, and the value
+/// of its `system.data` attribute (the second region of entries). Built
+/// from the inode numbers of `/x` and `/t`.
+type InlineDirLayout = fn(u32, u32) -> ([u8; 60], Vec<u8>);
+
 /// A volume with a directory `/d` laid out inline, as Linux makes small
-/// directories on an `inline_data` volume, holding one entry `x`, the
-/// file `/x` it links to, and an ordinary directory `/other`. Returns
-/// the device and `/d`'s inode number.
-fn inline_dir_volume() -> (MemoryBackend, u32) {
+/// directories on an `inline_data` volume, the files `/x` and `/t` its
+/// entries link to, and an ordinary directory `/other`. Returns the
+/// device and `/d`'s inode number.
+fn inline_dir_volume_with(layout: InlineDirLayout) -> (MemoryBackend, u32) {
     let mut dev = MemoryBackend::new(64 * 1024 * 1024);
     let opts = FormatOpts {
         inline_data: true,
@@ -382,27 +408,38 @@ fn inline_dir_volume() -> (MemoryBackend, u32) {
     let dir = ext
         .add_dir_to(&mut dev, INO_ROOT_DIR, b"d", FileMeta::with_mode(0o755))
         .unwrap();
-    let child = add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"x", b"payload");
+    let x = add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"x", b"payload");
+    let t = add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"t", b"tail payload");
     ext.add_dir_to(&mut dev, INO_ROOT_DIR, b"other", FileMeta::with_mode(0o755))
         .unwrap();
     // Rewrite `d` the way an inline directory is laid out: the parent's
-    // inode number, then one entry `x` -> `child` filling the rest of
-    // the 60 bytes.
-    let mut body = [0u8; 60];
-    body[0..4].copy_from_slice(&INO_ROOT_DIR.to_le_bytes());
-    body[4..8].copy_from_slice(&child.to_le_bytes());
-    body[8..10].copy_from_slice(&56u16.to_le_bytes());
-    body[10] = 1;
-    body[11] = constants::DENT_REG;
-    body[12] = b'x';
+    // inode number and the first entries in `i_block`, the rest of the
+    // entries in the in-inode `system.data` attribute, `i_size` the two
+    // together, and no blocks.
+    let (body, tail) = layout(x, t);
+    let (idx, suffix) = super::xattr::name_index_and_suffix("system.data");
+    let area = ext.inode_tail_with_xattr(idx, suffix, &tail).unwrap();
+    ext.set_inode_tail(dir, area);
     ext.patch_inode(&mut dev, dir, |i| {
         i.flags = (i.flags & !constants::EXT4_EXTENTS_FL) | constants::EXT4_INLINE_DATA_FL;
         i.block = super::extent::bytes_to_iblock(&body);
-        i.size = 60;
+        i.size = (body.len() + tail.len()) as u32;
+        i.blocks_512 = 0;
     })
     .unwrap();
     ext.flush(&mut dev).unwrap();
     (dev, dir)
+}
+
+/// [`inline_dir_volume_with`] a well-formed `/d`: in `i_block`, `x` and
+/// then a free slot that still carries the name of a removed entry; in
+/// `system.data`, `tail-entry` (the file `/t`) and `y2` (`/x` again).
+fn inline_dir_volume() -> (MemoryBackend, u32) {
+    inline_dir_volume_with(|x, t| {
+        let head = [dirent(x, b"x", 12), dirent(0, b"gone", 44)].concat();
+        let tail = [dirent(t, b"tail-entry", 20), dirent(x, b"y2", 20)].concat();
+        (inline_dir_iblock(INO_ROOT_DIR, &head), tail)
+    })
 }
 
 fn assert_inline_dir_refusal(r: crate::Result<()>) {
@@ -413,13 +450,16 @@ fn assert_inline_dir_refusal(r: crate::Result<()>) {
 }
 
 /// A directory with `EXT4_INLINE_DATA_FL` keeps its parent's inode
-/// number and its entries in `i_block`. Listing it, looking a name up
-/// in it, adding or removing an entry, or moving it to another parent
-/// must be refused: walked as a block map, `i_block[0]` (the parent,
-/// inode 2) names block 2, which is not a directory block.
+/// number and its entries in `i_block`, and more entries in its
+/// `system.data` attribute. It listed empty when walked as a block map
+/// (`i_block[0]`, the parent, inode 2, names block 2, which is not a
+/// directory block), and was then refused outright. It must read like
+/// any directory: `.` and `..` first, then the entries of both regions,
+/// with lookups and paths through it resolving. Adding or removing an
+/// entry, or moving it to another parent, is still refused.
 #[test]
-fn inline_data_directory_is_refused_not_walked_as_a_block_map() {
-    use crate::fs::Filesystem;
+fn inline_data_directory_is_read_and_never_changed() {
+    use crate::fs::{EntryKind, Filesystem};
     use std::path::Path;
     let (mut dev, dir) = inline_dir_volume();
     let unsupported = assert_inline_dir_refusal;
@@ -427,9 +467,59 @@ fn inline_data_directory_is_refused_not_walked_as_a_block_map() {
     let mut block2 = vec![0u8; bs];
     dev.read_at(2 * bs as u64, &mut block2).unwrap();
     let mut re = Ext::open(&mut dev).unwrap();
-    unsupported(re.list(&mut dev, Path::new("/d")).map(drop));
-    unsupported(re.lookup_dir_entry(&mut dev, dir, b"x").map(drop));
-    unsupported(re.path_to_inode(&mut dev, "/d/x").map(drop));
+    let x = re.path_to_inode(&mut dev, "/x").unwrap();
+    let t = re.path_to_inode(&mut dev, "/t").unwrap();
+
+    let listed = re.list(&mut dev, Path::new("/d")).unwrap();
+    let got: Vec<(&str, u32, EntryKind, u64)> = listed
+        .iter()
+        .map(|e| (e.name.as_str(), e.inode, e.kind, e.size))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (".", dir, EntryKind::Dir, 0),
+            ("..", INO_ROOT_DIR, EntryKind::Dir, 0),
+            ("x", x, EntryKind::Regular, 7),
+            ("tail-entry", t, EntryKind::Regular, 12),
+            ("y2", x, EntryKind::Regular, 7),
+        ]
+    );
+    // A directory in blocks lists `.` and `..` the same way.
+    let other = re.list(&mut dev, Path::new("/other")).unwrap();
+    let names: Vec<&str> = other.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, [".", ".."]);
+    assert_eq!((other[0].kind, other[1].kind), (got[0].2, got[1].2));
+    let raw: Vec<(Vec<u8>, u32)> = re
+        .list_inode_raw(&mut dev, dir)
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.name, e.inode))
+        .collect();
+    let want: Vec<(Vec<u8>, u32)> = got.iter().map(|e| (e.0.as_bytes().to_vec(), e.1)).collect();
+    assert_eq!(raw, want);
+
+    for (name, want) in [
+        (&b"x"[..], Some(x)),
+        (b"tail-entry", Some(t)),
+        (b"y2", Some(x)),
+        (b".", Some(dir)),
+        (b"..", Some(INO_ROOT_DIR)),
+        // The free slot's stale name, and a name that was never there.
+        (b"gone", None),
+        (b"nope", None),
+    ] {
+        assert_eq!(re.lookup_dir_entry(&mut dev, dir, name).unwrap(), want);
+    }
+    assert_eq!(re.path_to_inode(&mut dev, "/d/x").unwrap(), x);
+    assert_eq!(re.path_to_inode(&mut dev, "/d/../d/./y2").unwrap(), x);
+    assert_eq!(
+        re.path_to_inode_cached(&mut dev, "/d/tail-entry").unwrap(),
+        t
+    );
+    assert!(re.path_to_inode(&mut dev, "/d/gone").is_err());
+    assert_eq!(read_path(&re, &mut dev, "/d/tail-entry"), b"tail payload");
+
     unsupported(re.create_file(
         &mut dev,
         Path::new("/d/new"),
@@ -448,9 +538,400 @@ fn inline_data_directory_is_refused_not_walked_as_a_block_map() {
     let mut after = vec![0u8; bs];
     dev.read_at(2 * bs as u64, &mut after).unwrap();
     assert!(after == block2, "block 2 was written as a directory block");
-    // The rest of the volume still reads.
+    // The volume reads as before, the inline directory included.
     let re = Ext::open(&mut dev).unwrap();
     assert_eq!(read_path(&re, &mut dev, "/x"), b"payload");
+    assert_eq!(read_path(&re, &mut dev, "/d/y2"), b"payload");
+}
+
+/// The entries of an inline directory are untrusted bytes: a `rec_len`
+/// or a name running past its region, a region that is not a whole
+/// chain of entries, or a parent that is no inode, is an error from
+/// every reader, not a panic and not a listing cut short.
+#[test]
+fn a_malformed_inline_directory_is_an_error() {
+    let cases: [(&str, InlineDirLayout); 9] = [
+        ("rec_len 0", |x, _| {
+            let mut e = dirent(x, b"x", 56);
+            e[4..6].copy_from_slice(&0u16.to_le_bytes());
+            (inline_dir_iblock(INO_ROOT_DIR, &e), Vec::new())
+        }),
+        ("rec_len below the header", |x, _| {
+            let mut e = dirent(x, b"x", 56);
+            e[4..6].copy_from_slice(&4u16.to_le_bytes());
+            (inline_dir_iblock(INO_ROOT_DIR, &e), Vec::new())
+        }),
+        ("rec_len past the region", |x, _| {
+            let mut e = dirent(x, b"x", 56);
+            e[4..6].copy_from_slice(&60u16.to_le_bytes());
+            (inline_dir_iblock(INO_ROOT_DIR, &e), Vec::new())
+        }),
+        ("a name longer than its entry", |x, _| {
+            let mut head = [dirent(x, b"x", 12), dirent(0, b"", 44)].concat();
+            head[6] = 200;
+            (inline_dir_iblock(INO_ROOT_DIR, &head), Vec::new())
+        }),
+        ("entries that stop short of the region", |x, _| {
+            let head = [dirent(x, b"x", 12), dirent(0, b"", 40)].concat();
+            (inline_dir_iblock(INO_ROOT_DIR, &head), Vec::new())
+        }),
+        ("a second region that is no entry", |x, _| {
+            let head = dirent(x, b"x", 56);
+            (inline_dir_iblock(INO_ROOT_DIR, &head), vec![0xFF; 10])
+        }),
+        ("a second region whose entry overruns it", |x, t| {
+            let head = dirent(x, b"x", 56);
+            let mut tail = dirent(t, b"tail-entry", 40);
+            tail[4..6].copy_from_slice(&64u16.to_le_bytes());
+            (inline_dir_iblock(INO_ROOT_DIR, &head), tail)
+        }),
+        ("parent inode 0", |x, _| {
+            (inline_dir_iblock(0, &dirent(x, b"x", 56)), Vec::new())
+        }),
+        ("a parent past the inode count", |x, _| {
+            (
+                inline_dir_iblock(u32::MAX, &dirent(x, b"x", 56)),
+                Vec::new(),
+            )
+        }),
+    ];
+    for (what, layout) in cases {
+        let (mut dev, dir) = inline_dir_volume_with(layout);
+        let ext = Ext::open(&mut dev).unwrap();
+        let results = [
+            ext.list_inode(&mut dev, dir).map(drop),
+            ext.list_inode_raw(&mut dev, dir).map(drop),
+            ext.lookup_dir_entry(&mut dev, dir, b"x").map(drop),
+            ext.lookup_dir_entry(&mut dev, dir, b"..").map(drop),
+            ext.path_to_inode(&mut dev, "/d/x").map(drop),
+        ];
+        for r in results {
+            assert!(
+                matches!(r, Err(crate::Error::InvalidImage(_))),
+                "{what}: {r:?}"
+            );
+        }
+    }
+}
+
+/// A volume with a symlink `/link` whose target is stored inline, as
+/// e2fsprogs stores one on an `inline_data` volume: the first 60 bytes in
+/// `i_block`, the rest in `system.data`, and `i_size` set to `claimed`.
+/// Returns the device and the symlink's inode number.
+fn inline_symlink_volume(target: &[u8], claimed: u32) -> (MemoryBackend, u32) {
+    let mut dev = MemoryBackend::new(64 * 1024 * 1024);
+    let opts = FormatOpts {
+        inline_data: true,
+        inode_size: 256,
+        ..ext4_opts()
+    };
+    let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+    let meta = FileMeta::with_mode(0o777);
+    let ino = ext
+        .add_symlink_to(&mut dev, INO_ROOT_DIR, b"link", b"short", meta)
+        .unwrap();
+    let head_len = target.len().min(60);
+    let mut head = [0u8; 60];
+    head[..head_len].copy_from_slice(&target[..head_len]);
+    let (idx, suffix) = super::xattr::name_index_and_suffix("system.data");
+    let area = ext
+        .inode_tail_with_xattr(idx, suffix, &target[head_len..])
+        .unwrap();
+    ext.set_inode_tail(ino, area);
+    ext.patch_inode(&mut dev, ino, |i| {
+        i.flags = (i.flags & !constants::EXT4_EXTENTS_FL) | constants::EXT4_INLINE_DATA_FL;
+        i.block = super::extent::bytes_to_iblock(&head);
+        i.size = claimed;
+        i.blocks_512 = 0;
+    })
+    .unwrap();
+    ext.flush(&mut dev).unwrap();
+    (dev, ino)
+}
+
+/// An inline-data symlink longer than 60 bytes is not a fast symlink
+/// (its size says so), and its `i_block` is the start of the target, not
+/// a block map: reading it that way failed far outside the device. The
+/// target is `i_block` followed by `system.data`, as for an inline file.
+#[test]
+fn inline_data_symlink_target_is_read_from_i_block_and_system_data() {
+    use crate::fs::Filesystem;
+    let long: Vec<u8> = (0..80u8).map(|i| b'a' + i % 26).collect();
+    let (mut dev, ino) = inline_symlink_volume(&long, 80);
+    let mut ext = Ext::open(&mut dev).unwrap();
+    let inode = ext.read_inode(&mut dev, ino).unwrap();
+    assert_ne!(inode.flags & constants::EXT4_INLINE_DATA_FL, 0);
+    let want = String::from_utf8(long.clone()).unwrap();
+    assert_eq!(ext.read_symlink_target(&mut dev, ino).unwrap(), want);
+    let via_path = ext
+        .read_symlink(&mut dev, std::path::Path::new("/link"))
+        .unwrap();
+    assert_eq!(via_path, std::path::PathBuf::from(&want));
+
+    // One that fits `i_block` reads the same way.
+    let (mut dev, ino) = inline_symlink_volume(b"some/short/target", 17);
+    let ext = Ext::open(&mut dev).unwrap();
+    assert_eq!(
+        ext.read_symlink_target(&mut dev, ino).unwrap(),
+        "some/short/target"
+    );
+
+    // A size the two locations do not hold is an error, not a read past
+    // them.
+    let (mut dev, ino) = inline_symlink_volume(&long, 100);
+    let ext = Ext::open(&mut dev).unwrap();
+    let err = ext.read_symlink_target(&mut dev, ino).unwrap_err();
+    assert!(matches!(err, crate::Error::InvalidImage(_)), "{err:?}");
+}
+
+/// Names that are not UTF-8 list with U+FFFD in place of the bad bytes,
+/// and a path spelled with that listed name found nothing. A listed name
+/// that stands for exactly one entry must resolve to it; one that stands
+/// for several is refused rather than guessed, and `list_inode_raw`
+/// gives the names as bytes for `lookup_dir_entry`.
+#[test]
+fn a_name_that_is_not_utf8_resolves_by_its_listed_form() {
+    use crate::fs::Filesystem;
+    use std::path::Path;
+    let mut dev = MemoryBackend::new(64 * 1024 * 1024);
+    let mut ext = Ext::format_with(&mut dev, &ext4_opts()).unwrap();
+    let exact = "lit\u{FFFD}".as_bytes();
+    let files: [(&[u8], &[u8]); 6] = [
+        (b"plain.txt", b"plain"),
+        (b"bad\xff\xfe.txt", b"one"),
+        (b"amb\xff", b"first"),
+        (b"amb\xfe", b"second"),
+        (exact, b"exact"),
+        (b"lit\xff", b"lossy"),
+    ];
+    for (name, body) in files {
+        add_file(&mut ext, &mut dev, INO_ROOT_DIR, name, body);
+    }
+    ext.flush(&mut dev).unwrap();
+    let mut ext = Ext::open(&mut dev).unwrap();
+
+    let listed = ext.list(&mut dev, Path::new("/")).unwrap();
+    let bad = listed.iter().find(|e| e.name.starts_with("bad")).unwrap();
+    assert_eq!(bad.name, "bad\u{FFFD}\u{FFFD}.txt");
+    let path = format!("/{}", bad.name);
+    assert_eq!(ext.path_to_inode(&mut dev, &path).unwrap(), bad.inode);
+    assert_eq!(
+        ext.path_to_inode_cached(&mut dev, &path).unwrap(),
+        bad.inode
+    );
+    assert_eq!(read_path(&ext, &mut dev, &path), b"one");
+    let mut via_trait = Vec::new();
+    ext.read_file(&mut dev, Path::new(&path))
+        .unwrap()
+        .read_to_end(&mut via_trait)
+        .unwrap();
+    assert_eq!(via_trait, b"one");
+
+    // An entry really named with U+FFFD wins over one that lists as it.
+    assert_eq!(read_path(&ext, &mut dev, "/lit\u{FFFD}"), b"exact");
+    // Two names list alike: neither is picked.
+    let err = ext.path_to_inode(&mut dev, "/amb\u{FFFD}").unwrap_err();
+    assert!(matches!(err, crate::Error::InvalidArgument(_)), "{err:?}");
+    assert!(err.to_string().contains("more than one"), "{err}");
+    // Nothing lists as this one.
+    assert!(ext.path_to_inode(&mut dev, "/none\u{FFFD}").is_err());
+
+    // The names as bytes reach every entry.
+    let raw = ext.list_inode_raw(&mut dev, INO_ROOT_DIR).unwrap();
+    for (name, body) in files {
+        let entry = raw.iter().find(|e| e.name == name).expect("listed raw");
+        let ino = ext
+            .lookup_dir_entry(&mut dev, INO_ROOT_DIR, name)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ino, entry.inode);
+        let mut got = Vec::new();
+        ext.open_file_reader(&mut dev, ino)
+            .unwrap()
+            .read_to_end(&mut got)
+            .unwrap();
+        assert_eq!(got, body);
+    }
+    assert_eq!(raw.len(), listed.len());
+}
+
+/// Byte offset in `block` of the xattr entry whose stored name is
+/// `suffix`.
+fn xattr_entry_offset(block: &[u8], suffix: &[u8]) -> usize {
+    use super::xattr::{ENTRY_HEADER_SIZE, HEADER_SIZE, PAD};
+    let mut pos = HEADER_SIZE;
+    loop {
+        let name_len = block[pos] as usize;
+        assert_ne!(name_len, 0, "no xattr entry {suffix:?}");
+        if &block[pos + ENTRY_HEADER_SIZE..pos + ENTRY_HEADER_SIZE + name_len] == suffix {
+            return pos;
+        }
+        pos += (ENTRY_HEADER_SIZE + name_len).next_multiple_of(PAD);
+    }
+}
+
+/// Edit the xattr block `block_nr` in place and stamp its checksum again.
+fn patch_xattr_block(ext: &Ext, dev: &mut MemoryBackend, block_nr: u64, f: impl FnOnce(&mut [u8])) {
+    let bs = ext.layout.block_size as u64;
+    let mut block = vec![0u8; bs as usize];
+    dev.read_at(block_nr * bs, &mut block).unwrap();
+    f(&mut block);
+    if ext.has_metadata_csum() {
+        super::xattr::stamp_checksum(&mut block, ext.csum_seed(), block_nr);
+    }
+    dev.write_at(block_nr * bs, &block).unwrap();
+}
+
+/// The value the `user.big` attribute of [`ea_inode_volume`] has.
+fn ea_value() -> Vec<u8> {
+    (0..5000u32).map(|i| (i % 251) as u8).collect()
+}
+
+/// An edit of [`ea_inode_volume`]'s xattr block, given the block and the
+/// offsets of its `user.big` and `user.small` entries.
+type XattrBlockEdit = fn(&mut [u8], usize, usize);
+
+/// An `ea_inode` volume with a file `/f` carrying two attributes in an
+/// xattr block: `user.big`, whose 5000-byte value is the data of an EA
+/// inode (`e_value_inum`), and `user.small`, stored in the block. `edit`
+/// then changes the xattr block, given the offsets of the two entries.
+/// Returns the device and the inode numbers of `/f` and the EA inode.
+fn ea_inode_volume(edit: XattrBlockEdit) -> (MemoryBackend, u32, u32) {
+    use super::xattr::Xattr;
+    let mut dev = MemoryBackend::new(64 * 1024 * 1024);
+    let mut ext = Ext::format_with(&mut dev, &ext4_opts()).unwrap();
+    ext.sb.feature_incompat |= constants::feature::INCOMPAT_EA_INODE;
+    let f = add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"f", b"body");
+    let attrs = [
+        Xattr::new("user.big", b"placeholder".to_vec()),
+        Xattr::new("user.small", b"s".to_vec()),
+    ];
+    ext.set_xattrs(&mut dev, f, &attrs).unwrap();
+    let value = ea_value();
+    let ea = add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"ea", &value);
+    ext.patch_inode(&mut dev, ea, |i| i.flags |= super::EXT4_EA_INODE_FL)
+        .unwrap();
+    let acl = ext.read_inode(&mut dev, f).unwrap().file_acl as u64;
+    patch_xattr_block(&ext, &mut dev, acl, |block| {
+        let big = xattr_entry_offset(block, b"big");
+        let small = xattr_entry_offset(block, b"small");
+        // e_value_offs = 0, e_value_inum, e_value_size.
+        block[big + 2..big + 4].copy_from_slice(&0u16.to_le_bytes());
+        block[big + 4..big + 8].copy_from_slice(&ea.to_le_bytes());
+        block[big + 8..big + 12].copy_from_slice(&(value.len() as u32).to_le_bytes());
+        edit(block, big, small);
+    });
+    ext.flush(&mut dev).unwrap();
+    (dev, f, ea)
+}
+
+/// An attribute value kept in an EA inode failed the whole read with
+/// `Unsupported`. It is the data of the inode the entry names, and reads
+/// as such, through `read_xattrs` and the `Filesystem` listing alike.
+#[test]
+fn an_xattr_value_in_an_ea_inode_is_read() {
+    use crate::fs::Filesystem;
+    let (mut dev, f, _) = ea_inode_volume(|_, _, _| {});
+    let mut ext = Ext::open(&mut dev).unwrap();
+    let got = ext.read_xattrs(&mut dev, f).unwrap();
+    let got: Vec<(&str, &[u8])> = got
+        .iter()
+        .map(|x| (x.name.as_str(), &x.value[..]))
+        .collect();
+    assert_eq!(got, [("user.big", &ea_value()[..]), ("user.small", b"s")]);
+    let listed = ext
+        .list_xattrs(&mut dev, std::path::Path::new("/f"))
+        .unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].value, ea_value());
+}
+
+/// An EA-inode value that cannot be read fails `read_xattrs` (a copy
+/// must not drop an attribute unnoticed), but it is that attribute's
+/// error alone: `read_xattrs_raw` returns the others with it. The
+/// entry's inode number and size are untrusted: neither may send the
+/// read to a file that is no EA inode, or size a buffer.
+#[test]
+fn an_unreadable_ea_inode_value_fails_only_its_own_attribute() {
+    let cases: [(&str, XattrBlockEdit); 5] = [
+        ("an inode that is not an EA inode", |b, big, _| {
+            b[big + 4..big + 8].copy_from_slice(&INO_ROOT_DIR.to_le_bytes())
+        }),
+        ("an inode past the inode count", |b, big, _| {
+            b[big + 4..big + 8].copy_from_slice(&u32::MAX.to_le_bytes())
+        }),
+        ("a size that is not the EA inode's", |b, big, _| {
+            b[big + 8..big + 12].copy_from_slice(&4999u32.to_le_bytes())
+        }),
+        ("a size no attribute can have", |b, big, _| {
+            b[big + 8..big + 12].copy_from_slice(&u32::MAX.to_le_bytes())
+        }),
+        ("a volume without ea_inode", |_, _, _| {}),
+    ];
+    for (what, edit) in cases {
+        let (mut dev, f, _) = ea_inode_volume(edit);
+        let mut ext = Ext::open(&mut dev).unwrap();
+        if what == "a volume without ea_inode" {
+            ext.sb.feature_incompat &= !constants::feature::INCOMPAT_EA_INODE;
+        }
+        let err = ext.read_xattrs(&mut dev, f).unwrap_err();
+        assert!(
+            matches!(err, crate::Error::InvalidImage(_)),
+            "{what}: {err:?}"
+        );
+        let raw = ext.read_xattrs_raw(&mut dev, f).unwrap();
+        assert_eq!(raw.len(), 2, "{what}");
+        assert_eq!(raw[0].name, b"user.big", "{what}");
+        assert!(raw[0].value.is_err(), "{what}: {:?}", raw[0].value);
+        assert_eq!(raw[1].name, b"user.small", "{what}");
+        assert_eq!(raw[1].value.as_deref().unwrap(), b"s", "{what}");
+    }
+}
+
+/// An attribute name that is not UTF-8 cannot be an [`Xattr`] name, so
+/// `read_xattrs` still refuses the inode; `read_xattrs_raw` returns every
+/// attribute, that one with its name as bytes.
+#[test]
+fn an_xattr_name_that_is_not_utf8_is_returned_as_bytes() {
+    let (mut dev, f, _) = ea_inode_volume(|b, _, small| {
+        b[small + 17] = 0xFF;
+    });
+    let ext = Ext::open(&mut dev).unwrap();
+    let err = ext.read_xattrs(&mut dev, f).unwrap_err();
+    assert!(matches!(err, crate::Error::InvalidImage(_)), "{err:?}");
+    let raw = ext.read_xattrs_raw(&mut dev, f).unwrap();
+    assert_eq!(raw[0].name, b"user.big");
+    assert_eq!(raw[0].value.as_deref().unwrap(), ea_value());
+    assert_eq!(raw[1].name, b"user.s\xFFall");
+    assert_eq!(raw[1].value.as_deref().unwrap(), b"s");
+}
+
+/// Inline data is found by its own attribute, `system.data`: another
+/// attribute of the inode that cannot be read does not make the inline
+/// body unreadable with it.
+#[test]
+fn inline_data_reads_past_an_unreadable_attribute() {
+    use super::xattr::Xattr;
+    let long: Vec<u8> = (0..80u8).map(|i| b'a' + i % 26).collect();
+    let (mut dev, ino) = inline_symlink_volume(&long, 80);
+    let mut ext = Ext::open(&mut dev).unwrap();
+    // An external xattr block whose one value is in an EA inode that
+    // does not exist.
+    ext.ensure_inode_staged(&mut dev, ino).unwrap();
+    let attrs = [Xattr::new("user.big", b"placeholder".to_vec())];
+    ext.set_xattrs(&mut dev, ino, &attrs).unwrap();
+    let acl = ext.read_inode(&mut dev, ino).unwrap().file_acl as u64;
+    patch_xattr_block(&ext, &mut dev, acl, |block| {
+        let big = xattr_entry_offset(block, b"big");
+        block[big + 4..big + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+    });
+    ext.flush(&mut dev).unwrap();
+    let ext = Ext::open(&mut dev).unwrap();
+    assert!(ext.read_xattrs(&mut dev, ino).is_err());
+    assert_eq!(
+        ext.read_symlink_target(&mut dev, ino).unwrap().as_bytes(),
+        long
+    );
 }
 
 /// An operation on an inline directory is refused before it allocates or
@@ -464,7 +945,7 @@ fn a_refused_change_to_an_inline_directory_leaves_nothing_behind() {
     fn meta() -> FileMeta {
         FileMeta::with_mode(0o644)
     }
-    let ops: [(&str, Op); 12] = [
+    let ops: [(&str, Op); 15] = [
         ("create a file stored inline", |e, d, _| {
             e.create_file(d, Path::new("/d/n"), FileSource::Zero(10), meta())
         }),
@@ -497,6 +978,15 @@ fn a_refused_change_to_an_inline_directory_leaves_nothing_behind() {
         }),
         ("move a file out of it", |e, d, _| {
             Filesystem::rename(e, d, Path::new("/d/x"), Path::new("/n"))
+        }),
+        ("rename a file within it", |e, d, _| {
+            Filesystem::rename(e, d, Path::new("/d/x"), Path::new("/d/z"))
+        }),
+        ("remove a file from it", |e, d, _| {
+            e.remove(d, Path::new("/d/x"))
+        }),
+        ("move it to another parent", |e, d, _| {
+            Filesystem::rename(e, d, Path::new("/d"), Path::new("/other/d"))
         }),
         ("remove it", |e, d, _| e.remove(d, Path::new("/d"))),
     ];
