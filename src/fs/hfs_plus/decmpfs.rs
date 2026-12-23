@@ -185,7 +185,21 @@ pub fn decompress_inline(
             }
             Ok(tail.to_vec())
         }
-        CompressionType::ZlibAttr => decompress_zlib_block(tail, expected_len as usize),
+        CompressionType::ZlibAttr => {
+            // As with a resource-fork block, a payload that would not
+            // shrink is stored verbatim behind a 0xFF byte (which no zlib
+            // header can start with).
+            if let [0xFF, raw @ ..] = tail {
+                if raw.len() as u64 != expected_len {
+                    return Err(crate::Error::InvalidImage(format!(
+                        "hfs+: decmpfs type 3 raw payload is {} bytes but header says {expected_len}",
+                        raw.len()
+                    )));
+                }
+                return Ok(raw.to_vec());
+            }
+            decompress_zlib_block(tail, expected_len as usize)
+        }
         CompressionType::Unknown(t) => Err(crate::Error::Unsupported(format!(
             "hfs+: decmpfs unknown compression type {t}"
         ))),
@@ -554,6 +568,17 @@ mod tests {
         let out =
             decompress_inline(CompressionType::Uncompressed, &plain, plain.len() as u64).unwrap();
         assert_eq!(out, plain);
+    }
+
+    /// A type 3 payload that starts with 0xFF is the file's bytes stored
+    /// verbatim — what macOS writes for a small file zlib cannot shrink.
+    #[test]
+    fn inline_zlib_raw_marker_pass_through() {
+        let mut tail = vec![0xFF];
+        tail.extend_from_slice(b"\x00\x01incompressible");
+        let out = decompress_inline(CompressionType::ZlibAttr, &tail, 16).unwrap();
+        assert_eq!(out, b"\x00\x01incompressible");
+        assert!(decompress_inline(CompressionType::ZlibAttr, &tail, 15).is_err());
     }
 
     #[test]

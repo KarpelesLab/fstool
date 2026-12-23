@@ -51,11 +51,15 @@
 //!   detected via `APFS_INCOMPAT_SEALED_VOLUME` and refused.
 //! - **No FusionDrive tiering** (the secondary `nx_efi_jumpstart`
 //!   structures, tier-2 omap, etc.).
-//! - **Xattrs:** embedded xattrs are surfaced by
-//!   [`Apfs::read_xattrs`]. Dstream-backed xattrs (`XATTR_DATA_STREAM`)
-//!   are silently skipped on read and refused on write.
-//! - **No resource forks or clones**. Opening the contents of a
-//!   compressed file (`UF_COMPRESSED`) returns `Error::Unsupported`.
+//! - **Xattrs:** [`Apfs::read_xattrs`] surfaces embedded xattrs and
+//!   dstream-backed ones (`XATTR_DATA_STREAM`, e.g. a large
+//!   `com.apple.ResourceFork`), the latter up to 256 MiB per call.
+//!   Writing a dstream-backed xattr is refused.
+//! - **Compressed files** (`UF_COMPRESSED`, decmpfs) are decoded on read
+//!   for the stored and zlib types (1, 3, 4) through the HFS+ decmpfs
+//!   decoder; the LZVN / LZFSE types (7, 8, 11, 12) return
+//!   `Error::Unsupported`. They cannot be opened for writing.
+//! - **No clones**.
 //! - **Fletcher-64 checksum is computed but not enforced** by default —
 //!   we accept blocks whose checksum fails and emit no warnings, because
 //!   real images often disagree with the spec in subtle ways and we'd
@@ -86,6 +90,16 @@ pub mod write;
 
 use crate::Result;
 use crate::block::BlockDevice;
+
+// decmpfs is the same on APFS as on HFS+, so the decoder is shared. It
+// lives with HFS+; a build with `apfs` but without `hfs-plus` compiles
+// the same file here instead of going without compressed-file reads.
+#[cfg(feature = "hfs-plus")]
+use crate::fs::hfs_plus::decmpfs;
+#[cfg(not(feature = "hfs-plus"))]
+#[allow(dead_code)]
+#[path = "../hfs_plus/decmpfs.rs"]
+mod decmpfs;
 
 use fstree::{DrecKeyLayout, FsKeyTarget, FsTreeCtx, RangeScan};
 use jrec::{
@@ -945,28 +959,60 @@ impl Apfs {
     /// `(parent_oid, APFS_TYPE_XATTR, name)`; this walks that prefix
     /// range and returns each `(name → value)` pair as a `HashMap`.
     ///
-    /// Only embedded (`XATTR_DATA_EMBEDDED`) xattrs are returned;
-    /// dstream-backed xattrs (`XATTR_DATA_STREAM`) are silently skipped
-    /// because the writer never emits them and our reader doesn't yet
-    /// resolve the secondary dstream object. Callers that need
-    /// large-xattr support should run their own scan via the lower-level
-    /// `fstree::RangeScan` API.
+    /// Embedded (`XATTR_DATA_EMBEDDED`) values come straight from the
+    /// record. Dstream-backed values (`XATTR_DATA_STREAM`, used when a
+    /// value is too large to embed — typically `com.apple.ResourceFork`)
+    /// are read from the attribute's own data stream. A stream must be
+    /// fully backed by extents inside the device, and one call reads at
+    /// most 256 MiB of stream data: past that it returns
+    /// `Error::Unsupported` rather than dropping the attribute.
     pub fn read_xattrs(
         &self,
         dev: &mut dyn BlockDevice,
         path: &str,
     ) -> Result<std::collections::HashMap<String, Vec<u8>>> {
         let target_oid = self.resolve_path_to_oid(dev, path)?;
+        let mut out = std::collections::HashMap::new();
+        // Shared by every stream of this inode: a crafted inode can hang
+        // many attributes on the same blocks.
+        let mut budget = MAX_XATTR_STREAM_BYTES;
+        for (name, x) in self.scan_xattrs(dev, target_oid)? {
+            let value = match x {
+                XattrRef::Embedded(v) => v,
+                XattrRef::Stream { obj_id, size } => {
+                    // Validate first, so a stream the image cannot hold is
+                    // reported as malformed rather than as merely too big.
+                    let stream = self.open_xattr_stream(dev, obj_id, size, &name)?;
+                    if size > budget {
+                        return Err(crate::Error::Unsupported(format!(
+                            "apfs: xattr {name:?} of {path:?} is a {size}-byte data stream; \
+                             read_xattrs reads at most {MAX_XATTR_STREAM_BYTES} bytes of \
+                             stream-backed attributes per file"
+                        )));
+                    }
+                    budget -= size;
+                    stream.read_all(dev, self.block_size)?
+                }
+            };
+            out.insert(name, value);
+        }
+        Ok(out)
+    }
+
+    /// Walk the `(oid, APFS_TYPE_XATTR)` records of an inode and return
+    /// each attribute's name with either its embedded value or a
+    /// reference to the data stream that holds it.
+    fn scan_xattrs(&self, dev: &mut dyn BlockDevice, oid: u64) -> Result<Vec<(String, XattrRef)>> {
         let rs = self.read_state()?;
         let target = FsKeyTarget {
-            oid: target_oid,
+            oid,
             kind: APFS_TYPE_XATTR,
             tail: &[],
             drec_layout: rs.drec_layout,
         };
         let block_size = self.block_size;
         let mut ctx = rs.fs_ctx.borrow_mut();
-        let mut out = std::collections::HashMap::new();
+        let mut out = Vec::new();
         let mut scan = RangeScan::start(&rs.fsroot_block, &target, &mut ctx, &mut |paddr, buf| {
             read_at_paddr(dev, paddr, block_size, buf)
         })?;
@@ -990,18 +1036,197 @@ impl Apfs {
             }
             let flags = u16::from_le_bytes(vb[0..2].try_into().unwrap());
             let xdata_len = u16::from_le_bytes(vb[2..4].try_into().unwrap()) as usize;
-            const XATTR_DATA_EMBEDDED: u16 = 0x0002;
-            if flags & XATTR_DATA_EMBEDDED == 0 {
-                // Dstream-backed xattr — skip silently.
-                continue;
+            if flags & XATTR_DATA_EMBEDDED != 0 {
+                if 4 + xdata_len > vb.len() {
+                    continue;
+                }
+                out.push((name, XattrRef::Embedded(vb[4..4 + xdata_len].to_vec())));
+            } else if flags & XATTR_DATA_STREAM != 0 {
+                // xdata is a j_xattr_dstream_t: the stream's object id,
+                // then its j_dstream_t (logical size first).
+                if xdata_len < 16 || 4 + xdata_len > vb.len() {
+                    return Err(crate::Error::InvalidImage(format!(
+                        "apfs: xattr {name:?} of inode {oid:#x} has a truncated data-stream \
+                         reference ({xdata_len} bytes)"
+                    )));
+                }
+                let obj_id = u64::from_le_bytes(vb[4..12].try_into().unwrap());
+                let size = u64::from_le_bytes(vb[12..20].try_into().unwrap());
+                out.push((name, XattrRef::Stream { obj_id, size }));
+            } else {
+                return Err(crate::Error::InvalidImage(format!(
+                    "apfs: xattr {name:?} of inode {oid:#x} is neither embedded nor a data \
+                     stream (flags {flags:#06x})"
+                )));
             }
-            if 4 + xdata_len > vb.len() {
-                continue;
-            }
-            let value = vb[4..4 + xdata_len].to_vec();
-            out.insert(name, value);
         }
         Ok(out)
+    }
+
+    /// Resolve the data stream of a dstream-backed xattr into a
+    /// validated extent list. The claimed size must fit the device and
+    /// every byte of it must be backed by an extent that lies inside the
+    /// device, so nothing sized from it can exceed what the image holds.
+    fn open_xattr_stream(
+        &self,
+        dev: &mut dyn BlockDevice,
+        obj_id: u64,
+        size: u64,
+        name: &str,
+    ) -> Result<DataStream> {
+        let dev_size = dev.total_size();
+        let bad = |why: String| {
+            crate::Error::InvalidImage(format!(
+                "apfs: data stream {obj_id:#x} of xattr {name:?}: {why}"
+            ))
+        };
+        if size > dev_size {
+            return Err(bad(format!(
+                "claims {size} bytes but the device is only {dev_size} bytes"
+            )));
+        }
+        let mut extents = self.collect_extents(dev, obj_id)?;
+        let bs = self.block_size as u64;
+        let mut covered = 0u64;
+        let mut used = 0usize;
+        for &(la, ev) in &extents {
+            if covered >= size {
+                break;
+            }
+            if la != covered || ev.length == 0 {
+                return Err(bad(format!(
+                    "extent at logical offset {la} does not continue the stream at {covered}"
+                )));
+            }
+            if ev.phys_block_num == 0 {
+                return Err(bad(format!("hole at logical offset {la}")));
+            }
+            let inside = ev
+                .phys_block_num
+                .checked_mul(bs)
+                .and_then(|start| start.checked_add(ev.length))
+                .is_some_and(|end| end <= dev_size);
+            if !inside {
+                return Err(bad(format!(
+                    "extent at block {} (+{} bytes) lies outside the device",
+                    ev.phys_block_num, ev.length
+                )));
+            }
+            // Cannot overflow: both terms are at most `dev_size`.
+            covered = la + ev.length;
+            used += 1;
+        }
+        if covered < size {
+            return Err(bad(format!(
+                "claims {size} bytes but its extents cover only {covered}"
+            )));
+        }
+        extents.truncate(used);
+        Ok(DataStream { extents, size })
+    }
+
+    /// Build the reader for a `UF_COMPRESSED` file: its content is the
+    /// decmpfs payload, held in the `com.apple.decmpfs` xattr (inline
+    /// types) or in `com.apple.ResourceFork` (resource-fork types), never
+    /// in the inode's own data stream.
+    fn open_decmpfs_reader<'a>(
+        &self,
+        dev: &'a mut dyn BlockDevice,
+        oid: u64,
+        path: &str,
+    ) -> Result<ApfsFileReader<'a>> {
+        let block_size = self.block_size;
+        let mut header_attr = None;
+        let mut fork_attr = None;
+        for (name, x) in self.scan_xattrs(dev, oid)? {
+            match name.as_str() {
+                "com.apple.decmpfs" => header_attr = Some(x),
+                "com.apple.ResourceFork" => fork_attr = Some(x),
+                _ => {}
+            }
+        }
+        let attr = match header_attr {
+            Some(XattrRef::Embedded(v)) => v,
+            Some(XattrRef::Stream { obj_id, size }) => {
+                if size > MAX_XATTR_STREAM_BYTES {
+                    return Err(crate::Error::InvalidImage(format!(
+                        "apfs: {path:?} com.apple.decmpfs is a {size}-byte data stream"
+                    )));
+                }
+                self.open_xattr_stream(dev, obj_id, size, "com.apple.decmpfs")?
+                    .read_all(dev, block_size)?
+            }
+            None => {
+                return Err(crate::Error::InvalidImage(format!(
+                    "apfs: {path:?} has UF_COMPRESSED set but no com.apple.decmpfs xattr"
+                )));
+            }
+        };
+        let header = decmpfs::DecmpfsHeader::decode(&attr)?;
+        let ctype = header.compression_type;
+        let body = if ctype.is_resource_fork() {
+            let fork = match fork_attr {
+                Some(XattrRef::Embedded(v)) => ForkSource::Memory(v),
+                Some(XattrRef::Stream { obj_id, size }) => ForkSource::Stream(
+                    self.open_xattr_stream(dev, obj_id, size, "com.apple.ResourceFork")?,
+                ),
+                None => {
+                    return Err(crate::Error::InvalidImage(format!(
+                        "apfs: {path:?} decmpfs claims compression type {ctype:?} but the file \
+                         has no com.apple.ResourceFork xattr"
+                    )));
+                }
+            };
+            // The table is validated against the fork, whose length the
+            // stream checks above tied to the device: the table and each
+            // compressed block are bounded by it, and the uncompressed
+            // size by 64 KiB per table entry.
+            let table = decmpfs::BlockTable::parse(
+                ctype,
+                fork.len(),
+                header.uncompressed_size,
+                &mut |off, buf| fork.read_at(dev, block_size, off, buf),
+            )?;
+            ReaderBody::Decmpfs(Box::new(DecmpfsBlocks {
+                table,
+                fork,
+                scratch: Vec::new(),
+                block: Vec::new(),
+                loaded: None,
+            }))
+        } else {
+            let tail = &attr[decmpfs::DecmpfsHeader::SIZE..];
+            // An inline payload is one deflate stream at best, and deflate
+            // cannot expand past 1032:1 — a header claiming more from a
+            // few bytes is malformed, not a reason to allocate.
+            let plausible = (tail.len() as u64).saturating_mul(1032).saturating_add(64);
+            if header.uncompressed_size > plausible {
+                return Err(crate::Error::InvalidImage(format!(
+                    "apfs: {path:?} decmpfs claims {} bytes from a {}-byte inline payload",
+                    header.uncompressed_size,
+                    tail.len()
+                )));
+            }
+            ReaderBody::Memory(decmpfs::decompress_inline(
+                ctype,
+                tail,
+                header.uncompressed_size,
+            )?)
+        };
+        let size = match &body {
+            ReaderBody::Memory(data) => data.len() as u64,
+            ReaderBody::Decmpfs(d) => d.table.size(),
+            ReaderBody::Extents => 0,
+        };
+        Ok(ApfsFileReader {
+            dev,
+            block_size,
+            extents: Vec::new(),
+            disjoint: true,
+            size,
+            cursor: 0,
+            body,
+        })
     }
 
     /// Read a symbolic link's target.
@@ -1040,13 +1265,21 @@ impl Apfs {
 
     /// Open a regular file for streaming reads. The returned reader
     /// borrows `dev` so it can fetch data blocks lazily.
+    ///
+    /// A compressed file (`UF_COMPRESSED`) yields its uncompressed
+    /// content: decmpfs types 1 / 3 (inline) are decoded up front, type 4
+    /// (zlib in `com.apple.ResourceFork`) one 64 KiB block at a time.
+    /// The LZVN / LZFSE types return `Error::Unsupported`.
     pub fn open_file_reader<'a>(
         &self,
         dev: &'a mut dyn BlockDevice,
         path: &str,
     ) -> Result<ApfsFileReader<'a>> {
         let target_oid = self.resolve_path_to_oid(dev, path)?;
-        let (size, dstream_oid) = self.lookup_inode_size(dev, target_oid)?;
+        let (size, dstream_oid, compressed) = self.lookup_inode_size(dev, target_oid)?;
+        if compressed {
+            return self.open_decmpfs_reader(dev, target_oid, path);
+        }
         let extents = self.collect_extents(dev, dstream_oid.unwrap_or(target_oid))?;
         // A malformed inode can advertise an enormous logical size (a u64
         // taken verbatim from the DSTREAM xfield) with no backing extents.
@@ -1064,6 +1297,7 @@ impl Apfs {
             disjoint,
             size,
             cursor: 0,
+            body: ReaderBody::Extents,
         })
     }
 
@@ -1822,11 +2056,17 @@ impl Apfs {
             .collect())
     }
 
-    /// Find the inode record for `oid` and return `(size, dstream_oid)`.
+    /// Find the inode record for `oid` and return `(size, dstream_oid,
+    /// compressed)`. `compressed` is `UF_COMPRESSED`: the content is then
+    /// a decmpfs payload in the inode's xattrs, not its data stream.
     /// Inode records have an empty type-specific tail; a single
     /// `(oid, APFS_TYPE_INODE)` range scan yields exactly the one we
     /// want (at most one record per oid in a fs-tree).
-    fn lookup_inode_size(&self, dev: &mut dyn BlockDevice, oid: u64) -> Result<(u64, Option<u64>)> {
+    fn lookup_inode_size(
+        &self,
+        dev: &mut dyn BlockDevice,
+        oid: u64,
+    ) -> Result<(u64, Option<u64>, bool)> {
         let rs = self.read_state()?;
         let target = FsKeyTarget {
             oid,
@@ -1853,18 +2093,14 @@ impl Apfs {
                     ino.mode
                 )));
             }
-            if ino.bsd_flags & jrec::UF_COMPRESSED != 0 {
-                return Err(crate::Error::Unsupported(format!(
-                    "apfs: compressed file (decmpfs) at inode {oid:#x}"
-                )));
-            }
+            let compressed = ino.bsd_flags & jrec::UF_COMPRESSED != 0;
             let size = ino.data_size();
             let dstream_oid = if ino.private_id != 0 && ino.private_id != oid {
                 Some(ino.private_id)
             } else {
                 None
             };
-            return Ok((size, dstream_oid));
+            return Ok((size, dstream_oid, compressed));
         }
         Err(crate::Error::InvalidArgument(format!(
             "apfs: no inode record for oid {oid:#x}"
@@ -2636,10 +2872,155 @@ pub struct ApfsFileReader<'a> {
     /// an offset is unique and a binary search finds it. Otherwise
     /// reads fall back to the first-match linear scan.
     disjoint: bool,
-    /// Logical file size (from `j_dstream.size`).
+    /// Logical file size (from `j_dstream.size`; the decmpfs header's
+    /// uncompressed size for a compressed file).
     size: u64,
     /// Logical cursor in the file.
     cursor: u64,
+    /// Where the bytes come from: `extents`, or a decmpfs payload.
+    body: ReaderBody,
+}
+
+/// `XATTR_DATA_STREAM` — the xattr's value lives in its own data stream;
+/// the record holds a `j_xattr_dstream_t` naming it.
+const XATTR_DATA_STREAM: u16 = 0x0001;
+/// `XATTR_DATA_EMBEDDED` — the xattr's value is embedded in the record.
+const XATTR_DATA_EMBEDDED: u16 = 0x0002;
+
+/// Most stream-backed xattr data materialized for one inode (the same
+/// ceiling NTFS puts on an untrusted in-memory attribute). Streamed
+/// reads — a compressed file's resource fork — are not subject to it.
+const MAX_XATTR_STREAM_BYTES: u64 = 256 * 1024 * 1024;
+
+/// An xattr as found in the fs-tree: its value, or where the value is.
+enum XattrRef {
+    /// `XATTR_DATA_EMBEDDED`: the value itself.
+    Embedded(Vec<u8>),
+    /// `XATTR_DATA_STREAM`: the object id the stream's file extents are
+    /// keyed under, and the stream's logical size.
+    Stream { obj_id: u64, size: u64 },
+}
+
+/// A data stream checked by [`Apfs::open_xattr_stream`]: `extents` cover
+/// `0..size` contiguously, without holes, inside the device.
+struct DataStream {
+    extents: Vec<(u64, FileExtentVal)>,
+    size: u64,
+}
+
+impl DataStream {
+    /// Fill `buf` from stream offset `off`. The range must lie inside the
+    /// stream; anything else is an error, never a short or zeroed read.
+    fn read_at(
+        &self,
+        dev: &mut dyn BlockDevice,
+        block_size: u32,
+        mut off: u64,
+        mut buf: &mut [u8],
+    ) -> Result<()> {
+        let oob = || crate::Error::InvalidImage("apfs: read past the end of a data stream".into());
+        if off
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > self.size)
+        {
+            return Err(oob());
+        }
+        while !buf.is_empty() {
+            let i = self.extents.partition_point(|(la, _)| *la <= off);
+            let &(la, ev) = i
+                .checked_sub(1)
+                .and_then(|i| self.extents.get(i))
+                .ok_or_else(oob)?;
+            let within = off - la;
+            if within >= ev.length {
+                return Err(oob());
+            }
+            let n = (ev.length - within).min(buf.len() as u64) as usize;
+            let (head, rest) = buf.split_at_mut(n);
+            // In range: `open_xattr_stream` checked the extent's end.
+            dev.read_at(ev.phys_block_num * block_size as u64 + within, head)?;
+            buf = rest;
+            off += n as u64;
+        }
+        Ok(())
+    }
+
+    /// Read the whole stream. `size` was checked against the device (and
+    /// by the caller against its own ceiling) before this allocates.
+    fn read_all(&self, dev: &mut dyn BlockDevice, block_size: u32) -> Result<Vec<u8>> {
+        let len = usize::try_from(self.size).map_err(|_| {
+            crate::Error::InvalidImage(format!(
+                "apfs: data stream size {} exceeds usize",
+                self.size
+            ))
+        })?;
+        let mut out = vec![0u8; len];
+        self.read_at(dev, block_size, 0, &mut out)?;
+        Ok(out)
+    }
+}
+
+/// The `com.apple.ResourceFork` of a compressed file: embedded when it is
+/// small, in a data stream otherwise.
+enum ForkSource {
+    Memory(Vec<u8>),
+    Stream(DataStream),
+}
+
+impl ForkSource {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Memory(v) => v.len() as u64,
+            Self::Stream(s) => s.size,
+        }
+    }
+
+    fn read_at(
+        &self,
+        dev: &mut dyn BlockDevice,
+        block_size: u32,
+        off: u64,
+        buf: &mut [u8],
+    ) -> Result<()> {
+        match self {
+            Self::Memory(v) => {
+                let src = usize::try_from(off)
+                    .ok()
+                    .and_then(|o| v.get(o..o.checked_add(buf.len())?))
+                    .ok_or_else(|| {
+                        crate::Error::InvalidImage(
+                            "apfs: read past the end of an embedded resource fork".into(),
+                        )
+                    })?;
+                buf.copy_from_slice(src);
+                Ok(())
+            }
+            Self::Stream(s) => s.read_at(dev, block_size, off, buf),
+        }
+    }
+}
+
+/// Source of an [`ApfsFileReader`]'s bytes.
+enum ReaderBody {
+    /// An ordinary file: the reader's extent list.
+    Extents,
+    /// A compressed file whose decmpfs payload sits inline in the xattr,
+    /// decoded when the file was opened.
+    Memory(Vec<u8>),
+    /// A compressed file whose payload sits in the resource fork, decoded
+    /// one 64 KiB block at a time as the cursor reaches it.
+    Decmpfs(Box<DecmpfsBlocks>),
+}
+
+/// Block-at-a-time state for a resource-fork decmpfs payload.
+struct DecmpfsBlocks {
+    table: decmpfs::BlockTable,
+    fork: ForkSource,
+    /// Compressed bytes of the block being decoded (reused).
+    scratch: Vec<u8>,
+    /// The decoded block `loaded` names.
+    block: Vec<u8>,
+    loaded: Option<usize>,
 }
 
 impl<'a> std::io::Seek for ApfsFileReader<'a> {
@@ -2672,6 +3053,49 @@ impl<'a> std::io::Read for ApfsFileReader<'a> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.cursor >= self.size || buf.is_empty() {
             return Ok(0);
+        }
+        match &mut self.body {
+            ReaderBody::Extents => {}
+            ReaderBody::Memory(data) => {
+                // `cursor < size == data.len()`, so the slice is non-empty.
+                let rest = &data[self.cursor as usize..];
+                let n = rest.len().min(buf.len());
+                buf[..n].copy_from_slice(&rest[..n]);
+                self.cursor += n as u64;
+                return Ok(n);
+            }
+            ReaderBody::Decmpfs(d) => {
+                let bs = decmpfs::HFSCOMPRESS_BLOCK_SIZE as u64;
+                let idx = (self.cursor / bs) as usize;
+                if d.loaded != Some(idx) {
+                    let DecmpfsBlocks {
+                        table,
+                        fork,
+                        scratch,
+                        block,
+                        loaded,
+                    } = &mut **d;
+                    *loaded = None;
+                    block.clear();
+                    block.resize(table.block_len(idx), 0);
+                    let dev = &mut *self.dev;
+                    let block_size = self.block_size;
+                    table
+                        .decode_block(
+                            idx,
+                            &mut |off, b| fork.read_at(dev, block_size, off, b),
+                            scratch,
+                            block,
+                        )
+                        .map_err(std::io::Error::other)?;
+                    *loaded = Some(idx);
+                }
+                let rest = &d.block[(self.cursor % bs) as usize..];
+                let n = rest.len().min(buf.len());
+                buf[..n].copy_from_slice(&rest[..n]);
+                self.cursor += n as u64;
+                return Ok(n);
+            }
         }
         // Find the extent that covers `cursor`: a binary search over
         // disjoint extents (a heavily fragmented file has thousands, and a
@@ -3545,7 +3969,7 @@ mod tests {
     }
 
     #[test]
-    fn compressed_file_reports_size_and_refuses_body_access() {
+    fn compressed_file_without_payload_reports_size_and_refuses_body_access() {
         use crate::fs::{FileMeta, FileSource, Filesystem};
         use std::path::Path;
 
@@ -3578,9 +4002,11 @@ mod tests {
         let entry = listing.iter().find(|e| e.name == "compressed").unwrap();
         assert_eq!(entry.size, 1234);
         assert_eq!(apfs.getattr(&mut dev, path).unwrap().size, entry.size);
+        // UF_COMPRESSED without a com.apple.decmpfs xattr: there is no
+        // content to decode, and the data stream is not it.
         assert!(matches!(
             apfs.read_file(&mut dev, path),
-            Err(crate::Error::Unsupported(_))
+            Err(crate::Error::InvalidImage(_))
         ));
         assert!(matches!(
             apfs.truncate(&mut dev, path, 0),
@@ -4144,6 +4570,7 @@ mod tests {
                     disjoint,
                     size,
                     cursor: 0,
+                    body: ReaderBody::Extents,
                 };
                 // One-byte reads over the whole file are slow; sample it.
                 let limit = if chunk == 1 {
@@ -4194,5 +4621,358 @@ mod tests {
         assert!(!extents_are_disjoint(&[e(0, 10), e(9, 5)]));
         assert!(!extents_are_disjoint(&[e(10, 1), e(0, 1)]));
         assert!(!extents_are_disjoint(&[e(u64::MAX - 1, 5)]));
+    }
+
+    // ---- decmpfs / data-stream xattrs (issue #96) ----
+
+    /// How a test xattr is stored.
+    enum TestXattr<'a> {
+        Embedded(&'a [u8]),
+        /// In a data stream: the bytes, and the logical size the record
+        /// claims for them (normally their length).
+        Stream(&'a [u8], u64),
+    }
+
+    /// A 2 MiB volume from the crate's writer holding one file `/c`,
+    /// then given `xattrs` and, when `uncompressed` is set, marked
+    /// `UF_COMPRESSED` with that `uncompressed_size` — the records macOS
+    /// writes for a compressed file. Returns the image reopened read-only.
+    fn volume_with_xattrs(
+        uncompressed: Option<u64>,
+        xattrs: &[(&str, TestXattr<'_>)],
+    ) -> (MemoryBackend, Apfs) {
+        use crate::fs::Filesystem;
+
+        let mut dev = MemoryBackend::new(512 * 4096);
+        let mut apfs = Apfs::format(&mut dev, 512, 4096, "Decmpfs").unwrap();
+        apfs.flush(&mut dev).unwrap();
+        let mut apfs = Apfs::open_writable(&mut dev).unwrap();
+        apfs.create_file_at(&mut dev, "/c", b"", 0o644, 0).unwrap();
+        let oid = apfs.resolve_path_to_oid(&mut dev, "/c").unwrap();
+        rw::commit_with_mutator(&mut apfs, &mut dev, |cx| {
+            if let Some(size) = uncompressed {
+                patch_inode_record(cx.records, oid, |val| {
+                    val[68..72].copy_from_slice(&jrec::UF_COMPRESSED.to_le_bytes());
+                    val[84..92].copy_from_slice(&size.to_le_bytes());
+                });
+            }
+            for (name, x) in xattrs {
+                match x {
+                    TestXattr::Embedded(v) => {
+                        cx.records.push(write::build_xattr_record(oid, name, v)?);
+                    }
+                    TestXattr::Stream(v, claimed) => {
+                        let bs = cx.block_size();
+                        let sid = cx.alloc_oid();
+                        let len = v.len() as u64;
+                        let paddr = cx.alloc_extent(len)?;
+                        cx.write_extent_bytes(paddr, v)?;
+                        if len > 0 {
+                            cx.records
+                                .extend(write::build_file_extent_records(sid, 0, len, paddr, bs));
+                        }
+                        // j_xattr_val_t: XATTR_DATA_STREAM, then a
+                        // 48-byte j_xattr_dstream_t.
+                        let (k, _) = write::build_xattr_record(oid, name, &[])?;
+                        let mut val = Vec::new();
+                        val.extend_from_slice(&XATTR_DATA_STREAM.to_le_bytes());
+                        val.extend_from_slice(&48u16.to_le_bytes());
+                        val.extend_from_slice(&sid.to_le_bytes());
+                        val.extend_from_slice(&claimed.to_le_bytes());
+                        val.extend_from_slice(&(len.div_ceil(bs as u64) * bs as u64).to_le_bytes());
+                        val.extend_from_slice(&[0u8; 24]);
+                        cx.records.push((k, val));
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        drop(apfs);
+        let apfs = Apfs::open(&mut dev).unwrap();
+        (dev, apfs)
+    }
+
+    /// A decmpfs header as macOS writes it: "fpmc", type, size, all LE.
+    fn decmpfs_header(ctype: u32, size: u64) -> Vec<u8> {
+        let mut x = b"fpmc".to_vec();
+        x.extend_from_slice(&ctype.to_le_bytes());
+        x.extend_from_slice(&size.to_le_bytes());
+        x
+    }
+
+    fn read_c(dev: &mut MemoryBackend, apfs: &mut Apfs) -> Result<Vec<u8>> {
+        use crate::fs::Filesystem;
+        use std::io::Read;
+        let mut out = Vec::new();
+        apfs.read_file(dev, std::path::Path::new("/c"))?
+            .read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    /// Issue #96: a compressed file whose payload sits inline in the
+    /// `com.apple.decmpfs` xattr reads back as its uncompressed bytes
+    /// (it used to be refused with `Unsupported` whatever the type).
+    #[test]
+    fn decmpfs_inline_payloads_read_back() {
+        // Type 1: stored as is.
+        let mut x = decmpfs_header(1, 11);
+        x.extend_from_slice(b"hello apfs\n");
+        let (mut dev, mut apfs) =
+            volume_with_xattrs(Some(11), &[("com.apple.decmpfs", TestXattr::Embedded(&x))]);
+        assert_eq!(read_c(&mut dev, &mut apfs).unwrap(), b"hello apfs\n");
+
+        // Type 3 with the 0xFF "stored" marker.
+        let mut x = decmpfs_header(3, 5);
+        x.extend_from_slice(b"\xFFraw!\n");
+        let (mut dev, mut apfs) =
+            volume_with_xattrs(Some(5), &[("com.apple.decmpfs", TestXattr::Embedded(&x))]);
+        assert_eq!(read_c(&mut dev, &mut apfs).unwrap(), b"raw!\n");
+
+        // The same payload reached through a data stream.
+        let (mut dev, mut apfs) = volume_with_xattrs(
+            Some(5),
+            &[("com.apple.decmpfs", TestXattr::Stream(&x, x.len() as u64))],
+        );
+        assert_eq!(read_c(&mut dev, &mut apfs).unwrap(), b"raw!\n");
+    }
+
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn decmpfs_inline_zlib_reads_back_and_seeks() {
+        use crate::fs::Filesystem;
+        use std::io::{Read, Seek, SeekFrom};
+
+        let plain = b"hello apfs decmpfs inline zlib world!\n".repeat(40);
+        let z = crate::compression::compress(crate::compression::Algo::Zlib, &plain).unwrap();
+        let mut x = decmpfs_header(3, plain.len() as u64);
+        x.extend_from_slice(&z);
+        let (mut dev, mut apfs) = volume_with_xattrs(
+            Some(plain.len() as u64),
+            &[("com.apple.decmpfs", TestXattr::Embedded(&x))],
+        );
+        assert_eq!(read_c(&mut dev, &mut apfs).unwrap(), plain);
+
+        let mut h = apfs
+            .open_file_ro(&mut dev, std::path::Path::new("/c"))
+            .unwrap();
+        assert_eq!(h.len(), plain.len() as u64);
+        h.seek(SeekFrom::Start(100)).unwrap();
+        let mut b = [0u8; 50];
+        h.read_exact(&mut b).unwrap();
+        assert_eq!(b, plain[100..150]);
+    }
+
+    /// Malformed or undecodable decmpfs payloads are errors, never
+    /// zeros, a panic or an allocation sized from the header alone.
+    #[test]
+    fn decmpfs_bad_payloads_are_errors() {
+        let read = |x: &[u8]| {
+            let (mut dev, mut apfs) =
+                volume_with_xattrs(Some(4), &[("com.apple.decmpfs", TestXattr::Embedded(x))]);
+            read_c(&mut dev, &mut apfs)
+        };
+        // LZVN inline: no decoder.
+        let mut x = decmpfs_header(7, 4);
+        x.extend_from_slice(&[0u8; 4]);
+        assert!(matches!(read(&x), Err(crate::Error::Unsupported(_))));
+        // "cmpf" is not the on-disk magic.
+        let mut x = decmpfs_header(1, 4);
+        x[0..4].copy_from_slice(b"cmpf");
+        x.extend_from_slice(b"abcd");
+        assert!(matches!(read(&x), Err(crate::Error::InvalidImage(_))));
+        // Shorter than the header.
+        assert!(matches!(read(b"fpmc"), Err(crate::Error::InvalidImage(_))));
+        // Type 1 whose payload is not the size the header gives.
+        let mut x = decmpfs_header(1, 5);
+        x.extend_from_slice(b"abcd");
+        assert!(matches!(read(&x), Err(crate::Error::InvalidImage(_))));
+        // A few inline bytes cannot hold an exabyte.
+        let mut x = decmpfs_header(3, 1 << 60);
+        x.extend_from_slice(&[0x78, 0x9c, 0x03, 0x00]);
+        assert!(matches!(read(&x), Err(crate::Error::InvalidImage(_))));
+        // A resource-fork type with no resource fork.
+        assert!(matches!(
+            read(&decmpfs_header(4, 4)),
+            Err(crate::Error::InvalidImage(_))
+        ));
+    }
+
+    /// A resource fork for decmpfs type 4: the 256-byte resource header,
+    /// then the block table and one zlib stream per 64 KiB block.
+    #[cfg(feature = "gzip")]
+    fn zlib_resource_fork(plain: &[u8]) -> Vec<u8> {
+        let blocks: Vec<Vec<u8>> = plain
+            .chunks(decmpfs::HFSCOMPRESS_BLOCK_SIZE)
+            .map(|c| crate::compression::compress(crate::compression::Algo::Zlib, c).unwrap())
+            .collect();
+        let table_size = 4 + 8 * blocks.len();
+        let mut rdata = Vec::new();
+        let inner: usize = table_size + blocks.iter().map(Vec::len).sum::<usize>();
+        rdata.extend_from_slice(&(inner as u32).to_be_bytes());
+        rdata.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+        let mut off = table_size;
+        for b in &blocks {
+            rdata.extend_from_slice(&(off as u32).to_le_bytes());
+            rdata.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            off += b.len();
+        }
+        for b in &blocks {
+            rdata.extend_from_slice(b);
+        }
+        let mut rf = Vec::new();
+        rf.extend_from_slice(&256u32.to_be_bytes());
+        rf.extend_from_slice(&(256 + rdata.len() as u32).to_be_bytes());
+        rf.extend_from_slice(&(rdata.len() as u32).to_be_bytes());
+        rf.extend_from_slice(&50u32.to_be_bytes());
+        rf.resize(256, 0);
+        rf.extend_from_slice(&rdata);
+        rf.resize(rf.len() + 50, 0); // the resource map
+        rf
+    }
+
+    /// Issue #96: a type 4 file — zlib blocks in `com.apple.ResourceFork`,
+    /// which is too large to embed and so lives in a data stream — reads
+    /// back whole and by seeking, and the stream-backed attribute shows
+    /// up in `read_xattrs` instead of being skipped.
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn decmpfs_resource_fork_in_data_stream_reads_back() {
+        use crate::fs::Filesystem;
+        use std::io::{Read, Seek, SeekFrom};
+
+        // Three blocks of poorly compressible data, so the fork spans
+        // many filesystem blocks.
+        let mut seed = 0x1234_5678u32;
+        let plain: Vec<u8> = (0..2 * decmpfs::HFSCOMPRESS_BLOCK_SIZE + 777)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let rf = zlib_resource_fork(&plain);
+        assert!(rf.len() > 2 * 65536, "fork must need a data stream");
+        let hdr = decmpfs_header(4, plain.len() as u64);
+        let (mut dev, mut apfs) = volume_with_xattrs(
+            Some(plain.len() as u64),
+            &[
+                ("com.apple.decmpfs", TestXattr::Embedded(&hdr)),
+                (
+                    "com.apple.ResourceFork",
+                    TestXattr::Stream(&rf, rf.len() as u64),
+                ),
+            ],
+        );
+        assert!(read_c(&mut dev, &mut apfs).unwrap() == plain);
+
+        let xs = apfs.read_xattrs(&mut dev, "/c").unwrap();
+        assert_eq!(xs.get("com.apple.decmpfs"), Some(&hdr));
+        assert!(xs.get("com.apple.ResourceFork") == Some(&rf));
+
+        let mut h = apfs
+            .open_file_ro(&mut dev, std::path::Path::new("/c"))
+            .unwrap();
+        assert_eq!(h.len(), plain.len() as u64);
+        for pos in [131_000u64, 65_530, 0, plain.len() as u64 - 10] {
+            h.seek(SeekFrom::Start(pos)).unwrap();
+            let want = (plain.len() as u64 - pos).min(300) as usize;
+            let mut b = vec![0u8; want];
+            h.read_exact(&mut b).unwrap();
+            assert!(b == plain[pos as usize..pos as usize + want], "at {pos}");
+        }
+        drop(h);
+
+        // A small fork that fits in the record works the same way.
+        let small = b"embedded resource fork ".repeat(20);
+        let rf = zlib_resource_fork(&small);
+        let hdr = decmpfs_header(4, small.len() as u64);
+        let (mut dev, mut apfs) = volume_with_xattrs(
+            Some(small.len() as u64),
+            &[
+                ("com.apple.decmpfs", TestXattr::Embedded(&hdr)),
+                ("com.apple.ResourceFork", TestXattr::Embedded(&rf)),
+            ],
+        );
+        assert_eq!(read_c(&mut dev, &mut apfs).unwrap(), small);
+
+        // A fork cut short of its block table is an error.
+        let (mut dev, mut apfs) = volume_with_xattrs(
+            Some(small.len() as u64),
+            &[
+                ("com.apple.decmpfs", TestXattr::Embedded(&hdr)),
+                ("com.apple.ResourceFork", TestXattr::Embedded(&rf[..260])),
+            ],
+        );
+        assert!(read_c(&mut dev, &mut apfs).is_err());
+    }
+
+    /// Issue #96: `read_xattrs` returns attributes kept in a data stream
+    /// (they used to be dropped without a word), and a stream that does
+    /// not hold what its record claims is an error.
+    #[test]
+    fn read_xattrs_reads_data_stream_values() {
+        use crate::fs::Filesystem;
+
+        let big: Vec<u8> = (0..3 * 4096 + 123u32).map(|i| (i % 253) as u8).collect();
+        let (mut dev, mut apfs) = volume_with_xattrs(
+            None,
+            &[
+                ("user.small", TestXattr::Embedded(b"inline")),
+                ("user.big", TestXattr::Stream(&big, big.len() as u64)),
+                ("user.empty", TestXattr::Stream(b"", 0)),
+            ],
+        );
+        let xs = apfs.read_xattrs(&mut dev, "/c").unwrap();
+        assert_eq!(xs.len(), 3);
+        assert_eq!(xs["user.small"], b"inline");
+        assert!(xs["user.big"] == big);
+        assert_eq!(xs["user.empty"], b"");
+        let listed = apfs
+            .list_xattrs(&mut dev, std::path::Path::new("/c"))
+            .unwrap();
+        assert_eq!(listed.len(), 3);
+
+        // Claims more than its extents hold (one block past them).
+        let claimed = 4 * 4096 + 1;
+        let (mut dev, apfs) =
+            volume_with_xattrs(None, &[("user.big", TestXattr::Stream(&big, claimed))]);
+        assert!(matches!(
+            apfs.read_xattrs(&mut dev, "/c"),
+            Err(crate::Error::InvalidImage(_))
+        ));
+        // Claims far more than the device holds: refused before any
+        // allocation is sized from it.
+        let (mut dev, apfs) =
+            volume_with_xattrs(None, &[("user.big", TestXattr::Stream(&big, 1 << 50))]);
+        assert!(matches!(
+            apfs.read_xattrs(&mut dev, "/c"),
+            Err(crate::Error::InvalidImage(_))
+        ));
+        // No extents at all behind a non-empty stream.
+        let (mut dev, apfs) =
+            volume_with_xattrs(None, &[("user.big", TestXattr::Stream(b"", 100))]);
+        assert!(matches!(
+            apfs.read_xattrs(&mut dev, "/c"),
+            Err(crate::Error::InvalidImage(_))
+        ));
+    }
+
+    /// A compressed file cannot be opened for writing: rewriting its
+    /// content as plain extents would leave the decmpfs payload behind.
+    #[test]
+    fn decmpfs_file_is_not_writable() {
+        use crate::fs::Filesystem;
+
+        let mut x = decmpfs_header(1, 3);
+        x.extend_from_slice(b"abc");
+        let (mut dev, _) =
+            volume_with_xattrs(Some(3), &[("com.apple.decmpfs", TestXattr::Embedded(&x))]);
+        let mut apfs = Apfs::open_writable(&mut dev).unwrap();
+        let p = std::path::Path::new("/c");
+        assert!(matches!(
+            apfs.truncate(&mut dev, p, 0),
+            Err(crate::Error::Unsupported(_))
+        ));
+        assert_eq!(read_c(&mut dev, &mut apfs).unwrap(), b"abc");
     }
 }
