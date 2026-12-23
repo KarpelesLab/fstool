@@ -1274,7 +1274,7 @@ impl HfsPlus {
                         "hfs+: decmpfs xattr stored in a fork that needs overflow extents".into(),
                     ));
                 };
-                let len = cap_alloc(dev, fork.logical_size, "decmpfs xattr fork")?;
+                let len = fork_alloc_len(dev, &fork, &reader, "decmpfs xattr fork")?;
                 let mut buf = vec![0u8; len];
                 reader.read(dev, 0, &mut buf)?;
                 buf
@@ -1303,10 +1303,12 @@ impl HfsPlus {
                 "resource",
             )?;
             // The block table lives inside the fork: bounding the fork by
-            // the device bounds what parsing it may allocate.
-            let rf_len = cap_alloc(
+            // its own extents (and the device) bounds what parsing it may
+            // allocate.
+            let rf_len = fork_alloc_len(
                 dev,
-                file.resource_fork.logical_size,
+                &file.resource_fork,
+                &rf_reader,
                 "decmpfs resource fork",
             )?;
             let table = decmpfs::BlockTable::parse(
@@ -1865,6 +1867,30 @@ fn cap_alloc(dev: &dyn BlockDevice, logical_size: u64, what: &str) -> Result<usi
     })
 }
 
+/// Length to allocate for reading `fork` whole through `reader`.
+///
+/// `logical_size` is untrusted: a crafted record can claim gigabytes for
+/// a fork that holds two blocks, and the read only fails after the buffer
+/// has been allocated and zeroed. Refuse any size the fork's own blocks
+/// cannot hold (`total_blocks` × block size, and what the extents behind
+/// `reader` really map), then apply the device-size cap of [`cap_alloc`].
+fn fork_alloc_len(
+    dev: &dyn BlockDevice,
+    fork: &ForkData,
+    reader: &ForkReader,
+    what: &str,
+) -> Result<usize> {
+    let physical =
+        (u64::from(fork.total_blocks) * u64::from(reader.block_size)).min(reader.mapped_bytes());
+    if fork.logical_size > physical {
+        return Err(crate::Error::InvalidImage(format!(
+            "hfs+: {what} claims {} bytes but its extents hold only {physical}",
+            fork.logical_size
+        )));
+    }
+    cap_alloc(dev, fork.logical_size, what)
+}
+
 /// Error for a device-less call that needs writer state a lazily opened
 /// handle has not loaded yet.
 fn writer_not_loaded() -> crate::Error {
@@ -2073,8 +2099,8 @@ impl crate::fs::Filesystem for HfsPlus {
                 let Some((file_id, fork)) = self.rsrc_fork_on(dev, s)? else {
                     continue;
                 };
-                let size = fork.logical_size.min(CAP) as usize;
                 let reader = self.rsrc_reader(dev, &fork, file_id)?;
+                let size = fork_alloc_len(dev, &fork, &reader, "resource fork")?.min(CAP as usize);
                 let mut buf = vec![0u8; size];
                 reader.read(dev, 0, &mut buf)?;
                 out.push(crate::fs::XattrPair { name, value: buf });

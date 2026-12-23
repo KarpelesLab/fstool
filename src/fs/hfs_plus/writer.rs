@@ -3054,18 +3054,15 @@ pub(crate) fn attr_value<'b>(
                         .filter(|e| e.block_count != 0),
                 );
             }
-            if fork.logical_size > dev.total_size() {
-                return Err(crate::Error::InvalidImage(format!(
-                    "hfs+: xattr claims {} bytes, larger than the device",
-                    fork.logical_size
-                )));
-            }
             let reader = if extra.is_empty() {
                 ForkReader::from_inline(&fork, block_size, "xattr")?
             } else {
                 ForkReader::from_inline_plus_overflow(&fork, &extra, block_size, "xattr")?
             };
-            let mut buf = vec![0u8; fork.logical_size as usize];
+            // Bound the claimed size by the fork's own extents (and the
+            // device) before allocating for it.
+            let len = super::fork_alloc_len(dev, &fork, &reader, "xattr")?;
+            let mut buf = vec![0u8; len];
             reader.read(dev, 0, &mut buf)?;
             Ok(buf)
         }
