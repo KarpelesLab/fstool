@@ -5733,17 +5733,21 @@ impl Ext {
                 "ext: inode {ino} is not a symlink"
             )));
         }
-        let size = inode.size as usize;
-        // `inode.size` is attacker-controlled (up to 4 GiB) and feeds
-        // `Vec::with_capacity(size)` below → OOM. A POSIX symlink target is
-        // bounded by PATH_MAX and never exceeds a single block; reject larger
-        // as a forged image before allocating.
+        // The size is attacker-controlled and feeds `Vec::with_capacity(size)`
+        // below → OOM. A POSIX symlink target is bounded by PATH_MAX and
+        // never exceeds a single block; reject larger as a forged image
+        // before allocating. The cap is on the full 64-bit size
+        // (`i_size_high` too), which is what the reader below goes by:
+        // capping `i_size` alone let a symlink with a zero low half and a
+        // non-zero high half be read for as many GiB as the high half said.
         let max_symlink = (self.layout.block_size as usize).max(4096);
-        if size > max_symlink {
+        let size = inode.file_size();
+        if size > max_symlink as u64 {
             return Err(crate::Error::InvalidImage(format!(
                 "ext: symlink target size {size} exceeds max {max_symlink}"
             )));
         }
+        let size = size as usize;
         // Fast (inline) symlink: target is in the 60 bytes of block[].
         // See [`Self::is_fast_symlink`] — a symlink that carries an
         // external xattr block still keeps its target in `i_block`
@@ -5772,7 +5776,8 @@ impl Ext {
             inline: None,
         };
         let mut buf = Vec::with_capacity(size);
-        let mut r = reader;
+        // Never more than the target's length, whatever the reader finds.
+        let mut r = reader.take(size as u64);
         r.read_to_end(&mut buf)?;
         buf.truncate(size);
         Ok(String::from_utf8_lossy(&buf).into_owned())
