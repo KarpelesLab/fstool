@@ -77,12 +77,17 @@ fn read_ptr(buf: &[u8], idx: u32) -> u32 {
 /// next index entry's first block): past it a lookup routes elsewhere.
 ///
 /// Matches a per-block lookup block for block: the first extent
-/// covering `n` wins, an unwritten extent reads as a hole, and the
-/// physical number is truncated to `u32` the same way. The run is cut at
-/// the start of every other extent beginning after `n` so that a forged,
-/// overlapping extent list cannot make a later block resolve differently
-/// from what a per-block lookup would return.
-pub(crate) fn run_in_extents(runs: &[extent::ExtentRun], n: u32, limit: u64) -> BlockRun {
+/// covering `n` wins and an unwritten extent reads as a hole. The run is
+/// cut at the start of every other extent beginning after `n` so that a
+/// forged, overlapping extent list cannot make a later block resolve
+/// differently from what a per-block lookup would return.
+///
+/// Block numbers here are 32-bit (`s_blocks_count_lo`). An extent whose
+/// 48-bit start puts `n` past that points outside any filesystem this
+/// reads, as the kernel's extent checks (`ext4_inode_block_valid`) find;
+/// it is refused rather than cut to its low 32 bits, which would land on
+/// an unrelated block.
+pub(crate) fn run_in_extents(runs: &[extent::ExtentRun], n: u32, limit: u64) -> Result<BlockRun> {
     let n64 = n as u64;
     let mut cap = limit;
     let mut hit: Option<&extent::ExtentRun> = None;
@@ -101,19 +106,25 @@ pub(crate) fn run_in_extents(runs: &[extent::ExtentRun], n: u32, limit: u64) -> 
     let len = cap.saturating_sub(n64);
     match hit {
         Some(r) if !r.is_unwritten() => {
-            let phys = (r.physical + (n64 - r.logical as u64)) as u32;
+            let phys = r.physical + (n64 - r.logical as u64);
+            let Ok(phys) = u32::try_from(phys) else {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ext4: extent maps logical block {n} to block {phys}, past 32-bit \
+                     block numbers"
+                )));
+            };
             if phys == 0 {
-                return BlockRun::hole(1);
+                return Ok(BlockRun::hole(1));
             }
-            // Never let `phys + k` wrap: the per-block lookup truncates
-            // each block's number separately.
+            // Never let `phys + k` wrap: the run stops at the last 32-bit
+            // block, and a lookup past it refuses the rest.
             let room = u32::MAX as u64 - phys as u64 + 1;
-            BlockRun {
+            Ok(BlockRun {
                 phys,
                 len: len.min(room).clamp(1, u32::MAX as u64) as u32,
-            }
+            })
         }
-        _ => BlockRun::hole(len),
+        _ => Ok(BlockRun::hole(len)),
     }
 }
 
@@ -220,7 +231,20 @@ impl Ext {
         let header = extent::decode_header(&iblock[..12])?;
         if header.depth == 0 {
             let (_, runs) = extent::decode_depth0_iblock(&iblock)?;
-            return Ok(run_in_extents(&runs, n, u32::MAX as u64 + 1));
+            return run_in_extents(&runs, n, u32::MAX as u64 + 1);
+        }
+        // The descent below reads one block per level and checks each
+        // against every block seen so far, so a forged `eh_depth` (up to
+        // 65535) would cost that many reads, and quadratic work, on every
+        // lookup. ext4 trees are never deeper than
+        // `EXT4_MAX_EXTENT_DEPTH`; the kernel refuses a deeper one before
+        // reading any of it (`ext4_find_extent`), as the writer here does.
+        if header.depth > super::EXT4_MAX_EXTENT_DEPTH {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext4: extent tree depth {} exceeds max {}",
+                header.depth,
+                super::EXT4_MAX_EXTENT_DEPTH
+            )));
         }
         // Pick the child subtree from the inline (`i_block`) index node.
         let (_, indices) = extent::decode_idx_iblock(&iblock)?;
@@ -264,7 +288,7 @@ impl Ext {
             }
             if h.depth == 0 {
                 let (_, runs) = extent::decode_leaf_block(&buf)?;
-                return Ok(run_in_extents(&runs, n, limit));
+                return run_in_extents(&runs, n, limit);
             }
             if h.entries > max_entries_per_block {
                 return Err(crate::Error::InvalidImage(format!(
@@ -322,29 +346,48 @@ mod tests {
     fn extent_runs_match_per_block_resolution() {
         let runs = [er(0, 4, 100), er(4, 2, 200), er(10, 3, 300)];
         assert_eq!(
-            run_in_extents(&runs, 1, u32::MAX as u64 + 1),
+            run_in_extents(&runs, 1, u32::MAX as u64 + 1).unwrap(),
             BlockRun { phys: 101, len: 3 }
         );
         // Gap between extents is a hole up to the next extent.
         assert_eq!(
-            run_in_extents(&runs, 6, u32::MAX as u64 + 1),
+            run_in_extents(&runs, 6, u32::MAX as u64 + 1).unwrap(),
             BlockRun { phys: 0, len: 4 }
         );
         // Bounded by the subtree limit.
         assert_eq!(
-            run_in_extents(&runs, 10, 12),
+            run_in_extents(&runs, 10, 12).unwrap(),
             BlockRun { phys: 300, len: 2 }
         );
         // Overlapping forged extents: the run stops where a different
         // extent would take over in a per-block lookup.
         let forged = [er(5, 10, 500), er(0, 20, 1000)];
-        let r = run_in_extents(&forged, 2, u32::MAX as u64 + 1);
+        let r = run_in_extents(&forged, 2, u32::MAX as u64 + 1).unwrap();
         assert_eq!(r, BlockRun { phys: 1002, len: 3 });
         // Unwritten extent (len > 32768) reads as a hole.
         let unwritten = [er(0, 32768 + 5, 100)];
         assert_eq!(
-            run_in_extents(&unwritten, 0, u32::MAX as u64 + 1),
+            run_in_extents(&unwritten, 0, u32::MAX as u64 + 1).unwrap(),
             BlockRun { phys: 0, len: 5 }
         );
+    }
+
+    /// A 48-bit extent start past 32-bit block numbers used to be cut to
+    /// its low 32 bits (here: block 7), sending reads and writes of the
+    /// file to an unrelated block. It is refused, and an extent that
+    /// crosses the limit maps only up to it.
+    #[test]
+    fn extent_past_32_bit_block_numbers_is_refused() {
+        let high = [er(0, 4, (1u64 << 32) + 7)];
+        assert!(run_in_extents(&high, 1, u32::MAX as u64 + 1).is_err());
+        let crossing = [er(0, 4, u32::MAX as u64 - 1)];
+        assert_eq!(
+            run_in_extents(&crossing, 0, u32::MAX as u64 + 1).unwrap(),
+            BlockRun {
+                phys: u32::MAX - 1,
+                len: 2
+            }
+        );
+        assert!(run_in_extents(&crossing, 2, u32::MAX as u64 + 1).is_err());
     }
 }

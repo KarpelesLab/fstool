@@ -509,6 +509,15 @@ pub struct Ext {
     /// with — the journal is fresh and clean). Subsequent flushes on an
     /// image with a journal go through the JBD2 commit/checkpoint path.
     bootstrap: bool,
+    /// Set when a journal replay on this handle wrote the log home and
+    /// marked it clean, but the re-read of the group descriptors and
+    /// bitmaps (and, for an external journal, the superblock) that has to
+    /// follow failed (the error, as text). The in-memory copies then
+    /// predate the replay and a later replay finds a clean log and
+    /// re-reads nothing, so every later replay, journal attachment, change
+    /// and flush on this handle is refused; a newly opened handle reads
+    /// the replayed volume.
+    stale_after_replay: Option<String>,
     /// Canonical absolute path (`/a/b`) → inode number of directories
     /// resolved or created through the path-addressed [`Filesystem`]
     /// methods. Populating an image entry by entry (repack, `add`)
@@ -767,6 +776,7 @@ impl Ext {
             // lands this is set to false so subsequent incremental
             // edits ride the journal commit/checkpoint path.
             bootstrap: true,
+            stale_after_replay: None,
             path_cache: std::collections::HashMap::new(),
             last_created: None,
             autogrow: None,
@@ -1010,7 +1020,13 @@ impl Ext {
     /// fresh flush; read-only consumers won't notice the difference).
     /// `INCOMPAT_RECOVER` set over a clean internal log is cleared from
     /// the in-memory superblock the same way, and `false` is returned.
+    ///
+    /// If that re-read fails, the log is already marked clean, so a later
+    /// call would replay and re-read nothing: every later replay, write
+    /// and flush on this handle then fails, and the volume has to be
+    /// opened again.
     pub fn replay_pending_journal(&mut self, dev: &mut dyn BlockDevice) -> Result<bool> {
+        self.check_not_stale_after_replay()?;
         if self.sb.feature_compat & constants::feature::COMPAT_HAS_JOURNAL == 0 {
             return Ok(false);
         }
@@ -1024,7 +1040,7 @@ impl Ext {
             if r? {
                 // External commits carry the superblock, so the replay
                 // may have changed the geometry (a grow).
-                self.reload_after_external_replay(dev)?;
+                self.reload_after_replay(dev, Self::reload_after_external_replay)?;
                 self.sb.feature_incompat &= !constants::feature::INCOMPAT_RECOVER;
                 return Ok(true);
             }
@@ -1049,10 +1065,47 @@ impl Ext {
             replayed
         };
         if replayed {
-            self.reload_groups_from_disk(dev)?;
+            self.reload_after_replay(dev, Self::reload_groups_from_disk)?;
             self.sb.feature_incompat &= !constants::feature::INCOMPAT_RECOVER;
         }
         Ok(replayed)
+    }
+
+    /// Run `reload`, the re-read that must follow a replay, and mark the
+    /// handle stale if it fails (see [`Self::stale_after_replay`]). Every
+    /// replay path re-reads through here.
+    ///
+    /// A re-read that fails part-way has replaced the layout (with more
+    /// groups, after a grow) but not `groups`. The old superblock and
+    /// layout are put back, so that group numbers computed from the layout
+    /// stay valid indices into `groups`.
+    fn reload_after_replay(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        reload: fn(&mut Self, &mut dyn BlockDevice) -> Result<()>,
+    ) -> Result<()> {
+        let before = (self.sb.clone(), self.layout.clone());
+        let reloaded = reload(self, dev);
+        if let Err(e) = &reloaded {
+            (self.sb, self.layout) = before;
+            self.stale_after_replay = Some(e.to_string());
+        }
+        reloaded
+    }
+
+    /// Refuse to go on with a handle whose post-replay re-read failed.
+    /// Everything that changes the volume, or stages a change, checks this
+    /// first, either itself or through [`Self::alloc_inode`] or
+    /// [`Self::ensure_inode_staged`].
+    fn check_not_stale_after_replay(&self) -> Result<()> {
+        match &self.stale_after_replay {
+            None => Ok(()),
+            Some(why) => Err(crate::Error::InvalidArgument(format!(
+                "ext: this handle replayed the journal but could not re-read the \
+                 volume's metadata afterwards ({why}); its view of the \
+                 volume predates the replay, so it does not change it: open the volume again"
+            ))),
+        }
     }
 
     /// Public accessor for `Self::has_metadata_csum`, exposed for the
@@ -1075,6 +1128,7 @@ impl Ext {
     /// the [`crate::fs::Filesystem`] implementation checks this first.
     pub fn check_writable(&self) -> Result<()> {
         use constants::feature;
+        self.check_not_stale_after_replay()?;
         let incompat = self.sb.feature_incompat & !feature::WRITABLE_INCOMPAT;
         let ro_compat = self.sb.feature_ro_compat & !feature::WRITABLE_RO_COMPAT;
         if incompat == 0 && ro_compat == 0 {
@@ -1623,6 +1677,46 @@ impl Ext {
         }
     }
 
+    /// Refuse a parent directory whose entries are inline (see
+    /// [`reject_inline_dir`]). Everything that adds an entry calls this
+    /// before it allocates or stages anything: a new inode that then got
+    /// no entry would be written by the next flush, owned by nothing.
+    fn check_parent_dir(&self, dev: &mut dyn BlockDevice, parent_ino: u32) -> Result<()> {
+        reject_inline_dir(&self.read_inode(dev, parent_ino)?, parent_ino)
+    }
+
+    /// Refuse a new entry `name` that [`Self::add_entry_to_dir_block_for`]
+    /// could not place in directory `dir_inode`, before the caller
+    /// allocates or writes anything for it. In an HTree-indexed directory
+    /// the name can only go into the leaf its hash routes to, and a full
+    /// leaf is not split; a linear directory grows by a block instead, so
+    /// any name fits it. Reads the leaf without staging it.
+    fn check_dir_entry_fits(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        dir_inode: u32,
+        name: &[u8],
+    ) -> Result<()> {
+        self.ensure_inode_staged(dev, dir_inode)?;
+        let dir = *self.staged_inode(dir_inode).unwrap();
+        if dir.flags & constants::EXT4_INDEX_FL == 0 {
+            return Ok(());
+        }
+        let logical_leaf = self.dx_route_logical_leaf(dev, dir_inode, name)?;
+        let phys = self.file_block(dev, &dir, logical_leaf)?;
+        let bs = self.layout.block_size;
+        let mut block = vec![0u8; bs as usize];
+        self.read_block(dev, phys, &mut block)?;
+        let usable = dir::usable_dir_len(bs, self.has_metadata_csum());
+        let room = dir_block_append_space(&block, self.has_filetype(), usable)?;
+        if room < dir::min_rec_len(name.len()) {
+            return Err(crate::Error::Unsupported(format!(
+                "ext: HTree leaf {phys} for dir {dir_inode} is full — bucket-split not implemented"
+            )));
+        }
+        Ok(())
+    }
+
     fn add_entry_to_dir_block_for(
         &mut self,
         dev: &mut dyn BlockDevice,
@@ -1640,6 +1734,7 @@ impl Ext {
         // of scanning linearly. The leaf is always non-block-0 (block 0
         // is the dx_root and never holds real entries).
         let inode_copy = self.inodes[self.inode_pos(dir_inode).unwrap()].1;
+        reject_inline_dir(&inode_copy, dir_inode)?;
         if inode_copy.flags & constants::EXT4_INDEX_FL != 0 {
             let logical_leaf = self.dx_route_logical_leaf(dev, dir_inode, name)?;
             let phys = self.file_block(dev, &inode_copy, logical_leaf)?;
@@ -2302,12 +2397,14 @@ impl Ext {
     }
 
     /// Ensure inode `ino` is in the staged write set, fetching from disk if
-    /// not. No-op if already staged.
+    /// not. No-op if already staged. Refuses a handle left stale by
+    /// a replay: most changes to an existing inode start here.
     pub(crate) fn ensure_inode_staged(
         &mut self,
         dev: &mut dyn BlockDevice,
         ino: u32,
     ) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         if self.inode_idx.contains_key(&ino) {
             return Ok(());
         }
@@ -2319,6 +2416,7 @@ impl Ext {
     /// Ensure block `blk` is in the staged write set, fetching from disk
     /// if not. No-op if already staged.
     fn ensure_block_staged(&mut self, dev: &mut dyn BlockDevice, blk: u32) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         if self.data_block_idx.contains_key(&blk) {
             return Ok(());
         }
@@ -2338,6 +2436,7 @@ impl Ext {
     /// overwritten. The scan runs `next_inode..=inodes_count` first and
     /// wraps to `first_ino..next_inode` so freed slots are reused.
     fn alloc_inode(&mut self) -> Result<u32> {
+        self.check_not_stale_after_replay()?;
         let first = self.sb.first_ino.max(1);
         let last = self.layout.inodes_count;
         let cursor = self.next_inode.clamp(first, last.saturating_add(1));
@@ -2415,6 +2514,8 @@ impl Ext {
     /// (good for extent coalescing) and spill into later groups when a group
     /// fills up.
     pub(crate) fn alloc_data_block(&mut self) -> Result<u32> {
+        // A stale bitmap would hand out blocks the replay put in use.
+        self.check_not_stale_after_replay()?;
         let first = self.alloc_group_hint.min(self.layout.groups.len());
         for gi in first..self.layout.groups.len() {
             let layout_g = self.layout.groups[gi];
@@ -2913,6 +3014,7 @@ impl Ext {
         // `data_blocks` (first flush after format) — consult that cache
         // before falling back to the device.
         let journal_inode = self.read_inode(dev, jino)?;
+        jbd2::check_journal_map(self, dev, &journal_inode)?;
         let jsb_phys = self.file_block(dev, &journal_inode, 0)?;
         if jsb_phys == 0 {
             return Err(crate::Error::InvalidImage(
@@ -2928,6 +3030,9 @@ impl Ext {
                 jsb.blocksize
             )));
         }
+        // The transaction goes at `s_first` and must fit `s_first..s_maxlen`
+        // (below); both have to describe a ring inside the journal.
+        jsb.check_ring(journal_inode.file_size() / bs as u64)?;
         // `s_start != 0` means the log holds committed transactions that
         // have not been checkpointed to their home blocks — the image
         // crashed, or was detached mid-commit. We lay our transaction
@@ -3126,6 +3231,7 @@ impl Ext {
         src: FileSource,
         meta: FileMeta,
     ) -> Result<u32> {
+        self.check_not_stale_after_replay()?;
         let len = src.len()?;
         let (mut reader, _) = src.open()?;
         self.add_file_to_streaming(dev, parent_ino, name, &mut *reader, len, meta)
@@ -3144,7 +3250,9 @@ impl Ext {
         len: u64,
         meta: FileMeta,
     ) -> Result<u32> {
+        self.check_parent_dir(dev, parent_ino)?;
         let bs = self.layout.block_size;
+        self.check_not_stale_after_replay()?;
         // Cap at u32 logical blocks — this is well beyond the
         // triple-indirect addressing range at every block size we
         // emit (≈ 4 TiB at 4 KiB blocks), so a request past this is
@@ -3156,6 +3264,10 @@ impl Ext {
                 "ext: file of {len} bytes needs {n_data_blocks_u64} blocks (> u32::MAX)"
             )));
         }
+        // The file's data is written as its blocks are allocated, before
+        // the name is inserted: a name that cannot be inserted must be
+        // refused first.
+        self.check_dir_entry_fits(dev, parent_ino, name)?;
         // Files > 4 GiB ride the RO_COMPAT_LARGE_FILE layout: the
         // upper 32 bits of size live in i_size_high (the
         // `size_hi_or_dir_acl` field for regular files), and the
@@ -3302,7 +3414,9 @@ impl Ext {
         name: &[u8],
         meta: FileMeta,
     ) -> Result<u32> {
+        self.check_parent_dir(dev, parent_ino)?;
         let bs = self.layout.block_size;
+        self.check_not_stale_after_replay()?;
         let ino = self.alloc_inode()?;
         let blk = match self.alloc_data_block() {
             Ok(b) => b,
@@ -3361,7 +3475,10 @@ impl Ext {
         meta: FileMeta,
         n_blocks: u32,
     ) -> Result<u32> {
+        self.check_parent_dir(dev, parent_ino)?;
+        self.check_dir_entry_fits(dev, parent_ino, name)?;
         let n_blocks = n_blocks.max(1);
+        self.check_not_stale_after_replay()?;
         let bs = self.layout.block_size;
         let csum_tail = self.has_metadata_csum();
         let with_filetype = self.has_filetype();
@@ -3432,11 +3549,14 @@ impl Ext {
         meta: FileMeta,
         expected_names: &[&[u8]],
     ) -> Result<u32> {
+        self.check_not_stale_after_replay()?;
         if !matches!(self.kind, FsKind::Ext4) {
             return Err(crate::Error::Unsupported(
                 "ext: HTree (DIR_INDEX) requires ext4".into(),
             ));
         }
+        self.check_parent_dir(dev, parent_ino)?;
+        self.check_dir_entry_fits(dev, parent_ino, name)?;
         let bs = self.layout.block_size;
         let csum_tail = self.has_metadata_csum();
         let with_filetype = self.has_filetype();
@@ -3638,8 +3758,35 @@ impl Ext {
         name: &[u8],
     ) -> Result<u32> {
         let inode_copy = *self.staged_inode(dir_inode).unwrap();
+        let n_blocks = inode_copy.size.div_ceil(self.layout.block_size);
+        // The index is read from disk and not trusted: every block it
+        // names must be a mapped block of this directory, past the root
+        // (and the node it came through). A hole would otherwise resolve
+        // to physical block 0 and be staged and written as a directory
+        // block, and a route back to the root or a node would append the
+        // entry into the index itself.
+        let checked = |this: &Self, dev: &mut dyn BlockDevice, logical: u32, node: u32| {
+            if logical == 0 || logical == node || logical >= n_blocks {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ext4: HTree of dir {dir_inode} routes to logical block {logical} \
+                     (directory has {n_blocks}, root 0, index node {node})"
+                )));
+            }
+            let phys = this.file_block(dev, &inode_copy, logical)?;
+            if phys == 0 {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ext4: HTree of dir {dir_inode} routes to unmapped logical block {logical}"
+                )));
+            }
+            Ok(phys)
+        };
         // Read dx_root from logical block 0.
         let dx_root_blk = self.file_block(dev, &inode_copy, 0)?;
+        if dx_root_blk == 0 {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext4: HTree root of dir {dir_inode} is unmapped"
+            )));
+        }
         self.ensure_block_staged(dev, dx_root_blk)?;
         let root_buf = self.data_blocks[self
             .data_block_pos(dx_root_blk)
@@ -3655,6 +3802,7 @@ impl Ext {
         let next_logical = dx_lookup_logical(&root_buf, htree::DX_ROOT_HEADER_LEN, hash)?;
 
         if indirect_levels == 0 {
+            checked(self, dev, next_logical, 0)?;
             return Ok(next_logical);
         }
         if indirect_levels != 1 {
@@ -3664,7 +3812,7 @@ impl Ext {
         }
         // Depth-1: next_logical is the logical block of a dx_node.
         // Read it and walk its dx_entry table to find the leaf.
-        let dx_node_phys = self.file_block(dev, &inode_copy, next_logical)?;
+        let dx_node_phys = checked(self, dev, next_logical, 0)?;
         self.ensure_block_staged(dev, dx_node_phys)?;
         let node_buf = self.data_blocks[self
             .data_block_pos(dx_node_phys)
@@ -3672,6 +3820,7 @@ impl Ext {
         .1
         .clone();
         let leaf_logical = dx_lookup_logical(&node_buf, htree::DX_NODE_HEADER_LEN, hash)?;
+        checked(self, dev, leaf_logical, next_logical)?;
         Ok(leaf_logical)
     }
 
@@ -3686,12 +3835,15 @@ impl Ext {
         target: &[u8],
         meta: FileMeta,
     ) -> Result<u32> {
+        self.check_parent_dir(dev, parent_ino)?;
         if target.len() > 4095 {
             return Err(crate::Error::Unsupported(
                 "ext: symlink target > 4095 bytes".into(),
             ));
         }
+        self.check_dir_entry_fits(dev, parent_ino, name)?;
         let bs = self.layout.block_size;
+        self.check_not_stale_after_replay()?;
         let ino = self.alloc_inode()?;
         let mut inode = Inode::symlink(
             target.len() as u32,
@@ -3748,6 +3900,8 @@ impl Ext {
         minor: u32,
         meta: FileMeta,
     ) -> Result<u32> {
+        self.check_parent_dir(dev, parent_ino)?;
+        self.check_dir_entry_fits(dev, parent_ino, name)?;
         let ino = self.alloc_inode()?;
         let special = match kind {
             DeviceKind::Char => SpecialKind::Char,
@@ -3790,6 +3944,7 @@ impl Ext {
         name: &[u8],
         target_ino: u32,
     ) -> Result<()> {
+        self.check_parent_dir(dev, parent_ino)?;
         self.ensure_inode_staged(dev, target_ino)?;
         let target = *self.staged_inode(target_ino).unwrap();
         let mode_type = target.mode & constants::S_IFMT;
@@ -3812,6 +3967,7 @@ impl Ext {
             constants::S_IFSOCK => constants::DENT_SOCK,
             _ => 0,
         };
+        self.check_dir_entry_fits(dev, parent_ino, name)?;
         self.patch_inode(dev, target_ino, |i| {
             i.links_count = i.links_count.saturating_add(1);
         })?;
@@ -3823,6 +3979,7 @@ impl Ext {
     /// absolute path `path`. Frees its inode and data blocks and unlinks it
     /// from its parent directory. A non-empty directory is rejected.
     pub fn remove_path(&mut self, dev: &mut dyn BlockDevice, path: &str) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         let (parent, name) = split_path(std::path::Path::new(path))?;
         let parent_str = parent
             .to_str()
@@ -3894,6 +4051,7 @@ impl Ext {
     /// existing inode. Preserves the file-type bits (`S_IFMT`).
     /// POSIX `chmod`.
     pub fn chmod(&mut self, dev: &mut dyn BlockDevice, ino: u32, mode_perms: u16) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         let new_perms = mode_perms & 0o7777;
         self.patch_inode(dev, ino, |i| {
             i.mode = (i.mode & constants::S_IFMT) | new_perms;
@@ -3904,6 +4062,7 @@ impl Ext {
     /// `chown`. All 32 bits are kept: the high halves go to
     /// `osd2.l_i_uid_high` / `osd2.l_i_gid_high`.
     pub fn chown(&mut self, dev: &mut dyn BlockDevice, ino: u32, uid: u32, gid: u32) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         self.patch_inode(dev, ino, |i| {
             i.uid = uid;
             i.gid = gid;
@@ -3922,6 +4081,7 @@ impl Ext {
         mtime: Option<u32>,
         ctime: Option<u32>,
     ) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         self.patch_inode(dev, ino, |i| {
             if let Some(a) = atime {
                 i.atime = a;
@@ -3942,6 +4102,7 @@ impl Ext {
     /// Only operates on regular files; returns `InvalidArgument` for
     /// dirs, symlinks, devices.
     pub fn truncate(&mut self, dev: &mut dyn BlockDevice, ino: u32, new_size: u64) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         self.forget_dir_fill(ino);
         self.invalidate_path_cache();
         let bs = self.layout.block_size;
@@ -4068,6 +4229,7 @@ impl Ext {
         new_parent_ino: u32,
         new_name: &[u8],
     ) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         // Look up the source (names only: no per-sibling inode reads).
         let target_ino = self
             .lookup_dir_entry(dev, old_parent_ino, old_name)?
@@ -4079,6 +4241,12 @@ impl Ext {
             })?;
         let target_inode = self.read_inode(dev, target_ino)?;
         let is_dir = target_inode.mode & constants::S_IFMT == constants::S_IFDIR;
+        // A move to another parent rewrites the directory's `..`, which
+        // an inline directory keeps in `i_block`, not in a block. Refused
+        // before either parent is changed.
+        if is_dir && old_parent_ino != new_parent_ino {
+            reject_inline_dir(&target_inode, target_ino)?;
+        }
 
         // Ensure new_name doesn't already exist in new_parent_ino.
         if self
@@ -4483,6 +4651,7 @@ impl Ext {
         self.invalidate_path_cache();
         self.ensure_inode_staged(dev, dir_inode)?;
         let inode_copy = *self.staged_inode(dir_inode).unwrap();
+        reject_inline_dir(&inode_copy, dir_inode)?;
         let bs = self.layout.block_size;
         // Scan EVERY directory block, not just the first. A directory with
         // more than ~one block of names keeps entries in later blocks
@@ -4569,6 +4738,7 @@ impl Ext {
     /// Persist all staged metadata (bitmaps, inode table, dir blocks,
     /// superblock) to the device. The primary superblock is written last.
     pub fn flush(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         self.recompute_free_counts();
         self.flush_metadata(dev)?;
         self.discard_freed_blocks(dev)
@@ -4639,6 +4809,7 @@ impl Ext {
         parent_ino: u32,
         src: &std::path::Path,
     ) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         for entry in std::fs::read_dir(src)? {
             let entry = entry?;
             let meta = entry.metadata()?;
@@ -4760,6 +4931,7 @@ impl Ext {
         owner_gid: u32,
         mtime: u32,
     ) -> Result<Option<u32>> {
+        self.check_not_stale_after_replay()?;
         if kind == RootDevs::None {
             return Ok(None);
         }
@@ -4883,6 +5055,7 @@ impl Ext {
             // returning, so by the time we land here the on-disk journal
             // is clean.
             bootstrap: false,
+            stale_after_replay: None,
             path_cache: std::collections::HashMap::new(),
             last_created: None,
             autogrow,
@@ -5060,6 +5233,7 @@ impl Ext {
                 "ext: inode {ino} is not a directory"
             )));
         }
+        reject_inline_dir(&inode, ino)?;
         let bs = self.layout.block_size;
         // A forged directory inode can claim a multi-gigabyte `i_size`, making
         // the scan loop iterate billions of times (CPU DoS). A directory can
@@ -5272,6 +5446,7 @@ impl Ext {
                 "ext: inode {dir_ino} is not a directory"
             )));
         }
+        reject_inline_dir(&inode, dir_ino)?;
         let bs = self.layout.block_size;
         // Same clamp as `list_inode`: a forged `i_size` must not send the
         // scan past the end of the volume.
@@ -5401,6 +5576,7 @@ impl Ext {
         ino: u32,
         xattrs: &[xattr::Xattr],
     ) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         if xattrs.is_empty() {
             return Ok(());
         }
@@ -5716,6 +5892,21 @@ fn dirent_area(buf: &[u8], dx_root: bool, metadata_csum: bool) -> &[u8] {
     } else {
         buf
     }
+}
+
+/// An `EXT4_INLINE_DATA_FL` directory keeps its entries in `i_block`
+/// (after the parent's inode number) and the `system.data` attribute,
+/// not in blocks. Walked as a block map, its entry bytes would be read
+/// as block numbers, and an entry added would be written into whatever
+/// block they name. Such a directory is refused instead.
+fn reject_inline_dir(inode: &Inode, ino: u32) -> Result<()> {
+    if inode.flags & constants::EXT4_INLINE_DATA_FL != 0 {
+        return Err(crate::Error::Unsupported(format!(
+            "ext: directory inode {ino} keeps its entries inline (inline_data); \
+             inline directories are not supported"
+        )));
+    }
+    Ok(())
 }
 
 /// Read the whole group descriptor table, `gdt_blocks` blocks, each from
@@ -6564,6 +6755,14 @@ fn dx_lookup_logical(buf: &[u8], header_len: usize, target: u32) -> Result<u32> 
             "ext4: HTree dx_entry count {count} exceeds block capacity {max_slots}"
         )));
     }
+    // Linux's `dx_probe` refuses an empty table (slot 0 always counts)
+    // and a count above the stored limit.
+    let limit = (cl_hash & 0xFFFF) as usize;
+    if count == 0 || count > limit {
+        return Err(crate::Error::InvalidImage(format!(
+            "ext4: HTree dx_entry count {count} outside 1..={limit}"
+        )));
+    }
     let mut chosen_slot = 0usize;
     for slot in 1..count {
         let off = header_len + slot * htree::DX_ENTRY_LEN;
@@ -6575,9 +6774,9 @@ fn dx_lookup_logical(buf: &[u8], header_len: usize, target: u32) -> Result<u32> 
         }
     }
     let block_off = header_len + chosen_slot * htree::DX_ENTRY_LEN + 4;
-    Ok(u32::from_le_bytes(
-        buf[block_off..block_off + 4].try_into().unwrap(),
-    ))
+    // Linux's `dx_get_block` keeps the low 28 bits; the top four are
+    // reserved.
+    Ok(u32::from_le_bytes(buf[block_off..block_off + 4].try_into().unwrap()) & 0x0FFF_FFFF)
 }
 
 #[cfg(test)]
@@ -7820,6 +8019,9 @@ mod tests {
             ext.needs_recovery(),
             "a journal superblock that fails its check was taken as clean"
         );
+        // And the flag cannot be cleared on disk over such a log.
+        assert!(ext.clear_on_disk_recover_flag(&mut copy).is_err());
+        assert!(on_disk_flag(&mut copy));
     }
 
     /// Build a fresh ext4 image (4 KiB blocks, depth-0 inline extents) with

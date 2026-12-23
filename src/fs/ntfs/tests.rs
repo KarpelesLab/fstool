@@ -289,6 +289,8 @@ fn build_record(record_size: usize, flags: u16, attrs: Vec<Vec<u8>>) -> Vec<u8> 
     let sectors = record_size / BPS as usize;
     let usa_size = (sectors + 1) as u16;
     rec[6..8].copy_from_slice(&usa_size.to_le_bytes());
+    // Sequence number 1 — the fixtures' MFT references all carry it.
+    rec[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
     // first_attr_offset = aligned past USA. USA occupies 0x2A..(0x2A + usa_size*2).
     let usa_end = 0x2A + usa_size as usize * 2;
     let first_attr_off = ((usa_end + 7) & !7) as u16; // align to 8
@@ -2416,6 +2418,9 @@ fn mft_bootstrap_follows_attribute_list_on_record_zero() {
         1,
     )
     .unwrap();
+    // An extension record points back at its base: record 0, sequence 1.
+    // (0x20 is clear of the fixup's sector tails.)
+    ext[0x20..0x28].copy_from_slice(&(1u64 << 48).to_le_bytes());
     dev.write_at(base_off + ext_rec * rec_size as u64, &ext)
         .unwrap();
 
@@ -3420,4 +3425,744 @@ fn journalled_syncs_reuse_cached_metadata() {
     for i in [0, 299, 599] {
         ro.lookup_path(&mut dev, &format!("/d/f{i:04}")).unwrap();
     }
+}
+
+// ---------------------------------------------------------------------
+// Reader regressions on hand-built volumes: malformed metadata and
+// layouts the writer never produces. Everything is assembled in memory
+// from the fixture helpers at the top of this file.
+// ---------------------------------------------------------------------
+
+/// A hand-built volume whose `$MFT` follows an arbitrary run list, so
+/// records can be placed anywhere — including across a fragment boundary.
+struct MiniVol {
+    dev: MemoryBackend,
+    cluster_size: u64,
+    mft_runs: Vec<Extent>,
+}
+
+impl MiniVol {
+    /// `spc_byte` is the raw BPB sectors-per-cluster byte, `mft_runs` the
+    /// `(lcn, clusters)` extents of `$MFT`. Record 0 is written; the
+    /// caller adds the rest.
+    fn new(spc_byte: u8, cluster_size: u64, total_clusters: u64, mft_runs: &[(u64, u64)]) -> Self {
+        let mut dev = MemoryBackend::new(total_clusters * cluster_size);
+        let mut boot = fake_boot(BPS, spc_byte, mft_runs[0].0, -10);
+        boot[0x44] = (-12i8) as u8; // 4 KiB index blocks
+        dev.write_at(0, &boot).unwrap();
+        let mut vol = Self {
+            dev,
+            cluster_size,
+            mft_runs: mft_runs
+                .iter()
+                .map(|&(lcn, length)| Extent {
+                    lcn: Some(lcn),
+                    length,
+                })
+                .collect(),
+        };
+        let clusters: u64 = mft_runs.iter().map(|r| r.1).sum();
+        let bytes = clusters * cluster_size;
+        let data = build_non_resident_attr(
+            TYPE_DATA,
+            &[],
+            &format::encode_run_list(mft_runs),
+            0,
+            clusters - 1,
+            bytes,
+            bytes,
+            bytes,
+            2,
+        );
+        vol.put_record(
+            0,
+            &build_record(
+                REC_SIZE as usize,
+                mft::RecordHeader::FLAG_IN_USE,
+                vec![mini_si(), data],
+            ),
+        );
+        vol
+    }
+
+    /// The 4 KiB-cluster layout of `build_tiny_image`: `$MFT` is clusters
+    /// 4..6 (8 records) of a 32-cluster volume.
+    fn basic() -> Self {
+        Self::new(SPC, 4096, 32, &[(4, 2)])
+    }
+
+    /// Write MFT record `rec_no` through the `$MFT` run list.
+    fn put_record(&mut self, rec_no: u64, rec: &[u8]) {
+        writer::write_alloc_bytes(
+            &mut self.dev,
+            &self.mft_runs,
+            self.cluster_size,
+            rec_no * REC_SIZE as u64,
+            rec,
+        )
+        .unwrap();
+    }
+
+    /// Write the root directory (record 5) with `attrs` after its
+    /// `$STANDARD_INFORMATION` and `$FILE_NAME`.
+    fn put_root_attrs(&mut self, attrs: Vec<Vec<u8>>) {
+        let fname = build_file_name_value(
+            5,
+            ".",
+            FileName::FLAG_DIRECTORY,
+            0,
+            FileName::NAMESPACE_WIN32,
+        );
+        let mut all = vec![
+            mini_si(),
+            build_resident_attr(TYPE_FILE_NAME, &[], &fname, 1),
+        ];
+        all.extend(attrs);
+        let rec = build_record(
+            REC_SIZE as usize,
+            mft::RecordHeader::FLAG_IN_USE | mft::RecordHeader::FLAG_DIRECTORY,
+            all,
+        );
+        self.put_record(5, &rec);
+    }
+
+    /// Write the root directory with a small (`$INDEX_ROOT`-only) index
+    /// holding `entries`; the terminator is appended here.
+    fn put_root(&mut self, mut entries: Vec<Vec<u8>>) {
+        entries.push(build_terminator_entry(None));
+        let root = build_index_root_value(&entries);
+        self.put_root_attrs(vec![build_resident_attr(
+            TYPE_INDEX_ROOT,
+            &utf16_le("$I30"),
+            &root,
+            2,
+        )]);
+    }
+
+    /// Write file record `rec_no` named `name` with `attrs` after its
+    /// `$STANDARD_INFORMATION` and `$FILE_NAME`.
+    fn put_file(&mut self, rec_no: u64, name: &str, attrs: Vec<Vec<u8>>) {
+        let fname = build_file_name_value(5, name, 0, 0, FileName::NAMESPACE_WIN32);
+        let mut all = vec![
+            mini_si(),
+            build_resident_attr(TYPE_FILE_NAME, &[], &fname, 1),
+        ];
+        all.extend(attrs);
+        let rec = build_record(REC_SIZE as usize, mft::RecordHeader::FLAG_IN_USE, all);
+        self.put_record(rec_no, &rec);
+    }
+
+    fn open(&mut self) -> Ntfs {
+        Ntfs::open(&mut self.dev).unwrap()
+    }
+
+    /// Read `path`'s unnamed `$DATA` to the end.
+    fn read(&mut self, path: &str) -> Result<Vec<u8>> {
+        let mut ntfs = self.open();
+        let mut reader = ntfs.open_file_reader(&mut self.dev, path)?;
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+}
+
+fn mini_si() -> Vec<u8> {
+    build_resident_attr(TYPE_STANDARD_INFORMATION, &[], &[0u8; 48], 0)
+}
+
+/// Root-index entry naming record `rec_no` (sequence 1) as `name`.
+fn mini_entry(rec_no: u64, name: &str, size: u64, namespace: u8) -> Vec<u8> {
+    let fname = build_file_name_value(5, name, 0, size, namespace);
+    build_index_entry(rec_no | (1u64 << 48), &fname, 0, None)
+}
+
+/// One unnamed-attribute `$ATTRIBUTE_LIST` row.
+fn mini_alist_entry(type_code: u32, starting_vcn: u64, mft_ref: u64, attr_id: u16) -> Vec<u8> {
+    let mut e = Vec::with_capacity(0x20);
+    e.extend_from_slice(&type_code.to_le_bytes());
+    e.extend_from_slice(&0x20u16.to_le_bytes()); // entry length
+    e.push(0); // name length
+    e.push(0x1A); // name offset
+    e.extend_from_slice(&starting_vcn.to_le_bytes());
+    e.extend_from_slice(&mft_ref.to_le_bytes());
+    e.extend_from_slice(&attr_id.to_le_bytes());
+    e.resize(0x20, 0);
+    e
+}
+
+fn assert_invalid_image<T>(res: Result<T>, what: &str) {
+    match res {
+        Err(crate::Error::InvalidImage(_)) => {}
+        Err(other) => panic!("{what}: expected InvalidImage, got {other:?}"),
+        Ok(_) => panic!("{what}: expected InvalidImage, got Ok"),
+    }
+}
+
+/// Record 0 whose `$DATA` maps nothing, with an `$ATTRIBUTE_LIST` naming a
+/// `$DATA` piece in another record: that record can only be reached
+/// through runs record 0 itself provides. The bootstrap used to publish
+/// the empty run list and call `read_mft_record`, which re-entered the
+/// bootstrap until the stack overflowed.
+#[test]
+fn self_referring_mft_is_an_error_not_a_stack_overflow() {
+    let mut vol = MiniVol::basic();
+    vol.put_root(vec![mini_entry(6, "a.txt", 0, FileName::NAMESPACE_WIN32)]);
+    vol.put_file(
+        6,
+        "a.txt",
+        vec![build_resident_attr(TYPE_DATA, &[], b"a", 2)],
+    );
+    let alist = mini_alist_entry(TYPE_DATA, 0, 7 | (1u64 << 48), 0);
+    let empty_data = build_non_resident_attr(TYPE_DATA, &[], &[0u8], 0, 0, 0, 0, 0, 3);
+    let rec0 = build_record(
+        REC_SIZE as usize,
+        mft::RecordHeader::FLAG_IN_USE,
+        vec![
+            mini_si(),
+            build_resident_attr(TYPE_ATTRIBUTE_LIST, &[], &alist, 2),
+            empty_data,
+        ],
+    );
+    // Record 0 is read straight from the BPB's `$MFT` LCN.
+    vol.dev.write_at(4 * vol.cluster_size, &rec0).unwrap();
+
+    let mut ntfs = vol.open();
+    assert_invalid_image(ntfs.read_directory(&mut vol.dev, 5), "read_directory");
+    assert_invalid_image(ntfs.list_path(&mut vol.dev, "/"), "list_path");
+    assert_invalid_image(vol.read("/a.txt"), "read");
+}
+
+/// A file with two names in one directory (a hard link) keeps both: only
+/// the DOS 8.3 alias of a file that also has a Win32 name is dropped.
+/// The dedup used to key on `file_ref` alone and dropped the second name.
+#[test]
+fn hard_link_names_in_one_directory_are_all_listed() {
+    let mut vol = MiniVol::basic();
+    vol.put_root(vec![
+        mini_entry(6, "hard-readme.txt", 3, FileName::NAMESPACE_WIN32),
+        // Record 7's DOS alias sorts ahead of its long name here.
+        mini_entry(7, "LONGFI~1.TXT", 1, FileName::NAMESPACE_DOS),
+        mini_entry(7, "longfilename.txt", 1, FileName::NAMESPACE_WIN32),
+        mini_entry(6, "posix-link", 3, FileName::NAMESPACE_POSIX),
+        mini_entry(6, "readme.txt", 3, FileName::NAMESPACE_WIN32),
+        mini_entry(6, "SHORT.TXT", 3, FileName::NAMESPACE_WIN32_DOS),
+    ]);
+    vol.put_file(
+        6,
+        "readme.txt",
+        vec![build_resident_attr(TYPE_DATA, &[], b"hi\n", 2)],
+    );
+    vol.put_file(
+        7,
+        "longfilename.txt",
+        vec![build_resident_attr(TYPE_DATA, &[], b"x", 2)],
+    );
+
+    let mut ntfs = vol.open();
+    let names = |entries: Vec<String>| {
+        let mut v = entries;
+        v.sort();
+        v
+    };
+    let want = [
+        "SHORT.TXT",
+        "hard-readme.txt",
+        "longfilename.txt",
+        "posix-link",
+        "readme.txt",
+    ];
+    let raw = ntfs.read_directory(&mut vol.dev, 5).unwrap();
+    assert_eq!(
+        names(raw.into_iter().map(|e| e.file_name.unwrap().name).collect()),
+        want
+    );
+    let listed = ntfs.list_path(&mut vol.dev, "/").unwrap();
+    assert_eq!(names(listed.into_iter().map(|e| e.name).collect()), want);
+    // Both hard-link names resolve to the same file.
+    assert_eq!(vol.read("/readme.txt").unwrap(), b"hi\n");
+    assert_eq!(vol.read("/hard-readme.txt").unwrap(), b"hi\n");
+}
+
+/// Build the volume for the `$ATTRIBUTE_LIST` back-reference tests:
+/// `mtime.txt` (record 6) has no `$DATA` of its own and lists one in
+/// record 7. `ext_base_ref` is record 7's base-record reference and
+/// `list_seq` the sequence its list row carries.
+fn alist_volume(ext_base_ref: u64, list_seq: u64) -> MiniVol {
+    let mut vol = MiniVol::basic();
+    vol.put_root(vec![
+        mini_entry(6, "mtime.txt", 12, FileName::NAMESPACE_WIN32),
+        mini_entry(7, "random.bin", 6, FileName::NAMESPACE_WIN32),
+    ]);
+    let alist = mini_alist_entry(TYPE_DATA, 0, 7 | (list_seq << 48), 2);
+    vol.put_file(
+        6,
+        "mtime.txt",
+        vec![build_resident_attr(TYPE_ATTRIBUTE_LIST, &[], &alist, 3)],
+    );
+    let fname = build_file_name_value(5, "random.bin", 0, 6, FileName::NAMESPACE_WIN32);
+    let mut rec7 = build_record(
+        REC_SIZE as usize,
+        mft::RecordHeader::FLAG_IN_USE,
+        vec![
+            mini_si(),
+            build_resident_attr(TYPE_FILE_NAME, &[], &fname, 1),
+            build_resident_attr(TYPE_DATA, &[], b"RANDOM", 2),
+        ],
+    );
+    // 0x20 is clear of the fixup's sector tails.
+    rec7[0x20..0x28].copy_from_slice(&ext_base_ref.to_le_bytes());
+    vol.put_record(7, &rec7);
+    vol
+}
+
+/// An `$ATTRIBUTE_LIST` row must name an extension record of the same
+/// file. A list naming another file's base record used to have that
+/// file's `$DATA` read as this file's.
+#[test]
+fn attribute_list_naming_a_foreign_record_is_rejected() {
+    // Control: record 7 is a proper extension of record 6.
+    let mut vol = alist_volume(6 | (1u64 << 48), 1);
+    assert_eq!(vol.read("/mtime.txt").unwrap(), b"RANDOM");
+
+    // Record 7 is another file's base record (base reference 0).
+    let mut vol = alist_volume(0, 1);
+    assert_eq!(vol.read("/random.bin").unwrap(), b"RANDOM");
+    assert_invalid_image(vol.read("/mtime.txt"), "foreign base record");
+    let mut ntfs = vol.open();
+    assert_invalid_image(
+        ntfs.read_xattrs(&mut vol.dev, "/mtime.txt"),
+        "foreign base record (xattrs)",
+    );
+
+    // Record 7 is an extension — of some other file.
+    let mut vol = alist_volume(3 | (1u64 << 48), 1);
+    assert_invalid_image(vol.read("/mtime.txt"), "extension of another file");
+
+    // Right record number, but the base reference is for an earlier
+    // incarnation of record 6 ...
+    let mut vol = alist_volume(6 | (9u64 << 48), 1);
+    assert_invalid_image(vol.read("/mtime.txt"), "stale base sequence");
+
+    // ... or the list row is for an earlier incarnation of record 7.
+    let mut vol = alist_volume(6 | (1u64 << 48), 9);
+    assert_invalid_image(vol.read("/mtime.txt"), "stale list sequence");
+}
+
+/// A non-resident unnamed `$DATA` piece of `clusters` clusters at `lcn`,
+/// covering VCNs from `starting_vcn`, with stream size `size`.
+fn mini_data_piece(starting_vcn: u64, lcn: u64, clusters: u64, size: u64, attr_id: u16) -> Vec<u8> {
+    build_non_resident_attr(
+        TYPE_DATA,
+        &[],
+        &format::encode_run_list(&[(lcn, clusters)]),
+        starting_vcn,
+        starting_vcn + clusters - 1,
+        size,
+        size,
+        size,
+        attr_id,
+    )
+}
+
+/// `/random.bin` (record 6) on a volume whose clusters 10..16 hold the
+/// bytes `b'0' + (cluster - 10)`, with `data_attrs` as its `$DATA`.
+fn stream_volume(data_attrs: Vec<Vec<u8>>) -> MiniVol {
+    let mut vol = MiniVol::basic();
+    for k in 0..6u64 {
+        vol.dev
+            .write_at((10 + k) * 4096, &[b'0' + k as u8; 4096])
+            .unwrap();
+    }
+    vol.put_root(vec![mini_entry(
+        6,
+        "random.bin",
+        2 * 4096,
+        FileName::NAMESPACE_WIN32,
+    )]);
+    vol.put_file(6, "random.bin", data_attrs);
+    vol
+}
+
+/// A stream stored twice — resident and non-resident, or twice resident
+/// — or whose non-resident pieces overlap or leave a gap is refused. The
+/// reader used to return whichever copy it preferred, so the bytes read
+/// did not match the size the directory lists.
+#[test]
+fn stream_stored_twice_or_with_vcn_gaps_is_rejected() {
+    let size = 2 * 4096;
+    // Control: two pieces that follow each other, listed out of order.
+    let mut vol = stream_volume(vec![
+        mini_data_piece(1, 13, 1, size, 3),
+        mini_data_piece(0, 10, 1, size, 2),
+    ]);
+    let got = vol.read("/random.bin").unwrap();
+    assert_eq!(got.len(), size as usize);
+    assert!(got[..4096].iter().all(|&b| b == b'0'));
+    assert!(got[4096..].iter().all(|&b| b == b'3'));
+
+    let cases: [(&str, Vec<Vec<u8>>); 6] = [
+        (
+            "non-resident then resident",
+            vec![
+                mini_data_piece(0, 10, 2, size, 2),
+                build_resident_attr(TYPE_DATA, &[], b"12345", 3),
+            ],
+        ),
+        (
+            "resident twice",
+            vec![
+                build_resident_attr(TYPE_DATA, &[], b"12345", 2),
+                build_resident_attr(TYPE_DATA, &[], b"678", 3),
+            ],
+        ),
+        (
+            "same VCN twice",
+            vec![
+                mini_data_piece(0, 10, 2, size, 2),
+                mini_data_piece(0, 12, 2, size, 3),
+            ],
+        ),
+        (
+            "overlapping pieces",
+            vec![
+                mini_data_piece(0, 10, 2, size, 2),
+                mini_data_piece(1, 12, 1, size, 3),
+            ],
+        ),
+        (
+            "gap between pieces",
+            vec![
+                mini_data_piece(0, 10, 1, size, 2),
+                mini_data_piece(3, 12, 1, size, 3),
+            ],
+        ),
+        (
+            "no piece at VCN 0",
+            vec![mini_data_piece(1, 10, 2, size, 2)],
+        ),
+    ];
+    for (what, attrs) in cases {
+        let mut vol = stream_volume(attrs);
+        assert_invalid_image(vol.read("/random.bin"), what);
+        let mut ntfs = vol.open();
+        assert_invalid_image(ntfs.open_file_seekable(&mut vol.dev, "/random.bin"), what);
+    }
+}
+
+/// Clusters over 64 KiB store the sectors-per-cluster byte in its
+/// negative form: a value above 0x80 means `2^(256 - value)` sectors.
+/// `decode` used to read it as a plain count and refuse the volume.
+#[test]
+fn decode_reads_negative_form_sectors_per_cluster() {
+    // Index records are sized in bytes (4 KiB), as on any such volume.
+    let boot_with = |bps: u16, raw: u8| {
+        let mut b = fake_boot(bps, raw, 1, -10);
+        b[0x44] = (-12i8) as u8;
+        b
+    };
+    for (raw, want) in [
+        (0x80u8, 64 * 1024u32), // the largest plain count
+        (0xF8, 128 * 1024),     // 2^8 sectors
+        (0xF7, 256 * 1024),
+        (0xF4, 2 * 1024 * 1024), // 2^12 sectors, the NTFS maximum
+        (0xFF, 1024),            // 2^1 sectors
+    ] {
+        let bs = boot::BootSector::decode(&boot_with(512, raw))
+            .unwrap_or_else(|| panic!("byte {raw:#04x} must decode"));
+        assert_eq!(bs.sectors_per_cluster, raw);
+        assert_eq!(bs.cluster_size(), want, "byte {raw:#04x}");
+    }
+    // Past the 2 MiB ceiling, or a shift that cannot be a cluster size.
+    for raw in [0xF3u8, 0xE0, 0x81] {
+        assert!(
+            boot::BootSector::decode(&boot_with(512, raw)).is_none(),
+            "byte {raw:#04x} must be refused"
+        );
+    }
+    // 4 KiB sectors reach the ceiling three shifts earlier.
+    let bs = boot::BootSector::decode(&boot_with(4096, 0xF7)).unwrap();
+    assert_eq!(bs.cluster_size(), 2 * 1024 * 1024);
+    assert!(boot::BootSector::decode(&boot_with(4096, 0xF6)).is_none());
+}
+
+/// A whole volume with 128 KiB clusters (and one with 2 MiB clusters)
+/// opens, lists and reads: every offset is derived from the decoded
+/// cluster size, not the raw BPB byte.
+#[test]
+fn volume_with_clusters_over_64k_reads() {
+    for (raw, cluster_size) in [(0xF8u8, 128 * 1024u64), (0xF4, 2 * 1024 * 1024)] {
+        // Cluster 0: boot, 1: $MFT, 2..4: big.bin.
+        let mut vol = MiniVol::new(raw, cluster_size, 4, &[(1, 1)]);
+        let size = cluster_size + 5;
+        vol.dev.write_at(2 * cluster_size, b"head").unwrap();
+        vol.dev.write_at(3 * cluster_size, b"tail!").unwrap();
+        vol.put_root(vec![
+            mini_entry(6, "big.bin", size, FileName::NAMESPACE_WIN32),
+            mini_entry(7, "small.txt", 3, FileName::NAMESPACE_WIN32),
+        ]);
+        vol.put_file(6, "big.bin", vec![mini_data_piece(0, 2, 2, size, 2)]);
+        vol.put_file(
+            7,
+            "small.txt",
+            vec![build_resident_attr(TYPE_DATA, &[], b"hi\n", 2)],
+        );
+
+        let mut ntfs = vol.open();
+        assert_eq!(u64::from(ntfs.cluster_size()), cluster_size);
+        assert_eq!(
+            u64::from(ntfs.boot_sector().sectors_in_cluster()),
+            cluster_size / 512
+        );
+        let listed = ntfs.list_path(&mut vol.dev, "/").unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(vol.read("/small.txt").unwrap(), b"hi\n");
+        let big = vol.read("/big.bin").unwrap();
+        assert_eq!(big.len() as u64, size);
+        assert_eq!(&big[..4], b"head");
+        assert_eq!(&big[cluster_size as usize..], b"tail!");
+    }
+}
+
+/// 512-byte clusters with a `$MFT` in two fragments, 13 and 7 clusters:
+/// 1 KiB record 6 has its first half in the last cluster of the first
+/// fragment and its second half at the start of the other.
+fn small_cluster_volume() -> MiniVol {
+    MiniVol::new(1, 512, 128, &[(8, 13), (40, 7)])
+}
+
+/// An MFT record that straddles two `$MFT` runs is gathered from both.
+/// `read_mft_record` used to read the whole record from its first
+/// cluster's offset, taking the second half from whatever follows the
+/// first fragment on disk.
+#[test]
+fn mft_record_spanning_two_runs_is_read_whole() {
+    let mut vol = small_cluster_volume();
+    // Decoy: what the old single-span read found after the first half —
+    // the record's own tail with a different payload.
+    vol.put_file(
+        6,
+        "split.txt",
+        vec![build_resident_attr(TYPE_DATA, &[], &[b'X'; 600], 2)],
+    );
+    let mut decoy = vec![0u8; 512];
+    vol.dev.read_at(40 * 512, &mut decoy).unwrap();
+    vol.dev.write_at(21 * 512, &decoy).unwrap();
+
+    let body: Vec<u8> = (0..600u32).map(|i| (i % 251) as u8).collect();
+    vol.put_root(vec![mini_entry(
+        6,
+        "split.txt",
+        600,
+        FileName::NAMESPACE_WIN32,
+    )]);
+    vol.put_file(
+        6,
+        "split.txt",
+        vec![build_resident_attr(TYPE_DATA, &[], &body, 2)],
+    );
+    assert_eq!(vol.read("/split.txt").unwrap(), body);
+
+    // A record whose second half lies past the last run is an error.
+    let mut ntfs = vol.open();
+    let mut buf = vec![0u8; REC_SIZE as usize];
+    assert_invalid_image(
+        ntfs.read_mft_record(&mut vol.dev, 10, &mut buf),
+        "record past $MFT",
+    );
+}
+
+/// A 4 KiB INDX block for the hand-built volumes: `entries` plus a
+/// childless terminator, fixup installed.
+fn mini_indx_block(vcn: u64, entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut b = vec![0u8; 4096];
+    b[0..4].copy_from_slice(b"INDX");
+    b[4..6].copy_from_slice(&0x28u16.to_le_bytes()); // USA offset
+    b[6..8].copy_from_slice(&9u16.to_le_bytes()); // USN + 8 sectors
+    b[0x10..0x18].copy_from_slice(&vcn.to_le_bytes());
+    let entries_start = 0x40usize; // past the USA, 8-byte aligned
+    let mut cursor = entries_start;
+    for e in entries.iter().chain([&build_terminator_entry(None)]) {
+        b[cursor..cursor + e.len()].copy_from_slice(e);
+        cursor += e.len();
+    }
+    b[0x18..0x1C].copy_from_slice(&((entries_start - 0x18) as u32).to_le_bytes());
+    b[0x1C..0x20].copy_from_slice(&((cursor - 0x18) as u32).to_le_bytes());
+    b[0x20..0x24].copy_from_slice(&((4096 - 0x18) as u32).to_le_bytes());
+    mft::install_fixup(&mut b, BPS as usize, 1);
+    b
+}
+
+/// An INDX block that straddles two runs of a fragmented
+/// `$INDEX_ALLOCATION` (clusters smaller than the 4 KiB block) is
+/// gathered from both, for a full listing and for the B-tree search.
+/// It used to be read as one span from its first byte, so its fixups
+/// failed and the directory was unreadable.
+#[test]
+fn index_block_spanning_two_runs_is_read_whole() {
+    let mut vol = small_cluster_volume();
+    // The root's only node is INDX block 0: 8 clusters, 3 at LCN 60 and
+    // 5 at LCN 80.
+    let alloc = [(60u64, 3u64), (80, 5)];
+    let block = mini_indx_block(
+        0,
+        &[
+            mini_entry(6, "a.txt", 1, FileName::NAMESPACE_WIN32),
+            mini_entry(7, "b.txt", 1, FileName::NAMESPACE_WIN32),
+        ],
+    );
+    let extents: Vec<Extent> = alloc
+        .iter()
+        .map(|&(lcn, length)| Extent {
+            lcn: Some(lcn),
+            length,
+        })
+        .collect();
+    writer::write_alloc_bytes(&mut vol.dev, &extents, 512, 0, &block).unwrap();
+
+    let mut root = build_index_root_value(&[build_terminator_entry(Some(0))]);
+    root[8..12].copy_from_slice(&4096u32.to_le_bytes()); // index block size
+    root[12] = 8; // clusters per index block
+    root[16 + 12] = 0x01; // INDEX_LARGE
+    let i30 = utf16_le("$I30");
+    vol.put_root_attrs(vec![
+        build_resident_attr(TYPE_INDEX_ROOT, &i30, &root, 2),
+        build_non_resident_attr(
+            TYPE_INDEX_ALLOCATION,
+            &i30,
+            &format::encode_run_list(&alloc),
+            0,
+            7,
+            4096,
+            4096,
+            4096,
+            3,
+        ),
+    ]);
+    vol.put_file(
+        6,
+        "a.txt",
+        vec![build_resident_attr(TYPE_DATA, &[], b"A", 2)],
+    );
+    vol.put_file(
+        7,
+        "b.txt",
+        vec![build_resident_attr(TYPE_DATA, &[], b"B", 2)],
+    );
+
+    let mut ntfs = vol.open();
+    let names: Vec<String> = ntfs
+        .list_path(&mut vol.dev, "/")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, ["a.txt", "b.txt"]);
+    // Path lookup goes through `search_directory`.
+    assert_eq!(vol.read("/b.txt").unwrap(), b"B");
+
+    // A block whose tail falls off the run list is an error, not a read
+    // of whatever follows the last run.
+    let mut vol2 = small_cluster_volume();
+    let short = [(60u64, 3u64)];
+    vol2.dev.write_at(60 * 512, &block).unwrap();
+    vol2.put_root_attrs(vec![
+        build_resident_attr(TYPE_INDEX_ROOT, &i30, &root, 2),
+        build_non_resident_attr(
+            TYPE_INDEX_ALLOCATION,
+            &i30,
+            &format::encode_run_list(&short),
+            0,
+            2,
+            4096,
+            4096,
+            4096,
+            3,
+        ),
+    ]);
+    let mut ntfs = vol2.open();
+    assert_invalid_image(ntfs.list_path(&mut vol2.dev, "/"), "truncated allocation");
+}
+
+/// The root node's entries start at `first_entry_offset`, which need not
+/// be 16: their length is `bytes_in_use - first_entry_offset`. Assuming
+/// 16 made the walk overrun a root whose entries start further in.
+#[test]
+fn index_root_with_padded_first_entry_offset_lists() {
+    let mut vol = MiniVol::basic();
+    let entries = [
+        mini_entry(6, "a.txt", 1, FileName::NAMESPACE_WIN32),
+        build_terminator_entry(None),
+    ]
+    .concat();
+    // Root header, index header, 8 bytes of padding, then the entries.
+    let mut root = build_index_root_value(&[]);
+    assert_eq!(root.len(), 32);
+    root[16..20].copy_from_slice(&24u32.to_le_bytes()); // first entry offset
+    let in_use = 24 + entries.len() as u32;
+    root[20..24].copy_from_slice(&in_use.to_le_bytes());
+    root[24..28].copy_from_slice(&in_use.to_le_bytes());
+    root.extend_from_slice(&[0u8; 8]);
+    root.extend_from_slice(&entries);
+    vol.put_root_attrs(vec![build_resident_attr(
+        TYPE_INDEX_ROOT,
+        &utf16_le("$I30"),
+        &root,
+        2,
+    )]);
+    vol.put_file(
+        6,
+        "a.txt",
+        vec![build_resident_attr(TYPE_DATA, &[], b"A", 2)],
+    );
+
+    let mut ntfs = vol.open();
+    let listed = ntfs.list_path(&mut vol.dev, "/").unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "a.txt");
+    // And through the B-tree search path.
+    assert_eq!(vol.read("/a.txt").unwrap(), b"A");
+}
+
+/// A compressed `$DATA` (record 6, `/lz.dat`) with the given
+/// `compression_unit` exponent on a 4 MiB volume of 4 KiB clusters.
+fn compressed_volume(compression_unit: u8) -> MiniVol {
+    let mut vol = MiniVol::new(SPC, 4096, 1024, &[(4, 2)]);
+    // One LZNT1 chunk decoding to "ABCABC" (see compression::tests).
+    vol.dev
+        .write_at(20 * 4096, &[0x05, 0xB0, 0x08, b'A', b'B', b'C', 0x00, 0x20])
+        .unwrap();
+    vol.put_root(vec![mini_entry(6, "lz.dat", 6, FileName::NAMESPACE_WIN32)]);
+    // One real cluster, the rest of the unit sparse.
+    let cu_clusters = 1u64 << compression_unit;
+    let sparse = ((cu_clusters - 1) as u16).to_le_bytes();
+    // 1 cluster at LCN 20, then a sparse run with a 2-byte length.
+    let runs = [0x11, 0x01, 0x14, 0x02, sparse[0], sparse[1], 0x00];
+    let mut data = build_non_resident_attr(
+        TYPE_DATA,
+        &[],
+        &runs,
+        0,
+        cu_clusters - 1,
+        cu_clusters * 4096,
+        6,
+        6,
+        2,
+    );
+    data[12..14].copy_from_slice(&ATTR_FLAG_COMPRESSED.to_le_bytes());
+    data[0x22] = compression_unit;
+    vol.put_file(6, "lz.dat", vec![data]);
+    vol
+}
+
+/// The LZNT1 reader keeps two buffers of one compression unit each. A
+/// unit far larger than any real volume carries (Windows: 64 KiB) is
+/// refused rather than allocated; units of up to 2^16 clusters used to
+/// be accepted, bounded only by the 256 MiB allocation ceiling.
+#[test]
+fn oversized_compression_unit_is_rejected() {
+    // Control: the standard 16-cluster unit, and the 1 MiB ceiling.
+    assert_eq!(compressed_volume(4).read("/lz.dat").unwrap(), b"ABCABC");
+    assert_eq!(compressed_volume(8).read("/lz.dat").unwrap(), b"ABCABC");
+    // 2^9 clusters = 2 MiB: fits the device, but no volume has it.
+    assert_invalid_image(compressed_volume(9).read("/lz.dat"), "2 MiB unit");
 }
