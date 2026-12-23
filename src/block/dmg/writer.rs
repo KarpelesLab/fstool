@@ -77,7 +77,7 @@ use std::io::{Read, Seek, Write};
 
 pub use super::layout::udif_partition_map;
 use super::mish::{CHUNK_LEN, ChunkType, MISH_HEADER_LEN, MISH_MAGIC};
-use super::{KOLY_MAGIC, KOLY_SIZE, KolyTrailer, MAX_CHUNK_SECTORS};
+use super::{KOLY_MAGIC, KOLY_SIZE, KolyTrailer, MAX_CHUNK_SECTORS, MAX_COMPRESSED_CHUNK_SECTORS};
 use crate::Result;
 use crate::block::BlockDevice;
 use crate::md5::Md5;
@@ -104,14 +104,14 @@ const BLKX_DESCRIPTOR_WHOLE_DISK: i32 = -2;
 const DEFAULT_CHUNK_SECTORS: u32 = 2048;
 /// Upper bound on [`UdifWriteOptions::chunk_sectors`]. Bounds the
 /// writer's per-chunk buffers (8 MiB of plaintext) while staying far below
-/// the reader's own cap.
+/// the reader's own cap for compressed chunks.
 pub const MAX_WRITE_CHUNK_SECTORS: u32 = 16_384;
 /// Longest zero / ignore run one descriptor carries. Kept well inside the
 /// reader's [`MAX_CHUNK_SECTORS`] so a writer-produced image always
 /// re-opens.
 const MAX_ZERO_RUN_SECTORS: u64 = 1 << 20;
 const _: () = assert!(MAX_ZERO_RUN_SECTORS <= MAX_CHUNK_SECTORS);
-const _: () = assert!(MAX_WRITE_CHUNK_SECTORS as u64 <= MAX_CHUNK_SECTORS);
+const _: () = assert!(MAX_WRITE_CHUNK_SECTORS as u64 <= MAX_COMPRESSED_CHUNK_SECTORS);
 /// Most `blkx` entries a [`UdifLayout::Map`] may have. GPT tops out
 /// around 2 × 128 + a handful; this only bounds the plist.
 pub const MAX_MAP_ENTRIES: usize = 4096;
