@@ -719,6 +719,21 @@ pub trait RepackSink {
         meta: RepackMeta,
         xattrs: &[XattrPair],
     ) -> Result<()>;
+    /// [`Self::put_symlink`] with the target as the bytes the source
+    /// stores, which need not be UTF-8. The source walks call this one.
+    /// Default: hand [`Self::put_symlink`] the target with U+FFFD for
+    /// each sequence that is not UTF-8; a sink that can store any bytes
+    /// ([`FsSink`] into an ext filesystem, on Unix) overrides it to keep
+    /// them.
+    fn put_symlink_raw(
+        &mut self,
+        path: &str,
+        target: &[u8],
+        meta: RepackMeta,
+        xattrs: &[XattrPair],
+    ) -> Result<()> {
+        self.put_symlink(path, &String::from_utf8_lossy(target), meta, xattrs)
+    }
     fn put_device(
         &mut self,
         path: &str,
@@ -1028,12 +1043,31 @@ impl RepackSink for FsSink<'_> {
         meta: RepackMeta,
         xattrs: &[XattrPair],
     ) -> Result<()> {
-        let r = self.dst.fs().create_symlink(
-            self.dev,
-            Path::new(path),
-            Path::new(target),
-            meta.to_file_meta(),
-        );
+        self.put_symlink_raw(path, target.as_bytes(), meta, xattrs)
+    }
+
+    fn put_symlink_raw(
+        &mut self,
+        path: &str,
+        target: &[u8],
+        meta: RepackMeta,
+        xattrs: &[XattrPair],
+    ) -> Result<()> {
+        // ext stores a target as bytes and takes any; the other backends
+        // want UTF-8, and get the target the way they always did.
+        let lossy;
+        let target: &Path = match &self.dst {
+            #[cfg(feature = "ext")]
+            SinkDst::Ext(_) => &symlink_target_path(target),
+            _ => {
+                lossy = String::from_utf8_lossy(target);
+                Path::new(&*lossy)
+            }
+        };
+        let r =
+            self.dst
+                .fs()
+                .create_symlink(self.dev, Path::new(path), target, meta.to_file_meta());
         let created = r.is_ok();
         self.lossy_ok(path, "symlink", r)?;
         if created {
@@ -1457,7 +1491,7 @@ pub fn walk_anyfs(
                     ) else {
                         continue;
                     };
-                    sink.put_symlink(&child, &target, meta, &xattrs)?;
+                    sink.put_symlink_raw(&child, &target, meta, &xattrs)?;
                 }
                 EntryKind::Char | EntryKind::Block | EntryKind::Fifo | EntryKind::Socket => {
                     let (major, minor) = split_rdev(attrs.rdev);
@@ -1532,6 +1566,13 @@ fn src_getattr(
 }
 
 /// `list_xattrs` for `path`, whose inode is `ino` (0 when unknown).
+///
+/// An ext source's attributes are read one by one, so that one of them
+/// does not cost the entry the others. A value that cannot be read
+/// leaves that attribute out. A name that is not UTF-8, which no
+/// [`XattrPair`] can hold, is copied under its lossy name (the one
+/// [`Filesystem::list_xattrs`] lists it by) unless another attribute
+/// has that name. Either is reported through [`unreadable`].
 fn src_xattrs(
     fs: &mut crate::inspect::AnyFs,
     dev: &mut dyn BlockDevice,
@@ -1540,34 +1581,107 @@ fn src_xattrs(
 ) -> Result<Vec<XattrPair>> {
     #[cfg(feature = "ext")]
     if let Some(ext) = ext_by_inode(fs, ino) {
-        return Ok(ext
-            .read_xattrs(dev, ino)?
-            .into_iter()
-            .map(|x| XattrPair {
-                name: x.name,
-                value: x.value,
-            })
-            .collect());
+        let raw = ext.read_xattrs_raw(dev, ino)?;
+        let mut out: Vec<XattrPair> = Vec::with_capacity(raw.len());
+        // The attributes whose names are not UTF-8, once the others have
+        // taken theirs.
+        let mut renamed = Vec::new();
+        let mut notes = Vec::new();
+        for x in raw {
+            let value = match x.value {
+                Ok(value) => value,
+                Err(e) => {
+                    notes.push(format!("\"{}\" dropped ({e})", x.name.escape_ascii()));
+                    continue;
+                }
+            };
+            match String::from_utf8(x.name) {
+                Ok(name) => out.push(XattrPair { name, value }),
+                Err(e) => renamed.push((e.into_bytes(), value)),
+            }
+        }
+        for (name, value) in renamed {
+            let shown = name.escape_ascii();
+            let lossy = String::from_utf8_lossy(&name).into_owned();
+            if out.iter().any(|x| x.name == lossy) {
+                notes.push(format!(
+                    "\"{shown}\" dropped (its name is not UTF-8, and {lossy:?} is taken)"
+                ));
+            } else {
+                notes.push(format!(
+                    "\"{shown}\" copied as {lossy:?} (its name is not UTF-8)"
+                ));
+                out.push(XattrPair { name: lossy, value });
+            }
+        }
+        if !notes.is_empty() {
+            unreadable(
+                path,
+                format_args!(
+                    "has xattrs that cannot be copied as they are: {}",
+                    notes.join(", ")
+                ),
+                "the others are copied",
+            );
+        }
+        return Ok(out);
     }
     #[cfg(not(feature = "ext"))]
     let _ = ino;
     fs.list_xattrs(dev, Path::new(path))
 }
 
-/// A symlink's target for `path`, whose inode is `ino` (0 when unknown).
+/// A symlink's target for `path`, whose inode is `ino` (0 when unknown),
+/// as bytes: an ext target need not be UTF-8, and is copied as stored.
 fn src_symlink(
     fs: &mut crate::inspect::AnyFs,
     dev: &mut dyn BlockDevice,
     path: &str,
     ino: u32,
-) -> Result<String> {
+) -> Result<Vec<u8>> {
     #[cfg(feature = "ext")]
     if let Some(ext) = ext_by_inode(fs, ino) {
-        return ext.read_symlink_target(dev, ino);
+        return ext.read_symlink_target_raw(dev, ino);
     }
     #[cfg(not(feature = "ext"))]
     let _ = ino;
-    fs.read_symlink(dev, path)
+    fs.read_symlink(dev, path).map(String::into_bytes)
+}
+
+/// A symlink target's bytes as the path
+/// [`Filesystem::create_symlink`] takes. On Unix a path holds any bytes;
+/// elsewhere a target that is not UTF-8 gets U+FFFD for each bad
+/// sequence.
+fn symlink_target_path(target: &[u8]) -> std::borrow::Cow<'_, Path> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        std::borrow::Cow::Borrowed(Path::new(std::ffi::OsStr::from_bytes(target)))
+    }
+    #[cfg(not(unix))]
+    {
+        match String::from_utf8_lossy(target) {
+            std::borrow::Cow::Borrowed(s) => std::borrow::Cow::Borrowed(Path::new(s)),
+            std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(s.into()),
+        }
+    }
+}
+
+/// The bytes of a symlink target [`Filesystem::read_symlink`] returned:
+/// the reverse of [`symlink_target_path`].
+fn symlink_target_bytes(target: &Path) -> std::borrow::Cow<'_, [u8]> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        std::borrow::Cow::Borrowed(target.as_os_str().as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        match target.to_string_lossy() {
+            std::borrow::Cow::Borrowed(s) => std::borrow::Cow::Borrowed(s.as_bytes()),
+            std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(s.into_bytes()),
+        }
+    }
 }
 
 /// A streaming reader over the regular file at `path`, whose inode is
@@ -1777,8 +1891,7 @@ pub fn walk_filesystem(
                     ) else {
                         continue;
                     };
-                    let target = target.to_string_lossy();
-                    sink.put_symlink(&child, &target, meta, &xattrs)?;
+                    sink.put_symlink_raw(&child, &symlink_target_bytes(&target), meta, &xattrs)?;
                 }
                 EntryKind::Char | EntryKind::Block | EntryKind::Fifo | EntryKind::Socket => {
                     let (major, minor) = split_rdev(attrs.rdev);
@@ -2319,6 +2432,16 @@ impl RepackSink for RebasedSink<'_> {
     ) -> Result<()> {
         // The target is the link's own text, not a destination path.
         self.inner.put_symlink(&self.at(path), target, meta, xattrs)
+    }
+    fn put_symlink_raw(
+        &mut self,
+        path: &str,
+        target: &[u8],
+        meta: RepackMeta,
+        xattrs: &[XattrPair],
+    ) -> Result<()> {
+        self.inner
+            .put_symlink_raw(&self.at(path), target, meta, xattrs)
     }
     fn put_device(
         &mut self,
@@ -3285,6 +3408,152 @@ mod ext_walk_tests {
         .unwrap();
         ext.flush(&mut dev).unwrap();
         dev
+    }
+
+    /// A copy of an ext volume into another carries what ext stores as
+    /// bytes. A symlink target that is not UTF-8 arrived with U+FFFD in
+    /// it, so the copy pointed elsewhere; and one attribute name that is
+    /// not UTF-8 cost the entry every attribute it had. The target is
+    /// copied as stored; the attribute, which no `XattrPair` can name,
+    /// is copied under its lossy name beside the others, and reported.
+    #[cfg(unix)]
+    #[test]
+    fn ext_to_ext_copy_keeps_non_utf8_symlink_targets_and_other_xattrs() {
+        use crate::Result;
+        use crate::block::BlockDevice as _;
+        use crate::fs::DeviceKind;
+        use crate::fs::ext::xattr::Xattr;
+        use crate::repack::{FsSink, RepackMeta, RepackSink, take_unreadable};
+        use std::io::Read;
+        use std::os::unix::ffi::OsStrExt as _;
+        let target: &[u8] = b"caf\xe9/\xff\xfe";
+        let opts = FormatOpts {
+            block_size: 1024,
+            blocks_count: 8192,
+            inodes_count: 1024,
+            ..FormatOpts::default()
+        };
+        let size = opts.blocks_count as u64 * opts.block_size as u64;
+        let meta = FileMeta::with_mode;
+        let mut src_dev = MemoryBackend::new(size);
+        let mut ext = Ext::format_with(&mut src_dev, &opts).unwrap();
+        ext.add_symlink_to(&mut src_dev, 2, b"l", target, meta(0o777))
+            .unwrap();
+        let f = ext
+            .add_file_to_streaming(&mut src_dev, 2, b"f", &mut &b"body"[..], 4, meta(0o644))
+            .unwrap();
+        let attrs = [
+            Xattr::new("user.keep", b"kept".to_vec()),
+            Xattr::new("user.zz", b"odd".to_vec()),
+        ];
+        ext.set_xattrs(&mut src_dev, f, &attrs).unwrap();
+        // Make `user.zz` the name `user.z\xff` in the xattr block.
+        let acl = ext.read_inode(&mut src_dev, f).unwrap().file_acl as u64;
+        let bs = ext.layout.block_size as u64;
+        let mut block = vec![0u8; bs as usize];
+        src_dev.read_at(acl * bs, &mut block).unwrap();
+        let at = block.windows(2).position(|w| w == b"zz").unwrap();
+        block[at + 1] = 0xFF;
+        src_dev.write_at(acl * bs, &block).unwrap();
+        ext.flush(&mut src_dev).unwrap();
+
+        let mut dst_dev = MemoryBackend::new(size);
+        let mut dst = Ext::format_with(&mut dst_dev, &opts).unwrap();
+        let _ = take_unreadable();
+        {
+            let mut src = AnyFs::open(&mut src_dev).unwrap();
+            let mut sink = FsSink::new_ext(&mut dst, &mut dst_dev);
+            walk_anyfs(&mut src, &mut src_dev, &mut sink).unwrap();
+            sink.finish().unwrap();
+        }
+        assert_eq!(take_unreadable(), ["/f"]);
+
+        let mut re = Ext::open(&mut dst_dev).unwrap();
+        let l = re.path_to_inode(&mut dst_dev, "/l").unwrap();
+        assert_eq!(re.read_symlink_target_raw(&mut dst_dev, l).unwrap(), target);
+        let via_trait = re.read_symlink(&mut dst_dev, Path::new("/l")).unwrap();
+        assert_eq!(via_trait.as_os_str().as_bytes(), target);
+        let mut xs = re.list_xattrs(&mut dst_dev, Path::new("/f")).unwrap();
+        xs.sort_by(|a, b| a.name.cmp(&b.name));
+        let xs: Vec<(&str, &[u8])> = xs.iter().map(|x| (x.name.as_str(), &x.value[..])).collect();
+        assert_eq!(
+            xs,
+            [("user.keep", &b"kept"[..]), ("user.z\u{FFFD}", b"odd")]
+        );
+
+        // The trait-driven walk hands a sink the same target bytes.
+        struct Targets(Vec<Vec<u8>>);
+        impl RepackSink for Targets {
+            fn put_dir(&mut self, _: &str, _: RepackMeta, _: &[XattrPair]) -> Result<()> {
+                Ok(())
+            }
+            fn put_file(
+                &mut self,
+                _: &str,
+                _: &mut dyn Read,
+                _: u64,
+                _: RepackMeta,
+                _: &[XattrPair],
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn put_symlink(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: RepackMeta,
+                _: &[XattrPair],
+            ) -> Result<()> {
+                panic!("the walk must hand over the target as bytes")
+            }
+            fn put_symlink_raw(
+                &mut self,
+                _: &str,
+                target: &[u8],
+                _: RepackMeta,
+                _: &[XattrPair],
+            ) -> Result<()> {
+                self.0.push(target.to_vec());
+                Ok(())
+            }
+            fn put_device(
+                &mut self,
+                _: &str,
+                _: DeviceKind,
+                _: u32,
+                _: u32,
+                _: RepackMeta,
+                _: &[XattrPair],
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn put_hardlink(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: RepackMeta,
+                _: &[XattrPair],
+            ) -> Result<bool> {
+                Ok(true)
+            }
+            fn finish(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let mut seen = Targets(Vec::new());
+        walk_filesystem(&mut re, &mut dst_dev, &mut seen).unwrap();
+        assert_eq!(seen.0, [target]);
+
+        // A sink without `put_symlink_raw` gets the lossy text it always
+        // got.
+        let mut rec = RecordingSink::new(false);
+        walk_filesystem(&mut re, &mut dst_dev, &mut rec).unwrap();
+        let want = format!("symlink /l -> {} ", String::from_utf8_lossy(target));
+        assert!(
+            rec.log.iter().any(|l| l.starts_with(&want)),
+            "{:?}",
+            rec.log
+        );
     }
 
     /// The image walk addresses an ext source by the inode numbers its

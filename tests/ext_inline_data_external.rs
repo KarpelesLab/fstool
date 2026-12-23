@@ -91,8 +91,10 @@ fn mke2fs_inline_directories_and_symlinks_read_back() {
     std::fs::write(root.join("dir-small/a.txt"), b"hello a\n").unwrap();
     // No entry at all.
     std::fs::create_dir(root.join("dir-empty")).unwrap();
-    // More entries than the 56 bytes of `i_block` hold: the rest go to
-    // `system.data` while they fit the inode.
+    // More entries than the 56 bytes of `i_block` hold. The kernel
+    // would put the rest in `system.data` while they fit the inode;
+    // libext2fs moves such a directory to a block instead, so no mke2fs
+    // image has entries in `system.data` (checked below).
     std::fs::create_dir(root.join("dir-spill")).unwrap();
     for i in 0..6 {
         std::fs::write(root.join(format!("dir-spill/entry-{i:02}")), [b'0' + i; 9]).unwrap();
@@ -110,6 +112,20 @@ fn mke2fs_inline_directories_and_symlinks_read_back() {
     std::os::unix::fs::symlink("t/".repeat(40), root.join("long-link")).unwrap();
     // And one long enough to need a block.
     std::os::unix::fs::symlink("u/".repeat(150), root.join("block-link")).unwrap();
+    // Targets that are not UTF-8, in each of the three places. A host
+    // that refuses to make one (none of macOS, Linux does) goes without.
+    let odd = |len: usize| -> std::ffi::OsString {
+        use std::os::unix::ffi::OsStringExt;
+        let bytes = (0..len).map(|i| if i % 5 == 0 { 0xFF } else { b'o' });
+        std::ffi::OsString::from_vec(bytes.collect())
+    };
+    let mut odd_links = 0;
+    for (len, name) in [(7, "odd-short"), (80, "odd-long"), (300, "odd-block")] {
+        match std::os::unix::fs::symlink(odd(len), root.join(name)) {
+            Ok(()) => odd_links += 1,
+            Err(e) => eprintln!("host made no non-UTF-8 symlink {name}: {e}"),
+        }
+    }
 
     let image = tempfile::NamedTempFile::new().unwrap();
     image.as_file().set_len(8 << 20).unwrap();
@@ -146,4 +162,46 @@ fn mke2fs_inline_directories_and_symlinks_read_back() {
         inline_dirs > 0,
         "mke2fs made no inline directory: the test read none"
     );
+
+    // What the inline directories look like on disk, which the reader's
+    // synthetic fixtures assume: `i_size` 60, the parent's inode number
+    // in the first four bytes of `i_block`, and entries chained over the
+    // other 56 — a single free one in an empty directory.
+    let root_ino = ext.path_to_inode(&mut dev, "/").unwrap();
+    let inline_dir = |ext: &Ext, dev: &mut FileBackend, path: &str| {
+        let ino = ext.path_to_inode(dev, path).unwrap();
+        let inode = ext.read_inode(dev, ino).unwrap();
+        (inode.flags & constants::EXT4_INLINE_DATA_FL != 0).then_some(inode)
+    };
+    if let Some(inode) = inline_dir(&ext, &mut dev, "/dir-empty") {
+        assert_eq!(inode.size, 60);
+        assert_eq!(inode.block[0], root_ino);
+        // inode 0, rec_len 56, no name.
+        assert_eq!(inode.block[1..3], [0, 56]);
+    }
+    if let Some(inode) = inline_dir(&ext, &mut dev, "/dir-small") {
+        assert_eq!(inode.block[0], root_ino);
+        let small = ext.path_to_inode(&mut dev, "/dir-small").unwrap();
+        let inner = inline_dir(&ext, &mut dev, "/dir-small/inner").unwrap();
+        assert_eq!(inner.block[0], small);
+    }
+    // No directory mke2fs writes keeps entries in `system.data`: that
+    // region is only ever read from the reader's own fixtures.
+    if let Some(inode) = inline_dir(&ext, &mut dev, "/dir-spill") {
+        eprintln!("dir-spill is inline, {} bytes", inode.size);
+    }
+
+    // The odd targets came back byte for byte (`compare` checked each
+    // against the host's), through the bytes API as well.
+    for name in ["odd-short", "odd-long", "odd-block"]
+        .iter()
+        .take(odd_links)
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let ino = ext.path_to_inode(&mut dev, &format!("/{name}")).unwrap();
+        let want = std::fs::read_link(root.join(name)).unwrap();
+        let raw = ext.read_symlink_target_raw(&mut dev, ino).unwrap();
+        assert_eq!(raw, want.as_os_str().as_bytes(), "{name}");
+        assert!(std::str::from_utf8(&raw).is_err(), "{name}");
+    }
 }

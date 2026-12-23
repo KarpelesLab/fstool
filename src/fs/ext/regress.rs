@@ -684,6 +684,97 @@ fn inline_data_symlink_target_is_read_from_i_block_and_system_data() {
     assert!(matches!(err, crate::Error::InvalidImage(_)), "{err:?}");
 }
 
+/// A symlink target is bytes, and was returned through
+/// `String::from_utf8_lossy` however it is stored (in `i_block`, inline
+/// with `system.data`, or in a block): a target that is not UTF-8 came
+/// back changed, and a copy of the link pointed somewhere else.
+/// `read_symlink_target_raw` returns it as stored, and so, where a path
+/// can hold it, does `Filesystem::read_symlink`.
+#[test]
+fn a_symlink_target_that_is_not_utf8_is_returned_as_bytes() {
+    use crate::fs::Filesystem;
+    let fast: &[u8] = b"caf\xe9/\xff\xfe";
+    let block: Vec<u8> = (0..200u32)
+        .map(|i| if i % 7 == 0 { 0xFF } else { b'b' })
+        .collect();
+    let inline: Vec<u8> = (0..80u32)
+        .map(|i| if i % 9 == 0 { 0xFE } else { b'i' })
+        .collect();
+
+    let (mut dev, inline_ino) = inline_symlink_volume(&inline, 80);
+    let mut ext = Ext::open(&mut dev).unwrap();
+    let meta = FileMeta::with_mode(0o777);
+    let fast_ino = ext
+        .add_symlink_to(&mut dev, INO_ROOT_DIR, b"fast", fast, meta)
+        .unwrap();
+    let block_ino = ext
+        .add_symlink_to(&mut dev, INO_ROOT_DIR, b"block", &block, meta)
+        .unwrap();
+    ext.flush(&mut dev).unwrap();
+    let mut ext = Ext::open(&mut dev).unwrap();
+    assert!(ext.is_fast_symlink(&ext.read_inode(&mut dev, fast_ino).unwrap()));
+    assert_ne!(ext.read_inode(&mut dev, block_ino).unwrap().blocks_512, 0);
+
+    let cases: [(&str, u32, &[u8]); 3] = [
+        ("/fast", fast_ino, fast),
+        ("/block", block_ino, &block),
+        ("/link", inline_ino, &inline),
+    ];
+    for (path, ino, want) in cases {
+        assert!(std::str::from_utf8(want).is_err());
+        assert_eq!(ext.read_symlink_target_raw(&mut dev, ino).unwrap(), want);
+        // The `String` form is unchanged: lossy.
+        assert_eq!(
+            ext.read_symlink_target(&mut dev, ino).unwrap(),
+            String::from_utf8_lossy(want)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let got = ext
+                .read_symlink(&mut dev, std::path::Path::new(path))
+                .unwrap();
+            assert_eq!(got.as_os_str().as_bytes(), want, "{path}");
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+    }
+    // Not a symlink: the same refusal as the `String` form.
+    let err = ext
+        .read_symlink_target_raw(&mut dev, INO_ROOT_DIR)
+        .unwrap_err();
+    assert!(matches!(err, crate::Error::InvalidArgument(_)), "{err:?}");
+}
+
+/// `Filesystem::create_symlink` refused a target that is not UTF-8,
+/// though ext stores any bytes and `add_symlink_to` takes them: a link
+/// read through the trait could not be written back through it.
+#[cfg(unix)]
+#[test]
+fn create_symlink_stores_a_target_that_is_not_utf8() {
+    use crate::fs::Filesystem;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Path;
+    let mut dev = MemoryBackend::new(64 * 1024 * 1024);
+    let mut ext = Ext::format_with(&mut dev, &ext4_opts()).unwrap();
+    let target = Path::new(std::ffi::OsStr::from_bytes(b"dir/\xff\xfename"));
+    ext.create_symlink(
+        &mut dev,
+        Path::new("/l"),
+        target,
+        FileMeta::with_mode(0o777),
+    )
+    .unwrap();
+    ext.flush(&mut dev).unwrap();
+    let mut ext = Ext::open(&mut dev).unwrap();
+    let ino = ext.path_to_inode(&mut dev, "/l").unwrap();
+    assert_eq!(
+        ext.read_symlink_target_raw(&mut dev, ino).unwrap(),
+        b"dir/\xff\xfename"
+    );
+    assert_eq!(ext.read_symlink(&mut dev, Path::new("/l")).unwrap(), target);
+}
+
 /// Names that are not UTF-8 list with U+FFFD in place of the bad bytes,
 /// and a path spelled with that listed name found nothing. A listed name
 /// that stands for exactly one entry must resolve to it; one that stands
@@ -889,16 +980,35 @@ fn an_unreadable_ea_inode_value_fails_only_its_own_attribute() {
 }
 
 /// An attribute name that is not UTF-8 cannot be an [`Xattr`] name, so
-/// `read_xattrs` still refuses the inode; `read_xattrs_raw` returns every
-/// attribute, that one with its name as bytes.
+/// `read_xattrs` still refuses the inode, saying which inode and name
+/// and where to get it; `read_xattrs_raw` returns every attribute, that
+/// one with its name as bytes. The `Filesystem` listing failed with
+/// `read_xattrs` and showed none of the inode's attributes: it lists
+/// them all, that one under its lossy name, as `list` does a file name.
 #[test]
 fn an_xattr_name_that_is_not_utf8_is_returned_as_bytes() {
+    use crate::fs::Filesystem;
     let (mut dev, f, _) = ea_inode_volume(|b, _, small| {
         b[small + 17] = 0xFF;
     });
-    let ext = Ext::open(&mut dev).unwrap();
+    let mut ext = Ext::open(&mut dev).unwrap();
     let err = ext.read_xattrs(&mut dev, f).unwrap_err();
     assert!(matches!(err, crate::Error::InvalidImage(_)), "{err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains(&format!("inode {f} ")), "{msg}");
+    assert!(msg.contains("user.s\\xffall"), "{msg}");
+    assert!(msg.contains("read_xattrs_raw"), "{msg}");
+    let listed = ext
+        .list_xattrs(&mut dev, std::path::Path::new("/f"))
+        .unwrap();
+    let listed: Vec<(&str, &[u8])> = listed
+        .iter()
+        .map(|x| (x.name.as_str(), &x.value[..]))
+        .collect();
+    assert_eq!(
+        listed,
+        [("user.big", &ea_value()[..]), ("user.s\u{FFFD}all", b"s")]
+    );
     let raw = ext.read_xattrs_raw(&mut dev, f).unwrap();
     assert_eq!(raw[0].name, b"user.big");
     assert_eq!(raw[0].value.as_deref().unwrap(), ea_value());

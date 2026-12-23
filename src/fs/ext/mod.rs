@@ -5901,11 +5901,24 @@ impl Ext {
     /// The call is all or nothing: an attribute whose name is not UTF-8,
     /// or whose EA inode cannot be read, fails it, so that a caller
     /// copying the attributes never drops one without knowing.
-    /// [`Self::read_xattrs_raw`] returns the others.
+    ///
+    /// ext4 does not require a name to be UTF-8 (the kernel takes any
+    /// bytes but NUL after the namespace prefix), while
+    /// [`xattr::Xattr::name`] is a `String`: such a name is an
+    /// [`crate::Error::InvalidImage`] that gives the inode and the name.
+    /// [`Self::read_xattrs_raw`] returns every attribute, that one too,
+    /// and [`crate::fs::Filesystem::list_xattrs`] lists it under its
+    /// lossy name.
     pub fn read_xattrs(&self, dev: &mut dyn BlockDevice, ino: u32) -> Result<Vec<xattr::Xattr>> {
         let mut out = Vec::new();
         for x in self.stored_xattrs(dev, ino)? {
-            let name = x.utf8_name()?;
+            let name = x.utf8_name().map_err(|_| {
+                crate::Error::InvalidImage(format!(
+                    "ext: inode {ino} has an xattr whose name is not valid UTF-8 (\"{}\"); \
+                     Ext::read_xattrs_raw returns it with its name as bytes",
+                    x.full_name().escape_ascii()
+                ))
+            })?;
             let value = self.xattr_value(dev, ino, x.value)?;
             out.push(xattr::Xattr { name, value });
         }
@@ -6095,7 +6108,19 @@ impl Ext {
     /// ext stores short symlinks (≤ 60 bytes) inline in the inode's
     /// `block` array; longer ones go through the normal block-pointer
     /// machinery and are streamed via [`Self::open_file_reader`].
+    ///
+    /// A target is bytes, and need not be UTF-8: each sequence that is
+    /// not comes back as U+FFFD here. [`Self::read_symlink_target_raw`]
+    /// returns the target as stored.
     pub fn read_symlink_target(&self, dev: &mut dyn BlockDevice, ino: u32) -> Result<String> {
+        let target = self.read_symlink_target_raw(dev, ino)?;
+        Ok(String::from_utf8_lossy(&target).into_owned())
+    }
+
+    /// [`Self::read_symlink_target`] with the target as the bytes on
+    /// disk, which need not be UTF-8: what a copy of the symlink must
+    /// carry for the copy to point where the original does.
+    pub fn read_symlink_target_raw(&self, dev: &mut dyn BlockDevice, ino: u32) -> Result<Vec<u8>> {
         use std::io::Read as _;
         let inode = self.read_inode(dev, ino)?;
         if inode.mode & constants::S_IFMT != constants::S_IFLNK {
@@ -6128,7 +6153,7 @@ impl Ext {
             for (i, &w) in inode.block.iter().enumerate() {
                 bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
             }
-            return Ok(String::from_utf8_lossy(&bytes[..size]).into_owned());
+            return Ok(bytes[..size].to_vec());
         }
         // An inline-data symlink keeps its target as an inline file keeps
         // its body: the first 60 bytes in `i_block`, the rest in the
@@ -6136,8 +6161,7 @@ impl Ext {
         // symlink above; past that it is not one, and `i_block` is not a
         // block map either.
         if inode.flags & constants::EXT4_INLINE_DATA_FL != 0 {
-            let body = self.inline_data_body(dev, ino, &inode)?;
-            return Ok(String::from_utf8_lossy(&body).into_owned());
+            return self.inline_data_body(dev, ino, &inode);
         }
         // Slow symlink: stored in data blocks, same as a regular file's body.
         // Spoof the mode bits so open_file_reader accepts it.
@@ -6159,7 +6183,7 @@ impl Ext {
         let mut r = reader.take(size as u64);
         r.read_to_end(&mut buf)?;
         buf.truncate(size);
-        Ok(String::from_utf8_lossy(&buf).into_owned())
+        Ok(buf)
     }
 
     pub fn open_file_reader<'a>(
@@ -6404,6 +6428,39 @@ fn dirent_area(buf: &[u8], dx_root: bool, metadata_csum: bool) -> &[u8] {
         &buf[..buf.len() - dir::CSUM_TAIL_LEN]
     } else {
         buf
+    }
+}
+
+/// A symlink target as the path [`crate::fs::Filesystem::read_symlink`]
+/// returns. On Unix a path is bytes and holds any target exactly;
+/// elsewhere one that is not UTF-8 gets U+FFFD for each bad sequence.
+fn symlink_target_path(target: Vec<u8>) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        std::ffi::OsString::from_vec(target).into()
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8_lossy(&target).into_owned().into()
+    }
+}
+
+/// The bytes to store for a symlink target given as a path: the path's
+/// own bytes on Unix, where it need not be UTF-8, and its UTF-8 form
+/// elsewhere.
+fn symlink_target_bytes(target: &std::path::Path) -> Result<&[u8]> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        Ok(target.as_os_str().as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        target
+            .to_str()
+            .map(str::as_bytes)
+            .ok_or_else(|| crate::Error::InvalidArgument("ext: non-UTF-8 symlink target".into()))
     }
 }
 
@@ -6818,10 +6875,7 @@ impl crate::fs::Filesystem for Ext {
         let (parent, name) = split_path(path)?;
         let parent_str = parent.to_str().unwrap();
         let parent_ino = self.path_to_inode_cached(dev, parent_str)?;
-        let target_bytes = target
-            .to_str()
-            .ok_or_else(|| crate::Error::InvalidArgument("ext: non-UTF-8 symlink target".into()))?
-            .as_bytes();
+        let target_bytes = symlink_target_bytes(target)?;
         let ino = self.add_symlink_to(dev, parent_ino, name.as_bytes(), target_bytes, meta)?;
         self.note_created(parent_str, &name, ino, false);
         Ok(())
@@ -6915,8 +6969,10 @@ impl crate::fs::Filesystem for Ext {
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("ext: non-UTF-8 path".into()))?;
         let ino = self.path_to_inode(dev, s)?;
-        let target = self.read_symlink_target(dev, ino)?;
-        Ok(std::path::PathBuf::from(target))
+        // The target as stored where a path can hold it: a copy made
+        // through this trait then points where the original does.
+        let target = self.read_symlink_target_raw(dev, ino)?;
+        Ok(symlink_target_path(target))
     }
 
     fn getattr(
@@ -7054,14 +7110,19 @@ impl crate::fs::Filesystem for Ext {
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("ext: non-UTF-8 path".into()))?;
         let ino = self.path_to_inode_cached(dev, s)?;
-        let xattrs = self.read_xattrs(dev, ino)?;
-        Ok(xattrs
-            .into_iter()
-            .map(|x| crate::fs::XattrPair {
-                name: x.name,
-                value: x.value,
-            })
-            .collect())
+        // A name that is not UTF-8 is listed the way `list` lists such a
+        // file name, with U+FFFD for each bad sequence, rather than
+        // failing the listing of every other attribute of the inode as
+        // the strict `read_xattrs` does. A value that cannot be read
+        // still fails the call: a list has no place for its error.
+        let mut out = Vec::new();
+        for x in self.read_xattrs_raw(dev, ino)? {
+            out.push(crate::fs::XattrPair {
+                name: String::from_utf8_lossy(&x.name).into_owned(),
+                value: x.value?,
+            });
+        }
+        Ok(out)
     }
 
     fn set_xattrs(
