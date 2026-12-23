@@ -1607,6 +1607,53 @@ fn flush_refuses_to_clobber_an_unreplayed_journal() {
     assert_eq!(back, sentinel, "the unreplayed log must be left intact");
 }
 
+/// The same dirty journal, recovered first: its log holds no committed
+/// transaction (the first slot is not a journal block), so there is
+/// nothing to replay, but `replay_pending_journal` must still mark it
+/// clean. Left pending, the refusal above would hit every later flush.
+#[test]
+fn replay_marks_a_log_with_no_committed_transaction_clean() {
+    let opts = FormatOpts {
+        kind: FsKind::Ext3,
+        journal_blocks: 1024,
+        ..ext4_opts()
+    };
+    let mut dev = MemoryBackend::new(64 * 1024 * 1024);
+    let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+    add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"a", b"aaaa");
+    ext.flush(&mut dev).unwrap();
+
+    let re = Ext::open(&mut dev).unwrap();
+    let bs = re.layout.block_size as u64;
+    let jinode = re.read_inode(&mut dev, re.sb.journal_inum).unwrap();
+    let jsb_phys = re.file_block(&mut dev, &jinode, 0).unwrap() as u64;
+    let mut jsb = vec![0u8; bs as usize];
+    dev.read_at(jsb_phys * bs, &mut jsb).unwrap();
+    let first = u32::from_be_bytes(jsb[20..24].try_into().unwrap());
+    let sequence = u32::from_be_bytes(jsb[24..28].try_into().unwrap());
+    jsb[28..32].copy_from_slice(&first.to_be_bytes());
+    dev.write_at(jsb_phys * bs, &jsb).unwrap();
+    let log_phys = re.file_block(&mut dev, &jinode, first).unwrap() as u64;
+    let sentinel = vec![0xD7u8; bs as usize];
+    dev.write_at(log_phys * bs, &sentinel).unwrap();
+
+    let mut re = Ext::open(&mut dev).unwrap();
+    assert!(
+        !re.replay_pending_journal(&mut dev).unwrap(),
+        "nothing to replay"
+    );
+    dev.read_at(jsb_phys * bs, &mut jsb).unwrap();
+    let start = u32::from_be_bytes(jsb[28..32].try_into().unwrap());
+    let next = u32::from_be_bytes(jsb[24..28].try_into().unwrap());
+    assert_eq!(start, 0, "the log is marked clean");
+    assert_eq!(next, sequence.wrapping_add(1));
+
+    add_file(&mut re, &mut dev, INO_ROOT_DIR, b"b", b"bbbb");
+    re.flush(&mut dev).unwrap();
+    let back = Ext::open(&mut dev).unwrap();
+    assert_eq!(read_path(&back, &mut dev, "/b"), b"bbbb");
+}
+
 /// A device whose reads touching the byte range `bytes` fail.
 pub(super) struct FailRead<B = MemoryBackend> {
     pub(super) inner: B,
