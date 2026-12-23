@@ -750,39 +750,24 @@ impl Ntfs {
 
     /// Drop DOS-namespace index entries whose file also has a Win32 name.
     fn dedup_dos_entries(out: Vec<IndexEntry>) -> Result<Vec<IndexEntry>> {
-        // Dedup DOS-namespace duplicates: NTFS stores a separate index
-        // entry for the DOS short name when the file has both Win32 and
-        // DOS names. The same `file_ref` shows up twice in that case;
-        // we drop the DOS-namespace one and keep the Win32 long name.
-        let mut seen_refs = std::collections::HashMap::<u64, usize>::new();
-        let mut filtered: Vec<IndexEntry> = Vec::new();
-        for entry in out.into_iter() {
-            let key = entry.file_ref;
-            let is_dos = entry
-                .file_name
-                .as_ref()
-                .map(|fn_| fn_.namespace == FileName::NAMESPACE_DOS)
-                .unwrap_or(false);
-            if is_dos && seen_refs.contains_key(&key) {
-                continue;
-            }
-            if let Some(&idx) = seen_refs.get(&key) {
-                // If we already kept a DOS entry but now get a Win32 one,
-                // replace it.
-                let prior_is_dos = filtered[idx]
-                    .file_name
-                    .as_ref()
-                    .map(|fn_| fn_.namespace == FileName::NAMESPACE_DOS)
-                    .unwrap_or(false);
-                if prior_is_dos && !is_dos {
-                    filtered[idx] = entry;
-                }
-                continue;
-            }
-            seen_refs.insert(key, filtered.len());
-            filtered.push(entry);
-        }
-        Ok(filtered)
+        // NTFS stores a separate index entry for the DOS short name when
+        // a file's long name is not 8.3-clean: a Win32 entry and a DOS
+        // entry with the same `file_ref`. Only that DOS entry is a
+        // duplicate. Every other name of the file — a hard link in the
+        // same directory, whatever its namespace — is a real entry, so
+        // the namespace decides, not a repeated `file_ref`.
+        let namespace = |e: &IndexEntry| e.file_name.as_ref().map(|f| f.namespace);
+        let has_win32: std::collections::HashSet<u64> = out
+            .iter()
+            .filter(|e| namespace(e) == Some(FileName::NAMESPACE_WIN32))
+            .map(|e| e.file_ref)
+            .collect();
+        Ok(out
+            .into_iter()
+            .filter(|e| {
+                namespace(e) != Some(FileName::NAMESPACE_DOS) || !has_win32.contains(&e.file_ref)
+            })
+            .collect())
     }
 
     fn descend_index(

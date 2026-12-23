@@ -3626,3 +3626,54 @@ fn self_referring_mft_is_an_error_not_a_stack_overflow() {
     assert_invalid_image(ntfs.list_path(&mut vol.dev, "/"), "list_path");
     assert_invalid_image(vol.read("/a.txt"), "read");
 }
+
+/// A file with two names in one directory (a hard link) keeps both: only
+/// the DOS 8.3 alias of a file that also has a Win32 name is dropped.
+/// The dedup used to key on `file_ref` alone and dropped the second name.
+#[test]
+fn hard_link_names_in_one_directory_are_all_listed() {
+    let mut vol = MiniVol::basic();
+    vol.put_root(vec![
+        mini_entry(6, "hard-readme.txt", 3, FileName::NAMESPACE_WIN32),
+        // Record 7's DOS alias sorts ahead of its long name here.
+        mini_entry(7, "LONGFI~1.TXT", 1, FileName::NAMESPACE_DOS),
+        mini_entry(7, "longfilename.txt", 1, FileName::NAMESPACE_WIN32),
+        mini_entry(6, "posix-link", 3, FileName::NAMESPACE_POSIX),
+        mini_entry(6, "readme.txt", 3, FileName::NAMESPACE_WIN32),
+        mini_entry(6, "SHORT.TXT", 3, FileName::NAMESPACE_WIN32_DOS),
+    ]);
+    vol.put_file(
+        6,
+        "readme.txt",
+        vec![build_resident_attr(TYPE_DATA, &[], b"hi\n", 2)],
+    );
+    vol.put_file(
+        7,
+        "longfilename.txt",
+        vec![build_resident_attr(TYPE_DATA, &[], b"x", 2)],
+    );
+
+    let mut ntfs = vol.open();
+    let names = |entries: Vec<String>| {
+        let mut v = entries;
+        v.sort();
+        v
+    };
+    let want = [
+        "SHORT.TXT",
+        "hard-readme.txt",
+        "longfilename.txt",
+        "posix-link",
+        "readme.txt",
+    ];
+    let raw = ntfs.read_directory(&mut vol.dev, 5).unwrap();
+    assert_eq!(
+        names(raw.into_iter().map(|e| e.file_name.unwrap().name).collect()),
+        want
+    );
+    let listed = ntfs.list_path(&mut vol.dev, "/").unwrap();
+    assert_eq!(names(listed.into_iter().map(|e| e.name).collect()), want);
+    // Both hard-link names resolve to the same file.
+    assert_eq!(vol.read("/readme.txt").unwrap(), b"hi\n");
+    assert_eq!(vol.read("/hard-readme.txt").unwrap(), b"hi\n");
+}
