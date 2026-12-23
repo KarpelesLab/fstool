@@ -948,7 +948,7 @@ impl super::Ntfs {
         // Cluster count from the BPB (`total_sectors` excludes the backup
         // boot sector), as ntfs-3g / ntfs3 compute it — the device may be
         // larger than the volume, and $Bitmap is sized to the volume.
-        let total_clusters = self.boot.total_sectors / u64::from(sectors_per_cluster);
+        let total_clusters = self.boot.total_sectors / u64::from(self.boot.sectors_in_cluster());
 
         // --- $MFT (record 0): $DATA extents + $BITMAP ---
         let mft_set = self.load_record_set(dev, 0)?;

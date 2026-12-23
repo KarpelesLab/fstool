@@ -15,6 +15,9 @@ pub(crate) const NTFS_OEM: &[u8; 8] = b"NTFS    ";
 #[derive(Debug, Clone)]
 pub struct BootSector {
     pub bytes_per_sector: u16,
+    /// The raw BPB byte. Up to 0x80 it is the sector count; above that it
+    /// is the negative form used for clusters over 64 KiB, meaning
+    /// `2^(256 - value)` sectors. [`Self::sectors_in_cluster`] decodes it.
     pub sectors_per_cluster: u8,
     /// `total_sectors` from BPB: total sectors in volume - 1.
     pub total_sectors: u64,
@@ -64,16 +67,13 @@ impl BootSector {
         if !(256..=4096).contains(&bytes_per_sector) || !bytes_per_sector.is_power_of_two() {
             return None;
         }
-        // `sectors_per_cluster`: power of two >= 1. (Values >= 0x80 encode
-        // huge clusters via 2^(256-value) on real NTFS, but we keep the
-        // simple linear interpretation and bound the product below.)
-        if sectors_per_cluster == 0 || !sectors_per_cluster.is_power_of_two() {
-            return None;
-        }
+        // `sectors_per_cluster`: a power of two >= 1, either counted
+        // directly or — for clusters over 64 KiB, as `format /A:128K` ..
+        // `/A:2M` and `mkntfs -c` write them — in the negative form.
+        let sectors_in_cluster = Self::decode_sectors_per_cluster(sectors_per_cluster)?;
         // Resulting cluster size must not overflow u32 and must stay within a
         // sane ceiling.
-        let cluster_size =
-            u32::from(bytes_per_sector).checked_mul(u32::from(sectors_per_cluster))?;
+        let cluster_size = u32::from(bytes_per_sector).checked_mul(sectors_in_cluster)?;
         if cluster_size > MAX_CLUSTER_SIZE {
             return None;
         }
@@ -126,8 +126,28 @@ impl BootSector {
         }
     }
 
+    /// Decode the BPB sectors-per-cluster byte: a power-of-two count up
+    /// to 0x80, or `2^(256 - raw)` sectors above it (ntfs-3g
+    /// `ntfs_boot_sector_parse`, ntfs3 `true_sectors_per_clst`). `None`
+    /// for zero, a count that is not a power of two, or a shift past u32.
+    fn decode_sectors_per_cluster(raw: u8) -> Option<u32> {
+        if raw <= 0x80 {
+            (raw != 0 && raw.is_power_of_two()).then(|| u32::from(raw))
+        } else {
+            1u32.checked_shl(256 - u32::from(raw))
+        }
+    }
+
+    /// Number of sectors in a cluster, decoded from the raw
+    /// [`Self::sectors_per_cluster`] byte.
+    pub fn sectors_in_cluster(&self) -> u32 {
+        // Geometry is validated in `decode`, so this always resolves.
+        Self::decode_sectors_per_cluster(self.sectors_per_cluster)
+            .expect("sectors_per_cluster validated in BootSector::decode")
+    }
+
     /// Cluster size = sector size * sectors-per-cluster.
     pub fn cluster_size(&self) -> u32 {
-        u32::from(self.bytes_per_sector) * u32::from(self.sectors_per_cluster)
+        u32::from(self.bytes_per_sector) * self.sectors_in_cluster()
     }
 }

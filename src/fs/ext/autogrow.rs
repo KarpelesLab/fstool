@@ -276,6 +276,7 @@ impl Ext {
     /// `sparse_super2`), where appending a group would mean moving
     /// metadata.
     pub fn set_autogrow(&mut self, dev: &mut dyn BlockDevice, enable: bool) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         if !enable {
             self.autogrow = None;
             return Ok(());
@@ -1223,6 +1224,44 @@ mod tests {
         let ext = Ext::open(&mut dev).unwrap();
         assert_eq!(read_all(&ext, &mut dev, "/later"), vec![9u8; 600_000]);
         assert_eq!(read_all(&ext, &mut dev, "/big"), big_body());
+    }
+
+    /// The replay of a grow changes the geometry. When the re-read after
+    /// it fails, the handle must not be left with the new layout and the
+    /// old groups: removing a file would index past the groups it has.
+    #[test]
+    fn a_failed_reread_after_a_replayed_grow_refuses_the_handle() {
+        use crate::fs::ext::regress::{FailRead, changes_not_refused_as_stale};
+        let (dev, j, before, after) = crashed_grow();
+        let mut dev = FailRead {
+            inner: dev,
+            bytes: 0..0,
+        };
+        let mut ext = Ext::open(&mut dev).unwrap();
+        let gdt = ext.layout.gdt_block_locations(0)[0] as u64 * 1024;
+        dev.bytes = gdt..gdt + 1024;
+        let err = ext
+            .attach_external_journal(&mut dev, Box::new(j.clone()))
+            .unwrap_err();
+        assert!(err.to_string().contains("injected read error"), "{err}");
+        dev.bytes = 0..0;
+        assert_eq!(on_disk_sb(&mut dev.inner).blocks_count, after.0);
+
+        let accepted = changes_not_refused_as_stale(&mut ext, &mut dev, "/big");
+        assert!(accepted.is_empty(), "not refused: {accepted:#?}");
+        assert_eq!(ext.layout.groups.len(), ext.groups.len());
+        let st = crate::fs::Filesystem::statfs(&mut ext, &mut dev).unwrap();
+        assert_eq!(st.blocks, before.0 as u64);
+
+        // A new handle reads the grown volume and writes to it.
+        let mut dev = dev.inner;
+        let mut re = Ext::open(&mut dev).unwrap();
+        re.attach_external_journal(&mut dev, Box::new(j)).unwrap();
+        assert_eq!(re.sb.blocks_count, after.0);
+        re.remove_path(&mut dev, "/small").unwrap();
+        re.flush(&mut dev).unwrap();
+        assert_eq!(read_all(&re, &mut dev, "/big"), big_body());
+        check_consistent(&mut re, &dev);
     }
 
     #[test]

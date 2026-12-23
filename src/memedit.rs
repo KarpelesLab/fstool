@@ -1040,6 +1040,11 @@ impl Workspace {
             .is_ok();
         if existed {
             open.fs.remove(&mut open.dev, path)?;
+            // Commit the removal before writing the replacement: a
+            // journalled filesystem holds the blocks it just freed back
+            // until then, and on a nearly full image the new contents
+            // need them.
+            open.fs.flush(&mut open.dev)?;
         }
         let len = bytes.len() as u64;
         let src = FileSource::Reader {
