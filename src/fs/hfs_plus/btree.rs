@@ -228,6 +228,15 @@ impl ForkReader {
         })
     }
 
+    /// Bytes the extent list maps: the most a read through this fork can
+    /// return, whatever `logical_size` claims.
+    pub fn mapped_bytes(&self) -> u64 {
+        self.extents
+            .iter()
+            .map(|e| u64::from(e.block_count) * u64::from(self.block_size))
+            .sum()
+    }
+
     /// Translate a fork-relative byte offset to the absolute device
     /// offset by walking the extent list. Returns `None` if `offset`
     /// is past the last extent.

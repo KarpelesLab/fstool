@@ -367,6 +367,177 @@ fn inline_data_oversized_claim_is_an_error_not_a_panic() {
     assert!(matches!(err, crate::Error::InvalidImage(_)), "{err:?}");
 }
 
+/// A volume with a directory `/d` laid out inline, as Linux makes small
+/// directories on an `inline_data` volume, holding one entry `x`, the
+/// file `/x` it links to, and an ordinary directory `/other`. Returns
+/// the device and `/d`'s inode number.
+fn inline_dir_volume() -> (MemoryBackend, u32) {
+    let mut dev = MemoryBackend::new(64 * 1024 * 1024);
+    let opts = FormatOpts {
+        inline_data: true,
+        inode_size: 256,
+        ..ext4_opts()
+    };
+    let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+    let dir = ext
+        .add_dir_to(&mut dev, INO_ROOT_DIR, b"d", FileMeta::with_mode(0o755))
+        .unwrap();
+    let child = add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"x", b"payload");
+    ext.add_dir_to(&mut dev, INO_ROOT_DIR, b"other", FileMeta::with_mode(0o755))
+        .unwrap();
+    // Rewrite `d` the way an inline directory is laid out: the parent's
+    // inode number, then one entry `x` -> `child` filling the rest of
+    // the 60 bytes.
+    let mut body = [0u8; 60];
+    body[0..4].copy_from_slice(&INO_ROOT_DIR.to_le_bytes());
+    body[4..8].copy_from_slice(&child.to_le_bytes());
+    body[8..10].copy_from_slice(&56u16.to_le_bytes());
+    body[10] = 1;
+    body[11] = constants::DENT_REG;
+    body[12] = b'x';
+    ext.patch_inode(&mut dev, dir, |i| {
+        i.flags = (i.flags & !constants::EXT4_EXTENTS_FL) | constants::EXT4_INLINE_DATA_FL;
+        i.block = super::extent::bytes_to_iblock(&body);
+        i.size = 60;
+    })
+    .unwrap();
+    ext.flush(&mut dev).unwrap();
+    (dev, dir)
+}
+
+fn assert_inline_dir_refusal(r: crate::Result<()>) {
+    match r {
+        Err(crate::Error::Unsupported(m)) => assert!(m.contains("inline"), "{m}"),
+        other => panic!("expected an inline-directory refusal, got {other:?}"),
+    }
+}
+
+/// A directory with `EXT4_INLINE_DATA_FL` keeps its parent's inode
+/// number and its entries in `i_block`. Listing it, looking a name up
+/// in it, adding or removing an entry, or moving it to another parent
+/// must be refused: walked as a block map, `i_block[0]` (the parent,
+/// inode 2) names block 2, which is not a directory block.
+#[test]
+fn inline_data_directory_is_refused_not_walked_as_a_block_map() {
+    use crate::fs::Filesystem;
+    use std::path::Path;
+    let (mut dev, dir) = inline_dir_volume();
+    let unsupported = assert_inline_dir_refusal;
+    let bs = 4096usize;
+    let mut block2 = vec![0u8; bs];
+    dev.read_at(2 * bs as u64, &mut block2).unwrap();
+    let mut re = Ext::open(&mut dev).unwrap();
+    unsupported(re.list(&mut dev, Path::new("/d")).map(drop));
+    unsupported(re.lookup_dir_entry(&mut dev, dir, b"x").map(drop));
+    unsupported(re.path_to_inode(&mut dev, "/d/x").map(drop));
+    unsupported(re.create_file(
+        &mut dev,
+        Path::new("/d/new"),
+        crate::fs::FileSource::Zero(0),
+        FileMeta::with_mode(0o644),
+    ));
+    unsupported(re.remove(&mut dev, Path::new("/d/x")));
+    unsupported(Filesystem::rename(
+        &mut re,
+        &mut dev,
+        Path::new("/d"),
+        Path::new("/other/d"),
+    ));
+    re.flush(&mut dev).unwrap();
+
+    let mut after = vec![0u8; bs];
+    dev.read_at(2 * bs as u64, &mut after).unwrap();
+    assert!(after == block2, "block 2 was written as a directory block");
+    // The rest of the volume still reads.
+    let re = Ext::open(&mut dev).unwrap();
+    assert_eq!(read_path(&re, &mut dev, "/x"), b"payload");
+}
+
+/// An operation on an inline directory is refused before it allocates or
+/// stages anything. An inode staged first and left behind by the refusal
+/// would be written by the next flush with no entry naming it.
+#[test]
+fn a_refused_change_to_an_inline_directory_leaves_nothing_behind() {
+    use crate::fs::{DeviceKind, FileSource, Filesystem};
+    use std::path::Path;
+    type Op = fn(&mut Ext, &mut MemoryBackend, u32) -> crate::Result<()>;
+    fn meta() -> FileMeta {
+        FileMeta::with_mode(0o644)
+    }
+    let ops: [(&str, Op); 12] = [
+        ("create a file stored inline", |e, d, _| {
+            e.create_file(d, Path::new("/d/n"), FileSource::Zero(10), meta())
+        }),
+        ("create a file with data blocks", |e, d, _| {
+            e.create_file(d, Path::new("/d/n"), FileSource::Zero(9000), meta())
+        }),
+        ("create a short symlink", |e, d, _| {
+            e.create_symlink(d, Path::new("/d/n"), Path::new("x"), meta())
+        }),
+        ("create a long symlink", |e, d, _| {
+            e.create_symlink(d, Path::new("/d/n"), Path::new(&"x".repeat(80)), meta())
+        }),
+        ("create a directory", |e, d, _| {
+            e.create_dir(d, Path::new("/d/n"), meta())
+        }),
+        ("create a directory of given size", |e, d, dir| {
+            e.add_dir_to_with_blocks(d, dir, b"n", meta(), 3).map(drop)
+        }),
+        ("create an indexed directory", |e, d, dir| {
+            e.add_dir_indexed(d, dir, b"n", meta(), &[b"a"]).map(drop)
+        }),
+        ("create a device node", |e, d, _| {
+            e.create_device(d, Path::new("/d/n"), DeviceKind::Char, 1, 3, meta())
+        }),
+        ("link a file into it", |e, d, _| {
+            e.hardlink(d, Path::new("/x"), Path::new("/d/n"))
+        }),
+        ("move a file into it", |e, d, _| {
+            Filesystem::rename(e, d, Path::new("/x"), Path::new("/d/n"))
+        }),
+        ("move a file out of it", |e, d, _| {
+            Filesystem::rename(e, d, Path::new("/d/x"), Path::new("/n"))
+        }),
+        ("remove it", |e, d, _| e.remove(d, Path::new("/d"))),
+    ];
+
+    // Free inodes and blocks, and what the next flush would write.
+    fn state(ext: &mut Ext) -> [usize; 4] {
+        ext.recompute_free_counts();
+        [
+            ext.sb.free_inodes_count as usize,
+            ext.sb.free_blocks_count as usize,
+            ext.dirty_inodes.len(),
+            ext.data_blocks.len(),
+        ]
+    }
+    fn bytes(dev: &mut MemoryBackend) -> Vec<u8> {
+        let mut all = vec![0u8; dev.total_size() as usize];
+        dev.read_at(0, &mut all).unwrap();
+        all
+    }
+
+    let (mut dev, dir) = inline_dir_volume();
+    // The same volume, flushed by a handle that was asked for nothing (a
+    // flush commits to the journal either way, which counts it).
+    let mut control = MemoryBackend::from_bytes(bytes(&mut dev));
+    let mut untouched = Ext::open(&mut control).unwrap();
+    untouched.flush(&mut control).unwrap();
+    let mut ext = Ext::open(&mut dev).unwrap();
+    let before = state(&mut ext);
+    for (what, op) in ops {
+        let r = op(&mut ext, &mut dev, dir);
+        assert!(r.is_err(), "{what}: not refused");
+        assert_eq!(state(&mut ext), before, "{what}: left something staged");
+        assert_inline_dir_refusal(r);
+    }
+    ext.flush(&mut dev).unwrap();
+    assert!(
+        bytes(&mut dev) == bytes(&mut control),
+        "the flush wrote something a refused operation left"
+    );
+}
+
 // ──────────── findings 4 / 5: uninit_bg flags, GDT_CSUM crc16 ────────────
 
 /// Bitwise CRC-16 (reflected 0x8005), written independently of
@@ -1098,6 +1269,107 @@ fn routing_into_a_non_half_md4_index_is_refused() {
     assert!(matches!(err, crate::Error::Unsupported(_)), "{err:?}");
 }
 
+/// Leaves are not split, so a name routed to a full HTree leaf is
+/// refused. It must be refused before anything is allocated or
+/// written: a file's data and a slow symlink's target used to land on
+/// free blocks first, and a device node or hard link left a staged
+/// inode (or link count) behind.
+#[test]
+fn a_create_into_a_full_htree_leaf_writes_nothing() {
+    use crate::fs::DeviceKind;
+    let mut dev = MemoryBackend::new(64 * 1024 * 1024);
+    let mut ext = Ext::format_with(&mut dev, &ext4_opts()).unwrap();
+    let names: Vec<String> = (0..4).map(|i| format!("name_{i:04}")).collect();
+    let refs: Vec<&[u8]> = names.iter().map(|n| n.as_bytes()).collect();
+    let dir = ext
+        .add_dir_indexed(
+            &mut dev,
+            INO_ROOT_DIR,
+            b"idx",
+            FileMeta::with_mode(0o755),
+            &refs,
+        )
+        .unwrap();
+    let target = add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"target", b"t");
+    // One leaf: every name routes to it. Fill it with long names.
+    let long = |i: usize| format!("{i:04}{}", "x".repeat(240)).into_bytes();
+    let mut i = 0;
+    let full_name = loop {
+        let name = long(i);
+        match ext.add_file_to_streaming(
+            &mut dev,
+            dir,
+            &name,
+            &mut std::io::Cursor::new(Vec::new()),
+            0,
+            FileMeta::with_mode(0o644),
+        ) {
+            Ok(_) => i += 1,
+            Err(crate::Error::Unsupported(m)) if m.contains("full") => break name,
+            Err(e) => panic!("unexpected error: {e:?}"),
+        }
+        assert!(i < 64, "the leaf never filled");
+    };
+    ext.flush(&mut dev).unwrap();
+
+    let mut ext = Ext::open(&mut dev).unwrap();
+    let before = dev.as_slice().to_vec();
+    let links_before = ext.read_inode(&mut dev, target).unwrap().links_count;
+    let body = vec![0xA5u8; 3 * 4096];
+    let err = ext
+        .add_file_to_streaming(
+            &mut dev,
+            dir,
+            &full_name,
+            &mut std::io::Cursor::new(body.clone()),
+            body.len() as u64,
+            FileMeta::with_mode(0o644),
+        )
+        .unwrap_err();
+    assert!(matches!(err, crate::Error::Unsupported(_)), "{err:?}");
+    let err = ext
+        .add_symlink_to(
+            &mut dev,
+            dir,
+            &full_name,
+            &[b'L'; 100],
+            FileMeta::with_mode(0o777),
+        )
+        .unwrap_err();
+    assert!(matches!(err, crate::Error::Unsupported(_)), "{err:?}");
+    let err = ext
+        .add_device_to(
+            &mut dev,
+            dir,
+            &full_name,
+            DeviceKind::Fifo,
+            0,
+            0,
+            FileMeta::with_mode(0o644),
+        )
+        .unwrap_err();
+    assert!(matches!(err, crate::Error::Unsupported(_)), "{err:?}");
+    let err = ext
+        .add_link_to(&mut dev, dir, &full_name, target)
+        .unwrap_err();
+    assert!(matches!(err, crate::Error::Unsupported(_)), "{err:?}");
+    assert!(
+        dev.as_slice() == before.as_slice(),
+        "a refused create wrote to the device"
+    );
+
+    // Nothing was staged either: the next flush leaves the counts alone.
+    ext.flush(&mut dev).unwrap();
+    let re = Ext::open(&mut dev).unwrap();
+    let orig = Ext::open(&mut MemoryBackend::from_bytes(before)).unwrap();
+    assert_eq!(re.sb.free_blocks_count, orig.sb.free_blocks_count);
+    assert_eq!(re.sb.free_inodes_count, orig.sb.free_inodes_count);
+    assert_eq!(
+        re.read_inode(&mut dev, target).unwrap().links_count,
+        links_before
+    );
+}
+
 // ────────────── finding 7: free_inode_blocks completeness ──────────────
 
 /// Number of blocks marked in-use across every group bitmap.
@@ -1382,6 +1654,564 @@ fn replay_marks_a_log_with_no_committed_transaction_clean() {
     assert_eq!(read_path(&back, &mut dev, "/b"), b"bbbb");
 }
 
+/// A device whose reads touching the byte range `bytes` fail.
+pub(super) struct FailRead<B = MemoryBackend> {
+    pub(super) inner: B,
+    pub(super) bytes: std::ops::Range<u64>,
+}
+
+impl<B: BlockDevice> std::io::Read for FailRead<B> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+impl<B: BlockDevice> std::io::Write for FailRead<B> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+impl<B: BlockDevice> std::io::Seek for FailRead<B> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+impl<B: BlockDevice> BlockDevice for FailRead<B> {
+    fn block_size(&self) -> u32 {
+        self.inner.block_size()
+    }
+    fn total_size(&self) -> u64 {
+        self.inner.total_size()
+    }
+    fn sync(&mut self) -> crate::Result<()> {
+        self.inner.sync()
+    }
+    fn can_grow(&self) -> bool {
+        self.inner.can_grow()
+    }
+    fn grow_to(&mut self, new_size: u64) -> crate::Result<()> {
+        self.inner.grow_to(new_size)
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> crate::Result<()> {
+        if offset < self.bytes.end && offset + buf.len() as u64 > self.bytes.start {
+            return Err(crate::Error::Io(std::io::Error::other(
+                "injected read error",
+            )));
+        }
+        self.inner.read_at(offset, buf)
+    }
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> crate::Result<()> {
+        self.inner.write_at(offset, buf)
+    }
+}
+
+/// Call everything that changes a volume on `ext`, a handle whose
+/// re-read after a replay failed, and return the calls that were not
+/// refused for that reason, and whether the device was written to or a
+/// change staged. `path` names a regular file.
+pub(super) fn changes_not_refused_as_stale(
+    ext: &mut Ext,
+    dev: &mut dyn BlockDevice,
+    path: &str,
+) -> Vec<String> {
+    use super::{DeviceKind, FileSource, RootDevs, extjournal, xattr::Xattr};
+    let contents = |dev: &mut dyn BlockDevice| {
+        let mut all = vec![0u8; dev.total_size() as usize];
+        dev.read_at(0, &mut all).unwrap();
+        all
+    };
+    let before = contents(dev);
+    let dir = tempfile::tempdir().unwrap();
+    let jpath = dir.path().join("journal");
+    let jdev = || Box::new(MemoryBackend::new(1 << 20));
+    let ino = ext.path_to_inode(dev, path).unwrap();
+    let (top, m) = (INO_ROOT_DIR, FileMeta::with_mode(0o755));
+    let attrs = [Xattr {
+        name: "user.a".into(),
+        value: b"v".to_vec(),
+    }];
+
+    let mut accepted = Vec::new();
+    let mut check = |name: &str, r: crate::Result<()>| match r {
+        Err(e) if e.to_string().contains("open the volume again") => {}
+        r => accepted.push(format!("{name}: {r:?}")),
+    };
+    check("check_writable", ext.check_writable());
+    check("replay", ext.replay_pending_journal(dev).map(drop));
+    check("attach", ext.attach_external_journal(dev, jdev()).map(drop));
+    check("detach", ext.detach_external_journal(dev).map(drop));
+    let r = extjournal::begin_session(ext, dev, &jpath);
+    check("begin_session", r.map(drop));
+    check("recover", extjournal::recover(ext, dev, &jpath).map(drop));
+    check("end_session", extjournal::end_session(ext, dev, &jpath));
+    check("set_autogrow", ext.set_autogrow(dev, false));
+    check("add_link_to", ext.add_link_to(dev, top, b"link", ino));
+    check("remove_path", ext.remove_path(dev, path));
+    check("rename", ext.rename(dev, top, b"none", top, b"other"));
+    check("truncate", ext.truncate(dev, ino, 0));
+    check("truncate, growing", ext.truncate(dev, ino, 1 << 33));
+    check("chmod", ext.chmod(dev, ino, 0o600));
+    check("chown", ext.chown(dev, ino, 1, 1));
+    check("set_times", ext.set_times(dev, ino, Some(1), None, None));
+    check("set_xattrs", ext.set_xattrs(dev, ino, &attrs));
+    let r = ext.add_file_to(dev, top, b"n", FileSource::Zero(9), m);
+    check("add_file_to", r.map(drop));
+    let r = ext.add_file_to_streaming(dev, top, b"n", &mut std::io::empty(), 0, m);
+    check("add_file_to_streaming", r.map(drop));
+    check("add_dir_to", ext.add_dir_to(dev, top, b"n", m).map(drop));
+    let r = ext.add_dir_to_with_blocks(dev, top, b"n", m, 2);
+    check("add_dir_to_with_blocks", r.map(drop));
+    let r = ext.add_dir_indexed(dev, top, b"n", m, &[b"x"]);
+    check("add_dir_indexed", r.map(drop));
+    let r = ext.add_symlink_to(dev, top, b"n", b"x", m);
+    check("add_symlink_to", r.map(drop));
+    let r = ext.add_device_to(dev, top, b"n", DeviceKind::Fifo, 0, 0, m);
+    check("add_device_to", r.map(drop));
+    let r = ext.populate_from_host_dir(dev, top, dir.path());
+    check("populate_from_host_dir", r);
+    let r = ext.populate_rootdevs(dev, RootDevs::Minimal, 0, 0, 0);
+    check("populate_rootdevs", r.map(drop));
+    let r = super::rw::open_file_rw_ext_by_inode(ext, dev, ino);
+    check("open_file_rw_ext_by_inode", r.map(drop));
+    check("flush", ext.flush(dev));
+    if contents(dev) != before {
+        accepted.push("the device was written to".into());
+    }
+    if !ext.dirty_inodes.is_empty() || !ext.data_blocks.is_empty() {
+        accepted.push("a change was staged".into());
+    }
+    accepted
+}
+
+/// An ext3 volume as a crash between a journal commit and its checkpoint
+/// leaves it: the log holds the committed transaction that created
+/// `/replayed` (whose data, written before the commit, is in place),
+/// and every other block is as it was before that transaction.
+fn crashed_before_checkpoint(body: &[u8]) -> MemoryBackend {
+    let opts = FormatOpts {
+        kind: FsKind::Ext3,
+        journal_blocks: 1024,
+        ..ext4_opts()
+    };
+    let size = opts.blocks_count as u64 * opts.block_size as u64;
+    let bs = opts.block_size as usize;
+    let mut dev = MemoryBackend::new(size);
+    let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+    ext.flush(&mut dev).unwrap();
+    let mut before = vec![0u8; size as usize];
+    dev.read_at(0, &mut before).unwrap();
+    let mut ext = Ext::open(&mut dev).unwrap();
+    add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"replayed", body);
+    ext.flush(&mut dev).unwrap();
+    let mut image = vec![0u8; size as usize];
+    dev.read_at(0, &mut image).unwrap();
+
+    let re = Ext::open(&mut dev).unwrap();
+    let jinode = re.read_inode(&mut dev, re.sb.journal_inum).unwrap();
+    let mut keep: std::collections::BTreeSet<u64> = file_blocks(&re, &mut dev, "/replayed")
+        .into_iter()
+        .collect();
+    for k in 0..jinode.size.div_ceil(bs as u32) {
+        keep.insert(re.file_block(&mut dev, &jinode, k).unwrap() as u64);
+    }
+    for (b, (now, old)) in image.chunks_mut(bs).zip(before.chunks(bs)).enumerate() {
+        if !keep.contains(&(b as u64)) {
+            now.copy_from_slice(old);
+        }
+    }
+    // Arm the log at that transaction: the journal superblock from before
+    // it (its s_sequence is the transaction's), with s_start = s_first.
+    let jsb = re.file_block(&mut dev, &jinode, 0).unwrap() as usize * bs;
+    image[jsb..jsb + bs].copy_from_slice(&before[jsb..jsb + bs]);
+    let first: [u8; 4] = image[jsb + 20..jsb + 24].try_into().unwrap();
+    image[jsb + 28..jsb + 32].copy_from_slice(&first);
+
+    let mut out = MemoryBackend::new(size);
+    out.write_at(0, &image).unwrap();
+    out
+}
+
+/// `replay_pending_journal` writes the log home and marks it clean, then
+/// re-reads the group descriptors and bitmaps. When that re-read fails,
+/// the handle keeps the bitmaps from before the replay, and a second
+/// call finds a clean log and re-reads nothing. Every later replay,
+/// write and flush on that handle must be refused: with the stale
+/// bitmaps the replayed file's blocks and inode read as free.
+#[test]
+fn a_failed_reread_after_a_replay_refuses_later_writes_on_that_handle() {
+    use crate::fs::Filesystem as _;
+    let body = vec![0xA5u8; 8 * 4096];
+    // The fixture replays to the file.
+    let mut check = crashed_before_checkpoint(&body);
+    let mut ext = Ext::open(&mut check).unwrap();
+    assert!(ext.path_to_inode(&mut check, "/replayed").is_err());
+    assert!(ext.replay_pending_journal(&mut check).unwrap());
+    assert_eq!(read_path(&ext, &mut check, "/replayed"), body);
+
+    let mut dev = FailRead {
+        inner: crashed_before_checkpoint(&body),
+        bytes: 0..0,
+    };
+    let mut ext = Ext::open(&mut dev).unwrap();
+    assert_eq!(ext.layout.block_size, 4096);
+    let gdt = ext.layout.gdt_block_locations(0)[0] as u64 * 4096;
+    dev.bytes = gdt..gdt + 4096;
+    assert!(ext.replay_pending_journal(&mut dev).is_err());
+    dev.bytes = 0..0;
+
+    // The same handle, used again.
+    let again = ext.replay_pending_journal(&mut dev);
+    let other = vec![0x3Cu8; 8 * 4096];
+    let created = ext.create_file_streaming(
+        &mut dev,
+        std::path::Path::new("/other"),
+        &mut std::io::Cursor::new(other.clone()),
+        other.len() as u64,
+        FileMeta::with_mode(0o644),
+    );
+    let added = ext.add_file_to_streaming(
+        &mut dev,
+        INO_ROOT_DIR,
+        b"another",
+        &mut std::io::Cursor::new(other.clone()),
+        other.len() as u64,
+        FileMeta::with_mode(0o644),
+    );
+    let flushed = ext.flush(&mut dev);
+
+    let mut dev = dev.inner;
+    let re = Ext::open(&mut dev).unwrap();
+    assert_eq!(
+        read_path(&re, &mut dev, "/replayed"),
+        body,
+        "the replayed file was overwritten"
+    );
+    assert!(
+        again.is_err() && created.is_err() && added.is_err() && flushed.is_err(),
+        "{again:?} {created:?} {added:?} {flushed:?}"
+    );
+    let accepted = changes_not_refused_as_stale(&mut ext, &mut dev, "/replayed");
+    assert!(accepted.is_empty(), "not refused: {accepted:#?}");
+    // A new handle reads the replayed volume and writes to it.
+    let mut re = Ext::open(&mut dev).unwrap();
+    add_file(&mut re, &mut dev, INO_ROOT_DIR, b"after", b"fresh");
+    re.flush(&mut dev).unwrap();
+    let re = Ext::open(&mut dev).unwrap();
+    assert_eq!(read_path(&re, &mut dev, "/replayed"), body);
+    assert_eq!(read_path(&re, &mut dev, "/after"), b"fresh");
+}
+
+// ──────────── journal block map: blocks Linux refuses to use ────────────
+
+/// A journalled image with one file flushed. The device is twice the
+/// filesystem's size, so a journal write past the filesystem lands
+/// instead of failing on the device's end.
+fn journalled_image(opts: &FormatOpts) -> (Ext, MemoryBackend) {
+    let size = 2 * opts.blocks_count as u64 * opts.block_size as u64;
+    let mut dev = MemoryBackend::new(size);
+    let mut ext = Ext::format_with(&mut dev, opts).unwrap();
+    add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"a", b"aaaa");
+    ext.flush(&mut dev).unwrap();
+    (ext, dev)
+}
+
+/// ext3, 1 KiB blocks: the journal inode maps its first blocks through
+/// direct `i_block` pointers.
+fn ext3_journal_opts() -> FormatOpts {
+    FormatOpts {
+        kind: FsKind::Ext3,
+        block_size: 1024,
+        blocks_count: 8192,
+        inodes_count: 256,
+        journal_blocks: 1024,
+        ..ext4_opts()
+    }
+}
+
+/// Device offset of byte `at` of the journal inode.
+fn journal_inode_offset(ext: &Ext, at: u64) -> u64 {
+    let (g, idx) = ext.inode_location(ext.sb.journal_inum);
+    ext.layout.groups[g as usize].inode_table as u64 * ext.layout.block_size as u64
+        + idx as u64 * ext.layout.inode_size as u64
+        + at
+}
+
+/// Device offset of the journal inode's `i_block[k]` (indirect map).
+fn journal_ptr_offset(ext: &Ext, k: u64) -> u64 {
+    journal_inode_offset(ext, 40 + 4 * k)
+}
+
+/// After the journal map was damaged, a flush with something to commit
+/// must fail before it writes anything.
+fn assert_flush_refused_without_writing(dev: &mut MemoryBackend) -> crate::Error {
+    let mut ext = Ext::open(dev).unwrap();
+    add_file(&mut ext, dev, INO_ROOT_DIR, b"b", b"bbbb");
+    let mut before = vec![0u8; dev.total_size() as usize];
+    dev.read_at(0, &mut before).unwrap();
+    let err = ext.flush(dev).unwrap_err();
+    assert!(matches!(err, crate::Error::InvalidImage(_)), "{err:?}");
+    let mut after = vec![0u8; before.len()];
+    dev.read_at(0, &mut after).unwrap();
+    assert!(before == after, "the refused flush wrote to the device");
+    err
+}
+
+/// Journal block 2 (the first payload block of the next transaction)
+/// mapped past the end of the filesystem. Linux refuses the journal;
+/// the commit used to write its payload there.
+#[test]
+fn a_journal_block_past_the_filesystem_is_refused() {
+    let opts = ext3_journal_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    let outside = opts.blocks_count + 16;
+    dev.write_at(journal_ptr_offset(&ext, 2), &outside.to_le_bytes())
+        .unwrap();
+    assert_flush_refused_without_writing(&mut dev);
+}
+
+/// Journal block 2 mapped onto group 0's inode bitmap: the commit used
+/// to write a payload block over it.
+#[test]
+fn a_journal_block_on_group_metadata_is_refused() {
+    let opts = ext3_journal_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    let bitmap = ext.layout.groups[0].inode_bitmap;
+    dev.write_at(journal_ptr_offset(&ext, 2), &bitmap.to_le_bytes())
+        .unwrap();
+    assert_flush_refused_without_writing(&mut dev);
+}
+
+/// Journal blocks 2 and 3 mapped to one block: the commit used to write
+/// both payloads there, the second over the first.
+#[test]
+fn a_block_mapped_twice_in_the_journal_is_refused() {
+    let opts = ext3_journal_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    let mut third = [0u8; 4];
+    dev.read_at(journal_ptr_offset(&ext, 3), &mut third)
+        .unwrap();
+    dev.write_at(journal_ptr_offset(&ext, 2), &third).unwrap();
+    assert_flush_refused_without_writing(&mut dev);
+}
+
+/// The journal's extent with `ee_start_hi = 1`: Linux reads it as
+/// starting past the end of the filesystem and refuses the journal; the
+/// map used to cut the start to its low 32 bits and write there.
+#[test]
+fn a_journal_extent_past_32_bit_block_numbers_is_refused() {
+    let opts = ext4_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    let inode = ext.read_inode(&mut dev, ext.sb.journal_inum).unwrap();
+    assert_ne!(inode.flags & constants::EXT4_EXTENTS_FL, 0);
+    // i_block (inode byte 40) holds the extent header (12 bytes), then
+    // the first extent: ee_block (4), ee_len (2), ee_start_hi (2).
+    dev.write_at(journal_inode_offset(&ext, 40 + 12 + 6), &1u16.to_le_bytes())
+        .unwrap();
+    assert_flush_refused_without_writing(&mut dev);
+}
+
+/// Replay goes through the same check: a dirty log whose journal maps a
+/// block onto group metadata is refused before replay reads or writes
+/// through that map.
+#[test]
+fn replay_refuses_a_journal_block_on_group_metadata() {
+    let opts = ext3_journal_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    let bs = ext.layout.block_size as u64;
+    let jinode = ext.read_inode(&mut dev, ext.sb.journal_inum).unwrap();
+    let jsb_phys = ext.file_block(&mut dev, &jinode, 0).unwrap() as u64;
+    let mut jsb = vec![0u8; bs as usize];
+    dev.read_at(jsb_phys * bs, &mut jsb).unwrap();
+    // Dirty log: s_start = s_first.
+    let first = u32::from_be_bytes(jsb[20..24].try_into().unwrap());
+    jsb[28..32].copy_from_slice(&first.to_be_bytes());
+    dev.write_at(jsb_phys * bs, &jsb).unwrap();
+    let bitmap = ext.layout.groups[0].inode_bitmap;
+    dev.write_at(
+        journal_ptr_offset(&ext, first as u64),
+        &bitmap.to_le_bytes(),
+    )
+    .unwrap();
+
+    let mut re = Ext::open(&mut dev).unwrap();
+    let mut before = vec![0u8; dev.total_size() as usize];
+    dev.read_at(0, &mut before).unwrap();
+    let err = re.replay_pending_journal(&mut dev).unwrap_err();
+    assert!(matches!(err, crate::Error::InvalidImage(_)), "{err:?}");
+    let mut after = vec![0u8; before.len()];
+    dev.read_at(0, &mut after).unwrap();
+    assert!(before == after, "the refused replay wrote to the device");
+}
+
+/// A clean log reads nothing through the journal's map, so recovery of
+/// a clean log does not check it: a damaged map stops writes, not reads.
+#[test]
+fn replay_of_a_clean_log_leaves_a_damaged_journal_map_alone() {
+    let opts = ext3_journal_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    let bitmap = ext.layout.groups[0].inode_bitmap;
+    dev.write_at(journal_ptr_offset(&ext, 2), &bitmap.to_le_bytes())
+        .unwrap();
+    let mut re = Ext::open(&mut dev).unwrap();
+    assert!(!re.replay_pending_journal(&mut dev).unwrap());
+}
+
+/// A journal inode whose size is larger than the filesystem: the map
+/// past the filesystem's block count would go unchecked by a walk capped
+/// there, so the journal is refused.
+#[test]
+fn a_journal_inode_larger_than_the_filesystem_is_refused() {
+    let opts = ext3_journal_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    let size = (opts.blocks_count + 1) * opts.block_size;
+    // i_size_lo is at inode byte 4.
+    dev.write_at(journal_inode_offset(&ext, 4), &size.to_le_bytes())
+        .unwrap();
+    assert_flush_refused_without_writing(&mut dev);
+}
+
+/// Reverse the pointers of every indirect block under the journal
+/// inode's single- and double-indirect pointers: each journal block they
+/// map becomes a run of its own (about a thousand here), all still
+/// distinct and valid.
+fn fragment_journal_map(ext: &Ext, dev: &mut MemoryBackend) {
+    let bs = ext.layout.block_size as u64;
+    let ptr = |dev: &mut MemoryBackend, at: u64| {
+        let mut b = [0u8; 4];
+        dev.read_at(at, &mut b).unwrap();
+        u32::from_le_bytes(b) as u64
+    };
+    let reverse = |dev: &mut MemoryBackend, blk: u64| {
+        let mut buf = vec![0u8; bs as usize];
+        dev.read_at(blk * bs, &mut buf).unwrap();
+        let used = buf.chunks(4).take_while(|p| p != &[0; 4]).count();
+        let mut ptrs: Vec<[u8; 4]> = buf[..used * 4]
+            .chunks(4)
+            .map(|p| p.try_into().unwrap())
+            .collect();
+        ptrs.reverse();
+        dev.write_at(blk * bs, &ptrs.concat()).unwrap();
+    };
+    let ind = ptr(dev, journal_ptr_offset(ext, 12));
+    reverse(dev, ind);
+    let dind = ptr(dev, journal_ptr_offset(ext, 13));
+    for k in 0..bs / 4 {
+        let sub = ptr(dev, dind * bs + 4 * k);
+        if sub != 0 {
+            reverse(dev, sub);
+        }
+    }
+}
+
+/// A fragmented journal map is still a valid one: the check walks it
+/// run by run and accepts it.
+#[test]
+fn a_fragmented_journal_map_is_accepted() {
+    let opts = ext3_journal_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    fragment_journal_map(&ext, &mut dev);
+    let mut re = Ext::open(&mut dev).unwrap();
+    let jinode = re.read_inode(&mut dev, re.sb.journal_inum).unwrap();
+    super::jbd2::check_journal_map(&re, &mut dev, &jinode).unwrap();
+    add_file(&mut re, &mut dev, INO_ROOT_DIR, b"b", b"bbbb");
+    re.flush(&mut dev).unwrap();
+    let back = Ext::open(&mut dev).unwrap();
+    assert_eq!(read_path(&back, &mut dev, "/b"), b"bbbb");
+}
+
+/// A block mapped twice is refused at the first repeat, before the rest
+/// of the map is walked: here journal blocks 0 and 1 share a block, and
+/// the thousand single-block runs after them cost no read. (The check
+/// used to collect every run of the map, then sort them and look for the
+/// repeat, reading the whole map first.)
+#[test]
+fn a_repeated_journal_block_is_refused_before_the_rest_of_the_map_is_read() {
+    let opts = ext3_journal_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    fragment_journal_map(&ext, &mut dev);
+    let mut first = [0u8; 4];
+    dev.read_at(journal_ptr_offset(&ext, 0), &mut first)
+        .unwrap();
+    dev.write_at(journal_ptr_offset(&ext, 1), &first).unwrap();
+    let re = Ext::open(&mut dev).unwrap();
+    let jinode = re.read_inode(&mut dev, re.sb.journal_inum).unwrap();
+    let mut counted = crate::block::test_util::Counting::new(dev);
+    let err = super::jbd2::check_journal_map(&re, &mut counted, &jinode).unwrap_err();
+    assert!(err.to_string().contains("twice"), "{err}");
+    assert!(
+        counted.reads <= 2,
+        "{} reads before refusing the repeat",
+        counted.reads
+    );
+}
+
+/// A map broken into more runs than the cap is refused once the walk
+/// gets there, having read no more than those runs need.
+#[test]
+fn a_journal_map_with_too_many_runs_is_refused() {
+    let opts = ext3_journal_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    fragment_journal_map(&ext, &mut dev);
+    let re = Ext::open(&mut dev).unwrap();
+    let jinode = re.read_inode(&mut dev, re.sb.journal_inum).unwrap();
+    let mut counted = crate::block::test_util::Counting::new(dev);
+    let err = super::jbd2::check_journal_map_within(&re, &mut counted, &jinode, 64).unwrap_err();
+    assert!(err.to_string().contains("more than 64 runs"), "{err}");
+    // A run costs at most two reads here: a double-indirect lookup.
+    assert!(counted.reads <= 2 * 64, "{} reads", counted.reads);
+}
+
+/// An extent header claiming depth 65535 over a chain of index blocks,
+/// each one level shallower than its parent: the lookup used to follow
+/// the chain down a read per level (up to 65,535 per lookup, each level
+/// also searching every block seen so far), and the journal map check
+/// repeats the lookup for every run. A depth past ext4's maximum (5) is
+/// refused from the inode alone, before any block is read.
+#[test]
+fn a_journal_extent_tree_deeper_than_ext4_allows_is_refused_before_any_read() {
+    use super::extent::{ExtentIdx, bytes_to_iblock, encode_header, encode_idx};
+    let opts = ext4_opts();
+    let (ext, mut dev) = journalled_image(&opts);
+    let bs = ext.layout.block_size as u64;
+    // The chain sits past the end of the filesystem (the device is twice
+    // its size), 64 levels deep; its last child is never written.
+    let base = opts.blocks_count as u64 + 8;
+    let levels = 64u64;
+    for k in 0..levels {
+        let mut node = vec![0u8; bs as usize];
+        node[..12].copy_from_slice(&encode_header(1, 1, u16::MAX - 1 - k as u16));
+        node[12..24].copy_from_slice(&encode_idx(ExtentIdx {
+            block: 0,
+            leaf: base + k + 1,
+        }));
+        dev.write_at((base + k) * bs, &node).unwrap();
+    }
+    let mut jinode = ext.read_inode(&mut dev, ext.sb.journal_inum).unwrap();
+    assert_ne!(jinode.flags & constants::EXT4_EXTENTS_FL, 0);
+    let mut root = [0u8; 60];
+    root[..12].copy_from_slice(&encode_header(1, 4, u16::MAX));
+    root[12..24].copy_from_slice(&encode_idx(ExtentIdx {
+        block: 0,
+        leaf: base,
+    }));
+    jinode.block = bytes_to_iblock(&root);
+
+    let mut counted = crate::block::test_util::Counting::new(dev);
+    let err = super::jbd2::check_journal_map(&ext, &mut counted, &jinode).unwrap_err();
+    assert!(
+        err.to_string().contains("depth 65535 exceeds max 5"),
+        "{err}"
+    );
+    let err = ext.file_block(&mut counted, &jinode, 0).unwrap_err();
+    assert!(
+        err.to_string().contains("depth 65535 exceeds max 5"),
+        "{err}"
+    );
+    assert_eq!(counted.reads, 0, "blocks read before refusing the depth");
+}
+
 // ───── findings 16 / 17: truncate rebuild leaks, i_blocks vs xattrs ─────
 
 /// `truncate` rebuilds `i_block` from the surviving block list, which
@@ -1642,6 +2472,115 @@ fn removed_file_blocks_are_discarded_after_flush() {
         }
     }
     assert_eq!(read_path(&ext, &mut dev.inner, "/b"), body);
+}
+
+// ─────────── the HTree insert route checks the on-disk index ───────────
+
+/// An indexed directory (dx_root in logical block 0, one leaf in
+/// logical block 1) whose `i_size` claims a third block that is a hole.
+/// Returns the image, the directory's inode and the root's block.
+fn indexed_dir_with_a_hole() -> (Vec<u8>, u32, u64) {
+    let mut dev = MemoryBackend::new(64 * 1024 * 1024);
+    let mut ext = Ext::format_with(&mut dev, &ext4_opts()).unwrap();
+    let names: Vec<String> = (0..4).map(|i| format!("name_{i:04}")).collect();
+    let refs: Vec<&[u8]> = names.iter().map(|n| n.as_bytes()).collect();
+    let dir = ext
+        .add_dir_indexed(
+            &mut dev,
+            INO_ROOT_DIR,
+            b"idx",
+            FileMeta::with_mode(0o755),
+            &refs,
+        )
+        .unwrap();
+    for n in &names {
+        add_file(&mut ext, &mut dev, dir, n.as_bytes(), b"x");
+    }
+    let bs = ext.layout.block_size;
+    let inode = ext.read_inode(&mut dev, dir).unwrap();
+    assert_eq!(inode.size, 2 * bs, "dx_root and one leaf");
+    ext.patch_inode(&mut dev, dir, |i| i.size = 3 * bs).unwrap();
+    ext.flush(&mut dev).unwrap();
+    let root = ext.file_block(&mut dev, &inode, 0).unwrap() as u64 * bs as u64;
+    (dev.as_slice().to_vec(), dir, root)
+}
+
+/// The route to a new entry's leaf comes from the on-disk index, which
+/// is not trusted: a table Linux's `dx_probe` refuses, or a block that
+/// is the root, a hole or past the directory's end, is refused before
+/// anything is staged, instead of appending the entry into the index or
+/// staging physical block 0 as a directory block. Block numbers are
+/// read as `dx_get_block` reads them, low 28 bits.
+#[test]
+fn a_damaged_htree_index_is_refused_before_the_insert_writes() {
+    let (image, dir, root) = indexed_dir_with_a_hole();
+    // (what, byte offset in the root block, little-endian bytes)
+    let cases: [(&str, u64, &[u8]); 5] = [
+        ("count 0", 34, &0u16.to_le_bytes()),
+        ("count above limit", 32, &0u16.to_le_bytes()),
+        ("route to the root", 36, &0u32.to_le_bytes()),
+        ("route to a hole", 36, &2u32.to_le_bytes()),
+        ("route past the end", 36, &7u32.to_le_bytes()),
+    ];
+    for (what, off, bytes) in cases {
+        let mut dev = MemoryBackend::from_bytes(image.clone());
+        dev.write_at(root + off, bytes).unwrap();
+        let mut root_before = vec![0u8; 4096];
+        dev.read_at(root, &mut root_before).unwrap();
+        let mut ext = Ext::open(&mut dev).unwrap();
+        let err = ext
+            .add_file_to_streaming(
+                &mut dev,
+                dir,
+                b"new_name",
+                &mut std::io::Cursor::new(Vec::new()),
+                0,
+                FileMeta::with_mode(0o644),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{what}: create accepted"));
+        assert!(
+            matches!(err, crate::Error::InvalidImage(_)),
+            "{what}: {err:?}"
+        );
+        assert!(
+            ext.data_block_pos(0).is_none(),
+            "{what}: block 0 staged as a directory block"
+        );
+        let mut root_after = vec![0u8; 4096];
+        ext.read_block(&mut dev, (root / 4096) as u32, &mut root_after)
+            .unwrap();
+        assert!(root_after == root_before, "{what}: the index was changed");
+        // Block 0 holds the superblock (rewritten by every flush) and
+        // nothing else the flush may touch.
+        ext.flush(&mut dev).unwrap();
+        let b0 = &dev.as_slice()[..4096];
+        assert!(
+            b0[..1024] == image[..1024] && b0[2048..] == image[2048..4096],
+            "{what}: the flush wrote into block 0"
+        );
+    }
+
+    // The four reserved high bits of a dx_entry block are ignored.
+    let mut dev = MemoryBackend::from_bytes(image);
+    dev.write_at(root + 36, &0x1000_0001u32.to_le_bytes())
+        .unwrap();
+    let mut ext = Ext::open(&mut dev).unwrap();
+    add_file(&mut ext, &mut dev, dir, b"new_name", b"y");
+    assert!(ext.data_block_pos(0).is_none());
+    ext.flush(&mut dev).unwrap();
+    let re = Ext::open(&mut dev).unwrap();
+    let inode = re.read_inode(&mut dev, dir).unwrap();
+    let leaf = re.file_block(&mut dev, &inode, 1).unwrap();
+    let mut buf = vec![0u8; 4096];
+    re.read_block(&mut dev, leaf, &mut buf).unwrap();
+    let data = super::dirent_area(&buf, false, re.has_metadata_csum());
+    assert!(
+        re.find_name_in_dir_block(data, re.has_filetype(), b"new_name")
+            .unwrap()
+            .is_some(),
+        "the entry is in the leaf the index names"
+    );
 }
 
 // ───────────────────── auto traits are public API ─────────────────────

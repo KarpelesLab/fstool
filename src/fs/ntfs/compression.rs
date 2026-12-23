@@ -53,25 +53,38 @@
 //! Reference: Microsoft "[MS-XCA]" §2.5 ("LZNT1 Algorithm Details") and the
 //! Russon & Fledel "NTFS Documentation" community PDF.
 
+/// Uncompressed size of the block each LZNT1 chunk stands for. Every
+/// chunk but the last of a stream decodes to exactly this many bytes.
+const CHUNK_SIZE: usize = 4096;
+
 /// Decompress one or more LZNT1 chunks from `src` into `dst`.
 ///
 /// The decoder stops when:
-///   * `dst` is full (`emitted == dst.len()`), or
+///   * `dst` is full, or
 ///   * the source ends (no more chunks), or
 ///   * a chunk header equal to 0 is seen (explicit end-of-stream marker).
+///
+/// Chunk `n` describes the 4 KiB block at offset `n * 4096` of the unit.
+/// A chunk that yields fewer bytes is zero-filled up to that boundary
+/// when another chunk follows — as ntfs-3g's `ntfs_decompress` does —
+/// rather than having the next chunk's output slide down next to it. A
+/// chunk that yields more than 4096 bytes is malformed.
 ///
 /// Any bytes left in `dst` past the last decoded byte are filled with zero so
 /// the caller always sees a CU-sized buffer with valid contents at every
 /// offset.
 ///
-/// Returns the number of bytes that came from real chunks (i.e. emitted
-/// before the zero-fill tail). Errors are returned for malformed framing
-/// (truncated chunks, back-reference past the start of the chunk, etc.).
+/// Returns the offset just past the last byte that came from a chunk
+/// (i.e. where the zero-fill tail starts). Errors are returned for
+/// malformed framing (truncated chunks, back-reference past the start of
+/// the chunk, etc.).
 pub fn decompress_unit(src: &[u8], dst: &mut [u8]) -> crate::Result<usize> {
     let mut src_cursor = 0usize;
     let mut dst_cursor = 0usize;
+    // Where the next chunk's block starts in `dst`.
+    let mut next_chunk_start = 0usize;
 
-    while src_cursor + 2 <= src.len() && dst_cursor < dst.len() {
+    while src_cursor + 2 <= src.len() && next_chunk_start < dst.len() {
         let header = u16::from_le_bytes([src[src_cursor], src[src_cursor + 1]]);
         if header == 0 {
             // Explicit end-of-stream — caller may pass us a longer buffer
@@ -80,6 +93,11 @@ pub fn decompress_unit(src: &[u8], dst: &mut [u8]) -> crate::Result<usize> {
             break;
         }
         src_cursor += 2;
+        // Pad out whatever the previous chunk left of its block.
+        dst[dst_cursor..next_chunk_start].fill(0);
+        dst_cursor = next_chunk_start;
+        let chunk_limit = dst_cursor.saturating_add(CHUNK_SIZE);
+        next_chunk_start = chunk_limit;
         let is_compressed = header & 0x8000 != 0;
         let chunk_len = (header & 0x0FFF) as usize + 1;
         // Signature bits 14..12 should be 0b011 but old encoders sometimes
@@ -96,7 +114,8 @@ pub fn decompress_unit(src: &[u8], dst: &mut [u8]) -> crate::Result<usize> {
         src_cursor += chunk_len;
 
         if !is_compressed {
-            // Literal copy: chunk is raw output.
+            // Literal copy: chunk is raw output (at most 4096 bytes, by
+            // the width of the length field).
             let take = chunk_len.min(dst.len() - dst_cursor);
             dst[dst_cursor..dst_cursor + take].copy_from_slice(&chunk[..take]);
             dst_cursor += take;
@@ -118,6 +137,9 @@ pub fn decompress_unit(src: &[u8], dst: &mut [u8]) -> crate::Result<usize> {
                 let is_back_ref = flags & (1 << bit) != 0;
                 if !is_back_ref {
                     // Single literal byte.
+                    if dst_cursor == chunk_limit {
+                        return Err(chunk_overflow());
+                    }
                     dst[dst_cursor] = chunk[chunk_in];
                     chunk_in += 1;
                     dst_cursor += 1;
@@ -144,6 +166,9 @@ pub fn decompress_unit(src: &[u8], dst: &mut [u8]) -> crate::Result<usize> {
                             "ntfs: LZNT1 back-ref offset {offset} predates chunk start"
                         )));
                     }
+                    if length > chunk_limit - dst_cursor {
+                        return Err(chunk_overflow());
+                    }
                     let src_pos_start = dst_cursor - offset;
                     let take = length.min(dst.len() - dst_cursor);
                     // Self-overlapping copy (offset < length permitted).
@@ -162,6 +187,12 @@ pub fn decompress_unit(src: &[u8], dst: &mut [u8]) -> crate::Result<usize> {
         *b = 0;
     }
     Ok(emitted)
+}
+
+fn chunk_overflow() -> crate::Error {
+    crate::Error::InvalidImage(format!(
+        "ntfs: LZNT1 chunk decompresses to more than {CHUNK_SIZE} bytes"
+    ))
 }
 
 /// Microsoft's bit allocator. `emitted` is the number of bytes already
@@ -290,6 +321,71 @@ mod tests {
         let n = decompress_unit(&src, &mut dst).unwrap();
         assert_eq!(n, 20);
         assert_eq!(&dst[..20], b"ABCDEFGHIJKLMNOPABCD");
+    }
+
+    /// One compressed chunk holding `payload`, header included.
+    fn compressed_chunk(payload: &[u8]) -> Vec<u8> {
+        let mut c = (0xB000u16 | (payload.len() as u16 - 1))
+            .to_le_bytes()
+            .to_vec();
+        c.extend_from_slice(payload);
+        c
+    }
+
+    /// A chunk that decodes to fewer than 4096 bytes is zero-filled to
+    /// the 4 KiB boundary when another chunk follows; the next chunk's
+    /// output used to land straight after the short one's.
+    #[test]
+    fn short_chunk_is_padded_to_the_chunk_boundary() {
+        let mut src = compressed_chunk(&[0x00, b'A', b'B', b'C']);
+        src.extend_from_slice(&[0x02, 0x30]); // uncompressed, 3 bytes
+        src.extend_from_slice(b"XYZ");
+        src.extend_from_slice(&compressed_chunk(&[0x00, b'1', b'2']));
+        src.extend_from_slice(&[0u8, 0u8]);
+        let mut dst = vec![0xEEu8; 3 * 4096];
+        let n = decompress_unit(&src, &mut dst).unwrap();
+        assert_eq!(n, 2 * 4096 + 2);
+        assert_eq!(&dst[..3], b"ABC");
+        assert!(dst[3..4096].iter().all(|&b| b == 0));
+        assert_eq!(&dst[4096..4099], b"XYZ");
+        assert!(dst[4099..2 * 4096].iter().all(|&b| b == 0));
+        assert_eq!(&dst[2 * 4096..2 * 4096 + 2], b"12");
+        assert!(dst[2 * 4096 + 2..].iter().all(|&b| b == 0));
+    }
+
+    /// Full 4096-byte chunks still follow each other with no gap, and a
+    /// short chunk at the very end of the unit needs no room for padding.
+    #[test]
+    fn full_chunks_are_contiguous() {
+        let mut src = vec![0xFF, 0x3F]; // uncompressed, 4096 bytes
+        src.extend(std::iter::repeat_n(b'a', 4096));
+        src.extend_from_slice(&compressed_chunk(&[0x00, b'Z']));
+        let mut dst = vec![0xEEu8; 4096 + 16];
+        let n = decompress_unit(&src, &mut dst).unwrap();
+        assert_eq!(n, 4097);
+        assert!(dst[..4096].iter().all(|&b| b == b'a'));
+        assert_eq!(dst[4096], b'Z');
+        assert!(dst[4097..].iter().all(|&b| b == 0));
+    }
+
+    /// A chunk stands for one 4 KiB block; one that decodes to more is
+    /// malformed rather than allowed to run into the next block.
+    #[test]
+    fn chunk_decoding_past_4096_bytes_is_an_error() {
+        let mut dst = vec![0u8; 2 * 4096];
+        // 'X', then a back-reference at offset 1 (U = 4, so 12 length
+        // bits). Length 4095 fills the block exactly ...
+        let exact = compressed_chunk(&[0x02, b'X', 0xFC, 0x0F]);
+        assert_eq!(decompress_unit(&exact, &mut dst).unwrap(), 4096);
+        assert!(dst[..4096].iter().all(|&b| b == b'X'));
+        // ... one more literal after it does not fit ...
+        let literal = compressed_chunk(&[0x02, b'X', 0xFC, 0x0F, b'Y']);
+        let err = decompress_unit(&literal, &mut dst).unwrap_err();
+        assert!(matches!(err, crate::Error::InvalidImage(_)), "{err:?}");
+        // ... and neither does a longer back-reference (4098 bytes).
+        let long = compressed_chunk(&[0x02, b'X', 0xFF, 0x0F]);
+        let err = decompress_unit(&long, &mut dst).unwrap_err();
+        assert!(matches!(err, crate::Error::InvalidImage(_)), "{err:?}");
     }
 
     #[test]
