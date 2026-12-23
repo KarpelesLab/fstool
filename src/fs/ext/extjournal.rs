@@ -722,8 +722,33 @@ impl Ext {
     }
 
     /// Set `INCOMPAT_RECOVER` in the primary superblock on disk, leaving
-    /// every other field as it is there.
-    fn set_on_disk_recover_flag(&self, dev: &mut dyn BlockDevice) -> Result<()> {
+    /// every other field as it is there. The internal-journal commit
+    /// (`Ext::commit_journal_and_checkpoint`) uses it too.
+    pub(super) fn set_on_disk_recover_flag(&self, dev: &mut dyn BlockDevice) -> Result<()> {
+        self.patch_on_disk_recover_flag(dev, true)
+    }
+
+    /// Clear `INCOMPAT_RECOVER` in the primary superblock on disk, leaving
+    /// every other field as it is there. For a recovery that is complete
+    /// with nothing to write back: [`Self::replay_pending_journal`] found
+    /// the internal log clean under the flag and dropped it in memory
+    /// (`fstool settle` uses this rather than a whole flush).
+    ///
+    /// Refused unless the internal log is clean on disk: clearing the
+    /// flag over a dirty log would make Linux discard that log rather
+    /// than replay it.
+    pub fn clear_on_disk_recover_flag(&self, dev: &mut dyn BlockDevice) -> Result<()> {
+        if !jbd2::internal_log_is_clean(self, dev)? {
+            return Err(crate::Error::InvalidArgument(
+                "ext: needs_recovery can only be cleared over a clean internal journal; \
+                 replay the journal first"
+                    .into(),
+            ));
+        }
+        self.patch_on_disk_recover_flag(dev, false)
+    }
+
+    fn patch_on_disk_recover_flag(&self, dev: &mut dyn BlockDevice, set: bool) -> Result<()> {
         let mut raw = [0u8; constants::SUPERBLOCK_SIZE];
         dev.read_at(constants::SUPERBLOCK_OFFSET, &mut raw)?;
         let incompat = u32::from_le_bytes(
@@ -731,8 +756,12 @@ impl Ext {
                 .try_into()
                 .unwrap(),
         );
-        raw[SB_OFF_INCOMPAT..SB_OFF_INCOMPAT + 4]
-            .copy_from_slice(&(incompat | feature::INCOMPAT_RECOVER).to_le_bytes());
+        let incompat = if set {
+            incompat | feature::INCOMPAT_RECOVER
+        } else {
+            incompat & !feature::INCOMPAT_RECOVER
+        };
+        raw[SB_OFF_INCOMPAT..SB_OFF_INCOMPAT + 4].copy_from_slice(&incompat.to_le_bytes());
         if self.has_metadata_csum() {
             let c = super::csum::superblock(&raw);
             raw[SB_OFF_CHECKSUM..SB_OFF_CHECKSUM + 4].copy_from_slice(&c.to_le_bytes());

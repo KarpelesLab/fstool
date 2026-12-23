@@ -1093,6 +1093,31 @@ pub(crate) fn replay_journal(ext: &super::Ext, dev: &mut dyn BlockDevice) -> Res
     replay_journal_from(ext, dev, &mut JournalTarget::Inode(journal_inode))
 }
 
+/// Whether the internal journal's log is clean (`s_start == 0`), with
+/// the journal superblock checked first the way a replay checks it
+/// ([`LogFormat::check`]: known features, and with v2/v3 its checksum)
+/// and its block size matching: a corrupt superblock does not count as
+/// clean. `false` when the filesystem has no internal journal, its first
+/// block is a hole, or the check fails.
+pub(crate) fn internal_log_is_clean(ext: &super::Ext, dev: &mut dyn BlockDevice) -> Result<bool> {
+    let jino = ext.sb.journal_inum;
+    if jino == 0 {
+        return Ok(false);
+    }
+    let journal_inode = ext.read_inode(dev, jino)?;
+    let phys = ext.file_block(dev, &journal_inode, 0)?;
+    if phys == 0 {
+        return Ok(false);
+    }
+    let bs = ext.layout.block_size as u64;
+    let mut buf = vec![0u8; bs as usize];
+    dev.read_at(phys as u64 * bs, &mut buf)?;
+    let Ok(jsb) = JournalSuperblock::decode(&buf) else {
+        return Ok(false);
+    };
+    Ok(jsb.start == 0 && jsb.blocksize as u64 == bs && LogFormat::check(&buf).is_ok())
+}
+
 /// [`replay_journal`] for a journal at `jt` — the internal journal inode or
 /// an attached external journal device.
 ///
