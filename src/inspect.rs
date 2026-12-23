@@ -2144,10 +2144,17 @@ where
 /// recovery on disk (`fstool settle`, any write command, or
 /// `e2fsck -fy -j <journal> <image>` settles it).
 ///
-/// Every other image — not ext, no external journal, or one whose log was
-/// clean — is handed to `op` unchanged, with `false`. A missing journal
-/// file for an image that needs it is an error saying how to repair the
-/// image.
+/// An ext image that says `needs_recovery` over an *internal* journal (a
+/// crash under the kernel, or inside an fstool commit) gets the same
+/// treatment: its log is replayed into the overlay, where the flag is
+/// then cleared, and `op` reads the recovered state. The second argument
+/// stays `false` there: it reports the sibling journal file. A log that
+/// cannot be replayed is an error, as it is for a write.
+///
+/// Every other image — not ext, no journal, or one that does not say
+/// `needs_recovery` — is handed to `op` unchanged, with `false`. A missing
+/// journal file for an image that needs it is an error saying how to
+/// repair the image.
 pub fn with_recovered_view<F, R>(dev: &mut dyn BlockDevice, journal_path: &Path, op: F) -> Result<R>
 where
     F: FnOnce(&mut dyn BlockDevice, bool) -> Result<R>,
@@ -2170,6 +2177,17 @@ where
         drop(ext.detach_external_journal(&mut view)?);
         drop(ext);
         return op(&mut view, true);
+    }
+    #[cfg(feature = "ext")]
+    if ext_journal_state(dev).is_ok_and(|s| s.internal && s.needs_recovery) {
+        let mut view = CowOverlay::new(OverlayBase::Borrowed(dev));
+        let mut ext = Ext::open(&mut view)?;
+        ext.replay_pending_journal(&mut view)?;
+        // The replay leaves the flag for the next superblock write; a
+        // reader has none, so clear it in the view.
+        ext.clear_on_disk_recover_flag(&mut view)?;
+        drop(ext);
+        return op(&mut view, false);
     }
     #[cfg(not(feature = "ext"))]
     let _ = journal_path;
@@ -2727,6 +2745,80 @@ mod tests {
             Err(e) => e,
         };
         assert!(err.to_string().contains("in-memory image"), "{err}");
+    }
+
+    /// A crash inside an internal-journal commit, after `needs_recovery`
+    /// was set and before the checkpoint: the new file is only in the
+    /// log. `with_recovered_view` shows it, settled, without writing to
+    /// the image, which a read-only device could not take.
+    #[cfg(feature = "ext")]
+    #[test]
+    fn recovered_view_replays_internal_journal_without_writing() {
+        use crate::fs::ext::extjournal::crash_pair::Linked;
+        use crate::fs::{FileMeta, FileSource, Filesystem};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let opts = FormatOpts {
+            kind: crate::fs::ext::FsKind::Ext3,
+            block_size: 1024,
+            blocks_count: 8192,
+            inodes_count: 256,
+            journal_blocks: 1024,
+            ..FormatOpts::default()
+        };
+        let body = b"only in the journal".to_vec();
+        // Let one more write through each time, until the image the
+        // crash leaves says `needs_recovery`: the next write would have
+        // been the checkpoint's first.
+        let crashed_image = (1..200).find_map(|writes| {
+            let mut dev = MemoryBackend::new(8192 * 1024);
+            let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+            ext.flush(&mut dev).unwrap();
+            let mut ext = Ext::open(&mut dev).unwrap();
+            ext.create_file(
+                &mut dev,
+                Path::new("/crash.txt"),
+                FileSource::Reader {
+                    reader: Box::new(std::io::Cursor::new(body.clone())),
+                    len: body.len() as u64,
+                },
+                FileMeta::default(),
+            )
+            .unwrap();
+            let mut cdev = Linked::leader(dev, writes, Arc::new(AtomicBool::new(false)));
+            ext.flush(&mut cdev).unwrap();
+            let mut dev = cdev.into_inner();
+            ext_journal_state(&mut dev)
+                .unwrap()
+                .needs_recovery
+                .then_some(dev)
+        });
+        let mut dev = crashed_image.expect("no crash point left needs_recovery set");
+        {
+            let mut fs = AnyFs::open(&mut dev).unwrap();
+            let mut out = Vec::new();
+            assert!(
+                fs.copy_file_to(&mut dev, "/crash.txt", &mut out).is_err(),
+                "the file is home already: the crash came too late"
+            );
+        }
+
+        let image_before = dev.as_slice().to_vec();
+        let got = with_recovered_view(&mut dev, Path::new("/nonexistent.journal"), |view, ext| {
+            assert!(!ext, "no journal file was involved");
+            assert!(!ext_journal_state(view)?.needs_recovery);
+            let mut fs = AnyFs::open(view)?;
+            let mut out = Vec::new();
+            fs.copy_file_to(view, "/crash.txt", &mut out)?;
+            Ok(out)
+        })
+        .unwrap();
+        assert_eq!(got, body);
+        assert!(
+            dev.as_slice() == image_before.as_slice(),
+            "image was written"
+        );
     }
 
     /// A settled image passes through untouched.

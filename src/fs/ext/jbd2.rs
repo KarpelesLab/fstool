@@ -1171,6 +1171,51 @@ pub(crate) fn replay_journal_from(
     dev: &mut dyn BlockDevice,
     jt: &mut JournalTarget<'_>,
 ) -> Result<bool> {
+    recover_log(ext, dev, jt, false)
+}
+
+/// Discard the internal journal's log without replaying it: what the
+/// kernel's `jbd2_journal_wipe` does for a dirty log on a filesystem
+/// whose superblock does not say `needs_recovery` (`ext4_load_journal`).
+/// The filesystem's own blocks are then the newer state, and the log is
+/// a leftover that would be written over them.
+///
+/// The log is still scanned, as `jbd2_journal_skip_recovery` scans it, to
+/// find the last transaction it holds: the journal superblock is marked
+/// clean (`s_start = 0`) with `s_sequence` one past that transaction, so
+/// no block of the discarded log can pass for part of a later one. No
+/// filesystem block is written. A journal superblock or ring that does
+/// not check out is an error, and the log is left as it is.
+///
+/// Returns `true` if there was a log to discard.
+pub(crate) fn wipe_internal_log(ext: &super::Ext, dev: &mut dyn BlockDevice) -> Result<bool> {
+    let jino = ext.sb.journal_inum;
+    if jino == 0 {
+        return Ok(false);
+    }
+    let journal_inode = ext.read_inode(dev, jino)?;
+    let phys = ext.file_block(dev, &journal_inode, 0)?;
+    if phys == 0 {
+        return Ok(false);
+    }
+    let bs = ext.layout.block_size as u64;
+    let mut buf = vec![0u8; bs as usize];
+    dev.read_at(phys as u64 * bs, &mut buf)?;
+    if JournalSuperblock::decode(&buf)?.start == 0 {
+        return Ok(false);
+    }
+    recover_log(ext, dev, &mut JournalTarget::Inode(journal_inode), true)?;
+    Ok(true)
+}
+
+/// [`replay_journal_from`], or with `wipe` the scan and the clean mark
+/// without the replay between them (see [`wipe_internal_log`]).
+fn recover_log(
+    ext: &super::Ext,
+    dev: &mut dyn BlockDevice,
+    jt: &mut JournalTarget<'_>,
+    wipe: bool,
+) -> Result<bool> {
     let bs = ext.layout.block_size;
     let sb_idx = jt.sb_index(bs);
     let jsb_buf = jt.read_block(ext, dev, sb_idx)?;
@@ -1399,7 +1444,14 @@ pub(crate) fn replay_journal_from(
     //   scan ended on. After a committed transaction such a block ends the
     //   log with no search, as in the kernel's scan, so replaying a log
     //   whose last transaction committed reads nothing more.
-    if corrupt.is_none() {
+    //
+    // A wipe discards the log whatever it holds: nothing is searched for,
+    // and no transaction is replayed or reported corrupt. Only the count
+    // of the transactions scanned is kept, in `expected_tid`.
+    if wipe {
+        staged.clear();
+        corrupt = None;
+    } else if corrupt.is_none() {
         let lost = match first_descriptor {
             Some((from, tid)) if unreadable_tags => Some((
                 from,

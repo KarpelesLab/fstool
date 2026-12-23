@@ -748,6 +748,19 @@ impl Ext {
         self.patch_on_disk_recover_flag(dev, false)
     }
 
+    /// Whether the primary superblock on disk carries `INCOMPAT_RECOVER`.
+    /// It can differ from this handle's copy: the internal-journal commit
+    /// sets the flag on disk only, and a commit that failed inside its
+    /// checkpoint leaves it there.
+    pub(super) fn on_disk_recover_flag(&self, dev: &mut dyn BlockDevice) -> Result<bool> {
+        let mut raw = [0u8; 4];
+        dev.read_at(
+            constants::SUPERBLOCK_OFFSET + SB_OFF_INCOMPAT as u64,
+            &mut raw,
+        )?;
+        Ok(u32::from_le_bytes(raw) & feature::INCOMPAT_RECOVER != 0)
+    }
+
     fn patch_on_disk_recover_flag(&self, dev: &mut dyn BlockDevice, set: bool) -> Result<()> {
         let mut raw = [0u8; constants::SUPERBLOCK_SIZE];
         dev.read_at(constants::SUPERBLOCK_OFFSET, &mut raw)?;

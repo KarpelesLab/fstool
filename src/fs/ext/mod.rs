@@ -1034,6 +1034,11 @@ impl Ext {
     /// `INCOMPAT_RECOVER` set over a clean internal log is cleared from
     /// the in-memory superblock the same way, and `false` is returned.
     ///
+    /// An internal log left dirty on a volume whose superblock does not
+    /// carry `INCOMPAT_RECOVER` is not replayed: it is marked clean
+    /// without writing any of its blocks, as Linux does on mount, and
+    /// `false` is returned.
+    ///
     /// If that re-read fails, the log is already marked clean, so a later
     /// call would replay and re-read nothing: every later replay, write
     /// and flush on this handle then fails, and the volume has to be
@@ -1066,6 +1071,25 @@ impl Ext {
             }
             false
         } else {
+            // A dirty log is replayed only when the superblock says
+            // `needs_recovery`, as the kernel does (`ext4_load_journal`):
+            // without the flag the filesystem's own blocks are the newer
+            // state and the log is a leftover, so it is discarded, not
+            // written over them. The flag is looked up on disk as well as
+            // in this handle: a commit of this handle that failed inside
+            // its checkpoint has set it only there.
+            //
+            // fstool up to 0.6.1 did not set the flag around its own
+            // checkpoint, so a crash of one of those versions inside a
+            // checkpoint left exactly this state (flag clear, one
+            // committed transaction at `s_first`) with a log that should
+            // be replayed. Nothing in the log or the superblock tells it
+            // from a stale one, and the kernel discards it on mount either
+            // way, so it is discarded here too.
+            if !self.needs_recovery() && !self.on_disk_recover_flag(dev)? {
+                jbd2::wipe_internal_log(self, dev)?;
+                return Ok(false);
+            }
             let replayed = jbd2::replay_journal(self, dev)?;
             // A crash after the internal commit's clean mark and before
             // its final superblock write leaves `needs_recovery` over a
@@ -3178,7 +3202,8 @@ impl Ext {
         // they were going to repair. Nothing here can merge the two, so
         // refuse: `Ext::replay_pending_journal` (what the CLI and the
         // repack path call, and what `open_file_rw` does for itself)
-        // recovers the log first and resets `s_start`.
+        // recovers the log first and resets `s_start` (or, without
+        // `needs_recovery`, discards a log that is only a leftover).
         if jsb.start != 0 {
             return Err(crate::Error::InvalidImage(format!(
                 "ext: journal has unreplayed transactions (s_start = {}); \
@@ -8062,6 +8087,12 @@ mod tests {
         jsb_buf[28..32].copy_from_slice(&first.to_be_bytes());
         dev.write_at(jsb_phys as u64 * bs64, &jsb_buf)
             .expect("write jsb dirty");
+        // The commit sets `needs_recovery` before its checkpoint; a dirty
+        // log without it is discarded rather than replayed.
+        Ext::open(&mut dev)
+            .expect("reopen to flag")
+            .set_on_disk_recover_flag(&mut dev)
+            .expect("set needs_recovery");
         BlockDevice::sync(&mut dev).expect("sync");
 
         // Sanity: a plain read (no replay) still sees the pre-write

@@ -1830,7 +1830,118 @@ fn crashed_before_checkpoint(body: &[u8]) -> MemoryBackend {
 
     let mut out = MemoryBackend::new(size);
     out.write_at(0, &image).unwrap();
+    // And `needs_recovery`, which the commit sets before its checkpoint:
+    // without it the log is a leftover that is discarded, not replayed.
+    let re = Ext::open(&mut out).unwrap();
+    re.set_on_disk_recover_flag(&mut out).unwrap();
     out
+}
+
+/// Clear `needs_recovery` in the primary superblock of `dev`, whatever
+/// its log holds (the library only clears it over a clean one).
+fn clear_recover_flag(dev: &mut MemoryBackend) {
+    let mut raw = [0u8; constants::SUPERBLOCK_SIZE];
+    dev.read_at(constants::SUPERBLOCK_OFFSET, &mut raw).unwrap();
+    let incompat = u32::from_le_bytes(raw[0x60..0x64].try_into().unwrap())
+        & !constants::feature::INCOMPAT_RECOVER;
+    raw[0x60..0x64].copy_from_slice(&incompat.to_le_bytes());
+    let ro_compat = u32::from_le_bytes(raw[0x64..0x68].try_into().unwrap());
+    if ro_compat & constants::feature::RO_COMPAT_METADATA_CSUM != 0 {
+        let c = super::csum::superblock(&raw);
+        raw[0x3FC..0x400].copy_from_slice(&c.to_le_bytes());
+    }
+    dev.write_at(constants::SUPERBLOCK_OFFSET, &raw).unwrap();
+}
+
+/// `(s_sequence, s_start)` of the internal journal's superblock, and its
+/// byte offset on the device.
+fn journal_sequence_and_start(dev: &mut MemoryBackend) -> (u32, u32, u64) {
+    let ext = Ext::open(dev).unwrap();
+    let bs = ext.layout.block_size as u64;
+    let jinode = ext.read_inode(dev, ext.sb.journal_inum).unwrap();
+    let at = ext.file_block(dev, &jinode, 0).unwrap() as u64 * bs;
+    let mut jsb = [0u8; 32];
+    dev.read_at(at, &mut jsb).unwrap();
+    let be = |o: usize| u32::from_be_bytes(jsb[o..o + 4].try_into().unwrap());
+    (be(24), be(28), at)
+}
+
+/// A dirty internal log on a volume whose superblock does not say
+/// `needs_recovery` is a leftover: the volume's own blocks are the newer
+/// state, and Linux wipes such a log on mount rather than replay it.
+/// `replay_pending_journal` replayed it over them. It must discard it:
+/// no home block written, the log marked clean with the sequence past
+/// the transaction it held, and the volume writable afterwards.
+#[test]
+fn a_dirty_internal_log_without_needs_recovery_is_discarded() {
+    let body = vec![0xA5u8; 8 * 4096];
+    let mut dev = crashed_before_checkpoint(&body);
+    clear_recover_flag(&mut dev);
+    let (sequence, start, jsb_at) = journal_sequence_and_start(&mut dev);
+    assert_ne!(start, 0, "the fixture's log is dirty");
+    let mut before = vec![0u8; dev.total_size() as usize];
+    dev.read_at(0, &mut before).unwrap();
+
+    let mut ext = Ext::open(&mut dev).unwrap();
+    assert!(!ext.needs_recovery());
+    assert!(!ext.replay_pending_journal(&mut dev).unwrap());
+    assert!(
+        ext.path_to_inode(&mut dev, "/replayed").is_err(),
+        "the stale log was replayed"
+    );
+    let mut after = vec![0u8; before.len()];
+    dev.read_at(0, &mut after).unwrap();
+    let bs = ext.layout.block_size as usize;
+    let jsb_at = jsb_at as usize;
+    after[jsb_at..jsb_at + bs].copy_from_slice(&before[jsb_at..jsb_at + bs]);
+    assert!(
+        before == after,
+        "only the journal superblock may be written"
+    );
+    // One committed transaction was scanned: the next id is two on.
+    let (next, start, _) = journal_sequence_and_start(&mut dev);
+    assert_eq!(start, 0, "the log is marked clean");
+    assert_eq!(next, sequence.wrapping_add(2));
+
+    // The flush refusal over a dirty log is gone with it.
+    add_file(&mut ext, &mut dev, INO_ROOT_DIR, b"b", b"bbbb");
+    ext.flush(&mut dev).unwrap();
+    let back = Ext::open(&mut dev).unwrap();
+    assert_eq!(read_path(&back, &mut dev, "/b"), b"bbbb");
+    assert!(back.path_to_inode(&mut dev, "/replayed").is_err());
+}
+
+/// The flag that gates the replay is the one on disk as well as the
+/// handle's: the internal commit sets `needs_recovery` only on disk, so a
+/// handle whose commit failed inside its checkpoint still has it clear in
+/// memory. Its log must be replayed, not discarded.
+#[test]
+fn needs_recovery_set_only_on_disk_still_replays_the_log() {
+    let body = vec![0xA5u8; 8 * 4096];
+    let mut dev = crashed_before_checkpoint(&body);
+    let mut ext = Ext::open(&mut dev).unwrap();
+    ext.sb.feature_incompat &= !constants::feature::INCOMPAT_RECOVER;
+    assert!(ext.replay_pending_journal(&mut dev).unwrap());
+    assert_eq!(read_path(&ext, &mut dev, "/replayed"), body);
+}
+
+/// A log that cannot be scanned is not discarded blind: with
+/// `needs_recovery` clear and `s_start` outside the ring, the call fails
+/// and writes nothing.
+#[test]
+fn discarding_a_log_with_a_bad_ring_is_refused_without_writing() {
+    let mut dev = crashed_before_checkpoint(&[0xA5u8; 4096]);
+    clear_recover_flag(&mut dev);
+    let (_, _, jsb_at) = journal_sequence_and_start(&mut dev);
+    dev.write_at(jsb_at + 28, &u32::MAX.to_be_bytes()).unwrap();
+    let mut before = vec![0u8; dev.total_size() as usize];
+    dev.read_at(0, &mut before).unwrap();
+    let mut ext = Ext::open(&mut dev).unwrap();
+    let err = ext.replay_pending_journal(&mut dev).unwrap_err();
+    assert!(matches!(err, crate::Error::InvalidImage(_)), "{err:?}");
+    let mut after = vec![0u8; before.len()];
+    dev.read_at(0, &mut after).unwrap();
+    assert!(before == after, "the refused call wrote to the device");
 }
 
 /// `replay_pending_journal` writes the log home and marks it clean, then
