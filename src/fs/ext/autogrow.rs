@@ -276,6 +276,7 @@ impl Ext {
     /// `sparse_super2`), where appending a group would mean moving
     /// metadata.
     pub fn set_autogrow(&mut self, dev: &mut dyn BlockDevice, enable: bool) -> Result<()> {
+        self.check_not_stale_after_replay()?;
         if !enable {
             self.autogrow = None;
             return Ok(());
@@ -452,6 +453,10 @@ impl Ext {
         let g = &mut self.groups[gi];
         for bit in old_len..new_len {
             clear_bit(&mut g.block_bitmap, bit);
+            // The new blocks were never in use: nothing to hold back.
+            if let Some(held) = g.held.as_mut() {
+                clear_bit(held, bit);
+            }
         }
         g.dirty = true;
         self.alloc_group_hint = self.alloc_group_hint.min(gi);
@@ -510,6 +515,7 @@ impl Ext {
             next_free_block_bit: 0,
             zero_itable_from: None,
             dirty: true,
+            held: None,
         });
         self.sb.inodes_count = self.layout.inodes_count;
         if let Some(ag) = self.autogrow.as_mut() {
@@ -1068,6 +1074,81 @@ mod tests {
         }
     }
 
+    /// A free keeps a copy of its group's bitmap to hold blocks back
+    /// until the next flush; growing that group afterwards must still
+    /// make the new blocks usable, or the volume grows until it runs out
+    /// of room.
+    #[test]
+    fn a_grow_after_a_free_makes_its_blocks_usable() {
+        let mut dev = GrowDev {
+            max: Some(4 << 20),
+            ..GrowDev::default()
+        };
+        let opts = FormatOpts {
+            blocks_per_group: 8192,
+            inodes_per_group: 64,
+            ..journaled_opts(FsKind::Ext4)
+        };
+        let mut ext = Ext::format_with(&mut dev, &opts).unwrap();
+        ext.attach_external_journal(&mut dev, jdev(4096, 0x42))
+            .unwrap();
+        put(&mut ext, &mut dev, "small", &[1u8; 700]);
+        ext.flush(&mut dev).unwrap();
+        assert_eq!(ext.layout.num_groups(), 1);
+        ext.remove_path(&mut dev, "/small").unwrap();
+        let body = vec![7u8; 1 << 20];
+        put(&mut ext, &mut dev, "big", &body);
+        ext.flush(&mut dev).unwrap();
+        check_consistent(&mut ext, &dev);
+        assert_eq!(read_all(&ext, &mut dev, "/big"), body);
+    }
+
+    /// Shrinking a file frees its old block map and builds a new one. On
+    /// a full volume that grows on demand the new map takes a block the
+    /// shrink freed: the volume must not grow.
+    #[test]
+    fn a_shrink_on_a_full_volume_does_not_grow_it() {
+        use super::super::regress::{
+            assert_e2fsck_clean, fill_volume, put_striped, shrink, striped,
+        };
+        for (kind, through_handle) in [
+            (FsKind::Ext3, false),
+            (FsKind::Ext3, true),
+            (FsKind::Ext4, false),
+            (FsKind::Ext4, true),
+        ] {
+            let case = format!("{kind:?}, through a handle: {through_handle}");
+            let mut dev = GrowDev::default();
+            let mut ext = Ext::format_with(&mut dev, &journaled_opts(kind)).unwrap();
+            ext.attach_external_journal(&mut dev, jdev(4096, 0x43))
+                .unwrap();
+            put_striped(&mut ext, &mut dev, "/f", 40);
+            ext.set_autogrow(&mut dev, false).unwrap();
+            fill_volume(&mut ext, &mut dev);
+            ext.set_autogrow(&mut dev, true).unwrap();
+            let (blocks, bytes) = (ext.sb.blocks_count, dev.total_size());
+
+            shrink(&mut ext, &mut dev, "/f", 30 * 1024, through_handle);
+            ext.flush(&mut dev).unwrap();
+            assert_eq!(
+                (ext.sb.blocks_count, dev.total_size()),
+                (blocks, bytes),
+                "{case}: the shrink grew the volume"
+            );
+            check_consistent(&mut ext, &dev);
+            drop(ext.detach_external_journal(&mut dev).unwrap());
+            let mut re = Ext::open(&mut dev).unwrap();
+            assert_eq!(read_all(&re, &mut dev, "/f"), striped(30, 1024), "{case}");
+            assert_e2fsck_clean(&mut dev, &case);
+
+            // A write that needs a new block still grows the volume.
+            put(&mut re, &mut dev, "more", &[0x21; 64 * 1024]);
+            re.flush(&mut dev).unwrap();
+            assert!(re.sb.blocks_count > blocks);
+            check_consistent(&mut re, &dev);
+        }
+    }
+
     fn feature_recover() -> u32 {
         constants::feature::INCOMPAT_RECOVER
     }
@@ -1143,6 +1224,44 @@ mod tests {
         let ext = Ext::open(&mut dev).unwrap();
         assert_eq!(read_all(&ext, &mut dev, "/later"), vec![9u8; 600_000]);
         assert_eq!(read_all(&ext, &mut dev, "/big"), big_body());
+    }
+
+    /// The replay of a grow changes the geometry. When the re-read after
+    /// it fails, the handle must not be left with the new layout and the
+    /// old groups: removing a file would index past the groups it has.
+    #[test]
+    fn a_failed_reread_after_a_replayed_grow_refuses_the_handle() {
+        use crate::fs::ext::regress::{FailRead, changes_not_refused_as_stale};
+        let (dev, j, before, after) = crashed_grow();
+        let mut dev = FailRead {
+            inner: dev,
+            bytes: 0..0,
+        };
+        let mut ext = Ext::open(&mut dev).unwrap();
+        let gdt = ext.layout.gdt_block_locations(0)[0] as u64 * 1024;
+        dev.bytes = gdt..gdt + 1024;
+        let err = ext
+            .attach_external_journal(&mut dev, Box::new(j.clone()))
+            .unwrap_err();
+        assert!(err.to_string().contains("injected read error"), "{err}");
+        dev.bytes = 0..0;
+        assert_eq!(on_disk_sb(&mut dev.inner).blocks_count, after.0);
+
+        let accepted = changes_not_refused_as_stale(&mut ext, &mut dev, "/big");
+        assert!(accepted.is_empty(), "not refused: {accepted:#?}");
+        assert_eq!(ext.layout.groups.len(), ext.groups.len());
+        let st = crate::fs::Filesystem::statfs(&mut ext, &mut dev).unwrap();
+        assert_eq!(st.blocks, before.0 as u64);
+
+        // A new handle reads the grown volume and writes to it.
+        let mut dev = dev.inner;
+        let mut re = Ext::open(&mut dev).unwrap();
+        re.attach_external_journal(&mut dev, Box::new(j)).unwrap();
+        assert_eq!(re.sb.blocks_count, after.0);
+        re.remove_path(&mut dev, "/small").unwrap();
+        re.flush(&mut dev).unwrap();
+        assert_eq!(read_all(&re, &mut dev, "/big"), big_body());
+        check_consistent(&mut re, &dev);
     }
 
     #[test]

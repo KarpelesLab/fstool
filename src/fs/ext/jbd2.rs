@@ -379,6 +379,32 @@ impl JournalSuperblock {
             uuid,
         })
     }
+
+    /// Check the log ring against a journal `journal_blocks` long before
+    /// anything walks it, as the kernel's `journal_check_superblock` and
+    /// `journal_reset` do: `s_maxlen` may not exceed the journal ("journal
+    /// file too short"), `s_first` may not be 0, the superblock's own
+    /// block ("Invalid start block of journal"), and the ring must not be
+    /// empty, `s_first` at or past `s_maxlen` ("Journal too short").
+    /// The ring is `s_first..s_maxlen` (see [`ring_next`]); without this
+    /// a transaction could start on the journal superblock, a ring could
+    /// wrap onto it, or run past the journal into blocks it does not own.
+    pub(crate) fn check_ring(&self, journal_blocks: u64) -> Result<()> {
+        if self.maxlen as u64 > journal_blocks {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: journal superblock claims {} blocks (s_maxlen) but the journal has \
+                 {journal_blocks}",
+                self.maxlen
+            )));
+        }
+        if self.first == 0 || self.first >= self.maxlen {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: journal log start s_first = {} is outside the ring (1..{})",
+                self.first, self.maxlen
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Encode a 12-byte journal block header.
@@ -890,6 +916,147 @@ fn first_bad_data_block(
     Ok(None)
 }
 
+/// Most lookups [`check_journal_map`] makes in a journal's block map, one
+/// per run of contiguous blocks or of holes. e2fsprogs makes journals of
+/// at most `JBD2_MAX_JOURNAL_BLOCKS` (10,240,000) blocks (e2fsprogs 1.47.4
+/// `lib/ext2fs/kernel-jbd.h:61`, `misc/util.c:292-297`). An
+/// indirect-mapped one breaks into a run per indirect block, about 40,000
+/// at most with 1 KiB blocks; mke2fs lays an extent-mapped one out in a
+/// few hundred extents at most. The cap leaves room for a journal added
+/// to fragmented free space, and bounds the walk to that many lookups and
+/// the set of runs it keeps to that many entries, however large the
+/// filesystem or the journal inode claims to be.
+pub(crate) const MAX_JOURNAL_MAP_RUNS: usize = 1 << 18;
+
+/// Check the block map of the internal journal `inode` before anything
+/// reads or writes through it, as the kernel does at mount: its extent
+/// and indirect checks (`ext4_inode_block_valid`) refuse a block at or
+/// below `s_first_data_block` or past the end of the filesystem, and
+/// `ext4_setup_system_zone` (`ext4_protect_reserved_inode`) refuses a
+/// journal block that is group metadata or that the journal maps twice.
+/// Without this, the commit and the replay write wherever a damaged map
+/// points: past the filesystem, over the bitmaps and inode tables the
+/// journal is protecting, or onto another of the journal's own blocks.
+///
+/// Each run is checked as the walk reaches it, so the first bad block
+/// stops the walk, and a map that breaks into more than
+/// [`MAX_JOURNAL_MAP_RUNS`] runs is refused when it gets there.
+///
+/// Holes are left alone here, as the kernel leaves them to the lookup
+/// that uses one (`jbd2_journal_bmap`); `JournalTarget::run` refuses
+/// them the same way.
+pub(crate) fn check_journal_map(
+    ext: &super::Ext,
+    dev: &mut dyn BlockDevice,
+    inode: &super::Inode,
+) -> Result<()> {
+    check_journal_map_within(ext, dev, inode, MAX_JOURNAL_MAP_RUNS)
+}
+
+/// [`check_journal_map`] with at most `max_runs` map lookups.
+pub(crate) fn check_journal_map_within(
+    ext: &super::Ext,
+    dev: &mut dyn BlockDevice,
+    inode: &super::Inode,
+    max_runs: usize,
+) -> Result<()> {
+    let layout = &ext.layout;
+    let bs = layout.block_size as u64;
+    let fs_blocks = layout.blocks_count as u64;
+    // Every journal block is a distinct filesystem block, so a journal is
+    // never larger than its filesystem. Refusing one that claims to be
+    // leaves no part of the map unchecked.
+    let n = inode.file_size().div_ceil(bs);
+    if n > fs_blocks {
+        return Err(crate::Error::InvalidImage(format!(
+            "ext: the journal inode is {n} blocks long, larger than the filesystem \
+             ({fs_blocks} blocks)"
+        )));
+    }
+    // The blocks mapped so far, as disjoint ranges `start -> end`
+    // (exclusive), touching ones merged: one entry for a contiguous
+    // journal.
+    let mut mapped: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    let mut lookups = 0usize;
+    let mut lblk = 0u64;
+    while lblk < n {
+        lookups += 1;
+        if lookups > max_runs {
+            return Err(crate::Error::InvalidImage(format!(
+                "ext: the journal's block map breaks into more than {max_runs} runs \
+                 before journal block {lblk} of {n}"
+            )));
+        }
+        let run = ext.file_block_run(dev, inode, lblk as u32)?;
+        let len = (run.len as u64).min(n - lblk);
+        if run.phys != 0 {
+            let start = run.phys as u64;
+            let end = start + len;
+            if start <= layout.first_data_block as u64 || end > fs_blocks {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ext: journal blocks {lblk}..{} map to blocks {start}..{end}, outside the \
+                     filesystem ({fs_blocks} blocks)",
+                    lblk + len,
+                )));
+            }
+            // The ranges are disjoint and sorted, so only the last one
+            // starting before `end` can reach into `start..end`.
+            let below = mapped.range(..end).next_back().map(|(&s, &e)| (s, e));
+            if let Some((s, _)) = below.filter(|&(_, e)| e > start) {
+                return Err(crate::Error::InvalidImage(format!(
+                    "ext: the journal maps block {} twice",
+                    s.max(start)
+                )));
+            }
+            let mut merged = (start, end);
+            if let Some((s, _)) = below.filter(|&(_, e)| e == start) {
+                mapped.remove(&s);
+                merged.0 = s;
+            }
+            if let Some(e) = mapped.remove(&end) {
+                merged.1 = e;
+            }
+            mapped.insert(merged.0, merged.1);
+        }
+        lblk += len;
+    }
+
+    // Does any journal block lie in `start..start+len`?
+    let hits = |start: u64, len: u64| {
+        mapped
+            .range(..start + len)
+            .next_back()
+            .is_some_and(|(_, &e)| e > start)
+    };
+    let refuse = |what: String, start: u64| {
+        crate::Error::InvalidImage(format!(
+            "ext: the journal maps {what} (block {start}) as a journal block"
+        ))
+    };
+    for (gi, g) in layout.groups.iter().enumerate() {
+        // The superblock copy, descriptor blocks and reserved GDT blocks at
+        // the start of the group: the kernel's system zone takes the same
+        // `ext4_num_base_meta_blocks` count from each group's first block.
+        let base = layout.base_meta_blocks(gi as u32);
+        if base > 0 && hits(g.start_block as u64, base as u64) {
+            return Err(refuse(
+                format!("group {gi}'s superblock or descriptor blocks"),
+                g.start_block as u64,
+            ));
+        }
+        for (what, start, len) in [
+            ("block bitmap", g.block_bitmap, 1),
+            ("inode bitmap", g.inode_bitmap, 1),
+            ("inode table", g.inode_table, layout.inode_table_blocks),
+        ] {
+            if hits(start as u64, len as u64) {
+                return Err(refuse(format!("group {gi}'s {what}"), start as u64));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Replay any committed-but-not-checkpointed transactions in the journal.
 /// On clean exit (`s_start == 0`) this is a no-op.
 ///
@@ -926,6 +1093,31 @@ pub(crate) fn replay_journal(ext: &super::Ext, dev: &mut dyn BlockDevice) -> Res
     replay_journal_from(ext, dev, &mut JournalTarget::Inode(journal_inode))
 }
 
+/// Whether the internal journal's log is clean (`s_start == 0`), with
+/// the journal superblock checked first the way a replay checks it
+/// ([`LogFormat::check`]: known features, and with v2/v3 its checksum)
+/// and its block size matching: a corrupt superblock does not count as
+/// clean. `false` when the filesystem has no internal journal, its first
+/// block is a hole, or the check fails.
+pub(crate) fn internal_log_is_clean(ext: &super::Ext, dev: &mut dyn BlockDevice) -> Result<bool> {
+    let jino = ext.sb.journal_inum;
+    if jino == 0 {
+        return Ok(false);
+    }
+    let journal_inode = ext.read_inode(dev, jino)?;
+    let phys = ext.file_block(dev, &journal_inode, 0)?;
+    if phys == 0 {
+        return Ok(false);
+    }
+    let bs = ext.layout.block_size as u64;
+    let mut buf = vec![0u8; bs as usize];
+    dev.read_at(phys as u64 * bs, &mut buf)?;
+    let Ok(jsb) = JournalSuperblock::decode(&buf) else {
+        return Ok(false);
+    };
+    Ok(jsb.start == 0 && jsb.blocksize as u64 == bs && LogFormat::check(&buf).is_ok())
+}
+
 /// [`replay_journal`] for a journal at `jt` — the internal journal inode or
 /// an attached external journal device.
 ///
@@ -946,7 +1138,14 @@ pub(crate) fn replay_journal(ext: &super::Ext, dev: &mut dyn BlockDevice) -> Res
 ///   the log ends before it. A commit block older than the previous
 ///   transaction's (`h_commit_sec`): a stale block left over from an
 ///   earlier lap of the ring, also the end of the log. Otherwise the
-///   transaction was committed and is corrupt.
+///   transaction was committed and is corrupt. A descriptor that fails
+///   its checksum and whose tags cannot be walked hides where its
+///   transaction ends, so the scan cannot rule out a commit after it:
+///   that transaction is treated as corrupt too. So is one whose tags
+///   do parse when the scan then ends before its commit block but a
+///   commit block for it, no older than the previous transaction's, lies
+///   further on in the ring: a damaged tag list ended the walk too early
+///   (or too late), and the end of the log the scan found is not one.
 /// * A commit block whose checksum does not match (`h_chksum[0]` for
 ///   v2/v3, the crc32 of the descriptor and data blocks for v1) is the
 ///   same: end of the log when older than its predecessor, else corrupt.
@@ -986,6 +1185,27 @@ pub(crate) fn replay_journal_from(
         )));
     }
     let fmt = LogFormat::check(&jsb_buf)?;
+    // The internal journal's ring must lie inside the journal inode.
+    if let JournalTarget::Inode(inode) = &*jt {
+        jsb.check_ring(inode.file_size() / bs as u64)?;
+    }
+    // Only a dirty log is read or written through the internal journal's
+    // map; a clean one uses nothing past its superblock.
+    if let JournalTarget::Inode(inode) = &*jt {
+        check_journal_map(ext, dev, inode)?;
+    }
+    // The log starts inside its ring, `s_first..s_maxlen` (see
+    // [`ring_next`]). The kernel refuses to read a log block at or past
+    // `s_maxlen` ("corrupted journal superblock", `jread`); a start below
+    // `s_first` is the journal superblock or a block the ring never
+    // reaches. Either way the block there is no log block, and scanning
+    // from it would end the log at once and mark it clean.
+    if jsb.start < jsb.first || jsb.start >= jsb.maxlen {
+        return Err(crate::Error::InvalidImage(format!(
+            "ext: journal log start s_start = {} is outside the ring ({}..{})",
+            jsb.start, jsb.first, jsb.maxlen
+        )));
+    }
 
     // -- pass 1: scan ---------------------------------------------------
     //
@@ -1005,6 +1225,14 @@ pub(crate) fn replay_journal_from(
     // visit more journal blocks than the ring holds.
     let ring_size = jsb.maxlen.saturating_sub(jsb.first).max(1) as u64;
     let mut blocks_visited: u64 = 0;
+    // `(block after it, tid)` of the first descriptor of the transaction
+    // being scanned, until its commit block.
+    let mut first_descriptor: Option<(u32, u32)> = None;
+    // The last log block the scan read: where it ended.
+    let mut last_read;
+    // The scan ended on a descriptor that fails its checksum and whose
+    // tags cannot be walked.
+    let mut unreadable_tags = false;
     'transactions: loop {
         let tid = expected_tid;
         let mut pending: Vec<StagedBlock> = Vec::new();
@@ -1023,6 +1251,7 @@ pub(crate) fn replay_journal_from(
                     "ext4: journal replay exceeded ring size".into(),
                 ));
             }
+            last_read = idx;
             let block = jt.read_block(ext, dev, idx)?;
             let magic = u32::from_be_bytes(block[0..4].try_into().unwrap());
             if magic != JBD2_MAGIC {
@@ -1037,17 +1266,25 @@ pub(crate) fn replay_journal_from(
 
             match blocktype {
                 JBD2_DESCRIPTOR_BLOCK => {
+                    first_descriptor.get_or_insert((idx, tid));
                     if !fmt.block_tail_ok(&block) {
                         bad_block.get_or_insert("a descriptor block fails its checksum");
                     }
                     let tags = match parse_descriptor_tags(&block, bs, fmt.incompat) {
                         Ok((tags, _)) => tags,
-                        // A torn descriptor can hold anything; with its
-                        // checksum failed, the tags cannot be walked to a
-                        // commit block, so the log ends here (the kernel's
-                        // `count_tags` would walk somewhere arbitrary and
-                        // end the same way).
-                        Err(_) if bad_block.is_some() => break 'transactions,
+                        // With its checksum failed and its tags past
+                        // reading, the scan cannot find where this
+                        // transaction's data ends. A torn descriptor at
+                        // the end of the log looks like this, and so does
+                        // a damaged one with a committed transaction after
+                        // it. End the scan here; the search below for this
+                        // transaction's commit block tells the two apart
+                        // (the kernel's `count_tags` walks on regardless
+                        // and fails the mount if a newer commit follows).
+                        Err(_) if bad_block.is_some() => {
+                            unreadable_tags = true;
+                            break 'transactions;
+                        }
                         Err(e) => return Err(e),
                     };
                     if fmt.csum_v1() {
@@ -1084,6 +1321,7 @@ pub(crate) fn replay_journal_from(
                     }
                 }
                 JBD2_COMMIT_BLOCK => {
+                    first_descriptor = None;
                     let commit_time = u64::from_be_bytes(
                         block[COMMIT_OFF_SEC..COMMIT_OFF_SEC + 8]
                             .try_into()
@@ -1137,6 +1375,59 @@ pub(crate) fn replay_journal_from(
                 // `pending_revokes` are dropped: replay is atomic.
                 _ => break 'transactions,
             }
+        }
+    }
+    // The scan ended without finding the commit block of the transaction
+    // it was reading. That is the end of the log only if the commit block
+    // is nowhere further on: one that is still out there means the
+    // transaction was committed, and marking the log clean would drop it
+    // for good. Two cases search for it, as far as the log start; a
+    // commit block found makes the transaction corrupt, and the log stays
+    // pending.
+    //
+    // - After one of its descriptors: the tag list says where its data
+    //   ends, but nothing proves the list undamaged. Checksum v1 and logs
+    //   without checksums have no descriptor checksum, and a v2/v3 one can
+    //   fail and still parse. A damaged list can stop the walk on one of
+    //   the transaction's own payload blocks (which never carry the
+    //   journal magic) or carry it past its commit block. Search from the
+    //   transaction's first descriptor.
+    // - Before any descriptor, with nothing committed before it (the
+    //   block at `s_start` itself, typically): a damaged header, a lost
+    //   magic or sequence, looks just like a log with nothing in it, which
+    //   is marked clean below. Search from the block after the one the
+    //   scan ended on. After a committed transaction such a block ends the
+    //   log with no search, as in the kernel's scan, so replaying a log
+    //   whose last transaction committed reads nothing more.
+    if corrupt.is_none() {
+        let lost = match first_descriptor {
+            Some((from, tid)) if unreadable_tags => Some((
+                from,
+                tid,
+                "a descriptor block fails its checksum and its tags cannot be read, and \
+                 the transaction's commit block is further on in the log",
+            )),
+            Some((from, tid)) => Some((
+                from,
+                tid,
+                "the scan ended inside it, before the transaction's commit block, which \
+                 is further on in the log (a damaged descriptor tag list)",
+            )),
+            None if staged.is_empty() => Some((
+                ring_next(last_read, &jsb),
+                expected_tid,
+                "a damaged log block ended the scan before the transaction's commit \
+                 block, which is further on in the log",
+            )),
+            None => None,
+        };
+        if let Some((from, tid, why)) = lost
+            && commit_block_ahead(ext, dev, jt, &jsb, from, tid, last_commit_time)?
+        {
+            corrupt = Some(Corrupt {
+                tid,
+                why: why.into(),
+            });
         }
     }
 
@@ -1275,16 +1566,83 @@ pub(crate) fn replay_journal_from(
     }
 
     if replayed {
-        // Mark the journal clean: s_start = 0, s_sequence = next-expected
-        // tid (so the next mutation reuses a fresh sequence). Clear the
-        // FS-level INCOMPAT_RECOVER if it was set (we have, in fact, done
-        // the recovery).
-        let mut jsb_new = jsb_buf.clone();
-        set_start(&mut jsb_new, 0);
-        set_sequence(&mut jsb_new, expected_tid);
-        jt.write_block(ext, dev, sb_idx, &jsb_new)?;
+        // Every replayed block must be on disk before the journal stops
+        // pointing at it: once the clean mark is durable nothing replays
+        // those blocks again, so a crash that kept the mark but lost a
+        // home write would lose that write for good. The kernel's
+        // `jbd2_journal_recover` ends with the same flush. It is the
+        // filesystem device that needs it; an external journal is
+        // flushed separately below.
+        dev.sync()?;
     }
+    // Mark the journal clean: s_start = 0, s_sequence = next-expected
+    // tid (so the next mutation reuses a fresh sequence). Clear the
+    // FS-level INCOMPAT_RECOVER if it was set (we have, in fact, done
+    // the recovery).
+    //
+    // That holds when the scan found no committed transaction too (a
+    // crash before the first commit block landed, or a kernel crash
+    // with nothing left in the log): the log was pending, and left so,
+    // every later commit refuses it. The kernel's recovery ends with
+    // the new log tail written either way. With nothing replayed the
+    // sequence moves one past the transaction the scan stopped at, as
+    // `jbd2_journal_recover` does, so no block of that torn transaction
+    // can pass for part of the next one.
+    let next_tid = if replayed {
+        expected_tid
+    } else {
+        expected_tid.wrapping_add(1)
+    };
+    let mut jsb_new = jsb_buf.clone();
+    set_start(&mut jsb_new, 0);
+    set_sequence(&mut jsb_new, next_tid);
+    jt.write_block(ext, dev, sb_idx, &jsb_new)?;
+    // And the clean mark is durable before the log is reused: the
+    // next commit overwrites it from `s_first`, and a crash that kept
+    // the old `s_start` would then replay a damaged log over blocks
+    // already home. The kernel writes it with `REQ_FUA`
+    // (`journal_reset`) for the same reason.
+    jt.sync(dev)?;
     Ok(replayed)
+}
+
+/// Whether a commit block for transaction `tid` sits in the ring from
+/// index `from` up to (not including) the log start, with a commit time
+/// no older than `not_before` (an older one is a stale block from an
+/// earlier lap, as in [`replay_journal_from`]'s scan). Reads at most one
+/// lap of the ring.
+fn commit_block_ahead(
+    ext: &super::Ext,
+    dev: &mut dyn BlockDevice,
+    jt: &mut JournalTarget<'_>,
+    jsb: &JournalSuperblock,
+    from: u32,
+    tid: u32,
+    not_before: u64,
+) -> Result<bool> {
+    let be32 = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+    let mut idx = from;
+    for _ in jsb.first..jsb.maxlen {
+        if idx == jsb.start {
+            break;
+        }
+        let block = jt.read_block(ext, dev, idx)?;
+        if be32(&block, 0) == JBD2_MAGIC
+            && be32(&block, 4) == JBD2_COMMIT_BLOCK
+            && be32(&block, 8) == tid
+        {
+            let sec = u64::from_be_bytes(
+                block[COMMIT_OFF_SEC..COMMIT_OFF_SEC + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            if sec >= not_before {
+                return Ok(true);
+            }
+        }
+        idx = ring_next(idx, jsb);
+    }
+    Ok(false)
 }
 
 /// Compute the next journal ring index. `idx` wraps from `maxlen - 1` back
@@ -1311,17 +1669,15 @@ pub(crate) fn parse_descriptor_tags(
 ) -> Result<(Vec<ParsedTag>, usize)> {
     let mut out = Vec::new();
     let mut off = 12usize;
-    let mut first = true;
     // Stop when a whole tag no longer fits, exactly as the kernel does —
     // a short trailing slot is the end of the array, not a corrupt journal.
+    // Nothing else ends the walk but `LAST_TAG`: a first tag for block 0
+    // with no flags is a real tag (the kernel logs block 0, which holds
+    // the superblock on a 4 KiB volume), as in the kernel's `count_tags`.
     let limit = descriptor_payload_len(block_size, feature_incompat).min(buf.len());
     let tag_bytes = journal_tag_bytes(feature_incompat);
     while off + tag_bytes <= limit {
         let (fs_block, flags, sz) = decode_tag(&buf[off..], feature_incompat)?;
-        if fs_block == 0 && flags == 0 && first {
-            // Empty descriptor — bail.
-            break;
-        }
         let csum = if feature_incompat & JBD2_FEATURE_INCOMPAT_CSUM_V3 != 0 {
             // journal_block_tag3_t: {blocknr, flags, blocknr_high, checksum}.
             u32::from_be_bytes(buf[off + 12..off + 16].try_into().unwrap())
@@ -1337,7 +1693,6 @@ pub(crate) fn parse_descriptor_tags(
             csum,
         });
         off += sz;
-        first = false;
         if flags & JBD2_FLAG_LAST_TAG != 0 {
             break;
         }
@@ -2142,6 +2497,99 @@ mod revoke_tests {
         assert!(writes <= 4, "replay issued {writes} writes");
     }
 
+    /// Forwards to a [`MemoryBackend`], recording each positional write
+    /// (by its first block) and each `sync`, in order.
+    struct OrderLog {
+        inner: MemoryBackend,
+        bs: u64,
+        log: Vec<String>,
+    }
+
+    impl crate::io::Read for OrderLog {
+        fn read(&mut self, buf: &mut [u8]) -> crate::io::Result<usize> {
+            crate::io::Read::read(&mut self.inner, buf)
+        }
+    }
+
+    impl crate::io::Write for OrderLog {
+        fn write(&mut self, buf: &[u8]) -> crate::io::Result<usize> {
+            self.log.push("stream write".into());
+            crate::io::Write::write(&mut self.inner, buf)
+        }
+        fn flush(&mut self) -> crate::io::Result<()> {
+            crate::io::Write::flush(&mut self.inner)
+        }
+    }
+
+    impl crate::io::Seek for OrderLog {
+        fn seek(&mut self, pos: crate::io::SeekFrom) -> crate::io::Result<u64> {
+            crate::io::Seek::seek(&mut self.inner, pos)
+        }
+    }
+
+    impl BlockDevice for OrderLog {
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+        fn total_size(&self) -> u64 {
+            self.inner.total_size()
+        }
+        fn sync(&mut self) -> Result<()> {
+            self.log.push("sync".into());
+            self.inner.sync()
+        }
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
+            self.log.push(format!("write {}", offset / self.bs));
+            self.inner.write_at(offset, buf)
+        }
+    }
+
+    /// Replay flushes the filesystem device after writing the replayed
+    /// blocks home and before marking the log clean, then flushes the
+    /// clean mark. Without the first flush a crash can make the clean
+    /// mark durable while a home write is still lost, and the next open
+    /// sees a clean log with nothing to replay.
+    #[test]
+    fn replay_flushes_home_blocks_before_marking_the_log_clean() {
+        let mut h = harness();
+        h.set_fs_block(TARGET, 0x55);
+        h.set_fs_block(UNTOUCHED, 0x55);
+        let (a, b) = (fill(&h, 0xAA), fill(&h, 0xBB));
+        let blocks = vec![(TARGET as u32, a), (UNTOUCHED as u32, b)];
+        log(&mut h, &[(100, 1, blocks)]);
+        let jinode = h.journal_inode;
+        let jsb_block = h.ext.file_block(&mut h.dev, &jinode, 0).unwrap() as u64;
+
+        let inner = std::mem::replace(&mut h.dev, MemoryBackend::new(0));
+        let mut dev = OrderLog {
+            inner,
+            bs: h.bs as u64,
+            log: Vec::new(),
+        };
+        assert!(replay_journal(&h.ext, &mut dev).unwrap());
+        let order = std::mem::take(&mut dev.log);
+        h.dev = dev.inner;
+
+        // TARGET and UNTOUCHED are consecutive: one merged home write.
+        assert_eq!(
+            order,
+            [
+                format!("write {TARGET}"),
+                "sync".to_string(),
+                format!("write {jsb_block}"),
+                "sync".to_string(),
+            ],
+            "home writes, flush, clean mark, flush"
+        );
+        assert_eq!(h.fs_block(TARGET)[0], 0xAA);
+        assert_eq!(h.fs_block(UNTOUCHED)[0], 0xBB);
+        let jsb = jsb_now(&mut h);
+        assert_eq!((jsb.start, jsb.sequence), (0, 101));
+    }
+
     #[test]
     fn tid_geq_handles_the_32_bit_wrap() {
         assert!(tid_geq(5, 5));
@@ -2292,6 +2740,36 @@ mod revoke_tests {
         LogFormat::check(&sb).expect("the reset superblock keeps a valid checksum");
     }
 
+    /// A transaction whose first logged block is filesystem block 0 (the
+    /// kernel logs it: on a 4 KiB volume it holds the superblock) starts
+    /// its descriptor with a tag for block 0 and no flags. That is a tag
+    /// like any other: the transaction and the ones after it replay.
+    #[test]
+    fn a_first_tag_for_block_zero_is_replayed() {
+        let mut h = harness();
+        set_format(&mut h, 0, V3);
+        h.set_fs_block(TARGET, 0x55);
+        h.set_fs_block(UNTOUCHED, 0x55);
+        let (z, a, b) = (fill(&h, 0x11), fill(&h, 0xAA), fill(&h, 0xBB));
+        let placed = log(
+            &mut h,
+            &[
+                (100, 1, vec![(0, z.clone()), (TARGET as u32, a)]),
+                (101, 2, vec![(UNTOUCHED as u32, b)]),
+            ],
+        );
+        let desc = get(&mut h, placed[0].desc);
+        let (first_block, first_flags, _) = decode_tag(&desc[12..], V3).unwrap();
+        assert_eq!((first_block, first_flags), (0, 0));
+
+        assert!(replay(&mut h).unwrap());
+        assert_eq!(h.fs_block(0), z);
+        assert_eq!(h.fs_block(TARGET)[0], 0xAA);
+        assert_eq!(h.fs_block(UNTOUCHED)[0], 0xBB);
+        let jsb = jsb_now(&mut h);
+        assert_eq!((jsb.start, jsb.sequence), (0, 102));
+    }
+
     /// A payload that starts with the JBD2 magic is escaped in the log,
     /// checksummed as logged, and restored on replay.
     #[test]
@@ -2381,6 +2859,200 @@ mod revoke_tests {
         flip(&mut h, placed[1].desc, at);
         assert!(replay(&mut h).unwrap());
         assert_eq!(h.fs_block(TARGET)[0], 0xAA);
+    }
+
+    /// Zero the tag area of descriptor `idx`, leaving its header: every
+    /// tag then names block 0 with no flags, so each carries a UUID, and
+    /// on a 1 KiB v3 log the 32nd no longer fits. The tail is zeroed too,
+    /// so the checksum fails.
+    fn make_tags_unreadable(h: &mut Harness, idx: u32) {
+        let mut d = get(h, idx);
+        d[12..].fill(0);
+        assert!(parse_descriptor_tags(&d, h.bs, V3).is_err());
+        h.put(idx, &d);
+    }
+
+    /// A descriptor that fails its checksum and whose tags cannot be
+    /// walked hides where its transaction ends, so a commit after it
+    /// cannot be ruled out. With nothing replayed before it, the log must
+    /// stay pending rather than be marked clean.
+    #[test]
+    fn unreadable_descriptor_keeps_the_log_pending() {
+        let mut h = harness();
+        set_format(&mut h, 0, V3);
+        h.set_fs_block(TARGET, 0x55);
+        let a = fill(&h, 0xAA);
+        let placed = log(&mut h, &[(100, 1_000, vec![(TARGET as u32, a)])]);
+        make_tags_unreadable(&mut h, placed[0].desc);
+        let err = replay(&mut h).unwrap_err().to_string();
+        assert!(err.contains("transaction 100 is corrupt"), "{err}");
+        assert!(err.contains("tags cannot be read"), "{err}");
+        assert_eq!(h.fs_block(TARGET)[0], 0x55, "nothing replayed");
+        let jsb = jsb_now(&mut h);
+        assert_eq!((jsb.start, jsb.sequence), (h.jsb.first, 100));
+    }
+
+    /// The same descriptor with no commit block after it is a torn write
+    /// at the end of the log, as a crash leaves one: the transaction never
+    /// committed, so the log ends there and is marked clean, as the
+    /// kernel's scan has it.
+    #[test]
+    fn unreadable_descriptor_without_a_commit_ends_the_log() {
+        let mut h = harness();
+        set_format(&mut h, 0, V3);
+        h.set_fs_block(TARGET, 0x55);
+        let a = fill(&h, 0xAA);
+        let placed = log(&mut h, &[(100, 1_000, vec![(TARGET as u32, a)])]);
+        make_tags_unreadable(&mut h, placed[0].desc);
+        let zero = vec![0u8; h.bs as usize];
+        h.put(placed[0].commit, &zero);
+        assert!(!replay(&mut h).unwrap());
+        assert_eq!(h.fs_block(TARGET)[0], 0x55, "nothing replayed");
+        let jsb = jsb_now(&mut h);
+        assert_eq!((jsb.start, jsb.sequence), (0, 101));
+    }
+
+    /// A descriptor whose checksum fails but whose tags still parse, to
+    /// fewer tags than its transaction logged (a flipped `LAST_TAG` flag
+    /// on the first): the walk ends on the transaction's second payload
+    /// block, which is no journal block. The commit block further on says
+    /// the transaction was committed, so this is no end of the log: the
+    /// log must stay pending, not be marked clean with nothing replayed.
+    #[test]
+    fn short_tag_list_in_a_bad_descriptor_keeps_the_log_pending() {
+        let mut h = harness();
+        set_format(&mut h, 0, V3);
+        h.set_fs_block(TARGET, 0x55);
+        h.set_fs_block(UNTOUCHED, 0x55);
+        let (a, b) = (fill(&h, 0xAA), fill(&h, 0xBB));
+        let placed = log(
+            &mut h,
+            &[(100, 1_000, vec![(TARGET as u32, a), (UNTOUCHED as u32, b)])],
+        );
+        let mut d = get(&mut h, placed[0].desc);
+        // The first v3 tag's `t_flags` is the big-endian u32 at 16..20.
+        d[19] |= JBD2_FLAG_LAST_TAG as u8;
+        h.put(placed[0].desc, &d);
+        assert!(!LogFormat::check(&h.jsb_buf).unwrap().block_tail_ok(&d));
+        assert_eq!(parse_descriptor_tags(&d, h.bs, V3).unwrap().0.len(), 1);
+
+        let err = replay(&mut h).unwrap_err().to_string();
+        assert!(err.contains("transaction 100 is corrupt"), "{err}");
+        assert!(
+            err.contains("before the transaction's commit block"),
+            "{err}"
+        );
+        assert_eq!(h.fs_block(TARGET)[0], 0x55, "nothing replayed");
+        assert_eq!(h.fs_block(UNTOUCHED)[0], 0x55);
+        let jsb = jsb_now(&mut h);
+        assert_eq!((jsb.start, jsb.sequence), (h.jsb.first, 100));
+    }
+
+    /// The same flipped `LAST_TAG` on a checksum-v1 log and on one with no
+    /// checksums: neither has a descriptor checksum to fail, so nothing
+    /// flags the descriptor, yet the walk still ends on a payload block
+    /// before the commit block. The log must stay pending all the same.
+    #[test]
+    fn short_tag_list_without_a_descriptor_checksum_keeps_the_log_pending() {
+        for compat in [JBD2_FEATURE_COMPAT_CHECKSUM, 0] {
+            let mut h = harness();
+            set_format(&mut h, compat, JBD2_FEATURE_INCOMPAT_REVOKE);
+            h.set_fs_block(TARGET, 0x55);
+            h.set_fs_block(UNTOUCHED, 0x55);
+            let (a, b) = (fill(&h, 0xAA), fill(&h, 0xBB));
+            let placed = log(
+                &mut h,
+                &[(100, 1_000, vec![(TARGET as u32, a), (UNTOUCHED as u32, b)])],
+            );
+            let mut d = get(&mut h, placed[0].desc);
+            // The first 8-byte tag's `t_flags` is the big-endian u16 at 18..20.
+            d[19] |= JBD2_FLAG_LAST_TAG as u8;
+            h.put(placed[0].desc, &d);
+            assert_eq!(
+                parse_descriptor_tags(&d, h.bs, JBD2_FEATURE_INCOMPAT_REVOKE)
+                    .unwrap()
+                    .0
+                    .len(),
+                1
+            );
+
+            let err = replay(&mut h).unwrap_err().to_string();
+            assert!(
+                err.contains("transaction 100 is corrupt"),
+                "{compat}: {err}"
+            );
+            assert!(
+                err.contains("before the transaction's commit block"),
+                "{compat}: {err}"
+            );
+            assert_eq!(h.fs_block(TARGET)[0], 0x55, "nothing replayed");
+            assert_eq!(h.fs_block(UNTOUCHED)[0], 0x55);
+            let jsb = jsb_now(&mut h);
+            assert_eq!((jsb.start, jsb.sequence), (h.jsb.first, 100));
+        }
+    }
+
+    /// A damaged magic on the descriptor at `s_start` ends the scan before
+    /// anything is staged, on every log format, as if the log were empty.
+    /// The commit block further on says the transaction was committed: the
+    /// log must stay pending, not be marked clean.
+    #[test]
+    fn damaged_first_descriptor_magic_before_a_commit_keeps_the_log_pending() {
+        for (compat, incompat) in [(0, V3), (JBD2_FEATURE_COMPAT_CHECKSUM, 0), (0, 0)] {
+            let mut h = harness();
+            set_format(&mut h, compat, incompat);
+            h.set_fs_block(TARGET, 0x55);
+            let a = fill(&h, 0xAA);
+            let placed = log(&mut h, &[(100, 1_000, vec![(TARGET as u32, a)])]);
+            assert_eq!(placed[0].desc, h.jsb.first);
+            flip(&mut h, placed[0].desc, 0);
+            let err = replay(&mut h).unwrap_err().to_string();
+            assert!(
+                err.contains("transaction 100 is corrupt"),
+                "{compat}: {err}"
+            );
+            assert!(err.contains("a damaged log block"), "{compat}: {err}");
+            assert_eq!(h.fs_block(TARGET)[0], 0x55, "nothing replayed");
+            let jsb = jsb_now(&mut h);
+            assert_eq!((jsb.start, jsb.sequence), (h.jsb.first, 100));
+        }
+    }
+
+    /// The same after a committed transaction: that one is replayed, the
+    /// log stays pending and the error names the next one.
+    #[test]
+    fn unreadable_descriptor_after_a_committed_transaction_is_corrupt() {
+        let mut h = harness();
+        set_format(&mut h, 0, V3);
+        let placed = two_txns(&mut h);
+        make_tags_unreadable(&mut h, placed[1].desc);
+        assert_corrupt_101(&mut h, "tags cannot be read");
+    }
+
+    /// A log start outside the ring `s_first..s_maxlen` is refused before
+    /// anything is read from it or written.
+    #[test]
+    fn replay_refuses_a_log_start_outside_the_ring() {
+        // (s_first, s_maxlen, s_start): past the ring, but inside the
+        // journal inode; and below it.
+        for (first, maxlen, start) in [(1u32, 32u32, 40u32), (1, 32, 32), (8, 64, 4)] {
+            let mut h = harness();
+            assert!(maxlen <= h.jsb.maxlen && start < h.jsb.maxlen);
+            let mut sb = h.jsb_buf.clone();
+            sb[JSB_OFF_FIRST..JSB_OFF_FIRST + 4].copy_from_slice(&first.to_be_bytes());
+            sb[JSB_OFF_MAXLEN..JSB_OFF_MAXLEN + 4].copy_from_slice(&maxlen.to_be_bytes());
+            set_start(&mut sb, start);
+            refresh_jsb_checksum(&mut sb);
+            h.put(0, &sb);
+            let mut before = h.dev.clone();
+            let err = replay(&mut h).unwrap_err().to_string();
+            assert!(err.contains("outside the ring"), "{err}");
+            let mut x = vec![0u8; before.total_size() as usize];
+            let mut y = vec![0u8; h.dev.total_size() as usize];
+            before.read_at(0, &mut x).unwrap();
+            h.dev.read_at(0, &mut y).unwrap();
+            assert!(x == y, "the refused replay wrote (s_start {start})");
+        }
     }
 
     /// A commit block older than its predecessor that fails its checksum
@@ -2579,5 +3251,85 @@ mod revoke_tests {
         );
         assert_eq!(h.fs_block(TARGET)[0], 0x55);
         assert_eq!(h.fs_block(UNTOUCHED)[0], 0x55);
+    }
+
+    // ── ring bounds in the journal superblock ──
+
+    /// Store `v` in the journal superblock field at `off` (big-endian).
+    fn put_jsb(h: &mut Harness, off: usize, v: u32) {
+        let mut sb = h.jsb_buf.clone();
+        sb[off..off + 4].copy_from_slice(&v.to_be_bytes());
+        h.put(0, &sb);
+    }
+
+    /// A flush with something to commit is refused, and writes nothing.
+    fn assert_flush_refused_without_writing(h: &mut Harness) {
+        let mut ext = Ext::open(&mut h.dev).unwrap();
+        ext.add_file_to_streaming(
+            &mut h.dev,
+            crate::fs::ext::constants::INO_ROOT_DIR,
+            b"f",
+            &mut std::io::Cursor::new(b"data".to_vec()),
+            4,
+            crate::fs::FileMeta::default(),
+        )
+        .unwrap();
+        let mut before = h.dev.clone();
+        let err = ext.flush(&mut h.dev).unwrap_err();
+        assert!(matches!(err, crate::Error::InvalidImage(_)), "{err:?}");
+        assert_same_bytes(&mut before, &mut h.dev, "the refused flush wrote");
+    }
+
+    fn assert_same_bytes(a: &mut MemoryBackend, b: &mut MemoryBackend, why: &str) {
+        let mut x = vec![0u8; a.total_size() as usize];
+        let mut y = vec![0u8; b.total_size() as usize];
+        a.read_at(0, &mut x).unwrap();
+        b.read_at(0, &mut y).unwrap();
+        assert!(x == y, "{why}");
+    }
+
+    /// `s_first = 0` puts the log on the journal superblock: the commit
+    /// used to write its descriptor over it.
+    #[test]
+    fn a_log_starting_on_the_journal_superblock_is_refused() {
+        let mut h = harness();
+        put_jsb(&mut h, JSB_OFF_FIRST, 0);
+        assert_flush_refused_without_writing(&mut h);
+    }
+
+    /// `s_first = s_maxlen` leaves an empty ring: the commit used to find
+    /// no room in it and write the update straight to its home blocks,
+    /// with no journal protection.
+    #[test]
+    fn a_log_starting_past_its_ring_is_refused() {
+        let mut h = harness();
+        let maxlen = h.jsb.maxlen;
+        put_jsb(&mut h, JSB_OFF_FIRST, maxlen);
+        assert_flush_refused_without_writing(&mut h);
+    }
+
+    /// `s_maxlen` one block longer than the journal inode: the ring would
+    /// run past the journal. Linux refuses it ("journal file too short").
+    #[test]
+    fn a_ring_longer_than_the_journal_is_refused() {
+        let mut h = harness();
+        let len = (h.journal_inode.file_size() / h.bs as u64) as u32;
+        assert_eq!(h.jsb.maxlen, len);
+        put_jsb(&mut h, JSB_OFF_MAXLEN, len + 1);
+        assert_flush_refused_without_writing(&mut h);
+    }
+
+    /// Replay checks the ring before walking a dirty log.
+    #[test]
+    fn replay_refuses_a_log_starting_on_the_journal_superblock() {
+        let mut h = harness();
+        h.arm(h.jsb.first, h.jsb.sequence);
+        let mut sb = read_journal_block(&h.ext, &mut h.dev, &h.journal_inode, 0).unwrap();
+        sb[JSB_OFF_FIRST..JSB_OFF_FIRST + 4].copy_from_slice(&0u32.to_be_bytes());
+        h.put(0, &sb);
+        let mut before = h.dev.clone();
+        let err = replay(&mut h).unwrap_err();
+        assert!(matches!(err, crate::Error::InvalidImage(_)), "{err:?}");
+        assert_same_bytes(&mut before, &mut h.dev, "the refused replay wrote");
     }
 }

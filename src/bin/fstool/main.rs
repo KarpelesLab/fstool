@@ -4641,10 +4641,21 @@ fn settle(image: &str, password: Option<&str>) -> fstool::Result<()> {
             // A crash with an internal journal (under the kernel, say):
             // replay it, then flush so the superblock drops
             // `needs_recovery`.
-            if ext.needs_recovery() && ext.replay_pending_journal(dev)? {
-                ext.flush(dev)?;
-                println!("{spec}: replayed its internal journal");
-                did_something = true;
+            if ext.needs_recovery() {
+                if ext.replay_pending_journal(dev)? {
+                    ext.flush(dev)?;
+                    println!("{spec}: replayed its internal journal");
+                    did_something = true;
+                } else if !ext.needs_recovery() {
+                    // The log was already clean (a crash after its clean
+                    // mark): clear just the flag on disk. Nothing else
+                    // needs writing back, and a whole flush would rewrite
+                    // metadata of volumes fstool does not otherwise modify.
+                    ext.clear_on_disk_recover_flag(dev)?;
+                    dev.sync()?;
+                    println!("{spec}: cleared needs_recovery over its clean internal journal");
+                    did_something = true;
+                }
             }
             // Deletes a journal file a session that crashed while
             // settling left, when it is provably stale.

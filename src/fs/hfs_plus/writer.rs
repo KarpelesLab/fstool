@@ -1144,7 +1144,8 @@ fn grow_catalog_fork(writer: &mut Writer, needed_nodes: u32) -> Result<()> {
         return Ok(());
     }
     let extra = needed_blocks - writer.catalog_file.total_blocks;
-    let start = writer.allocate(extra)?;
+    refuse_growing_overflowed(&writer.catalog_file, "catalog")?;
+    // Find the slot before allocating, so a refusal leaves the bitmap alone.
     let slot = writer
         .catalog_file
         .extents
@@ -1155,6 +1156,7 @@ fn grow_catalog_fork(writer: &mut Writer, needed_nodes: u32) -> Result<()> {
                 "hfs+ writer: catalog fork needs more than 8 extents (directory too large)".into(),
             )
         })?;
+    let start = writer.allocate(extra)?;
     writer.catalog_file.extents[slot] = ExtentDescriptor {
         start_block: start,
         block_count: extra,
@@ -1164,6 +1166,66 @@ fn grow_catalog_fork(writer: &mut Writer, needed_nodes: u32) -> Result<()> {
     writer.catalog_file.logical_size =
         u64::from(writer.catalog_file.total_blocks) * u64::from(writer.block_size);
     Ok(())
+}
+
+/// Refuse to grow a special file whose extents already continue in the
+/// extents-overflow file. Appending to it means adding or extending its
+/// own records in that tree (and never in a free inline slot, which
+/// would put the new blocks in the middle of the fork); the writer does
+/// not do that, so it says so before touching anything.
+fn refuse_growing_overflowed(fork: &ForkData, what: &str) -> Result<()> {
+    if u64::from(fork.total_blocks) > fork.inline_blocks() {
+        return Err(crate::Error::Unsupported(format!(
+            "hfs+ writer: the {what} file is full and continues in the \
+             extents-overflow file; growing it there is not supported"
+        )));
+    }
+    Ok(())
+}
+
+/// Every extent of the catalog or attributes file (`cnid`), in fork
+/// order: the inline eight from the volume header's `fork`, then, when
+/// those don't cover `total_blocks`, its records in the extents-overflow
+/// tree (`overflow`, the writer's in-memory copy). The records must
+/// continue the fork without a gap and cover it, else `InvalidImage`.
+pub(crate) fn special_fork_extents(
+    overflow: &BTreeMap<(u8, u32, u32), [ExtentDescriptor; FORK_EXTENT_COUNT]>,
+    fork: &ForkData,
+    cnid: u32,
+    what: &str,
+) -> Result<Vec<ExtentDescriptor>> {
+    let mut extents: Vec<ExtentDescriptor> = fork
+        .extents
+        .iter()
+        .copied()
+        .filter(|e| e.block_count != 0)
+        .collect();
+    let mut covered = fork.inline_blocks();
+    let want = u64::from(fork.total_blocks);
+    if covered >= want {
+        return Ok(extents);
+    }
+    for (&(_, _, start_block), group) in
+        overflow.range((FORK_DATA, cnid, 0)..=(FORK_DATA, cnid, u32::MAX))
+    {
+        if u64::from(start_block) != covered {
+            return Err(crate::Error::InvalidImage(format!(
+                "hfs+: {what} file's extents-overflow record starts at fork block \
+                 {start_block}, expected {covered}"
+            )));
+        }
+        for e in group.iter().take_while(|e| e.block_count != 0) {
+            extents.push(*e);
+            covered += u64::from(e.block_count);
+        }
+    }
+    if covered < want {
+        return Err(crate::Error::InvalidImage(format!(
+            "hfs+: {what} file has {want} allocation blocks but its inline and \
+             extents-overflow extents cover only {covered}"
+        )));
+    }
+    Ok(extents)
 }
 
 fn build_btree(
@@ -3054,18 +3116,15 @@ pub(crate) fn attr_value<'b>(
                         .filter(|e| e.block_count != 0),
                 );
             }
-            if fork.logical_size > dev.total_size() {
-                return Err(crate::Error::InvalidImage(format!(
-                    "hfs+: xattr claims {} bytes, larger than the device",
-                    fork.logical_size
-                )));
-            }
             let reader = if extra.is_empty() {
                 ForkReader::from_inline(&fork, block_size, "xattr")?
             } else {
                 ForkReader::from_inline_plus_overflow(&fork, &extra, block_size, "xattr")?
             };
-            let mut buf = vec![0u8; fork.logical_size as usize];
+            // Bound the claimed size by the fork's own extents (and the
+            // device) before allocating for it.
+            let len = super::fork_alloc_len(dev, &fork, &reader, "xattr")?;
+            let mut buf = vec![0u8; len];
             reader.read(dev, 0, &mut buf)?;
             Ok(buf)
         }
@@ -3131,6 +3190,19 @@ fn grow_attributes_fork(writer: &mut Writer, needed_nodes: u32) -> Result<()> {
         return Ok(());
     }
     let extra = needed_blocks - writer.attributes_file.total_blocks;
+    refuse_growing_overflowed(&writer.attributes_file, "attributes")?;
+    if !fresh
+        && !writer
+            .attributes_file
+            .extents
+            .iter()
+            .any(|e| e.block_count == 0)
+    {
+        // Checked before allocating, so a refusal leaves the bitmap alone.
+        return Err(crate::Error::Unsupported(
+            "hfs+ writer: attributes fork needs more than 8 extents".into(),
+        ));
+    }
     // A fresh tree should not starve user data: fall back to the bare
     // minimum when the clump-rounded size doesn't fit.
     let start = match writer.allocate(extra) {
@@ -3348,13 +3420,6 @@ pub fn flush(writer: &mut Writer, vh: &mut VolumeHeader, dev: &mut dyn BlockDevi
             header[off] = super::catalog::KEY_COMPARE_BINARY;
         }
     }
-    write_btree_to_fork(
-        &mut sink,
-        &built.nodes,
-        &writer.catalog_file,
-        writer.node_size,
-        writer.block_size,
-    )?;
     // 2. Extents-overflow tree. Empty when no fork has spilled past 8
     //    inline extents; otherwise the records we queued in
     //    `writer.overflow_extents` get serialised here.
@@ -3391,24 +3456,50 @@ pub fn flush(writer: &mut Writer, vh: &mut VolumeHeader, dev: &mut dyn BlockDevi
             header[h + 38..h + 42].copy_from_slice(&2u32.to_be_bytes()); // kBTBigKeysMask
         }
     }
-    write_btree_to_fork(
-        &mut sink,
-        &ext_nodes_owned,
-        &writer.extents_file,
-        writer.node_size,
-        writer.block_size,
-    )?;
 
     // 2b. Attributes B-tree. Created on demand (and grown) here, before
     //     the bitmap is written, so its blocks are accounted for.
-    if let Some(attr_nodes) = build_attributes_tree(writer)? {
-        write_btree_to_fork(
-            &mut sink,
-            &attr_nodes,
-            &writer.attributes_file,
-            writer.attr_node_size,
-            writer.block_size,
-        )?;
+    let attr_nodes = build_attributes_tree(writer)?;
+
+    // 2c. Write the three trees — only now that all of them are built
+    //     and known to fit. A tree that cannot be stored (a fork that
+    //     would have to grow inside the extents-overflow file, a full
+    //     extents-overflow tree) is refused above or by the checks here,
+    //     before the first byte lands: an in-place rewrite that stopped
+    //     half way would leave the trees disagreeing with each other.
+    //     The catalog and attributes files may continue in the
+    //     extents-overflow tree (a volume fragmented elsewhere); they are
+    //     rewritten across their whole extent list. The extents-overflow
+    //     file itself never has overflow extents (TN1150).
+    let cat_extents = special_fork_extents(
+        &writer.overflow_extents,
+        &writer.catalog_file,
+        super::CATALOG_FILE_ID,
+        "catalog",
+    )?;
+    let ext_extents: Vec<ExtentDescriptor> = writer.extents_file.extents.to_vec();
+    let attr_extents = special_fork_extents(
+        &writer.overflow_extents,
+        &writer.attributes_file,
+        super::ATTRIBUTES_FILE_ID,
+        "attributes",
+    )?;
+    let bs = writer.block_size;
+    check_btree_fits(&built.nodes, &cat_extents, bs, "catalog")?;
+    check_btree_fits(&ext_nodes_owned, &ext_extents, bs, "extents-overflow")?;
+    if let Some(attr_nodes) = &attr_nodes {
+        check_btree_fits(attr_nodes, &attr_extents, bs, "attributes")?;
+    }
+    write_btree_to_fork(&mut sink, &built.nodes, &cat_extents, bs, "catalog")?;
+    write_btree_to_fork(
+        &mut sink,
+        &ext_nodes_owned,
+        &ext_extents,
+        bs,
+        "extents-overflow",
+    )?;
+    if let Some(attr_nodes) = &attr_nodes {
+        write_btree_to_fork(&mut sink, attr_nodes, &attr_extents, bs, "attributes")?;
     }
 
     // 3. Allocation bitmap.
@@ -3585,43 +3676,83 @@ fn encode_journal_info_block(buf_offset: u64, buf_size: u64) -> [u8; 512] {
 /// consecutive nodes.
 const BTREE_WRITE_BATCH: usize = 1 << 20;
 
-/// Write a sequence of pre-encoded B-tree nodes into the fork's first
-/// extent through the supplied [`super::journal::FlushSink`]. On a
-/// `Direct` sink the writes hit `dev` immediately; on a `Buffered` sink
-/// they're collected for a single journal-committed transaction.
-/// Panics-equivalent (returns an error) if the nodes don't fit.
+/// Check that `nodes` fit in the bytes `extents` map, so a tree that
+/// doesn't is refused before any of it is written.
+fn check_btree_fits(
+    nodes: &[Vec<u8>],
+    extents: &[ExtentDescriptor],
+    block_size: u32,
+    what: &str,
+) -> Result<()> {
+    let need: u64 = nodes.iter().map(|n| n.len() as u64).sum();
+    let have: u64 = extents
+        .iter()
+        .map(|e| u64::from(e.block_count) * u64::from(block_size))
+        .sum();
+    if need > have {
+        return Err(crate::Error::Unsupported(format!(
+            "hfs+ writer: the {what} B-tree needs {need} bytes for {} nodes but its \
+             fork holds {have} (fork capacity exhausted)",
+            nodes.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Write a sequence of pre-encoded B-tree nodes into a fork, given its
+/// full extent list in fork order, through the supplied
+/// [`super::journal::FlushSink`]. On a `Direct` sink the writes hit `dev`
+/// immediately; on a `Buffered` sink they're collected for a single
+/// journal-committed transaction. Returns an error, before writing
+/// anything, if the nodes don't fit.
 ///
-/// On a `Direct` sink, nodes that land back to back on disk are written
+/// The fork is a plain byte stream over its extents, as the reader sees
+/// it: node `i` lives at fork offset `i * node_size`, and a node that
+/// straddles two extents (8 KiB nodes over single-block extents on a
+/// fragmented volume) is split across them.
+///
+/// On a `Direct` sink, bytes that land back to back on disk are written
 /// in one call of up to [`BTREE_WRITE_BATCH`] bytes rather than one call
-/// per node. A `Buffered` (journaled) sink keeps one entry per node so
-/// every journal block stays node-sized and fits the ring.
+/// per node. A `Buffered` (journaled) sink gets one entry per node (per
+/// piece of a straddling node), so every journal block stays at most
+/// node-sized and fits the ring.
 fn write_btree_to_fork(
     sink: &mut super::journal::FlushSink<'_>,
     nodes: &[Vec<u8>],
-    fork: &ForkData,
-    node_size: u32,
+    extents: &[ExtentDescriptor],
     block_size: u32,
+    what: &str,
 ) -> Result<()> {
     if nodes.is_empty() {
         return Ok(());
     }
+    check_btree_fits(nodes, extents, block_size, what)?;
     let coalesce = matches!(sink, super::journal::FlushSink::Direct(_));
     let mut batch: Vec<u8> = Vec::new();
     let mut batch_off = 0u64;
-    let mut node_idx = 0usize;
-    'extents: for ext in &fork.extents {
-        if ext.block_count == 0 {
-            continue;
-        }
-        let ext_bytes = u64::from(ext.block_count) * u64::from(block_size);
-        let nodes_here = (ext_bytes / u64::from(node_size)) as usize;
-        let mut off = u64::from(ext.start_block) * u64::from(block_size);
-        for _ in 0..nodes_here {
-            if node_idx >= nodes.len() {
-                break 'extents;
+    // Cursor into the fork: the current extent and the bytes of it used.
+    let mut runs = extents.iter().filter(|e| e.block_count != 0);
+    let mut run = runs.next();
+    let mut used = 0u64;
+    for node in nodes {
+        let mut rest: &[u8] = node;
+        while !rest.is_empty() {
+            let ext = run.ok_or_else(|| {
+                crate::Error::Unsupported(format!(
+                    "hfs+ writer: the {what} B-tree does not fit its fork \
+                     (fork capacity exhausted)"
+                ))
+            })?;
+            let ext_bytes = u64::from(ext.block_count) * u64::from(block_size);
+            if used == ext_bytes {
+                run = runs.next();
+                used = 0;
+                continue;
             }
-            let node = &nodes[node_idx];
-            if coalesce && node.len() == node_size as usize {
+            let off = u64::from(ext.start_block) * u64::from(block_size) + used;
+            let take = (rest.len() as u64).min(ext_bytes - used) as usize;
+            let (piece, tail) = rest.split_at(take);
+            if coalesce {
                 let contiguous = batch_off + batch.len() as u64 == off;
                 if !batch.is_empty() && (!contiguous || batch.len() >= BTREE_WRITE_BATCH) {
                     sink.write_at(batch_off, &batch)?;
@@ -3630,27 +3761,16 @@ fn write_btree_to_fork(
                 if batch.is_empty() {
                     batch_off = off;
                 }
-                batch.extend_from_slice(node);
+                batch.extend_from_slice(piece);
             } else {
-                if !batch.is_empty() {
-                    sink.write_at(batch_off, &batch)?;
-                    batch.clear();
-                }
-                sink.write_at(off, node)?;
+                sink.write_at(off, piece)?;
             }
-            off += u64::from(node_size);
-            node_idx += 1;
+            used += take as u64;
+            rest = tail;
         }
     }
     if !batch.is_empty() {
         sink.write_at(batch_off, &batch)?;
-    }
-    if node_idx < nodes.len() {
-        return Err(crate::Error::Unsupported(format!(
-            "hfs+ writer: only wrote {} of {} B-tree nodes (fork capacity exhausted)",
-            node_idx,
-            nodes.len()
-        )));
     }
     Ok(())
 }
@@ -3725,9 +3845,76 @@ pub fn open_writable(
     }
     let free_blocks = count_free_bits(&bitmap, total_blocks);
 
-    // ---- 2. Open the catalog B-tree and walk every leaf.
-    let cat_fork =
-        ForkReader::from_inline(&vh.catalog_file, block_size, "catalog (writable open)")?;
+    // ---- 2. Extents-overflow tree: walk leaves only if the file exists.
+    //
+    // Loaded before the catalog: a catalog or attributes file fragmented
+    // past eight extents keeps the rest here, under its own CNID. The
+    // extents-overflow file itself is inline-only (TN1150).
+    let mut overflow_extents: BTreeMap<(u8, u32, u32), [ExtentDescriptor; FORK_EXTENT_COUNT]> =
+        BTreeMap::new();
+    if vh.extents_file.total_blocks > 0 {
+        let ext_fork = ForkReader::from_inline(
+            &vh.extents_file,
+            block_size,
+            "extents-overflow (writable open)",
+        )?;
+        let ext_header = read_btree_header(dev, &ext_fork)?;
+        let ext_node_size = u32::from(ext_header.node_size);
+        let ext_total_nodes = ext_header.total_nodes;
+        let mut idx = ext_header.first_leaf_node;
+        // HFS-1: same leaf-chain cycle/range guard as the catalog walk.
+        let mut ext_steps_left = ext_total_nodes as usize;
+        let mut ext_ra = NodeReadahead::new(&ext_fork, ext_node_size, ext_total_nodes);
+        while idx != 0 {
+            if ext_steps_left == 0 {
+                return Err(crate::Error::InvalidImage(
+                    "hfs+ open_writable: extents leaf chain exceeded node count (cycle?)".into(),
+                ));
+            }
+            ext_steps_left -= 1;
+            if idx >= ext_total_nodes {
+                return Err(crate::Error::InvalidImage(format!(
+                    "hfs+ open_writable: extents leaf node {idx} >= total_nodes {ext_total_nodes}"
+                )));
+            }
+            let node = ext_ra.node(dev, &ext_fork, idx)?;
+            let desc = NodeDescriptor::decode(node)?;
+            if desc.kind != KIND_LEAF {
+                return Err(crate::Error::InvalidImage(format!(
+                    "hfs+ open_writable: extents leaf chain node {idx} has kind {}",
+                    desc.kind
+                )));
+            }
+            let offs = record_offsets(node, desc.num_records)?;
+            for i in 0..desc.num_records as usize {
+                let rec = record_bytes(node, &offs, i);
+                let key = ExtentKey::decode(rec)?;
+                let body_start = key.encoded_len();
+                if body_start + EXTENT_RECORD_SIZE > rec.len() {
+                    return Err(crate::Error::InvalidImage(
+                        "hfs+ open_writable: extents body truncated".into(),
+                    ));
+                }
+                let body = &rec[body_start..body_start + EXTENT_RECORD_SIZE];
+                let group = decode_extent_record(body)?;
+                overflow_extents.insert((key.fork_type, key.file_id, key.start_block), group);
+            }
+            idx = desc.f_link;
+        }
+    }
+
+    // ---- 3. Open the catalog B-tree and walk every leaf.
+    let cat_fork = ForkReader {
+        base_offset: 0,
+        block_size,
+        extents: special_fork_extents(
+            &overflow_extents,
+            &vh.catalog_file,
+            super::CATALOG_FILE_ID,
+            "catalog (writable open)",
+        )?,
+        logical_size: vh.catalog_file.logical_size,
+    };
     let cat_header = read_btree_header(dev, &cat_fork)?;
     let node_size = u32::from(cat_header.node_size);
     let cat_total_nodes = cat_header.total_nodes;
@@ -3788,60 +3975,6 @@ pub fn open_writable(
         node_idx = desc.f_link;
     }
 
-    // ---- 3. Extents-overflow tree: walk leaves only if the file exists.
-    let mut overflow_extents: BTreeMap<(u8, u32, u32), [ExtentDescriptor; FORK_EXTENT_COUNT]> =
-        BTreeMap::new();
-    if vh.extents_file.total_blocks > 0 {
-        let ext_fork = ForkReader::from_inline(
-            &vh.extents_file,
-            block_size,
-            "extents-overflow (writable open)",
-        )?;
-        let ext_header = read_btree_header(dev, &ext_fork)?;
-        let ext_node_size = u32::from(ext_header.node_size);
-        let ext_total_nodes = ext_header.total_nodes;
-        let mut idx = ext_header.first_leaf_node;
-        // HFS-1: same leaf-chain cycle/range guard as the catalog walk.
-        let mut ext_steps_left = ext_total_nodes as usize;
-        let mut ext_ra = NodeReadahead::new(&ext_fork, ext_node_size, ext_total_nodes);
-        while idx != 0 {
-            if ext_steps_left == 0 {
-                return Err(crate::Error::InvalidImage(
-                    "hfs+ open_writable: extents leaf chain exceeded node count (cycle?)".into(),
-                ));
-            }
-            ext_steps_left -= 1;
-            if idx >= ext_total_nodes {
-                return Err(crate::Error::InvalidImage(format!(
-                    "hfs+ open_writable: extents leaf node {idx} >= total_nodes {ext_total_nodes}"
-                )));
-            }
-            let node = ext_ra.node(dev, &ext_fork, idx)?;
-            let desc = NodeDescriptor::decode(node)?;
-            if desc.kind != KIND_LEAF {
-                return Err(crate::Error::InvalidImage(format!(
-                    "hfs+ open_writable: extents leaf chain node {idx} has kind {}",
-                    desc.kind
-                )));
-            }
-            let offs = record_offsets(node, desc.num_records)?;
-            for i in 0..desc.num_records as usize {
-                let rec = record_bytes(node, &offs, i);
-                let key = ExtentKey::decode(rec)?;
-                let body_start = key.encoded_len();
-                if body_start + EXTENT_RECORD_SIZE > rec.len() {
-                    return Err(crate::Error::InvalidImage(
-                        "hfs+ open_writable: extents body truncated".into(),
-                    ));
-                }
-                let body = &rec[body_start..body_start + EXTENT_RECORD_SIZE];
-                let group = decode_extent_record(body)?;
-                overflow_extents.insert((key.fork_type, key.file_id, key.start_block), group);
-            }
-            idx = desc.f_link;
-        }
-    }
-
     // ---- 4. Locate the HFS+ Private Data directory (if it exists), so
     // a later create_hardlink reuses it instead of trying to insert a
     // duplicate.
@@ -3864,11 +3997,17 @@ pub fn open_writable(
     let mut attrs: BTreeMap<AttrMapKey, Vec<u8>> = BTreeMap::new();
     let mut attr_node_size = attr_node_size_for(node_size);
     if vh.attributes_file.total_blocks > 0 {
-        let attr_fork = ForkReader::from_inline(
-            &vh.attributes_file,
+        let attr_fork = ForkReader {
+            base_offset: 0,
             block_size,
-            "attributes (writable open)",
-        )?;
+            extents: special_fork_extents(
+                &overflow_extents,
+                &vh.attributes_file,
+                super::ATTRIBUTES_FILE_ID,
+                "attributes (writable open)",
+            )?,
+            logical_size: vh.attributes_file.logical_size,
+        };
         let hdr = read_btree_header(dev, &attr_fork)?;
         attr_node_size = u32::from(hdr.node_size);
         let total = hdr.total_nodes;
@@ -4911,5 +5050,402 @@ mod bitmap_scan_tests {
                 assert_eq!(w.bitmap, expect, "set_used({start}, {n})");
             }
         }
+    }
+}
+
+/// The catalog and attributes files fragmented past the volume header's
+/// eight extents, the rest in the extents-overflow tree under CNID 4 / 8
+/// (TN1150). The writer never produces that layout, so the fixture is a
+/// volume it wrote, re-laid-out by hand at the byte level.
+#[cfg(test)]
+mod special_overflow_tests {
+    use super::*;
+    use crate::block::MemoryBackend;
+    use crate::fs::hfs_plus::HfsPlus;
+    use crate::fs::hfs_plus::verify::verify;
+    use crate::fs::verify::VerifyOpts;
+
+    const VH: usize = VOLUME_HEADER_OFFSET as usize;
+    const VH_EXTENTS_FORK: usize = 0x0C0;
+    const VH_CATALOG_FORK: usize = 0x110;
+    const VH_ATTRIBUTES_FORK: usize = 0x160;
+
+    type Snapshot = Vec<(String, Vec<u8>)>;
+    /// One extents-overflow record: file ID, first fork block, extents.
+    type OverflowRecord = (u32, u32, Vec<(u32, u32)>);
+
+    fn be32(img: &[u8], at: usize) -> u32 {
+        u32::from_be_bytes(img[at..at + 4].try_into().unwrap())
+    }
+
+    fn fork_at(img: &[u8], vh_off: usize) -> ForkData {
+        let mut b = [0u8; FORK_DATA_SIZE];
+        b.copy_from_slice(&img[VH + vh_off..VH + vh_off + FORK_DATA_SIZE]);
+        ForkData::decode(&b)
+    }
+
+    /// Write `bytes` at `vh_off` in both volume headers.
+    fn patch_vh(img: &mut [u8], vh_off: usize, bytes: &[u8]) {
+        let bs = be32(img, VH + 40) as usize;
+        let total = be32(img, VH + 44) as usize;
+        let alt = total * bs - 1024;
+        for base in [VH, alt] {
+            img[base + vh_off..base + vh_off + bytes.len()].copy_from_slice(bytes);
+        }
+    }
+
+    /// A volume with a multi-level catalog and a multi-leaf attributes
+    /// tree, flushed.
+    fn sample() -> Vec<u8> {
+        let mut dev = MemoryBackend::new(16 * 1024 * 1024);
+        let opts = FormatOpts {
+            volume_name: "Frag".into(),
+            attributes_nodes: 16,
+            ..FormatOpts::default()
+        };
+        let mut hfs = HfsPlus::format(&mut dev, &opts).unwrap();
+        for d in 0..4 {
+            hfs.create_dir(&mut dev, &format!("/d{d}"), 0o755, 0, 0, 0)
+                .unwrap();
+            for i in 0..30usize {
+                let path = format!("/d{d}/file-{i:02}");
+                let body: Vec<u8> = (0..500 + i * 211).map(|n| (n + d + i) as u8).collect();
+                hfs.create_file(
+                    &mut dev,
+                    &path,
+                    &mut &body[..],
+                    body.len() as u64,
+                    0o644,
+                    0,
+                    0,
+                    0,
+                )
+                .unwrap();
+                if i % 3 == 0 {
+                    hfs.set_xattr(&mut dev, &path, "user.inline", &vec![i as u8; 1500])
+                        .unwrap();
+                }
+                if i % 10 == 0 {
+                    hfs.set_xattr(&mut dev, &path, "user.fork", &vec![d as u8; 9000])
+                        .unwrap();
+                }
+            }
+        }
+        hfs.flush(&mut dev).unwrap();
+        dev.as_slice().to_vec()
+    }
+
+    /// Move the catalog and attributes files into scattered runs — eight
+    /// single-block extents in the volume header, then runs of 3 and 1
+    /// blocks recorded in the extents-overflow tree — and zero where they
+    /// used to be. With 8 KiB nodes over 4 KiB blocks, nodes straddle
+    /// extents.
+    fn fragment_special_files(img: &mut [u8]) {
+        let bs = be32(img, VH + 40) as usize;
+        let total = be32(img, VH + 44);
+        let bitmap_off = fork_at(img, 0x070).extents[0].start_block as usize * bs;
+        let ext_off = fork_at(img, VH_EXTENTS_FORK).extents[0].start_block as usize * bs;
+        let ns = u16::from_be_bytes([img[ext_off + 32], img[ext_off + 33]]) as usize;
+        assert_eq!(be32(img, ext_off + 14 + 2), 0, "extents tree starts empty");
+
+        let mut cursor = total / 2;
+        let mut records: Vec<OverflowRecord> = Vec::new();
+        for (vh_off, cnid) in [(VH_CATALOG_FORK, 4u32), (VH_ATTRIBUTES_FORK, 8u32)] {
+            let fork = fork_at(img, vh_off);
+            assert_eq!(u64::from(fork.total_blocks), fork.inline_blocks());
+            assert!(
+                fork.total_blocks > 16,
+                "fixture needs a fork worth fragmenting"
+            );
+            let old: Vec<u32> = fork
+                .extents
+                .iter()
+                .flat_map(|e| e.start_block..e.start_block + e.block_count)
+                .collect();
+            // New runs, each followed by a block left alone.
+            let mut runs: Vec<(u32, u32)> = Vec::new();
+            let mut done = 0u32;
+            while done < fork.total_blocks {
+                let want = if runs.len() < 8 || runs.len() % 2 == 1 {
+                    1
+                } else {
+                    3
+                };
+                let len = want.min(fork.total_blocks - done);
+                for b in cursor..cursor + len {
+                    let (byte, bit) = (bitmap_off + b as usize / 8, 0x80u8 >> (b % 8));
+                    assert_eq!(img[byte] & bit, 0, "block {b} should be free");
+                    img[byte] |= bit;
+                    let src = old[(done + b - cursor) as usize] as usize * bs;
+                    img.copy_within(src..src + bs, b as usize * bs);
+                }
+                runs.push((cursor, len));
+                cursor += len + 1;
+                done += len;
+            }
+            for &b in &old {
+                img[bitmap_off + b as usize / 8] &= !(0x80u8 >> (b % 8));
+                img[b as usize * bs..(b as usize + 1) * bs].fill(0);
+            }
+            assert!(runs.len() > 8);
+            let mut inline = Vec::new();
+            for &(start, len) in &runs[..8] {
+                inline.extend_from_slice(&start.to_be_bytes());
+                inline.extend_from_slice(&len.to_be_bytes());
+            }
+            patch_vh(img, vh_off + 16, &inline);
+            let mut fork_block: u32 = runs[..8].iter().map(|r| r.1).sum();
+            for group in runs[8..].chunks(8) {
+                records.push((cnid, fork_block, group.to_vec()));
+                fork_block += group.iter().map(|r| r.1).sum::<u32>();
+            }
+        }
+
+        // One leaf (node 1) holding every record, in key order.
+        let leaf = ext_off + ns;
+        let mut at = leaf + NODE_DESCRIPTOR_SIZE;
+        img[leaf..leaf + ns].fill(0);
+        img[leaf + 8] = KIND_LEAF as u8;
+        img[leaf + 9] = 1;
+        img[leaf + 10..leaf + 12].copy_from_slice(&(records.len() as u16).to_be_bytes());
+        for (i, (cnid, start, group)) in records.iter().enumerate() {
+            let slot = leaf + ns - 2 * (i + 1);
+            img[slot..slot + 2].copy_from_slice(&((at - leaf) as u16).to_be_bytes());
+            let mut rec = encode_extent_key(FORK_DATA, *cnid, *start);
+            for &(s, n) in group {
+                rec.extend_from_slice(&s.to_be_bytes());
+                rec.extend_from_slice(&n.to_be_bytes());
+            }
+            rec.resize(12 + EXTENT_RECORD_SIZE, 0);
+            img[at..at + rec.len()].copy_from_slice(&rec);
+            at += rec.len();
+        }
+        let free_slot = leaf + ns - 2 * (records.len() + 1);
+        assert!(at <= free_slot, "records must fit one leaf");
+        img[free_slot..free_slot + 2].copy_from_slice(&((at - leaf) as u16).to_be_bytes());
+
+        // Header record: depth 1, root = first leaf = last leaf = node 1.
+        let h = ext_off + NODE_DESCRIPTOR_SIZE;
+        img[h..h + 2].copy_from_slice(&1u16.to_be_bytes());
+        img[h + 2..h + 6].copy_from_slice(&1u32.to_be_bytes());
+        img[h + 6..h + 10].copy_from_slice(&(records.len() as u32).to_be_bytes());
+        img[h + 10..h + 14].copy_from_slice(&1u32.to_be_bytes());
+        img[h + 14..h + 18].copy_from_slice(&1u32.to_be_bytes());
+        assert!(be32(img, h + 22) >= 2, "extents tree needs a second node");
+        let free_nodes = be32(img, h + 26) - 1;
+        img[h + 26..h + 30].copy_from_slice(&free_nodes.to_be_bytes());
+        let map = u16::from_be_bytes([img[ext_off + ns - 6], img[ext_off + ns - 5]]) as usize;
+        img[ext_off + map] |= 0x40;
+    }
+
+    fn fragmented() -> Vec<u8> {
+        let mut img = sample();
+        fragment_special_files(&mut img);
+        for vh_off in [VH_CATALOG_FORK, VH_ATTRIBUTES_FORK] {
+            let fork = fork_at(&img, vh_off);
+            assert!(u64::from(fork.total_blocks) > fork.inline_blocks());
+        }
+        img
+    }
+
+    /// Everything a reader can see: each directory's listing, each
+    /// file's bytes and each entry's extended attributes.
+    fn snapshot(hfs: &HfsPlus, dev: &mut MemoryBackend) -> Snapshot {
+        let mut out = Vec::new();
+        let mut dirs = vec!["/".to_string()];
+        while let Some(dir) = dirs.pop() {
+            let mut entries = hfs.list_path(dev, &dir).unwrap();
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            for e in entries {
+                let path = format!("{}/{}", dir.trim_end_matches('/'), e.name);
+                if e.kind == crate::fs::EntryKind::Dir {
+                    out.push((path.clone(), Vec::new()));
+                    dirs.push(path);
+                    continue;
+                }
+                let mut body = Vec::new();
+                hfs.open_file_reader(dev, &path)
+                    .unwrap()
+                    .read_to_end(&mut body)
+                    .unwrap();
+                for name in ["user.inline", "user.fork", "user.new"] {
+                    if let Some(v) = hfs.get_xattr(dev, &path, name).unwrap() {
+                        out.push((format!("{path}#{name}"), v));
+                    }
+                }
+                out.push((path, body));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn assert_clean(dev: &mut MemoryBackend) {
+        let r = verify(dev, &VerifyOpts::default()).unwrap();
+        assert!(r.is_clean(), "{:#?}", r.diagnostics);
+    }
+
+    #[test]
+    fn fragmented_catalog_and_attributes_files_open_and_read() {
+        let mut plain = MemoryBackend::from_bytes(sample());
+        let want = snapshot(&HfsPlus::open(&mut plain).unwrap(), &mut plain);
+        assert!(want.len() > 120 && want.iter().any(|(p, _)| p.ends_with("#user.fork")));
+
+        let mut dev = MemoryBackend::from_bytes(fragmented());
+        assert_clean(&mut dev);
+        let lazy = HfsPlus::open_lazy(&mut dev).unwrap();
+        assert_eq!(snapshot(&lazy, &mut dev), want);
+        let eager = HfsPlus::open(&mut dev).unwrap();
+        assert_eq!(snapshot(&eager, &mut dev), want);
+    }
+
+    /// The same edits on the plain and on the fragmented volume leave the
+    /// same contents; the fragmented one keeps its layout and stays
+    /// consistent.
+    #[test]
+    fn writes_to_overflowed_special_files_round_trip() {
+        let edit = |img: Vec<u8>| -> (Vec<u8>, Snapshot) {
+            let mut dev = MemoryBackend::from_bytes(img);
+            let mut hfs = HfsPlus::open(&mut dev).unwrap();
+            let body = vec![0xA5u8; 10_000];
+            hfs.create_file(
+                &mut dev,
+                "/d1/new",
+                &mut &body[..],
+                body.len() as u64,
+                0o644,
+                0,
+                0,
+                0,
+            )
+            .unwrap();
+            hfs.set_xattr(&mut dev, "/d1/new", "user.new", &[3u8; 2000])
+                .unwrap();
+            hfs.set_xattr(&mut dev, "/d2/file-07", "user.new", &[4u8; 9000])
+                .unwrap();
+            hfs.remove(&mut dev, "/d3/file-00").unwrap();
+            hfs.remove(&mut dev, "/d0/file-29").unwrap();
+            hfs.flush(&mut dev).unwrap();
+            // The handle re-reads its trees after a flush.
+            let after_flush = snapshot(&hfs, &mut dev);
+            drop(hfs);
+            let reopened = HfsPlus::open_lazy(&mut dev).unwrap();
+            assert_eq!(snapshot(&reopened, &mut dev), after_flush);
+            (dev.as_slice().to_vec(), after_flush)
+        };
+        let (_, want) = edit(sample());
+        assert!(want.iter().any(|(p, _)| p == "/d1/new#user.new"));
+        assert!(!want.iter().any(|(p, _)| p == "/d3/file-00"));
+
+        let before = fragmented();
+        let (after, got) = edit(before.clone());
+        assert_eq!(got, want);
+        for vh_off in [VH_CATALOG_FORK, VH_ATTRIBUTES_FORK] {
+            let (was, is) = (fork_at(&before, vh_off), fork_at(&after, vh_off));
+            assert_eq!(was.total_blocks, is.total_blocks);
+            assert_eq!(was.extents, is.extents);
+        }
+        assert_clean(&mut MemoryBackend::from_bytes(after));
+    }
+
+    /// A catalog that outgrows a fork continuing in the extents-overflow
+    /// file is refused before anything is written.
+    #[test]
+    fn growing_an_overflowed_catalog_is_refused_without_writing() {
+        let before = fragmented();
+        let cat = fork_at(&before, VH_CATALOG_FORK);
+        let bs = be32(&before, VH + 40) as usize;
+        let mut dev = MemoryBackend::from_bytes(before.clone());
+        let mut hfs = HfsPlus::open(&mut dev).unwrap();
+        // Empty files: nothing but catalog records, each over 400 bytes.
+        let pad = "n".repeat(100);
+        for i in 0..cat.total_blocks as usize * bs / 400 {
+            let path = format!("/d0/{pad}-{i:05}");
+            hfs.create_file(&mut dev, &path, &mut std::io::empty(), 0, 0o644, 0, 0, 0)
+                .unwrap();
+        }
+        let err = hfs.flush(&mut dev).unwrap_err();
+        assert!(matches!(err, crate::Error::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("extents-overflow file"), "{err}");
+        assert!(
+            dev.as_slice() == &before[..],
+            "a refused flush must not write"
+        );
+    }
+
+    #[test]
+    fn broken_special_file_overflow_extents_are_an_error() {
+        let good = fragmented();
+        let opens = |img: Vec<u8>| {
+            let mut dev = MemoryBackend::from_bytes(img);
+            (
+                HfsPlus::open_lazy(&mut dev).map(|_| ()),
+                HfsPlus::open(&mut dev).map(|_| ()),
+            )
+        };
+
+        // More blocks claimed than inline + overflow extents cover.
+        for vh_off in [VH_CATALOG_FORK, VH_ATTRIBUTES_FORK] {
+            let mut img = good.clone();
+            let total = fork_at(&img, vh_off).total_blocks + 4;
+            patch_vh(&mut img, vh_off + 12, &total.to_be_bytes());
+            let (lazy, eager) = opens(img);
+            assert!(
+                matches!(lazy, Err(crate::Error::InvalidImage(_))),
+                "{lazy:?}"
+            );
+            assert!(
+                matches!(eager, Err(crate::Error::InvalidImage(_))),
+                "{eager:?}"
+            );
+        }
+
+        // The overflow records gone: an empty extents-overflow tree.
+        let mut img = good.clone();
+        let bs = be32(&img, VH + 40) as usize;
+        let ext_off = fork_at(&img, VH_EXTENTS_FORK).extents[0].start_block as usize * bs;
+        let h = ext_off + NODE_DESCRIPTOR_SIZE;
+        img[h + 2..h + 6].fill(0); // rootNode
+        img[h + 10..h + 14].fill(0); // firstLeafNode
+        let (lazy, eager) = opens(img);
+        assert!(
+            matches!(lazy, Err(crate::Error::InvalidImage(_))),
+            "{lazy:?}"
+        );
+        assert!(
+            matches!(eager, Err(crate::Error::InvalidImage(_))),
+            "{eager:?}"
+        );
+
+        // No extents-overflow file at all.
+        let mut img = good.clone();
+        patch_vh(&mut img, VH_EXTENTS_FORK, &[0u8; FORK_DATA_SIZE]);
+        let (lazy, eager) = opens(img);
+        assert!(
+            matches!(lazy, Err(crate::Error::InvalidImage(_))),
+            "{lazy:?}"
+        );
+        assert!(
+            matches!(eager, Err(crate::Error::InvalidImage(_))),
+            "{eager:?}"
+        );
+
+        // A record that does not continue the fork where the previous
+        // extents end: the writable open, which would rewrite the tree
+        // through these extents, refuses it.
+        let mut img = good;
+        let ns = u16::from_be_bytes([img[ext_off + 32], img[ext_off + 33]]) as usize;
+        let key_start = ext_off + ns + NODE_DESCRIPTOR_SIZE + 8;
+        assert_eq!(
+            be32(&img, key_start),
+            8,
+            "first record: catalog, fork block 8"
+        );
+        img[key_start..key_start + 4].copy_from_slice(&9u32.to_be_bytes());
+        let (_, eager) = opens(img);
+        assert!(
+            matches!(eager, Err(crate::Error::InvalidImage(_))),
+            "{eager:?}"
+        );
     }
 }
