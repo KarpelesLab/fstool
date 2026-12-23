@@ -87,6 +87,7 @@ pub use format::{FormatOpts, KdfChoice, format};
 /// How [`LuksBackend`] numbers payload sectors for the IV generator. See
 /// the module's "IV numbering" section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum IvNumbering {
     /// dm-crypt's numbering when `cryptsetup open` maps a LUKS volume: the
     /// IV sector of payload sector `n` is `n * (sector_size / 512)`, with
@@ -1034,6 +1035,11 @@ mod tests {
         dev.read_at(off + 4096, &mut raw).unwrap();
         let spec = crypt::CipherSpec::parse("aes-xts-plain64", mk.len()).unwrap();
         let c = SectorCipher::new(spec, &mk, 4096).unwrap();
+        // Through the plain sector-numbered path too (the one the IEEE
+        // 1619 vectors pin): a single sector with plain64 IV 8.
+        let mut again = raw.clone();
+        c.decrypt(8, &mut again).unwrap();
+        assert_eq!(again, plain);
         c.decrypt_iv512(8, &mut raw).unwrap();
         assert_eq!(raw, plain);
     }
