@@ -663,6 +663,11 @@ enum Command {
         /// `.sparsebundle`). Other extensions including `.img` select raw.
         #[arg(value_name = "DST")]
         dst: PathBuf,
+        /// Override the extension for a standalone, same-size conversion.
+        /// Accepts raw, qcow2, dmg, vmdk, vhdx, sparseimage, sparsebundle
+        /// and android-sparse (4096-byte blocks).
+        #[arg(long, value_name = "FORMAT")]
+        to: Option<fstool::block::imageops::ImageKind>,
         /// UDIF format for a `.dmg` destination: UDRO (raw), UDCO (ADC),
         /// UDZO (zlib, the default), UDBZ (bzip2), ULMO (LZMA), UFBI
         /// (raw + MD5) or UDRW (bare sectors). Implies a UDIF destination
@@ -1629,6 +1634,7 @@ fn run(cli: Cli) -> fstool::Result<()> {
         Command::Convert {
             src,
             dst,
+            to,
             #[cfg(feature = "dmg-write")]
             dmg_format,
             #[cfg(feature = "dmg-write")]
@@ -1652,39 +1658,41 @@ fn run(cli: Cli) -> fstool::Result<()> {
         } => {
             use fstool::block::imageops::ImageKind;
             let virtual_target = matches!(
-                ImageKind::from_extension(&dst),
+                to.unwrap_or_else(|| ImageKind::from_extension(&dst)),
                 ImageKind::Vmdk | ImageKind::Vhdx
             );
-            if virtual_target {
+            if virtual_target || to.is_some() {
                 #[cfg(feature = "qcow2")]
                 let opts = container.create_opts(&cluster_size)?;
                 #[cfg(not(feature = "qcow2"))]
                 let opts = container.create_opts()?;
                 if size.is_some()
-                    || opts.max_size.is_some()
                     || opts.encrypt.is_some()
                     || opts.backing.is_some()
                     || fstool::block::file::is_block_device(&dst)
                 {
                     return Err(fstool::Error::InvalidArgument(
-                        "VMDK and VHDX output requires a standalone, unencrypted file at the original size".into(),
+                        "explicit format, VMDK and VHDX conversions require a standalone, unencrypted file at the original size".into(),
                     ));
                 }
                 #[cfg(feature = "qcow2")]
-                if compress.is_some() || opts.cluster_size != 65536 {
+                if compress.is_some()
+                    || (to != Some(ImageKind::Qcow2) && opts.cluster_size != 65536)
+                {
                     return Err(fstool::Error::InvalidArgument(
-                        "VMDK and VHDX output cannot use qcow2 compression or cluster options"
+                        "standalone conversion cannot use --compress and only qcow2 takes a cluster size"
                             .into(),
                     ));
                 }
                 #[cfg(feature = "dmg-write")]
-                if dmg_format.is_some()
-                    || dmg_level.is_some()
-                    || dmg_checksum.is_some()
-                    || dmg_layout.is_some()
+                if to != Some(ImageKind::Udif)
+                    && (dmg_format.is_some()
+                        || dmg_level.is_some()
+                        || dmg_checksum.is_some()
+                        || dmg_layout.is_some())
                 {
                     return Err(fstool::Error::InvalidArgument(
-                        "VMDK and VHDX output cannot use DMG writer options".into(),
+                        "DMG writer options require a DMG destination".into(),
                     ));
                 }
                 #[cfg(not(feature = "dmg"))]
@@ -1692,6 +1700,9 @@ fn run(cli: Cli) -> fstool::Result<()> {
                     use fstool::block::imageops::{ConvertOptions, convert_image};
                     let mut options = ConvertOptions::default();
                     options.password = password;
+                    options.target = to;
+                    options.max_size = opts.max_size;
+                    options.cluster_size = opts.cluster_size;
                     let report = convert_image(&src, &dst, &options)?;
                     eprintln!(
                         "converted {} to {} ({} bytes)",
@@ -1706,9 +1717,10 @@ fn run(cli: Cli) -> fstool::Result<()> {
             {
                 #[cfg(feature = "dmg-write")]
                 let to_dmg = dmg_format.is_some()
+                    || dmg_level.is_some()
                     || dmg_checksum.is_some()
                     || dmg_layout.is_some()
-                    || is_dmg_path(&dst);
+                    || to.map_or_else(|| is_dmg_path(&dst), |kind| kind == ImageKind::Udif);
                 #[cfg(not(feature = "dmg-write"))]
                 let to_dmg = false;
                 #[cfg(feature = "qcow2")]
@@ -1724,6 +1736,7 @@ fn run(cli: Cli) -> fstool::Result<()> {
                 // a .dmg source into a block device, a compressed qcow2 or a
                 // grown raw image keeps the byte-copy path below.
                 let lib_path = virtual_target
+                    || to.is_some()
                     || to_dmg
                     || (from_dmg
                         && size.is_none()
@@ -1760,6 +1773,9 @@ fn run(cli: Cli) -> fstool::Result<()> {
                         }
                     }
                     return imgops::lib_convert(imgops::LibConvert {
+                        target: if to_dmg { Some(ImageKind::Udif) } else { to },
+                        max_size: create_opts.max_size,
+                        cluster_size: create_opts.cluster_size,
                         src: &src,
                         dst: &dst,
                         password: password.as_deref(),
@@ -3143,6 +3159,12 @@ fn repack_check_options(
     create_opts: &fstool::block::CreateOpts,
 ) -> fstool::Result<()> {
     // Tar streams go directly to the host file, bypassing create_image.
+    if fs_kind == "tar" && create_opts.max_size.is_some() {
+        return Err(fstool::Error::InvalidArgument(
+            "repack: --max-size limits image capacity and cannot be used for streaming tar output"
+                .into(),
+        ));
+    }
     if fs_kind == "tar"
         && (create_opts.encrypt.is_some()
             || create_opts.backing.is_some()

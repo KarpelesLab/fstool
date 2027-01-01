@@ -113,6 +113,25 @@ impl ImageKind {
     }
 }
 
+impl std::str::FromStr for ImageKind {
+    type Err = crate::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "raw" => Ok(Self::Raw),
+            "qcow2" | "qcow" => Ok(Self::Qcow2),
+            "sparseimage" => Ok(Self::SparseImage),
+            "sparsebundle" => Ok(Self::SparseBundle),
+            "udif" | "dmg" => Ok(Self::Udif),
+            "vmdk" => Ok(Self::Vmdk),
+            "vhdx" => Ok(Self::Vhdx),
+            "android-sparse" => Ok(Self::AndroidSparse),
+            _ => Err(crate::Error::InvalidArgument(format!(
+                "unknown conversion target {value:?}"
+            ))),
+        }
+    }
+}
+
 /// What a conversion does with the source's UDIF resources other than
 /// the ones the writer regenerates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -139,6 +158,10 @@ pub struct ConvertOptions {
     /// Target kind; `None` takes it from the destination's extension
     /// ([`ImageKind::from_extension`]).
     pub target: Option<ImageKind>,
+    /// Maximum logical capacity, checked before creating any output.
+    pub max_size: Option<u64>,
+    /// Cluster size in bytes for qcow2 output. Zero selects 64 KiB.
+    pub cluster_size: u32,
     /// UDIF writer options for a UDIF target. Default: the writer's
     /// defaults (UDZO, CRC-32) with [`UdifLayout::Auto`].
     ///
@@ -166,6 +189,8 @@ impl Default for ConvertOptions {
     fn default() -> Self {
         Self {
             target: None,
+            max_size: None,
+            cluster_size: 0,
             #[cfg(feature = "dmg-write")]
             udif: crate::block::dmg::UdifWriteOptions {
                 layout: crate::block::dmg::UdifLayout::Auto,
@@ -324,6 +349,13 @@ pub fn convert_image(src: &Path, dst: &Path, opts: &ConvertOptions) -> Result<Co
 
     let mut dev = open_source(src, opts.password.as_deref())?;
     let total = dev.total_size();
+    if let Some(max) = opts.max_size
+        && total > max
+    {
+        return Err(crate::Error::InvalidArgument(format!(
+            "convert: logical size {total} exceeds the growth limit of {max} bytes"
+        )));
+    }
 
     #[allow(unused_mut)]
     let mut report = ConvertReport {
@@ -363,7 +395,7 @@ pub fn convert_image(src: &Path, dst: &Path, opts: &ConvertOptions) -> Result<Co
                     }
                 }
                 wo.validate()?;
-                let summary = write_beside(dst, |tmp| {
+                let summary = write_beside(dst, target, |tmp| {
                     let f = std::fs::File::create(tmp)?;
                     let (f, summary) = write_udif(dev.as_mut(), f, &wo)?;
                     f.sync_all()?;
@@ -379,10 +411,12 @@ pub fn convert_image(src: &Path, dst: &Path, opts: &ConvertOptions) -> Result<Co
         ImageKind::Raw | ImageKind::SparseImage | ImageKind::SparseBundle | ImageKind::Qcow2 => {
             let co = crate::block::CreateOpts {
                 sparse_band_size: opts.sparse_band_size,
+                max_size: opts.max_size,
+                cluster_size: opts.cluster_size,
                 ..Default::default()
             };
-            write_beside(dst, |tmp| {
-                let mut out = crate::block::create_image(tmp, total, &co)?;
+            write_beside(dst, target, |tmp| {
+                let mut out = crate::block::host::create_image_as(tmp, total, &co, target)?;
                 copy_sectors(dev.as_mut(), out.as_mut(), total)?;
                 out.sync()?;
                 Ok(())
@@ -487,5 +521,47 @@ mod tests {
             dst.written_bytes,
             (2 + 1 + 1 + 1) as u64 * ZERO_GRAIN as u64 + (5000 % ZERO_GRAIN) as u64
         );
+    }
+
+    #[test]
+    fn target_overrides_extension_and_round_trips() {
+        let work = tempfile::tempdir().unwrap();
+        let src = work.path().join("source.raw");
+        let mut bytes = vec![0u8; 2 << 20];
+        bytes[128..513].fill(17);
+        bytes[1 << 20] = 7;
+        std::fs::write(&src, &bytes).unwrap();
+        for (kind, name) in [
+            (ImageKind::Raw, "override.qcow2"),
+            (ImageKind::Raw, "override.sparsebundle"),
+            #[cfg(feature = "qcow2")]
+            (ImageKind::Qcow2, "override.bin"),
+            #[cfg(feature = "sparse-image")]
+            (ImageKind::SparseImage, "sparse.out"),
+            #[cfg(feature = "sparse-image")]
+            (ImageKind::SparseBundle, "bundle.out"),
+            #[cfg(feature = "dmg-write")]
+            (ImageKind::Udif, "dmg.sparsebundle"),
+        ] {
+            let dst = work.path().join(name);
+            let mut opts = ConvertOptions {
+                target: Some(kind),
+                max_size: Some(bytes.len() as u64),
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                let report = convert_image(&src, &dst, &opts).unwrap();
+                assert_eq!(report.target, kind);
+                assert_eq!(ImageKind::detect(&dst).unwrap(), kind);
+                let mut dev = open_source(&dst, None).unwrap();
+                let mut copy = vec![0; bytes.len()];
+                dev.read_at(0, &mut copy).unwrap();
+                assert!(copy == bytes, "{kind:?}");
+            }
+            opts.max_size = Some(1024);
+            let err = convert_image(&src, &dst, &opts).unwrap_err();
+            assert!(err.to_string().contains("limit"), "{err}");
+            assert_eq!(ImageKind::detect(&dst).unwrap(), kind);
+        }
     }
 }

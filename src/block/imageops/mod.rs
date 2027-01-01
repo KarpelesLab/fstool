@@ -176,8 +176,12 @@ pub(crate) fn publish(tmp: &Path, dst: &Path) -> Result<()> {
 
 /// Run `build` against a temp sibling of `dst`, then publish it; on any
 /// error the temp is removed and `dst` is untouched.
-pub(crate) fn write_beside<T>(dst: &Path, build: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
-    if ImageKind::from_extension(dst) != ImageKind::SparseBundle {
+pub(crate) fn write_beside<T>(
+    dst: &Path,
+    target: ImageKind,
+    build: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
+    if target != ImageKind::SparseBundle {
         return output::write_regular(dst, build);
     }
     #[cfg(feature = "sparse-image")]

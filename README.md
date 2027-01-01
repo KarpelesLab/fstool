@@ -348,6 +348,23 @@ so a failure never clobbers an existing file; credentials, checksum
 algorithms and anything that loses data (a shrink over data, a code
 signature, resources a target can't hold) are explicit options.
 
+Use `convert --to` for standalone conversions at the original capacity
+when the filename does not indicate the destination format. The available
+formats depend on the compiled features. The library equivalent is
+`ConvertOptions::target`. Both interfaces check the logical capacity
+against `--max-size` or `ConvertOptions::max_size` before writing.
+
+```sh
+fstool convert disk.raw machine.bin --to qcow2 --cluster-size 128KiB
+fstool convert machine.bin android.img --to android-sparse
+fstool convert android.img backup.bin --to raw --max-size 4GiB
+```
+
+The other target names are `vmdk`, `vhdx`, `dmg`, `sparseimage` and
+`sparsebundle`. Android sparse output uses 4096-byte blocks. Use
+`android-sparse pack` to choose a different block size. Streaming tar
+output has no image capacity, so `repack` rejects `--max-size` for tar.
+
 | Operation | Library | CLI |
 |---|---|---|
 | Convert raw / UDIF (any format, segmented too) / sparse / qcow2 / encrypted `.dmg` → raw / UDIF / sparse / qcow2, logical sectors exact; a partitioned `.dmg` keeps its `blkx` map, other resources (SLA…) carried | `imageops::convert_image` | `fstool convert` |

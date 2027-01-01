@@ -489,8 +489,24 @@ mod host {
         virtual_size: u64,
         opts: &CreateOpts,
     ) -> crate::Result<Box<dyn BlockDevice>> {
+        create_image_as(
+            path,
+            virtual_size,
+            opts,
+            imageops::ImageKind::from_extension(path),
+        )
+    }
+
+    /// Create the requested random-access backend regardless of the
+    /// temporary or final file name used to store it.
+    pub(super) fn create_image_as(
+        path: &Path,
+        virtual_size: u64,
+        opts: &CreateOpts,
+        kind: imageops::ImageKind,
+    ) -> crate::Result<Box<dyn BlockDevice>> {
         let Some(limit) = opts.max_size else {
-            return create_unlimited(path, virtual_size, opts);
+            return create_unlimited(path, virtual_size, opts, kind);
         };
         let check = |bytes: u64| {
             if bytes > limit {
@@ -501,7 +517,7 @@ mod host {
             Ok(())
         };
         check(virtual_size)?;
-        let dev = create_unlimited(path, virtual_size, opts)?;
+        let dev = create_unlimited(path, virtual_size, opts, kind)?;
         // A block device or an overlay which inherits its parent can be
         // larger than the requested initial size.
         check(dev.total_size())?;
@@ -512,26 +528,32 @@ mod host {
         path: &Path,
         virtual_size: u64,
         opts: &CreateOpts,
+        kind: imageops::ImageKind,
     ) -> crate::Result<Box<dyn BlockDevice>> {
-        if matches!(
-            imageops::ImageKind::from_extension(path),
-            imageops::ImageKind::Vmdk | imageops::ImageKind::Vhdx
-        ) {
+        if matches!(kind, imageops::ImageKind::Vmdk | imageops::ImageKind::Vhdx) {
             return Err(crate::Error::Unsupported(
                 "create a VMDK or VHDX with imageops::convert_image".into(),
             ));
         }
-        if is_sparse_image_path(path) {
-            return create_sparse(path, virtual_size, opts);
+        if matches!(
+            kind,
+            imageops::ImageKind::SparseImage | imageops::ImageKind::SparseBundle
+        ) {
+            return create_sparse(
+                path,
+                virtual_size,
+                opts,
+                kind == imageops::ImageKind::SparseBundle,
+            );
         }
         #[cfg(not(feature = "qcow2"))]
-        if is_qcow2_path(path) {
+        if kind == imageops::ImageKind::Qcow2 {
             return Err(crate::Error::Unsupported(
                 "qcow2 images need the `qcow2` feature".into(),
             ));
         }
         #[cfg(feature = "qcow2")]
-        if is_qcow2_path(path) {
+        if kind == imageops::ImageKind::Qcow2 {
             let cluster_size = if opts.cluster_size == 0 {
                 65_536
             } else {
@@ -601,6 +623,7 @@ mod host {
         path: &Path,
         virtual_size: u64,
         opts: &CreateOpts,
+        bundle: bool,
     ) -> crate::Result<Box<dyn BlockDevice>> {
         if opts.encrypt.is_some() || opts.backing.is_some() {
             return Err(crate::Error::Unsupported(
@@ -609,7 +632,6 @@ mod host {
         }
         #[cfg(feature = "sparse-image")]
         {
-            let bundle = super::sparse::is_sparsebundle_path(path);
             let band = match opts.sparse_band_size {
                 0 if bundle => super::sparse::DEFAULT_BUNDLE_BAND_SIZE,
                 0 => super::sparse::DEFAULT_IMAGE_BAND_SIZE,
@@ -623,7 +645,7 @@ mod host {
         }
         #[cfg(not(feature = "sparse-image"))]
         {
-            let _ = (path, virtual_size);
+            let _ = (path, virtual_size, bundle);
             Err(crate::Error::Unsupported(
                 "Apple sparse images need the `sparse-image` feature".into(),
             ))

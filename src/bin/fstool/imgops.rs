@@ -397,6 +397,9 @@ pub fn resize_cmd(
 /// What `fstool convert` hands the library converter.
 #[cfg(feature = "dmg")]
 pub struct LibConvert<'a> {
+    pub target: Option<fstool::block::imageops::ImageKind>,
+    pub max_size: Option<u64>,
+    pub cluster_size: u32,
     pub src: &'a std::path::Path,
     pub dst: &'a std::path::Path,
     pub password: Option<&'a str>,
@@ -415,6 +418,9 @@ pub struct LibConvert<'a> {
 pub fn lib_convert(a: LibConvert<'_>) -> fstool::Result<()> {
     use fstool::block::imageops::{ConvertOptions, ResourcePolicy, convert_image};
     let mut o = ConvertOptions::default();
+    o.target = a.target;
+    o.max_size = a.max_size;
+    o.cluster_size = a.cluster_size;
     o.password = a.password.map(str::to_owned);
     if a.drop_resources {
         o.resources = ResourcePolicy::Drop;

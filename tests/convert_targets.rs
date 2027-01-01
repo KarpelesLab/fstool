@@ -1,0 +1,104 @@
+//! CLI container selection and size-limit checks, independent of native tools.
+#![cfg(feature = "cli")]
+
+use std::process::Command;
+
+fn run(dir: &std::path::Path, args: &[&str], success: bool) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_fstool"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.success(), success, "{args:?}: {stderr}");
+    stderr
+}
+
+#[test]
+fn explicit_format_round_trips_without_a_matching_suffix() {
+    use fstool::block::imageops::ImageKind;
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path();
+    let bytes = vec![17; 2 << 20];
+    std::fs::write(dir.join("disk.raw"), &bytes).unwrap();
+    for kind in [
+        ImageKind::AndroidSparse,
+        #[cfg(feature = "qcow2")]
+        ImageKind::Qcow2,
+        #[cfg(feature = "sparse-image")]
+        ImageKind::SparseBundle,
+        #[cfg(feature = "sparse-image")]
+        ImageKind::SparseImage,
+        #[cfg(feature = "vmdk")]
+        ImageKind::Vmdk,
+        #[cfg(feature = "vhdx")]
+        ImageKind::Vhdx,
+    ] {
+        let name = format!("{}.out", kind.name());
+        run(
+            dir,
+            &[
+                "convert",
+                "disk.raw",
+                &name,
+                "--to",
+                kind.name(),
+                "--max-size",
+                "2MiB",
+            ],
+            true,
+        );
+        assert_eq!(ImageKind::detect(&dir.join(&name)).unwrap(), kind);
+        run(dir, &["convert", &name, "back.qcow2", "--to", "raw"], true);
+        assert!(
+            std::fs::read(dir.join("back.qcow2")).unwrap() == bytes,
+            "{kind:?}"
+        );
+    }
+}
+
+#[cfg(feature = "dmg-write")]
+#[test]
+fn logical_size_limit_applies_to_dmg_in_both_directions() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path();
+    std::fs::write(dir.join("disk.raw"), vec![0; 2 << 20]).unwrap();
+    run(
+        dir,
+        &[
+            "convert",
+            "disk.raw",
+            "disk.dmg",
+            "--dmg-format",
+            "UDRO",
+            "--max-size",
+            "2MiB",
+        ],
+        true,
+    );
+    for (from, to) in [("disk.raw", "small.dmg"), ("disk.dmg", "small.raw")] {
+        std::fs::write(dir.join(to), b"original").unwrap();
+        let err = run(dir, &["convert", from, to, "--max-size", "1KiB"], false);
+        assert!(err.contains("growth limit"), "{err}");
+        assert_eq!(std::fs::read(dir.join(to)).unwrap(), b"original");
+    }
+}
+
+#[cfg(all(feature = "tar", feature = "ext"))]
+#[test]
+fn streaming_tar_rejects_image_capacity_limit() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path();
+    run(
+        dir,
+        &["create", "-t", "ext4", "--size", "8MiB", "-o", "source.img"],
+        true,
+    );
+    let err = run(
+        dir,
+        &["repack", "source.img", "out.tar", "--max-size", "1KiB"],
+        false,
+    );
+    assert!(err.contains("--max-size"), "{err}");
+    assert!(!dir.join("out.tar").exists());
+}
