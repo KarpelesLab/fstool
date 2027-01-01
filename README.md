@@ -90,10 +90,10 @@ CLI.
 | exFAT      | ✅    | ✅     | ✅              | format + create + remove + flush + `open_file_rw`                                                                  |
 | tar        | ✅    | ✅     | —              | ustar + PAX, `SCHILY.xattr.*` for xattrs; streaming-only                                                           |
 | XFS        | ✅    | ✅     | ✅              | shortform + block / leaf / node + multi-level B-tree dirs + BMBT; leaf-form xattrs; real XLOG transactions (Path A); passes `xfs_repair -n` single + multi-AG |
-| HFS+/HFSX  | ✅    | ✅     | ✅              | inline + extents-overflow, symlinks, hard links; decmpfs read (zlib types 3 + 4); **resource forks** (`cat --rsrc`, `resources`, `com.apple.ResourceFork` xattr); real journal (Path A); **authoring metadata** (library: Finder info incl. root, streaming resource-fork writes, xattrs in the attributes B-tree, CNIDs + creation dates readable before flush, HFS+ name normalisation, capacity budget via `HfsPlusSizePlan`); passes `fsck.hfsplus` |
+| HFS+/HFSX  | ✅    | ✅     | ✅              | inline + extents-overflow, symlinks, hard links; decmpfs read (stored, zlib, LZVN, LZFSE); **resource forks** (`cat --rsrc`, `resources`, `com.apple.ResourceFork` xattr); real journal (Path A); **authoring metadata** (library: Finder info incl. root, streaming resource-fork writes, xattrs in the attributes B-tree, CNIDs + creation dates readable before flush, HFS+ name normalisation, capacity budget via `HfsPlusSizePlan`); passes `fsck.hfsplus` |
 | HFS        | ✅    | ✅     | ✅              | classic HFS (Mac OS ≤ 8): MDB + catalog/extents B-trees, MacRoman names, data + **resource** fork read; transparently unwraps **DiskCopy 4.2** images. **Write**: `create -t hfs` / `build` / `repack` generate fresh volumes, and `add` / `rm` / shell `put`/`mkdir` mutate an existing image in place (catalog rebuilt on flush) |
 | AFFS       | ✅    | ✅     | ✅              | Amiga OFS/FFS (`.adf`): boot-block variant detect (`DOS\0`..`DOS\5`; the OS 3.1.4+ long-filename `DOS\6`/`DOS\7` are refused rather than misread), hash-table dirs, file header + extension blocks, OFS (24-byte data headers) + FFS raw data, BCPL/Latin-1 names, Amiga 1978 epoch dates; read validated against real OFS/FFS Workbench volumes. **Write**: `create -t affs` / `-t ofs` / `build` / `repack` generate fresh OFS or FFS volumes (default DOS\3 FFS+INTL; `-O fstype=ofs,intl=false`), and `add` / `rm` / shell `put`/`mkdir` mutate an existing image **incrementally on disk** — only the affected blocks (volume bitmap, the parent directory's hash chain, and the new/removed file's header + data + extension blocks; on `DOS\4`/`DOS\5` also the parent's directory-cache chain, regenerated so AmigaDOS listings see the change) are touched; untouched files keep their exact blocks, and RAM use is bounded by the bitmap, not file contents. Spec-conformant (block checksums + name-hash placement + bitmap, the invariants the Linux kernel `affs` driver enforces) |
-| APFS       | ✅    | ✅     | 🚧             | **Read**: multi-level omap + fs-tree, directory listings + file extents, embedded xattrs, snapshots (read-only, single-leaf snap-meta). **Write**: format + `create_dir`/`create_file`/`create_symlink` + `chmod`/`chown`/`set_times`/`rename`/`unlink`/`link` via fresh COW checkpoints (spaceman with IP ring + SFQ free-queues), round-tripped through a real macOS mount. **Gaps**: in-place edits are whole-file overwrite (no partial-extent COW); `UF_COMPRESSED`/decmpfs files read as empty; encryption, sealed-volume integrity, Fusion tiering, and dstream-backed xattrs are refused; not yet `fsck_apfs`-clean |
+| APFS       | ✅    | ✅     | 🚧             | **Read**: multi-level omap + fs-tree, directory listings + file extents, embedded and stream-backed xattrs, decmpfs, shared container capacity and read-only snapshots (single-leaf snap-meta). **Write**: format + `create_dir`/`create_file`/`create_symlink` + `chmod`/`chown`/`set_times`/`rename`/`unlink`/`link` via fresh COW checkpoints (spaceman with IP ring + SFQ free-queues), round-tripped through a real macOS mount. **Gaps**: in-place writes operate on whole files. Compressed files and stream-backed xattrs are read-only. Encryption, sealed volumes and Fusion drives are unsupported. `fsck_apfs` can still report inconsistencies |
 | NTFS       | ✅    | ✅     | ✅              | MFT, attributes, $DATA + ADS, indexes; xattr map; multi-class `$Secure` ($SDS/$SDH/$SII); real `$LogFile` LFS records (Path A) |
 | F2FS       | ✅    | ✅     | —              | CP / NAT / dnodes / inline data + dentries; writer passes `fsck.f2fs`; **build-once** — the writer serializes the whole FS from memory at flush, so a re-opened image is read-only (reports `Immutable`) |
 | littlefs   | ✅    | ✅     | ✅              | The embedded-flash filesystem (`lfs2`, disk versions 2.0 + 2.1): metadata pairs with CRC-committed logs, CTZ skip-list files, inline small files, user attributes (surfaced as `user.littlefs.<type>` xattrs). Every mutation is a real littlefs commit, so `create` / `repack` / `add` / `rm` / `open_file_rw` all write images the reference C implementation mounts and keeps writing to — cross-validated both directions against `littlefs-python` (upstream `lfs.c`), including block-for-block agreement on which blocks are live. No symlinks, device nodes or POSIX metadata: the format has none |
@@ -2391,14 +2391,17 @@ Things explicitly out of scope today, in rough order of likely-to-change:
   checkpoint over the entire file content, so it's whole-file
   granularity — partial-extent COW is not yet implemented, and
   `create_file` / `remove` over the rw path piggyback on the same
-  checkpoint. Multiple back-to-back commits are bounded by the
-  `xp_desc` ring (the reader doesn't rotate it yet).
-- **APFS reader**: snapshots are read-only and single-leaf snap-meta only
-  (multi-level snap trees return `Unsupported`). A `UF_COMPRESSED`/decmpfs
-  file reports its recorded uncompressed size. Accessing its contents
-  returns `Unsupported`. Encryption, sealed-volume integrity (hash/integrity
-  tree), Fusion tiering, and dstream-backed (`XATTR_DATA_STREAM`) xattrs are out
-  of scope.
+  checkpoint. The writer rotates checkpoint slots, but appends new
+  data and metadata without reclaiming blocks from previous checkpoints.
+  It requires a single volume with the layout produced by fstool.
+- **APFS capacity** in `info` and `statfs` is shared by the container.
+  Free space falls as checkpoints consume new blocks, even after
+  removing files on fstool-created images. Counts are unavailable if the
+  live checkpoint has no readable space-manager mapping.
+- **APFS reader** supports read-only snapshots with a single-leaf snapshot
+  metadata tree and stream-backed xattrs of up to 256 MiB per call. See
+  the decmpfs limits below for compressed files. Encrypted and sealed
+  volumes and Fusion drives are unsupported.
 - **APFS / NTFS strict-checker pass**: the spaceman + `$Secure` /
   `$LogFile` structures are now populated, but `fsck_apfs` and
   `ntfs-3g` mount can still flag the images for finer points
@@ -2412,9 +2415,10 @@ Things explicitly out of scope today, in rough order of likely-to-change:
   (shortform / block / leaf / node and single-level B-tree dirs are
   covered); writer assumes shortform / extent dirs. Node-form
   (multi-leaf dabtree) xattrs are read-only.
-- **HFS+ decmpfs**: type 3 (zlib inline) + type 4 (zlib resource
-  fork) work. LZVN (types 7/8) and LZFSE (types 11/12) return
-  `Unsupported`.
+- **HFS+ and APFS decmpfs** read stored data (types 1 and 9), zlib
+  (3 and 4, `gzip` feature), LZVN (7 and 8) and LZFSE (11 and 12,
+  `lzfse` feature). Other types return `Unsupported`. Compressed files
+  cannot be opened for writing.
 - **DMG**: encrypted v1 (`cdsaencr` legacy 3DES) chunks return
   `Unsupported`; v2 is covered. The UDIF writer itself emits single-segment,
   unencrypted images; segmenting (`segment_udif`) and encryption

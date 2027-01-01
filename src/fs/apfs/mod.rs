@@ -88,6 +88,7 @@ pub mod obj;
 pub mod omap;
 pub(crate) mod rw;
 pub mod snap;
+mod space;
 pub(crate) mod spaceman;
 pub mod superblock;
 pub mod write;
@@ -226,6 +227,7 @@ pub(crate) struct WriteState {
 
 /// Read-mode caches: everything needed to walk the fs-tree.
 pub(crate) struct ReadState {
+    space: space::SpaceQuery,
     /// `apfs_snap_meta_tree_oid` — physical block of the snapshot
     /// metadata B-tree root, or zero when the volume has no snapshots.
     snap_meta_tree_oid: u64,
@@ -390,6 +392,7 @@ fn decode_drec_key(kb: &[u8], layout: DrecKeyLayout) -> Result<DrecKey> {
 struct ContainerCtx {
     live_sb: NxSuperblock,
     omap_root: Vec<u8>,
+    omap_root_paddr: u64,
     block_size: u32,
     total_bytes: u64,
     /// Offset within the xp_desc area (0-based, relative to
@@ -868,6 +871,7 @@ impl Apfs {
             apsb_paddr,
             apsb_block,
             read: ReadState {
+                space: space::SpaceQuery::new(ctx),
                 snap_meta_tree_oid: apsb.snap_meta_tree_oid,
                 volume_index: index,
                 fsroot_block,
@@ -2162,6 +2166,28 @@ impl Apfs {
 /// [`write::ApfsWriter`]. After `flush` the [`Apfs`] is in read mode
 /// and behaves like a freshly-opened image.
 impl crate::fs::Filesystem for Apfs {
+    /// Capacity is shared by the volumes of an APFS container. A pending
+    /// format has no allocation state yet. Leave counts unknown if the
+    /// mounted checkpoint has no readable space-manager mapping.
+    fn statfs(&mut self, dev: &mut dyn BlockDevice) -> Result<crate::fs::StatFs> {
+        let mut stats = crate::fs::StatFs {
+            block_size: self.block_size,
+            ..Default::default()
+        };
+        let blocks = self.total_bytes / u64::from(self.block_size);
+        let free = match &mut self.state {
+            ApfsState::PendingWrite(_) => None,
+            ApfsState::Read(r) => r.space.free(dev, self.block_size, blocks),
+            ApfsState::Write(w) => blocks.checked_sub(w.bump_high_water),
+        };
+        if let Some(free) = free {
+            stats.blocks = blocks;
+            stats.blocks_free = free;
+            stats.blocks_avail = free;
+        }
+        Ok(stats)
+    }
+
     fn read_symlink(
         &mut self,
         dev: &mut dyn BlockDevice,
@@ -3418,6 +3444,7 @@ fn load_container(dev: &mut dyn BlockDevice) -> Result<ContainerCtx> {
     Ok(ContainerCtx {
         live_sb,
         omap_root: omap_root_block,
+        omap_root_paddr: omap_phys.tree_oid,
         block_size,
         total_bytes,
         live_xp_desc_offset,
