@@ -24,7 +24,6 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 
 use super::dir::{ENTRY_SIZE, LFN_CHARS_PER_ENTRY, is_valid_83};
 use super::table::FatKind;
@@ -53,7 +52,9 @@ pub struct FatSizePlan {
     kind: FatKind,
     /// Regular-file (and symlink-as-file) byte lengths — kept individually so
     /// per-file cluster rounding can be recomputed at the chosen cluster size.
-    file_lens: Vec<u64>,
+    file_lens: BTreeMap<String, u64>,
+    /// Explicit FAT12/16 fixed root size, if supplied.
+    fixed_root: Option<u16>,
     /// Directory path → number of 32-byte slots used (entries + end marker).
     dir_slots: BTreeMap<String, u64>,
 }
@@ -80,15 +81,29 @@ impl FatSizePlan {
         dir_slots.insert("/".to_string(), 1u64);
         Self {
             kind,
-            file_lens: Vec::new(),
+            file_lens: BTreeMap::new(),
+            fixed_root: None,
             dir_slots,
         }
+    }
+
+    /// Account for the selected FAT flavour and any explicit fixed root.
+    #[must_use]
+    pub fn for_options(opts: &super::FatFormatOpts) -> Self {
+        let mut plan = Self::for_kind(opts.kind);
+        plan.fixed_root = opts.root_entries;
+        plan
     }
 
     /// Add one directory-entry slot run to `path`'s parent directory.
     fn charge_parent(&mut self, path: &str) {
         let (parent, name) = split_parent_name(path);
-        *self.dir_slots.entry(parent.to_string()).or_insert(0) += slots_for_name(name);
+        let slots = slots_for_name(name);
+        if let Some(total) = self.dir_slots.get_mut(parent) {
+            *total += slots;
+        } else {
+            self.dir_slots.insert(parent.to_string(), slots);
+        }
     }
 
     /// Slots the root directory needs, including its end-of-directory
@@ -101,9 +116,13 @@ impl FatSizePlan {
     /// The fixed root-directory size a FAT12/16 image needs to hold this
     /// tree's root entries, rounded up to the sector-aligned granularity
     /// `geometry` requires. `None` on FAT32, whose root is a cluster chain.
-    fn root_entries(&self) -> Option<u16> {
+    /// Pass this value to [`super::FatFormatOpts::root_entries`] when formatting.
+    pub fn root_entries(&self) -> Option<u16> {
         if self.kind == FatKind::Fat32 {
             return None;
+        }
+        if let Some(entries) = self.fixed_root {
+            return Some(entries);
         }
         let per_sector = u64::from(SECTOR) / ENTRY_SIZE as u64;
         let sectors = self.root_slots().div_ceil(per_sector).max(1);
@@ -117,7 +136,7 @@ impl FatSizePlan {
     fn clusters_at(&self, spc: u64) -> u64 {
         let cluster_bytes = spc * u64::from(SECTOR);
         let mut clusters = 0u64;
-        for &len in &self.file_lens {
+        for &len in self.file_lens.values() {
             clusters += len.div_ceil(cluster_bytes); // empty file → 0 clusters
         }
         for (path, &slots) in &self.dir_slots {
@@ -143,15 +162,21 @@ impl FsSizePlan for FatSizePlan {
 
     fn add_file(&mut self, path: &str, len: u64) {
         self.charge_parent(path);
-        self.file_lens.push(len);
+        if len != 0 {
+            self.file_lens.insert(path.to_string(), len);
+        }
+    }
+
+    fn add_hardlink(&mut self, path: &str, target: &str) {
+        // FAT has no link records. The walker creates another file.
+        self.add_file(path, self.file_lens.get(target).copied().unwrap_or(0));
     }
 
     fn add_symlink(&mut self, path: &str, target: &str) {
         // FAT has no symlinks; the populate path stores the target as a small
         // file's contents at most. Charge a parent slot + the target bytes so
         // the image always fits whether the writer stores or skips it.
-        self.charge_parent(path);
-        self.file_lens.push(target.len() as u64);
+        self.add_file(path, target.len() as u64);
     }
 
     fn add_device(&mut self, path: &str) {
@@ -210,6 +235,35 @@ impl FsSizePlan for FatSizePlan {
 mod tests {
     use super::*;
     use alloc::format;
+
+    #[test]
+    fn fixed_root_and_link_copies_affect_the_geometry() {
+        let mut plan = FatSizePlan::for_kind(FatKind::Fat12);
+        for i in 0..400 {
+            plan.add_file(&format!("/F{i}"), 0);
+        }
+        assert_eq!(plan.root_entries(), Some(416));
+        plan.add_file("/A", 400_000);
+        plan.add_hardlink("/B", "/A");
+        plan.add_hardlink("/C", "/B");
+        let mut copies = FatSizePlan::for_kind(FatKind::Fat12);
+        for i in 0..400 {
+            copies.add_file(&format!("/F{i}"), 0);
+        }
+        for name in ["/A", "/B", "/C"] {
+            copies.add_file(name, 400_000);
+        }
+        assert_eq!(plan.total_size(), copies.total_size());
+        assert!(plan.total_size() > 1_200_000);
+        let opts = super::super::FatFormatOpts {
+            kind: FatKind::Fat16,
+            root_entries: Some(1024),
+            ..Default::default()
+        };
+        let custom = FatSizePlan::for_options(&opts);
+        assert_eq!(custom.root_entries(), Some(1024));
+        assert!(custom.total_size() > FatSizePlan::for_kind(opts.kind).total_size());
+    }
 
     #[test]
     fn empty_tree_is_fat32_minimum() {

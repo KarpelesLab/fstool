@@ -5582,7 +5582,7 @@ fn create_fat(
         fstool::spec::parse_size(s)?
     } else if let Some(src) = source {
         // No --size but a source: size the image to exactly fit the content.
-        fstool::analyze::size_for_source(src, name)?.expect("fat has a content-fit size plan")
+        fstool::repack::plan_fat_volume(src, &mut fat_opts)?
     } else {
         return Err(fstool::Error::InvalidArgument(format!(
             "create: --size is required for an empty {name} image on a regular file; \
@@ -5594,8 +5594,9 @@ fn create_fat(
             "create: {name} device size doesn't fit in a u32 sector count"
         ))
     })?;
-    let mut dev = fstool::block::create_image(output, bytes, create_opts)?;
     fat_opts.total_sectors = total_sectors;
+    fstool::repack::fit_fat_root(source, &mut fat_opts)?;
+    let mut dev = fstool::block::create_image(output, bytes, create_opts)?;
     let mut fat = Fat32::format(dev.as_mut(), &fat_opts)?;
     if let Some(src) = source {
         fstool::repack::populate_fat32_from_source(dev.as_mut(), &mut fat, src)?;

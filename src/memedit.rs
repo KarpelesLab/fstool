@@ -315,7 +315,7 @@ fn format_blank(
     partition_start: u64,
 ) -> Result<AnyFs> {
     let id = canonical_fs_id(fs_type);
-    #[cfg(not(feature = "exfat"))]
+    #[cfg(not(any(feature = "fat", feature = "exfat")))]
     let _ = partition_start;
     // Every arm but F2FS's takes knobs off the bag; F2FS only consumes it.
     #[cfg_attr(
@@ -388,6 +388,7 @@ fn format_blank(
             let mut opts = FatFormatOpts {
                 kind: parse_fat_kind(&id)?,
                 total_sectors,
+                hidden_sectors: u32::try_from(partition_start / SECTOR).unwrap_or(0),
                 ..FatFormatOpts::default()
             };
             opts.apply_options(&mut bag)?;

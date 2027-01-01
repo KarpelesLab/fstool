@@ -912,66 +912,54 @@ fn build_bare_ext(fs: &FilesystemSpec, output: BuildTarget<'_>) -> Result<()> {
 
 #[cfg(all(feature = "spec", feature = "fat"))]
 fn build_bare_fat(fs: &FilesystemSpec, output: BuildTarget<'_>) -> Result<()> {
-    let lower = fs.fs_type.to_ascii_lowercase();
-    // Sizing precedence: explicit `size` → use as-is. Otherwise size
-    // from the source (directory / tar archive / image walk). Each FAT
-    // flavour has a minimum volume size the sizing helper already floors
-    // at — ~33 MiB for FAT32.
-    let bytes = match (fs.size.as_deref(), &fs.source) {
+    let mut opts = fat_format_opts(fs)?;
+    let source = fs.source.as_deref().map(source_from_spec).transpose()?;
+    let bytes = match (fs.size.as_deref(), &source) {
         (Some(s), _) => parse_size(s)?,
-        (None, Some(src)) => {
-            let source = source_from_spec(src)?;
-            crate::repack::fat_min_bytes_for_source(&source, &lower)?
-        }
+        (None, Some(src)) => crate::repack::plan_fat_volume(src, &mut opts)?,
         (None, None) => {
             return Err(crate::Error::InvalidArgument(format!(
-                "spec: {lower} needs either `size` or `source` (no streaming auto-size)"
+                "spec: {} needs either `size` or `source` (no streaming auto-size)",
+                opts.kind.as_str()
             )));
         }
     };
-    let total_sectors: u32 = (bytes / SECTOR).try_into().map_err(|_| {
+    opts.total_sectors = (bytes / SECTOR).try_into().map_err(|_| {
         crate::Error::InvalidArgument(format!(
-            "spec: {lower} image size doesn't fit in a u32 sector count"
+            "spec: {} image size doesn't fit in a u32 sector count",
+            opts.kind.as_str()
         ))
     })?;
-    let label = fat32_volume_label(fs.volume_label.as_deref());
-    let volume_id = fs.volume_id.unwrap_or(0);
     let mut dev = output.create(bytes)?;
-    format_fat_into(dev.as_mut(), fs, total_sectors, volume_id, label)?;
+    format_fat_into(dev.as_mut(), source.as_ref(), opts)?;
     dev.sync()?;
     Ok(())
 }
 
 #[cfg(all(feature = "spec", feature = "fat"))]
-fn format_fat_into(
-    dev: &mut dyn crate::block::BlockDevice,
-    fs: &FilesystemSpec,
-    total_sectors: u32,
-    volume_id: u32,
-    label: [u8; 11],
-) -> Result<()> {
-    use crate::fs::fat::Fat32;
+fn fat_format_opts(fs: &FilesystemSpec) -> Result<crate::fs::fat::FatFormatOpts> {
     let mut bag = options_bag_for(fs)?;
-    // The `type` line picks the flavour; `-O fat_type=` in `options` can
-    // still override it, and `-O root_entries=` sizes a FAT12/16 root.
     let mut opts = crate::fs::fat::FatFormatOpts {
         kind: crate::fs::fat::parse_fat_kind(&fs.fs_type)?,
-        total_sectors,
-        volume_id,
-        volume_label: label,
+        volume_id: fs.volume_id.unwrap_or(0),
+        volume_label: fat32_volume_label(bag.take_str("volume_label").as_deref()),
         ..Default::default()
     };
-    // `volume_label` is pre-loaded into the bag from the flat field and has
-    // already been applied above; drop it so `check_empty` stays quiet.
-    let _ = bag.take_str("volume_label");
     opts.apply_options(&mut bag)?;
-    // `total_sectors` is owned by the caller (device / partition size).
-    opts.total_sectors = total_sectors;
     bag.check_empty(&fs.fs_type.to_ascii_lowercase())?;
-    let mut fat = Fat32::format(dev, &opts)?;
-    if let Some(src) = &fs.source {
-        let source = source_from_spec(src)?;
-        crate::repack::populate_fat32_from_source(dev, &mut fat, &source)?;
+    Ok(opts)
+}
+
+#[cfg(all(feature = "spec", feature = "fat"))]
+fn format_fat_into(
+    dev: &mut dyn crate::block::BlockDevice,
+    source: Option<&crate::repack::Source>,
+    mut opts: crate::fs::fat::FatFormatOpts,
+) -> Result<()> {
+    crate::repack::fit_fat_root(source, &mut opts)?;
+    let mut fat = crate::fs::fat::Fat32::format(dev, &opts)?;
+    if let Some(src) = source {
+        crate::repack::populate_fat32_from_source(dev, &mut fat, src)?;
     }
     fat.flush(dev)?;
     Ok(())
@@ -1295,9 +1283,12 @@ fn build_partitioned(
                         "spec: FAT partition size doesn't fit in a u32 sector count".into(),
                     )
                 })?;
-                let label = fat32_volume_label(fs.volume_label.as_deref());
-                let volume_id = fs.volume_id.unwrap_or(0);
-                format_fat_into(&mut slice, fs, total_sectors, volume_id, label)?;
+                let mut opts = fat_format_opts(fs)?;
+                opts.total_sectors = total_sectors;
+                opts.hidden_sectors =
+                    u32::try_from(table_obj.partitions()[i].start_lba).unwrap_or(0);
+                let source = fs.source.as_deref().map(source_from_spec).transpose()?;
+                format_fat_into(&mut slice, source.as_ref(), opts)?;
             }
             #[cfg(feature = "exfat")]
             "exfat" => {

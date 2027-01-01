@@ -2593,73 +2593,50 @@ pub fn fat32_min_bytes_for_source(source: &Source) -> Result<u64> {
 /// Compute the minimum byte capacity of FAT flavour `fs_type` (`"fat12"` /
 /// `"fat16"` / `"fat32"`) needed to fit `source`. Bumps to that flavour's
 /// cluster-count minimum + rounds up to a 512-byte sector boundary.
+/// Use [`plan_fat_volume`] to retrieve the FAT12/16 root size as well.
 #[cfg(feature = "fat")]
 pub fn fat_min_bytes_for_source(source: &Source, fs_type: &str) -> Result<u64> {
-    let bytes = match source {
-        Source::HostDir(p) => sum_host_dir_bytes(p)?,
-        #[cfg(feature = "tar")]
-        Source::TarArchive {
-            path,
-            codec: Some(algo),
-        } => {
-            let spec = path.to_string_lossy().into_owned();
-            let index = build_tar_stream_index(&spec, *algo)?;
-            let (sz, _, _, _, _, _) = size_from_tar_index(&index, fs_type)?;
-            return Ok(sz);
-        }
-        #[cfg(not(feature = "tar"))]
-        Source::TarArchive { .. } => return Err(tar_feature_missing()),
-        #[cfg(feature = "tar")]
-        Source::TarArchive { path, codec: None } => {
-            let target = crate::inspect::Target::parse(&path.to_string_lossy());
-            let mut sum = 0u64;
-            crate::inspect::with_target_device_read_only(&target, |src_dev| {
-                let mut src_fs =
-                    crate::inspect::AnyFs::open_with_password(src_dev, target.password.as_deref())?;
-                sum = sum_source_file_bytes(src_dev, &mut src_fs)?;
-                Ok(())
-            })?;
-            sum
-        }
-        Source::Image(target) => {
-            let mut sum = 0u64;
-            crate::inspect::with_repack_source(target, |src_dev, _| {
-                let mut src_fs =
-                    crate::inspect::AnyFs::open_with_password(src_dev, target.password.as_deref())?;
-                sum = sum_source_file_bytes(src_dev, &mut src_fs)?;
-                Ok(())
-            })?;
-            sum
-        }
-        Source::Layered(layers) => {
-            // Sum from the in-memory model — no tempfile, no body reads.
-            let model = crate::merge::MergeModel::build(layers)?;
-            // block_size doesn't affect the byte total; pass a sentinel.
-            model.analysis(1024).total_file_bytes
-        }
+    let mut opts = crate::fs::fat::FatFormatOpts {
+        kind: crate::fs::fat::parse_fat_kind(fs_type)?,
+        ..Default::default()
     };
-    let needed = bytes
-        .saturating_mul(2)
-        .max(crate::fs::fat::min_volume_bytes(fs_type));
-    Ok(needed.div_ceil(512) * 512)
+    plan_fat_volume(source, &mut opts)
 }
 
+/// Size a FAT filesystem from source metadata. For FAT12/16 the root
+/// directory lives in a fixed region. Record the planned size in the
+/// formatter options as well as accounting for it in the returned bytes.
+/// An explicit `root_entries` takes precedence.
 #[cfg(feature = "fat")]
-fn sum_host_dir_bytes(root: &Path) -> Result<u64> {
-    let mut total = 0u64;
-    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            let meta = entry.metadata()?;
-            if meta.is_dir() {
-                stack.push(entry.path());
-            } else if meta.is_file() {
-                total = total.saturating_add(meta.len());
-            }
+pub fn plan_fat_volume(source: &Source, opts: &mut crate::fs::fat::FatFormatOpts) -> Result<u64> {
+    let mut plan = crate::fs::fat::FatSizePlan::for_options(opts);
+    let bytes = crate::analyze::plan_size(source, &mut plan)?;
+    opts.root_entries = plan.root_entries();
+    Ok(bytes)
+}
+
+/// Calculate the fixed root size even when capacity is specified. FAT32
+/// and callers with an explicit root size need no extra metadata pass.
+#[cfg(feature = "fat")]
+pub fn fit_fat_root(
+    source: Option<&Source>,
+    opts: &mut crate::fs::fat::FatFormatOpts,
+) -> Result<()> {
+    if opts.kind != crate::fs::fat::FatKind::Fat32
+        && opts.root_entries.is_none()
+        && let Some(src) = source
+    {
+        plan_fat_volume(src, opts)?;
+        // Keep the formatter's conventional default if it already fits.
+        if opts.root_entries
+            <= Some(crate::fs::fat::Fat32::default_root_entries(
+                opts.total_sectors,
+            ))
+        {
+            opts.root_entries = None;
         }
     }
-    Ok(total)
+    Ok(())
 }
 
 /// Drive a BuildPlan from any source filesystem through the
@@ -2808,66 +2785,13 @@ pub(crate) fn tar_output_codec(path: &std::path::Path) -> Option<crate::compress
 /// tar source. Bodies are NOT consumed: the underlying reader skips
 /// past each body's bytes during `next_entry`, so the only buffered
 /// data is the per-entry metadata.
-#[cfg(all(feature = "tar", any(feature = "ext", feature = "fat")))]
+#[cfg(all(feature = "tar", feature = "ext"))]
 pub(crate) fn build_tar_stream_index(
     src: &str,
     algo: crate::compression::Algo,
 ) -> crate::Result<crate::fs::tar::TarStreamIndex> {
     let reader = open_tar_stream_reader(src, Some(algo))?;
     crate::fs::tar::TarStreamIndex::build_from(reader)
-}
-
-/// Aggregate the size-relevant counters from a built [`TarStreamIndex`]
-/// and return `(size_estimate, files, dirs, symlinks, devices, bytes)`.
-/// `target_lower` tunes the size estimate per destination FS.
-#[cfg(all(feature = "tar", feature = "fat"))]
-pub(crate) fn size_from_tar_index(
-    index: &crate::fs::tar::TarStreamIndex,
-    target_lower: &str,
-) -> crate::Result<(u64, u64, u64, u64, u64, u64)> {
-    use crate::fs::tar::EntryKind as TarKind;
-    let mut files = 0u64;
-    let mut dirs = 0u64;
-    let mut symlinks = 0u64;
-    let mut devices = 0u64;
-    let mut bytes = 0u64;
-    let mut entries_seen: u64 = 0;
-    for ix in index.entries() {
-        check_entry_budget(&mut entries_seen)?;
-        match ix.entry.kind {
-            TarKind::Regular => {
-                files += 1;
-                bytes += ix.entry.size;
-            }
-            TarKind::HardLink => {
-                files += 1;
-                bytes += ix.entry.size;
-            }
-            TarKind::Dir => dirs += 1,
-            TarKind::Symlink => symlinks += 1,
-            TarKind::CharDev | TarKind::BlockDev | TarKind::Fifo => devices += 1,
-        }
-    }
-    let size_estimate = match target_lower {
-        "ext2" | "ext3" | "ext4" => {
-            // Conservative ext sizing: file bytes + dir/inode overhead.
-            // We give 4 KiB per inode + 1 MiB structural pad; min 8 MiB.
-            let inodes = files + dirs + symlinks + devices + 16;
-            let raw = bytes + inodes * 4096 + 1024 * 1024;
-            raw.max(8 * 1024 * 1024).div_ceil(4096) * 4096
-        }
-        "fat12" | "fat16" | "fat32" | "vfat" => {
-            // Each FAT flavour has a floor cluster count; budget 1 KiB per
-            // cluster for it. Double the byte total to leave room for
-            // cluster fragmentation + FAT tables + dir entries.
-            let needed = bytes
-                .saturating_mul(2)
-                .max(crate::fs::fat::min_volume_bytes(target_lower));
-            needed.div_ceil(512) * 512
-        }
-        _ => bytes + 16 * 1024 * 1024,
-    };
-    Ok((size_estimate, files, dirs, symlinks, devices, bytes))
 }
 
 /// Open a (possibly codec-wrapped) tar archive as a streaming reader.
@@ -2926,18 +2850,6 @@ pub(crate) fn join_fs_path(parent: &str, leaf: &str) -> String {
     } else {
         format!("{parent}/{leaf}")
     }
-}
-
-// ─── shrink sizing ───────────────────────────────────────────────────────
-
-/// Sum the size of every regular file in the source filesystem — used
-/// by FAT32 shrink sizing.
-#[cfg(feature = "fat")]
-pub(crate) fn sum_source_file_bytes(
-    src_dev: &mut dyn crate::block::BlockDevice,
-    src_fs: &mut crate::inspect::AnyFs,
-) -> crate::Result<u64> {
-    src_fs.total_file_bytes(src_dev)
 }
 
 #[cfg(test)]

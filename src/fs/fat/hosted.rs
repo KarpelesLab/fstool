@@ -91,6 +91,9 @@ pub struct FatFormatOpts {
     pub kind: FatKind,
     /// Total volume size in 512-byte sectors.
     pub total_sectors: u32,
+    /// Parent disk offset in 512-byte sectors (BPB_HiddSec). Use zero
+    /// for bare volumes or offsets outside the 32-bit field.
+    pub hidden_sectors: u32,
     /// Volume ID (serial number).
     pub volume_id: u32,
     /// Volume label — up to 11 bytes, space-padded.
@@ -106,6 +109,7 @@ impl Default for FatFormatOpts {
         Self {
             kind: FatKind::Fat32,
             total_sectors: 0,
+            hidden_sectors: 0,
             volume_id: 0,
             volume_label: *b"NO NAME    ",
             root_entries: None,
@@ -565,6 +569,7 @@ impl Fat32 {
         boot.fat_size = geom.fat_size;
         boot.reserved_sector_count = geom.reserved;
         boot.root_entry_count = geom.root_entries;
+        boot.hidden_sectors = opts.hidden_sectors;
         boot.volume_id = opts.volume_id;
         boot.volume_label = opts.volume_label;
 

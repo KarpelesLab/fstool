@@ -32,7 +32,7 @@ fstool repack base.tar patch.tar flat.tar        # OCI-style layer merge with .w
 
 fstool also ships as a static, client-side web app. It builds images as well
 as reads them: format a blank filesystem (ext2/3/4, FAT12/16/32, exFAT, NTFS,
-XFS, HFS+, HFS, AFFS, F2FS, littlefs, GRF), or lay out an MBR/GPT disk with a
+XFS, APFS, HFS+, HFS, AFFS, F2FS, littlefs, GRF, UDF), or lay out an MBR/GPT disk with a
 filesystem per partition, add files, and download the image — then keep
 editing and download again. Or upload any archive or disk
 image, browse what's inside, extract individual files, and convert the whole
@@ -86,7 +86,7 @@ CLI.
 | ext4       | ✅    | ✅     | ✅              | extents (read + write: any depth), FILETYPE, `metadata_csum`, xattrs, JBD2; images that **grow on demand** (`-O autogrow=true`) and an **external journal** file (`-O external_journal=true`) — see [Growing ext images](#growing-ext-images-autogrow) |
 | [EROFS](docs/erofs.md) | ✅ | — | — | Single-device, uncompressed flat and inline data |
 | [Btrfs](docs/btrfs.md) | ✅ | — | — | Top-level filesystem on one device, uncompressed files |
-| FAT12/16/32 | ✅    | ✅     | ✅              | one backend for all three widths; the flavour follows the data-cluster count, not the `fs_type` string. VFAT LFN entries, 8.3 short-name aliases. FAT12/16 use the fixed root region (sized by `-O root_entries=`, default 224 on floppy-sized media / 512 otherwise) and so cannot grow the root; validated against `fsck.vfat` + `mtools` both ways |
+| FAT12/16/32 | ✅    | ✅     | ✅              | one backend for all three widths; the flavour follows the data-cluster count, not the `fs_type` string. VFAT LFN entries, 8.3 short-name aliases. FAT12/16 have fixed roots. Populated builds size the root from the input, including long names. Blank images default to 224 entries on floppy-sized media or 512 otherwise. Override with `-O root_entries=` in multiples of 16; validated against `fsck.vfat` + `mtools` both ways |
 | exFAT      | ✅    | ✅     | ✅              | format + create + remove + flush + `open_file_rw`                                                                  |
 | tar        | ✅    | ✅     | —              | ustar + PAX, `SCHILY.xattr.*` for xattrs; streaming-only                                                           |
 | XFS        | ✅    | ✅     | ✅              | shortform + block / leaf / node + multi-level B-tree dirs + BMBT; leaf-form xattrs; real XLOG transactions (Path A); passes `xfs_repair -n` single + multi-AG |
@@ -679,7 +679,8 @@ volume_label = "Work"
 ```
 
 Both formats also work in a bare `[filesystem]` table. exFAT records
-the partition offset in logical sectors in both boot regions. APFS uses
+the partition offset in logical sectors in both boot regions. FAT records
+the offset in the 32-bit hidden-sector field when it fits. APFS uses
 the whole number of blocks that fit unless you specify `total_blocks`
 in the options table.
 
