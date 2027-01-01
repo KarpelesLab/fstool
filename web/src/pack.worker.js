@@ -1,12 +1,12 @@
 // One job per worker. Terminating a long repack does not affect Inspect
 // or an open disk workspace, and releases the codec's Wasm heap.
-import { filePartitions, packFiles } from './wasm/fstool.js'
 import { FileIO, MemoryOutput } from './file-io.js'
 
 self.onmessage = async ({ data: { files, job, handle } }) => {
   let access
   let io
   try {
+    const { filePartitions, packFiles } = await import('./wasm/fstool.js')
     if (!job) {
       const parts = filePartitions(new FileIO(files), files[0].size)
       self.postMessage({ result: JSON.parse(parts) })

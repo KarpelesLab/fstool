@@ -1,17 +1,9 @@
 // Web Worker: owns the WebAssembly module, the currently-open image, and
 // the authoring workspace, so heavy inspect/convert/format work never
 // blocks the UI thread.
-//
-// The wasm-bindgen `bundler` target initialises the module on import (a
-// top-level await handled by vite-plugin-top-level-await), so by the time
-// `onmessage` is registered below the wasm is ready — no explicit init gate.
-import {
-  probe,
-  supported_targets,
-  creatable_filesystems,
-  Image,
-  Workspace,
-} from './wasm/fstool.js'
+// Register the listener synchronously. A static import with top-level
+// await can drop messages posted while the production bundle loads Wasm.
+let bindings
 
 let rawBytes = null // the uploaded file, kept for (re-)open
 let img = null // the currently-open Image handle (inspect mode)
@@ -52,7 +44,7 @@ function requireWorkspace() {
 // Latch it so the UI is told to reload instead of retrying into a corpse.
 let crashed = false
 
-self.onmessage = (e) => {
+self.onmessage = async (e) => {
   const { id, cmd, args } = e.data
   if (crashed) {
     self.postMessage({
@@ -63,6 +55,8 @@ self.onmessage = (e) => {
     return
   }
   try {
+    const { probe, supported_targets, creatable_filesystems, Image, Workspace } =
+      await (bindings ??= import('./wasm/fstool.js'))
     let result
     let transfer = []
 

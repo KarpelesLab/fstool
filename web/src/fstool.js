@@ -174,7 +174,7 @@ export function parseSize(text) {
 }
 
 export function download(bytes, filename) {
-  const blob = new Blob([bytes], { type: 'application/octet-stream' })
+  const blob = bytes instanceof Blob ? bytes : new Blob([bytes], { type: 'application/octet-stream' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url

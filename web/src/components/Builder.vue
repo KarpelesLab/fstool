@@ -20,6 +20,7 @@ const fsTypes = ref([])
 const info = ref(null) // WorkspaceInfo from Rust, or null before creation
 const busy = ref('')
 const error = ref('')
+defineExpose({ info, busy })
 
 // Creation form ------------------------------------------------------------
 const kindChoice = ref('fs') // 'fs' | 'disk'
@@ -285,29 +286,28 @@ async function startOver() {
 </script>
 
 <template>
-  <section class="workspace">
+  <section class="workspace builder" :aria-busy="!!busy">
+    <div :inert="!!busy">
     <!-- Creation form, shown until a workspace exists -->
-    <div v-if="!info" class="panel">
+    <div v-if="!info" class="panel build-form">
       <div class="panel-head">
-        <span>New image</span>
+        <span>New disk image</span>
         <button class="ghost-btn" type="button" @click="emit('close')">Cancel</button>
       </div>
 
-      <div class="build-tabs" role="tablist">
+      <div class="build-tabs" role="group" aria-label="Disk layout">
         <button
           type="button"
-          role="tab"
           :class="{ on: kindChoice === 'fs' }"
-          :aria-selected="kindChoice === 'fs'"
+          :aria-pressed="kindChoice === 'fs'"
           @click="kindChoice = 'fs'"
         >
           Blank filesystem
         </button>
         <button
           type="button"
-          role="tab"
           :class="{ on: kindChoice === 'disk' }"
-          :aria-selected="kindChoice === 'disk'"
+          :aria-pressed="kindChoice === 'disk'"
           @click="kindChoice = 'disk'"
         >
           Partitioned disk
@@ -334,7 +334,7 @@ async function startOver() {
         <p class="form-hint">
           Minimum {{ humanSize(selected?.min_size ?? 0) }}.
           <template v-if="selected?.options">
-            Knobs: <code>{{ selected.options }}</code> as <code>key=val,key=val</code>.
+            Set <code>{{ selected.options }}</code> using <code>key=value</code> pairs.
           </template>
         </p>
 
@@ -369,7 +369,7 @@ async function startOver() {
       <div class="panel meta-panel">
         <div class="file-line">
           <span class="file-name">
-            {{ isDisk ? info.table.toUpperCase() + ' disk' : 'Bare ' + (info.open_fs || '') }}
+            {{ (adopt && adoptName) || (isDisk ? info.table.toUpperCase() + ' disk' : info.open_fs + ' image') }}
           </span>
           <span class="file-size">{{ humanSize(info.size) }}</span>
           <button class="ghost-btn" type="button" @click="startOver">Start over</button>
@@ -387,7 +387,7 @@ async function startOver() {
       </div>
 
       <!-- Partition list + add form -->
-      <div v-if="isDisk" class="panel">
+      <div v-if="isDisk" class="panel partitions">
         <div class="panel-head"><span>Partitions</span></div>
         <table class="part-table">
           <thead>
@@ -561,6 +561,7 @@ async function startOver() {
       </div>
     </template>
 
+    </div>
     <section v-if="busy" class="status">
       <span class="spinner" aria-hidden="true"></span>
       <span>{{ busy }}</span>

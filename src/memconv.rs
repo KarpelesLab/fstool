@@ -2,7 +2,7 @@
 //!
 //! Everything here operates on `Vec<u8>` and [`MemoryBackend`] rather than
 //! host paths, so it works where there is no filesystem at all. That is what
-//! powers the browser/WebAssembly build (`crates/fstool-wasm`): an uploaded
+//! powers the browser inspector (see `src/wasm.rs`): an uploaded
 //! file is probed, browsed, individual files extracted, and the whole thing
 //! converted to another format entirely in RAM, then handed back for
 //! download.

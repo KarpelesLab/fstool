@@ -128,6 +128,13 @@ pub(crate) fn write_streaming(
         walk(&mut crate::repack::FsSink::new(fs.as_mut(), dst).lossy())?;
         fs.flush(dst)?;
         let size = fs.image_len().unwrap_or_else(|| dst.total_size());
+        // isoinfo scans sectors 16 through 47 even when the descriptor
+        // terminator and all file data fit in a much smaller image.
+        let size = if matches!(target, "iso" | "iso9660") {
+            size.max(48 * 2048)
+        } else {
+            size
+        };
         dst.grow_to(size)?;
         Ok(size)
     }
@@ -171,6 +178,9 @@ mod tests {
             })
             .unwrap_or_else(|e| panic!("{}: {e}", t.id));
             assert_eq!(size, dst.total_size(), "{}", t.id);
+            if t.id == "iso" {
+                assert!(size >= 48 * 2048);
+            }
             let mut out =
                 MemImage::open(dst.into_bytes()).unwrap_or_else(|e| panic!("{}: {e}", t.id));
             assert_eq!(

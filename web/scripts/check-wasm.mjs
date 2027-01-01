@@ -11,10 +11,10 @@ globalThis.self = {
 await import('../src/fstool.worker.js')
 
 let seq = 0
-function call(cmd, args = {}) {
+async function call(cmd, args = {}) {
   response = undefined
   const id = ++seq
-  self.onmessage({ data: { id, cmd, args } })
+  await self.onmessage({ data: { id, cmd, args } })
   assert.equal(response?.id, id, cmd)
   if (!response.ok) throw new Error(response.error)
   return response.result
@@ -23,39 +23,39 @@ function call(cmd, args = {}) {
 const size = 8 << 20
 const path = '/example'
 const bytes = new TextEncoder().encode('from the worker')
-assert.equal(call('newFilesystem', { fsType: 'ext4', size }).size, size)
-call('wsAddFile', { path, bytes: bytes.buffer })
-assert.throws(() => call('wsAddFile', { path, bytes: new Uint8Array(size * 2).fill(0xa5).buffer }))
-assert.deepEqual(call('wsRead', { path }), bytes)
-const image = call('wsExport')
+assert.equal((await call('newFilesystem', { fsType: 'ext4', size })).size, size)
+await call('wsAddFile', { path, bytes: bytes.buffer })
+await assert.rejects(call('wsAddFile', { path, bytes: new Uint8Array(size * 2).fill(0xa5).buffer }))
+assert.deepEqual(await call('wsRead', { path }), bytes)
+const image = await call('wsExport')
 assert.equal(image.length, size)
-call('wsClose')
-call('load', { buffer: image.buffer })
-call('open')
-assert.deepEqual(call('read', { path }), bytes)
-const tar = call('convert', { target: 'tar' })
-call('load', { buffer: tar.buffer })
-assert.equal(call('open').kind, 'tar')
-assert.deepEqual(call('read', { path }), bytes)
-call('unload')
-assert.throws(() => call('open'), /no file loaded/)
+await call('wsClose')
+await call('load', { buffer: image.buffer })
+await call('open')
+assert.deepEqual(await call('read', { path }), bytes)
+const tar = await call('convert', { target: 'tar' })
+await call('load', { buffer: tar.buffer })
+assert.equal((await call('open')).kind, 'tar')
+assert.deepEqual(await call('read', { path }), bytes)
+await call('unload')
+await assert.rejects(call('open'), /no file loaded/)
 console.log('Wasm worker round trip passed')
 
-call('newDisk', { size: 16 << 20, table: 'gpt' })
-const { index, info } = call('addPartition', { kind: 'apfs', fsType: 'apfs', name: 'Work' })
+await call('newDisk', { size: 16 << 20, table: 'gpt' })
+const { index, info } = await call('addPartition', { kind: 'apfs', fsType: 'apfs', name: 'Work' })
 assert.equal(index, 1)
 assert.equal(info.open_editable, true)
-call('wsAddFile', { path, bytes: bytes.buffer })
-const disk = call('wsExport')
-call('wsClose')
-call('load', { buffer: disk.buffer })
-call('editLoaded')
-call('openPartition', { index })
-assert.deepEqual(call('wsRead', { path }), bytes)
-call('wsAddFile', { path, bytes: new Uint8Array([1, 2]).buffer })
-assert.deepEqual(call('wsRead', { path }), new Uint8Array([1, 2]))
-call('wsClose')
-call('unload')
+await call('wsAddFile', { path, bytes: bytes.buffer })
+const disk = await call('wsExport')
+await call('wsClose')
+await call('load', { buffer: disk.buffer })
+await call('editLoaded')
+await call('openPartition', { index })
+assert.deepEqual(await call('wsRead', { path }), bytes)
+await call('wsAddFile', { path, bytes: new Uint8Array([1, 2]).buffer })
+assert.deepEqual(await call('wsRead', { path }), new Uint8Array([1, 2]))
+await call('wsClose')
+await call('unload')
 console.log('Wasm APFS partition round trip passed')
 
 // The file worker receives File objects, never their full byte arrays.
@@ -67,7 +67,7 @@ function input(data) {
   return {
     size: data.length,
     slice(start, end) {
-      assert.ok(end - start <= 1024 * 1024)
+      assert.ok(end - start <= 4 * 1024 * 1024)
       return data.slice(start, end).buffer
     },
   }
@@ -81,22 +81,22 @@ async function pack(files, job) {
 const single = [{ path, size: bytes.length }]
 const entries = [{ path: '/dir' }, { path: '/dir/data.txt', size: bytes.length }, { path: '/empty', size: 0 }]
 const staged = [null, input(bytes), input(new Uint8Array())]
-for (const { id: target } of call('targets').filter((t) => t.streaming)) {
+for (const { id: target } of (await call('targets')).filter((t) => t.streaming)) {
   const flat = target === 'ar'
   const out = flat
     ? await pack([input(bytes)], { target, entries: single })
     : await pack(staged, { target, entries })
-  call('load', { buffer: out.buffer })
-  call('open')
-  assert.deepEqual(call('read', { path: flat ? path : '/dir/data.txt' }), bytes, target)
-  call('unload')
+  await call('load', { buffer: out.buffer })
+  await call('open')
+  assert.deepEqual(await call('read', { path: flat ? path : '/dir/data.txt' }), bytes, target)
+  await call('unload')
 }
 for (const target of ['iso', 'zip']) {
   const out = await pack([], { target, entries: [] })
-  call('load', { buffer: out.buffer })
-  call('open')
-  assert.deepEqual(call('list', { path: '/' }).filter((e) => !['.', '..'].includes(e.name)), [])
-  call('unload')
+  await call('load', { buffer: out.buffer })
+  await call('open')
+  assert.deepEqual((await call('list', { path: '/' })).filter((e) => !['.', '..'].includes(e.name)), [])
+  await call('unload')
 }
 
 const zip = await pack(staged, { target: 'zip', storeZip: true, entries })
@@ -105,18 +105,18 @@ const iso = await pack([input(zip)], { target: 'iso', volumeId: 'EXAMPLE', sourc
 assert.equal(new TextDecoder().decode(iso.subarray(32808, 32815)), 'EXAMPLE')
 for (const data of [iso, await pack(staged, { target: 'tar.gz', entries })]) {
   const out = await pack([input(data)], { target: 'zip', sourceSize: data.length })
-  call('load', { buffer: out.buffer })
-  call('open')
-  assert.deepEqual(call('read', { path: '/dir/data.txt' }), bytes)
-  call('unload')
+  await call('load', { buffer: out.buffer })
+  await call('open')
+  assert.deepEqual(await call('read', { path: '/dir/data.txt' }), bytes)
+  await call('unload')
 }
 const parts = JSON.parse(filePartitions(new FileIO([input(disk)], null, null, reader), disk.length))
 assert.equal(parts[0].index, 1)
 const partition = await pack([input(disk)], { target: 'tar', sourceSize: disk.length, partition: 1 })
-call('load', { buffer: partition.buffer })
-call('open')
-assert.deepEqual(call('read', { path }), bytes)
-call('unload')
+await call('load', { buffer: partition.buffer })
+await call('open')
+assert.deepEqual(await call('read', { path }), bytes)
+await call('unload')
 await assert.rejects(pack([input(disk)], { target: 'zip', sourceSize: disk.length }), /partition/)
 await assert.rejects(pack([input(bytes)], { target: 'zip', entries: [{ path, size: 99 }] }), /Short read/)
 await assert.rejects(pack([null], { target: 'iso', entries: [{ path, size: 2 ** 32 }] }), /UDF/)

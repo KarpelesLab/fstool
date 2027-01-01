@@ -10,7 +10,7 @@ use crate::block::BlockDevice;
 use crate::inspect::{self, AnyFs};
 use crate::memconv::{StreamOptions, write_streaming};
 use crate::repack::{self, RepackMeta, RepackSink};
-use crate::{Error, Result};
+use crate::{Error, Result as FsResult};
 
 #[wasm_bindgen]
 extern "C" {
@@ -18,16 +18,11 @@ extern "C" {
     pub type BrowserIo;
 
     #[wasm_bindgen(method, catch, js_name = readAt)]
-    fn read_at_js(
-        io: &BrowserIo,
-        index: i32,
-        offset: f64,
-        buf: &mut [u8],
-    ) -> std::result::Result<(), JsValue>;
+    fn read_at_js(io: &BrowserIo, index: i32, offset: f64, buf: &mut [u8]) -> Result<(), JsValue>;
     #[wasm_bindgen(method, catch, js_name = writeAt)]
-    fn write_at_js(io: &BrowserIo, offset: f64, buf: &[u8]) -> std::result::Result<(), JsValue>;
+    fn write_at_js(io: &BrowserIo, offset: f64, buf: &[u8]) -> Result<(), JsValue>;
     #[wasm_bindgen(method, catch, js_name = resize)]
-    fn resize_js(io: &BrowserIo, size: f64) -> std::result::Result<(), JsValue>;
+    fn resize_js(io: &BrowserIo, size: f64) -> Result<(), JsValue>;
 }
 
 const OUTPUT: i32 = -1;
@@ -121,13 +116,13 @@ impl BlockDevice for Device {
     fn total_size(&self) -> u64 {
         self.size
     }
-    fn sync(&mut self) -> Result<()> {
+    fn sync(&mut self) -> FsResult<()> {
         Ok(())
     }
     fn can_grow(&self) -> bool {
         self.index == OUTPUT
     }
-    fn grow_to(&mut self, size: u64) -> Result<()> {
+    fn grow_to(&mut self, size: u64) -> FsResult<()> {
         if size > self.size {
             if !self.can_grow() {
                 return Err(Error::Unsupported("read-only source".into()));
@@ -138,7 +133,7 @@ impl BlockDevice for Device {
         }
         Ok(())
     }
-    fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> FsResult<()> {
         self.seek(SeekFrom::Start(offset))?;
         self.write_all(buf)?;
         Ok(())
@@ -147,7 +142,7 @@ impl BlockDevice for Device {
 
 /// Inspect the partition table without indexing or expanding an archive.
 #[wasm_bindgen(js_name = filePartitions)]
-pub fn file_partitions(io: &BrowserIo, size: f64) -> std::result::Result<String, JsValue> {
+pub fn file_partitions(io: &BrowserIo, size: f64) -> Result<String, JsValue> {
     let mut dev = Device::new(io, 0, size_arg(size)?);
     let Some(table) = inspect::detect_partition_table(&mut dev).map_err(to_js)? else {
         return Ok("[]".into());
@@ -179,7 +174,7 @@ struct Entry {
     mtime: u32,
 }
 
-fn walk_files(io: &BrowserIo, entries: Vec<Entry>, sink: &mut dyn RepackSink) -> Result<()> {
+fn walk_files(io: &BrowserIo, entries: Vec<Entry>, sink: &mut dyn RepackSink) -> FsResult<()> {
     for (index, entry) in entries.into_iter().enumerate() {
         let meta = RepackMeta {
             mode: if entry.size.is_some() { 0o644 } else { 0o755 },
@@ -197,7 +192,7 @@ fn walk_files(io: &BrowserIo, entries: Vec<Entry>, sink: &mut dyn RepackSink) ->
     Ok(())
 }
 
-fn walk_image(dev: &mut dyn BlockDevice, sink: &mut dyn RepackSink) -> Result<()> {
+fn walk_image(dev: &mut dyn BlockDevice, sink: &mut dyn RepackSink) -> FsResult<()> {
     #[cfg(feature = "tar")]
     {
         use crate::compression;
@@ -249,7 +244,7 @@ struct Job {
 }
 
 #[wasm_bindgen(js_name = packFiles)]
-pub fn pack_files(io: &BrowserIo, job: &str) -> std::result::Result<f64, JsValue> {
+pub fn pack_files(io: &BrowserIo, job: &str) -> Result<f64, JsValue> {
     let job: Job = serde_json::from_str(job).map_err(to_js)?;
     let opts = StreamOptions {
         volume_id: job.volume_id,

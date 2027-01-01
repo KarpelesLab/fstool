@@ -1,7 +1,8 @@
 // Synchronous operations for the dedicated worker. Never retain a view of
 // Wasm memory: the next allocation may invalidate it.
-const WINDOW = 1024 * 1024
-export const MEMORY_LIMIT = 256 * WINDOW
+const PAGE = 1024 * 1024
+const READ_AHEAD = 4 * PAGE
+export const MEMORY_LIMIT = 256 * PAGE
 
 // A bounded fallback for browsers without a private file system. Pages
 // allow random writes (ISO descriptors, ZIP headers) without reallocating
@@ -13,16 +14,16 @@ export class MemoryOutput {
     if (size > MEMORY_LIMIT) {
       throw new Error('Output exceeds 256 MiB. Use a browser with local file storage or the fstool CLI.')
     }
-    while (this.pages.length * WINDOW < size) this.pages.push(new Uint8Array(WINDOW))
+    while (this.pages.length * PAGE < size) this.pages.push(new Uint8Array(PAGE))
   }
 
   copy(buf, at, write) {
     this.truncate(at + buf.length)
     let done = 0
     while (done < buf.length) {
-      const page = this.pages[Math.floor(at / WINDOW)]
-      const offset = at % WINDOW
-      const n = Math.min(WINDOW - offset, buf.length - done)
+      const page = this.pages[Math.floor(at / PAGE)]
+      const offset = at % PAGE
+      const n = Math.min(PAGE - offset, buf.length - done)
       if (write) page.set(buf.subarray(done, done + n), offset)
       else buf.set(page.subarray(offset, offset + n), done)
       at += n
@@ -73,7 +74,7 @@ export class FileIO {
         // Amortize FileReaderSync overhead on sequential reads. Random
         // access into a large image starts with a smaller read-ahead.
         const sequential = index === this.index && at === this.start + this.window.length
-        const end = at + Math.max(buf.length, sequential ? WINDOW : 65536)
+        const end = at + Math.max(buf.length, sequential ? READ_AHEAD : 65536)
         this.window = new Uint8Array(this.reader.readAsArrayBuffer(file.slice(at, end)))
         this.index = index
         this.start = at
