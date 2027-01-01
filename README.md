@@ -180,7 +180,7 @@ through xattrs under `user.ntfs.*` and `system.ntfs_security`.
 | `resize-fs`   | Grow or shrink an ext or HFS+ / HFSX filesystem — and with `IMG:N` its GPT / MBR / APM partition, keeping neighbours and GUIDs. Preview with `--dry-run`. Use [`--relocate`](docs/ext-resize.md) to move eligible ext4 data. |
 | `repack`      | Walk one or more source FSes, merge bottom→top with whiteouts, rebuild into a fresh image. Use `-O autogrow=true` for growing ext2 or ext4 destinations. |
 | `mount`       | Mount an image at a host directory through FUSE (`fuse` feature). An ext4 image without a journal of its own journals its metadata into `IMAGE.journal` while mounted and is settled on unmount (`--ext-journal` does this for ext2 too, `--no-journal` turns it off); `df` on a growing ext image counts the host's free space. |
-| `dd`          | Resilient raw block copy (file/device → file/device), `ddrescue`-style: reads in 1 MiB blocks that halve on error down to the source sector and skip unreadable spots. Threaded reader/writer pipeline with a live progress bar (%, ETA, separate read/write speed, buffer occupancy, current block, bytes skipped). Ctrl-C cancels cleanly. |
+| `dd`          | Resilient raw block copy (file/device → file/device), `ddrescue`-style: reads in 1 MiB blocks that halve on error down to the source sector and skip unreadable spots. A partial copy exits with status 3. See [Copying from damaged media](#copying-from-damaged-media). |
 
 Use `--password` / `--password-file` to open encrypted images and
 `--encrypt` to create one. The `snapshot` command works on whole,
@@ -247,6 +247,32 @@ fstool create -t 7z ./armbins -o bins.7z --password-file key.txt -O filter=arm
 Each backend's `apply_options` validates keys; unknown keys are rejected
 with a clear error citing the FS type. The same options are available
 through the TOML spec — see "[filesystem.options]" below.
+
+## Copying from damaged media
+
+`fstool dd SRC DST` copies raw bytes. A qcow2 file stays qcow2.
+On a read error, fstool halves the request down to the minimum block
+size (normally 512 bytes), skips unreadable blocks and continues.
+Adjacent skipped blocks count as a single bad range.
+
+```sh
+fstool dd source.img recovered.img --block-size 1MiB --min-block-size 512
+# Try another pass without discarding bytes recovered on the first one
+fstool dd source.img recovered.img --force --preserve-unreadable
+```
+
+| Destination | Bytes at unreadable source offsets |
+| --- | --- |
+| New file | Zero |
+| Existing file with `--force` | Zero. This truncates the old file before copying. |
+| Existing file with `--force --preserve-unreadable` | Unchanged. The file must be the same length as the source. |
+| Block device with `--force` | Unchanged. The device must be at least as large as the source. |
+
+Every successful read replaces the corresponding destination bytes,
+including zeros. Check the final summary on stderr. Exit status 0 means
+a complete copy, 3 means unreadable bytes remain, 130 means interrupted
+and 1 means a copy or setup error. An interrupted copy can leave an
+unprocessed tail. `--no-progress` hides the live display only.
 
 ## Partitions, block devices, qcow2, LUKS
 

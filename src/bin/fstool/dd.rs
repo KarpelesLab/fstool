@@ -10,7 +10,8 @@
 //! - **Error resilience.** Reads start at the largest block (default 1 MiB)
 //!   and, on a read error, the block is halved and retried at the same offset
 //!   down to the source's smallest sector. A smallest-block read that still
-//!   fails is *skipped* (left sparse on the destination) and recorded — the
+//!   fails is *skipped* and recorded. The destination holds a hole in a
+//!   fresh file, or its previous bytes when writing in place. The
 //!   copy continues instead of aborting. This is the `ddrescue` model.
 //! - **Live feedback.** A reader thread and a writer thread are joined by a
 //!   bounded buffer pool, so the progress line can show separate read/write
@@ -23,6 +24,7 @@
 
 use std::io::IsTerminal;
 use std::path::Path;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -43,6 +45,7 @@ pub struct DdArgs<'a> {
     pub min_block_size: Option<&'a str>,
     pub queue: usize,
     pub force: bool,
+    pub preserve_unreadable: bool,
     pub no_progress: bool,
 }
 
@@ -57,7 +60,7 @@ struct Job {
 struct Shared {
     /// Bytes of the source consumed so far (good + skipped).
     read_pos: AtomicU64,
-    /// Bytes actually written to the destination.
+    /// Good bytes transferred, including sparse zero runs.
     written: AtomicU64,
     /// Bytes skipped because they were unreadable.
     bad_bytes: AtomicU64,
@@ -99,7 +102,9 @@ fn adaptive_read(
                 if try_len <= min_block {
                     return ReadOutcome::Bad(try_len);
                 }
-                try_len = (try_len / 2).max(min_block);
+                // Keep subsequent offsets sector-aligned even for a
+                // short, non-power-of-two final read.
+                try_len = (try_len / 2 / min_block).max(1) * min_block;
                 cur_block.store(try_len as u64, Ordering::Relaxed);
             }
         }
@@ -121,6 +126,8 @@ fn reader(
 ) -> Result<()> {
     let mut pos = 0u64;
     let mut spare: Option<Vec<u8>> = None;
+    let mut window = max_block;
+    let mut skipping = false;
     while pos < total {
         if interrupted() {
             break;
@@ -133,17 +140,19 @@ fn reader(
             },
         };
         sh.cur_block
-            .store((max_block as u64).min(total - pos), Ordering::Relaxed);
+            .store((window as u64).min(total - pos), Ordering::Relaxed);
         match adaptive_read(
             src.as_mut(),
             pos,
             total,
-            max_block,
+            window,
             min_block,
             &mut buf,
             &sh.cur_block,
         ) {
             ReadOutcome::Good(n) => {
+                skipping = false;
+                window = n.saturating_mul(2).min(max_block);
                 let offset = pos;
                 pos += n as u64;
                 sh.read_pos.store(pos, Ordering::Relaxed);
@@ -157,12 +166,25 @@ fn reader(
                 pos += n as u64;
                 sh.read_pos.store(pos, Ordering::Relaxed);
                 sh.bad_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                sh.bad_ranges.fetch_add(1, Ordering::Relaxed);
+                if !skipping {
+                    sh.bad_ranges.fetch_add(1, Ordering::Relaxed);
+                }
+                skipping = true;
+                // Avoid restarting the full sequence of reads on every
+                // sector of a long damaged run. Ramp up again on success.
+                window = min_block;
                 spare = Some(buf); // reuse this buffer next iteration
             }
         }
     }
     Ok(())
+}
+
+/// Compare to a cache-resident zero page. Slice equality lets optimized
+/// builds use the platform's bulk comparison for large sparse runs.
+fn all_zero(bytes: &[u8]) -> bool {
+    static ZERO: [u8; 4096] = [0; 4096];
+    bytes.chunks(ZERO.len()).all(|b| b == &ZERO[..b.len()])
 }
 
 /// The writer half: receive good chunks and write them at their offset,
@@ -178,7 +200,7 @@ fn writer(
     sh: Arc<Shared>,
 ) -> Result<Box<dyn BlockDevice>> {
     while let Ok(Job { offset, buf }) = job_rx.recv() {
-        if !(sparse_zeros && buf.iter().all(|&b| b == 0)) {
+        if !(sparse_zeros && all_zero(&buf)) {
             dst.write_at(offset, &buf)?;
         }
         sh.written.fetch_add(buf.len() as u64, Ordering::Relaxed);
@@ -392,8 +414,46 @@ fn check_pow2(name: &str, v: usize) -> Result<()> {
     Ok(())
 }
 
+/// Ordinary file creation truncates even when replacing an existing file.
+/// Only devices and explicit in-place updates retain the old contents.
+fn destination(
+    path: &Path,
+    total: u64,
+    force: bool,
+    preserve: bool,
+) -> Result<(FileBackend, bool)> {
+    if !force {
+        return Ok((FileBackend::create_new(path, total)?, true));
+    }
+    if preserve && !is_block_device(path) {
+        let dst = FileBackend::open(path)?;
+        if dst.total_size() != total {
+            return Err(Error::InvalidArgument(format!(
+                "dd: --preserve-unreadable requires an existing file of {total} bytes (found {})",
+                dst.total_size()
+            )));
+        }
+        Ok((dst, false))
+    } else {
+        let sparse = !is_block_device(path);
+        Ok((FileBackend::create(path, total)?, sparse))
+    }
+}
+
+impl Stats {
+    fn status(&self) -> ExitCode {
+        if self.interrupted {
+            ExitCode::from(130)
+        } else if self.bad_bytes != 0 {
+            ExitCode::from(3)
+        } else {
+            ExitCode::SUCCESS
+        }
+    }
+}
+
 /// Entry point for `fstool dd`.
-pub fn run(args: DdArgs) -> Result<()> {
+pub fn run(args: DdArgs) -> Result<ExitCode> {
     install_interrupt_handler();
 
     if crate::safety::same_file(args.src, args.dst) {
@@ -402,7 +462,12 @@ pub fn run(args: DdArgs) -> Result<()> {
         ));
     }
 
-    let max_block = fstool::spec::parse_size(args.block_size)? as usize;
+    let parse_block = |s| {
+        usize::try_from(fstool::spec::parse_size(s)?).map_err(|_| {
+            Error::InvalidArgument(format!("dd: block size {s} exceeds platform limits"))
+        })
+    };
+    let max_block = parse_block(args.block_size)?;
     check_pow2("--block-size", max_block)?;
 
     // Source opened raw and read-only — we never modify it.
@@ -415,7 +480,7 @@ pub fn run(args: DdArgs) -> Result<()> {
         )));
     }
     let min_block = match args.min_block_size {
-        Some(s) => fstool::spec::parse_size(s)? as usize,
+        Some(s) => parse_block(s)?,
         None => src.block_size() as usize,
     };
     check_pow2("--min-block-size", min_block)?;
@@ -425,6 +490,17 @@ pub fn run(args: DdArgs) -> Result<()> {
         )));
     }
 
+    // A small input needs neither full-size buffers nor an idle queue.
+    let max_block = (max_block as u64).min(total) as usize;
+    let queue = (args.queue.max(1) as u64).min(total.div_ceil(max_block as u64)) as usize;
+    if queue
+        .checked_mul(max_block)
+        .is_none_or(|n| n > isize::MAX as usize)
+    {
+        return Err(Error::InvalidArgument(
+            "dd: buffer pool is too large".into(),
+        ));
+    }
     let dst_is_block = is_block_device(args.dst);
     let dst_exists = args.dst.exists();
     if (dst_is_block || dst_exists) && !args.force {
@@ -438,11 +514,8 @@ pub fn run(args: DdArgs) -> Result<()> {
             }
         )));
     }
-    // A freshly created regular file starts all-zero, so we can keep it sparse
-    // by not writing all-zero chunks. A block device or pre-existing file is
-    // copied faithfully (zeros included) so no stale data survives.
-    let sparse_zeros = !dst_is_block && !dst_exists;
-    let dst: Box<dyn BlockDevice> = Box::new(FileBackend::create(args.dst, total)?);
+    let (dst, sparse_zeros) = destination(args.dst, total, args.force, args.preserve_unreadable)?;
+    let dst = Box::new(dst);
 
     let show = !args.no_progress && std::io::stderr().is_terminal();
     let copy = Copy {
@@ -451,7 +524,7 @@ pub fn run(args: DdArgs) -> Result<()> {
         total,
         max_block,
         min_block,
-        queue: args.queue.max(1),
+        queue,
         sparse_zeros,
         show,
     };
@@ -462,11 +535,13 @@ pub fn run(args: DdArgs) -> Result<()> {
     let avg = stats.written as f64 / secs;
     let head = if stats.interrupted {
         "dd: interrupted"
+    } else if stats.bad_bytes > 0 {
+        "dd: partial copy"
     } else {
         "dd: done"
     };
     eprintln!(
-        "{head} — copied {} of {} ({} written), {} bad range(s) totalling {}, {} elapsed, avg {}",
+        "{head} — scanned {} of {} ({} copied), {} bad range(s) totalling {}, {} elapsed, avg {}",
         human_bytes(stats.copied),
         human_bytes(total),
         human_bytes(stats.written),
@@ -476,20 +551,17 @@ pub fn run(args: DdArgs) -> Result<()> {
         human_rate(avg),
     );
     if stats.bad_bytes > 0 {
+        let outcome = if sparse_zeros {
+            "unreadable spans contain zeros in the output file"
+        } else {
+            "unreadable spans retain the previous destination contents"
+        };
         eprintln!(
-            "dd: warning: {} unreadable; those regions were left untouched on the destination",
-            human_bytes(stats.bad_bytes),
+            "dd: warning: {} bytes unreadable. {outcome}",
+            stats.bad_bytes
         );
     }
-    // A partial copy must not look like a complete one to a script: the
-    // summary above already says how far it got, so fail the exit code.
-    if stats.interrupted {
-        return Err(Error::Io(std::io::Error::new(
-            std::io::ErrorKind::Interrupted,
-            "dd: copy interrupted before completion",
-        )));
-    }
-    Ok(())
+    Ok(stats.status())
 }
 
 #[cfg(test)]
@@ -616,6 +688,45 @@ mod tests {
             *b = 0;
         }
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn failed_sectors_match_regular_file_overwrite_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("seeded");
+        // The final short block used to be halved at an unaligned
+        // boundary, losing good bytes adjacent to a failed sector.
+        let size = 3073;
+        for preserve in [false, true] {
+            let mut pattern = vec![0u8; size];
+            pattern[2048..].fill(71);
+            let src = ReadFail {
+                inner: MemoryBackend::from_bytes(pattern.clone()),
+                bad_start: 1024,
+                bad_end: 2048,
+            };
+            std::fs::write(&path, vec![99; size]).unwrap();
+            let (dst, sparse_zeros) = destination(&path, size as u64, true, preserve).unwrap();
+            let (stats, dst) = Copy {
+                src: Box::new(src),
+                dst: Box::new(dst),
+                total: size as u64,
+                max_block: 4096,
+                min_block: 512,
+                queue: 1,
+                sparse_zeros,
+                show: false,
+            }
+            .run()
+            .unwrap();
+            drop(dst);
+            assert_eq!(stats.status(), ExitCode::from(3));
+            assert_eq!(stats.bad_bytes, 1024);
+            assert_eq!(stats.bad_ranges, 1);
+            assert_eq!(stats.written, 2049);
+            pattern[1024..2048].fill(if preserve { 99 } else { 0 });
+            assert_eq!(std::fs::read(&path).unwrap(), pattern);
+        }
     }
 
     #[test]

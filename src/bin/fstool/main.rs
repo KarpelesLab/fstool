@@ -918,9 +918,9 @@ enum Command {
     /// device — a `ddrescue`-lite. Copies bytes directly (container-agnostic:
     /// a qcow2 file is cloned as-is, not expanded). Reads start at the largest
     /// block (default 1 MiB) and halve on read error down to the source's
-    /// smallest sector; an unreadable smallest block is skipped (left untouched
-    /// on the destination) and reported, so a failing disk still copies as much
-    /// as it can. A reader and writer thread overlap through a bounded buffer
+    /// smallest sector. Unreadable spans are zero in a newly created or
+    /// truncated file and unchanged on block devices. A partial copy exits
+    /// with code 3. A reader and writer thread overlap through a bounded buffer
     /// pool, and a live progress line shows the bar, percentage, ETA, separate
     /// read/write speed, buffer occupancy, current block size, and bytes
     /// skipped. Ctrl-C cancels cleanly and prints how far it got.
@@ -951,8 +951,13 @@ enum Command {
         #[arg(long, value_name = "N", default_value_t = 8)]
         queue: usize,
         /// Allow writing to a block device or overwriting an existing file.
+        /// Regular files are truncated unless --preserve-unreadable is set.
         #[arg(long)]
         force: bool,
+        /// Update an existing same-size file in place. Preserve old bytes
+        /// wherever reads fail. Every readable byte, including zero, is copied.
+        #[arg(long, requires = "force")]
+        preserve_unreadable: bool,
         /// Suppress the live progress display (the final summary still prints).
         #[arg(long)]
         no_progress: bool,
@@ -1231,8 +1236,9 @@ fn main() -> ExitCode {
         .stack_size(MAIN_STACK)
         .spawn(|| {
             let cli = Cli::parse();
-            match run(cli) {
-                Ok(()) => ExitCode::SUCCESS,
+            let mut status = ExitCode::SUCCESS;
+            match run(cli, &mut status) {
+                Ok(()) => status,
                 Err(e) => {
                     eprintln!("fstool: {e}");
                     ExitCode::from(1)
@@ -1244,7 +1250,7 @@ fn main() -> ExitCode {
     worker.join().unwrap_or(ExitCode::from(101))
 }
 
-fn run(cli: Cli) -> fstool::Result<()> {
+fn run(cli: Cli, status: &mut ExitCode) -> fstool::Result<()> {
     let password = resolve_password(cli.password.as_deref(), cli.password_file.as_deref())?;
     // Before any image is opened: every LUKS volume unlocked below picks
     // it up.
@@ -1940,6 +1946,7 @@ fn run(cli: Cli) -> fstool::Result<()> {
             min_block_size,
             queue,
             force,
+            preserve_unreadable,
             no_progress,
         } => dd::run(dd::DdArgs {
             src: &src,
@@ -1948,8 +1955,10 @@ fn run(cli: Cli) -> fstool::Result<()> {
             min_block_size: min_block_size.as_deref(),
             queue,
             force,
+            preserve_unreadable,
             no_progress,
-        }),
+        })
+        .map(|code| *status = code),
         #[cfg(feature = "fuse")]
         Command::Mount {
             image,
