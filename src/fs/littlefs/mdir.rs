@@ -159,15 +159,6 @@ impl Mdir {
             .iter()
             .position(|e| e.is_file() && e.name == name)
     }
-
-    /// Total size of this pair's entries. The tail and global-state
-    /// tags a commit appends are *not* counted here: they are what
-    /// [`Geom::commit_limit`] holds back room for, and counting them
-    /// twice would make a pair look unsplittable when it merely needs
-    /// its last entry moved along.
-    fn entries_size(&self) -> usize {
-        self.entries.iter().map(Entry::commit_size).sum()
-    }
 }
 
 /// Read a metadata pair and replay its log.
@@ -517,31 +508,28 @@ pub fn write_compaction(
     dev.write_at(geom.offset(block), &image)
 }
 
-/// Whether `mdir`'s contents still fit one metadata block, or need to be
-/// split across two pairs first. Measured the same way [`split_point`]
-/// measures its candidates, so the two can never disagree about whether a
-/// given set of entries fits.
-pub fn needs_split(geom: &Geom, mdir: &Mdir) -> bool {
-    // littlefs also caps a pair at 0xff ids, halving the split point until
-    // both bounds hold.
-    mdir.entries_size() > geom.split_limit() || mdir.entries.len() >= 0xff
+/// Locate the first entry to move into the next pair. The writer and
+/// size planner use exactly the same byte and ID limits. A zero split
+/// means a single entry cannot fit, and None means the pair is complete.
+pub(super) fn split_entries<T>(
+    geom: &Geom,
+    entries: &[T],
+    size: impl Fn(&T) -> usize,
+) -> Option<usize> {
+    let limit = geom.split_limit();
+    let mut split = 0;
+    loop {
+        let suffix = &entries[split..];
+        if suffix.len() < 0xff && suffix.iter().map(&size).sum::<usize>() <= limit {
+            return (split > 0).then_some(split);
+        }
+        if suffix.len() <= 1 {
+            return Some(0);
+        }
+        split += suffix.len() / 2;
+    }
 }
 
-/// Pick how many leading entries stay in the pair when splitting, mirroring
-/// littlefs's "halve until it fits" search. Returns `0` when even a single
-/// entry is too large for a block — the caller turns that into an error.
-pub fn split_point(geom: &Geom, mdir: &Mdir) -> usize {
-    let end = mdir.entries.len();
-    let mut split = 0usize;
-    while end - split > 1 {
-        let size: usize = mdir.entries[split..end]
-            .iter()
-            .map(Entry::commit_size)
-            .sum();
-        if end - split < 0xff && size <= geom.split_limit() {
-            break;
-        }
-        split += (end - split) / 2;
-    }
-    split
+pub fn split_point(geom: &Geom, mdir: &Mdir) -> Option<usize> {
+    split_entries(geom, &mdir.entries, Entry::commit_size)
 }

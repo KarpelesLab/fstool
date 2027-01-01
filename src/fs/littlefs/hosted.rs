@@ -466,8 +466,7 @@ impl LittleFs {
     /// Write `mdir` back as a fresh compaction, splitting it across further
     /// pairs first if its contents no longer fit one metadata block.
     fn commit(&mut self, dev: &mut dyn BlockDevice, mdir: &mut Mdir) -> Result<()> {
-        while mdir::needs_split(&self.geom, mdir) {
-            let at = mdir::split_point(&self.geom, mdir);
+        while let Some(at) = mdir::split_point(&self.geom, mdir) {
             if at == 0 {
                 return Err(Error::InvalidArgument(
                     "littlefs: a single entry is too large for a metadata block".into(),

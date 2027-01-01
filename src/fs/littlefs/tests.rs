@@ -985,3 +985,38 @@ fn lookups_in_a_large_directory_find_every_entry() {
     );
     assert_eq!(names(&mut fs, &mut dev, "/d").len(), 200);
 }
+
+#[test]
+fn planning_follows_pair_splits_in_insertion_order() {
+    use crate::fs::FsSizePlan;
+    for step in [1, 389, 1020] {
+        let mut plan = LittleFsSizePlan::new(&Default::default());
+        let paths: Vec<_> = (0..1021)
+            .map(|i| format!("/sample-{:04}.bin", (i * step) % 1021))
+            .collect();
+        for (i, path) in paths.iter().enumerate() {
+            plan.add_file(path, (i % 271) as u64);
+            if i % 7 == 0 {
+                plan.add_entry_xattr(path, "user.littlefs.7", 68);
+            }
+        }
+        let size = plan.total_size();
+        let (mut dev, mut fs) = fresh(size);
+        for (i, path) in paths.iter().enumerate() {
+            write_file(&mut fs, &mut dev, path, &vec![42; i % 271]);
+            if i % 7 == 0 {
+                fs.set_xattr(&mut dev, Path::new(path), "user.littlefs.7", &[1; 68])
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            size,
+            u64::from(fs.used_blocks(&mut dev).unwrap() + 2) * 4096
+        );
+        let mut fs = LittleFs::open(&mut dev).unwrap();
+        assert_eq!(names(&mut fs, &mut dev, "/").len(), paths.len());
+        for (i, path) in paths.iter().enumerate().step_by(17) {
+            assert_eq!(read_file(&mut fs, &mut dev, path), vec![42; i % 271]);
+        }
+    }
+}

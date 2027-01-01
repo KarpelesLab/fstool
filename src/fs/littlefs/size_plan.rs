@@ -9,18 +9,81 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::fs::{FsSizePlan, split_parent_name};
 
 use super::mdir::Geom;
 use super::{LittleFsFormatOpts, ctz};
 
-/// Accumulates the exact block count a tree needs.
+struct PlannedEntry {
+    name: String,
+    bytes: usize,
+}
+
+/// A metadata pair is split at a name boundary as soon as it overflows.
+/// Partly filled pairs stay in the chain. Summing byte counts alone loses
+/// this slack, especially for sorted inputs.
+struct Directory {
+    pairs: Vec<Vec<PlannedEntry>>,
+}
+
+impl Default for Directory {
+    fn default() -> Self {
+        Self {
+            pairs: vec![Vec::new()],
+        }
+    }
+}
+
+impl Directory {
+    fn position(&self, name: &str) -> (usize, usize) {
+        let pair = self
+            .pairs
+            .partition_point(|entries| {
+                entries
+                    .last()
+                    .is_some_and(|entry| entry.name.as_str() < name)
+            })
+            .min(self.pairs.len() - 1);
+        let slot = self.pairs[pair].partition_point(|entry| entry.name.as_str() < name);
+        (pair, slot)
+    }
+
+    fn split(&mut self, geom: &Geom, pair: usize) {
+        while let Some(at) =
+            super::mdir::split_entries(geom, &self.pairs[pair], |entry| entry.bytes)
+        {
+            if at == 0 {
+                // The writer reports unrepresentable entries. No increase
+                // in device capacity can change the per-block limit.
+                break;
+            }
+            let tail = self.pairs[pair].split_off(at);
+            self.pairs.insert(pair + 1, tail);
+        }
+    }
+
+    fn insert(&mut self, geom: &Geom, name: &str, bytes: usize) {
+        let (pair, slot) = self.position(name);
+        self.pairs[pair].insert(
+            slot,
+            PlannedEntry {
+                name: name.to_string(),
+                bytes,
+            },
+        );
+        self.split(geom, pair);
+    }
+}
+
+/// Accumulates the block count for the entries in their insertion order.
 pub struct LittleFsSizePlan {
     geom: Geom,
     inline_max: u32,
-    /// Metadata bytes per directory, keyed by path.
-    dirs: BTreeMap<String, usize>,
+    /// Directory metadata in name order, keyed by parent path.
+    dirs: BTreeMap<String, Directory>,
     /// Blocks taken by files too large to inline.
     data_blocks: u64,
 }
@@ -42,7 +105,10 @@ impl LittleFsSizePlan {
         // The root pair also carries the superblock entry: its name tag
         // plus "littlefs", and the inline-struct tag plus 24 bytes of
         // configuration.
-        dirs.insert("/".to_string(), (4 + 8) + (4 + 24));
+        let mut root = Directory::default();
+        // An empty sort key keeps the superblock ahead of all file names.
+        root.insert(&geom, "", (4 + 8) + (4 + 24));
+        dirs.insert("/".to_string(), root);
         Self {
             geom,
             inline_max,
@@ -54,8 +120,11 @@ impl LittleFsSizePlan {
     /// Charge `bytes` of metadata to the directory containing `path`, and
     /// make sure that directory is on the books.
     fn charge(&mut self, path: &str, bytes: usize) {
-        let (parent, _) = split_parent_name(path);
-        *self.dirs.entry(parent.to_string()).or_insert(0) += bytes;
+        let (parent, name) = split_parent_name(path);
+        self.dirs
+            .entry(parent.to_string())
+            .or_default()
+            .insert(&self.geom, name, bytes);
     }
 
     /// Blocks a file of `len` bytes occupies as a CTZ skip-list.
@@ -77,7 +146,7 @@ impl FsSizePlan for LittleFsSizePlan {
         let (_, name) = split_parent_name(path);
         // The entry in the parent: a name tag and an 8-byte dir struct.
         self.charge(path, (4 + name.len()) + (4 + 8));
-        self.dirs.entry(path.to_string()).or_insert(0);
+        self.dirs.entry(path.to_string()).or_default();
     }
 
     fn add_file(&mut self, path: &str, len: u64) {
@@ -101,15 +170,26 @@ impl FsSizePlan for LittleFsSizePlan {
         // Likewise for device nodes, FIFOs and sockets.
     }
 
-    fn total_size(&self) -> u64 {
-        let limit = self.geom.split_limit().max(1);
-        let mut blocks: u64 = 0;
-        for bytes in self.dirs.values() {
-            // One metadata pair per block the directory's entries fill.
-            let pairs = (bytes.div_ceil(limit)).max(1) as u64;
-            blocks += 2 * pairs;
+    fn add_entry_xattr(&mut self, path: &str, name: &str, len: u64) {
+        if super::xattr_type(name).is_err() {
+            return;
         }
-        blocks += self.data_blocks;
+        let (parent, leaf) = split_parent_name(path);
+        if let Some(dir) = self.dirs.get_mut(parent) {
+            let (pair, slot) = dir.position(leaf);
+            if let Some(entry) = dir.pairs[pair].get_mut(slot)
+                && entry.name == leaf
+                && !leaf.is_empty()
+            {
+                entry.bytes += 4 + len.min(super::tag::MAX_SIZE as u64) as usize;
+                dir.split(&self.geom, pair);
+            }
+        }
+    }
+
+    fn total_size(&self) -> u64 {
+        let pairs: u64 = self.dirs.values().map(|dir| dir.pairs.len() as u64).sum();
+        let mut blocks = self.data_blocks + pairs * 2;
         // Two blocks of slack: littlefs grows the superblock chain by a
         // pair when the root has been rewritten enough times, and a volume
         // with no free block at all cannot be modified afterwards.
