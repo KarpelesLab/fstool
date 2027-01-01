@@ -1085,11 +1085,7 @@ mod tests {
     #[cfg(feature = "archive")]
     #[test]
     fn incomplete_conversions_require_explicit_salvage() {
-        for data in [
-            &include_bytes!("fs/archive/testdata/zip_ppmd.zip")[..],
-            #[cfg(feature = "lha")]
-            &include_bytes!("fs/archive/testdata/comp5.lzh")[..],
-        ] {
+        fn check(data: &[u8]) {
             let mut img = MemImage::open(data.to_vec()).unwrap();
             let err = img.convert("tar").unwrap_err().to_string();
             let (bytes, skipped) = img.convert_salvage("tar").unwrap();
@@ -1098,6 +1094,9 @@ mod tests {
             assert!(bytes.len() >= 1024);
             assert!(crate::repack::take_unreadable().is_empty());
         }
+        check(include_bytes!("fs/archive/testdata/zip_ppmd.zip"));
+        #[cfg(feature = "lha")]
+        check(include_bytes!("fs/archive/testdata/comp5.lzh"));
     }
 
     /// Build a small in-memory tar archive to use as a conversion source,
