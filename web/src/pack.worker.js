@@ -17,8 +17,8 @@ self.onmessage = async ({ data: { files, job, handle } }) => {
     io = new FileIO(files, output, (progress) => self.postMessage({ progress }))
     const size = packFiles(io, JSON.stringify(job))
     if (io.failure) throw io.failure
+    io.resize(size)
     if (access) {
-      access.truncate(size)
       access.flush()
       access.close()
       access = null

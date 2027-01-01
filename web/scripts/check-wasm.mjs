@@ -76,6 +76,7 @@ async function pack(files, job) {
   const output = new MemoryOutput()
   const io = new FileIO(files, output, null, reader)
   const size = packFiles(io, JSON.stringify(job))
+  io.resize(size)
   return new Uint8Array(await output.blob(size).arrayBuffer())
 }
 const single = [{ path, size: bytes.length }]

@@ -99,7 +99,8 @@ test('short disk transfers are retried and quota failures cannot publish a parti
   const dest = new Uint8Array(3)
   io.readAt(-1, 10, dest)
   assert.deepEqual(dest, Uint8Array.of(1, 2, 3))
-  assert.throws(() => io.writeAt(15, dest), /storage is full/)
+  io.writeAt(15, dest)
+  assert.throws(() => io.resize(18), /storage is full/)
   assert.match(io.failure, /storage is full/)
 })
 
@@ -118,4 +119,19 @@ test('cancelling a repack terminates only the job worker', async (t) => {
   await assert.rejects(job, { name: 'AbortError' })
   assert.deepEqual(updates, [{ read: 10 }])
   assert.ok(terminated)
+})
+
+test('small contiguous output writes and header patches share a disk transfer', () => {
+  const batches = []
+  const output = {
+    write(buf, { at }) { batches.push([at, [...buf]]); return buf.length },
+    truncate() {},
+  }
+  const io = new FileIO([], output, null, {})
+  io.writeAt(10, Uint8Array.of(0, 1))
+  io.writeAt(12, Uint8Array.of(2, 3))
+  io.writeAt(10, Uint8Array.of(4))
+  io.writeAt(0, Uint8Array.of(5))
+  io.resize(14)
+  assert.deepEqual(batches, [[10, [4, 1, 2, 3]], [0, [5]]])
 })

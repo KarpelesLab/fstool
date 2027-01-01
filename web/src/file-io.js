@@ -46,6 +46,8 @@ export class FileIO {
   window = new Uint8Array()
   read = 0
   written = 0
+  pending = 0
+  outputStart = 0
   lastUpdate = 0
   failure = null
 
@@ -66,6 +68,7 @@ export class FileIO {
   readAt(index, at, buf) {
     try {
       if (index === -1) {
+        this.flush()
         this.transfer('read', at, buf)
         return
       }
@@ -99,9 +102,27 @@ export class FileIO {
     }
   }
 
+  // Gather adjacent writes before crossing the browser's synchronous
+  // storage boundary. A header patch inside the buffer is just a copy.
+  flush() {
+    if (!this.pending) return
+    this.transfer('write', this.outputStart, this.batch.subarray(0, this.pending))
+    this.pending = 0
+  }
+
   writeAt(at, buf) {
     try {
-      this.transfer('write', at, buf)
+      if (this.pending && (at < this.outputStart || at > this.outputStart + this.pending ||
+          at + buf.length > this.outputStart + PAGE)) this.flush()
+      if (buf.length >= PAGE) {
+        this.transfer('write', at, buf)
+      } else {
+        this.batch ??= new Uint8Array(PAGE)
+        if (!this.pending) this.outputStart = at
+        const offset = at - this.outputStart
+        this.batch.set(buf, offset)
+        this.pending = Math.max(this.pending, offset + buf.length)
+      }
       this.written = Math.max(this.written, at + buf.length)
       this.report()
     } catch (e) {
@@ -111,6 +132,7 @@ export class FileIO {
 
   resize(size) {
     try {
+      this.flush()
       this.output.truncate(size)
     } catch (e) {
       throw this.fail(e)
