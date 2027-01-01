@@ -5643,7 +5643,7 @@ where
     // get a comfortable image.
     // Fixed-size block filesystems that allocate against a sized device can be
     // sized exactly by the writer itself. The deferred-archive backends
-    // (squashfs / iso / grf / zip / cpio / ar) and APFS instead over-provision
+    // (squashfs / iso / grf / zip / cpio / ar) instead over-provision
     // and truncate via `image_len` after flush — and squashfs *compresses*, so
     // a zero-data dry run would size them wildly wrong.
     let auto_size = if !is_device

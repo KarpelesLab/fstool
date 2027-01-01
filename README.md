@@ -228,6 +228,9 @@ fstool create -t squashfs ./rootfs -o out.sqsh \
 # A big-endian cramfs for an old MIPS board, with a volume name
 fstool create -t cramfs ./rootfs -o out.cramfs -O endian=big,name=rootfs
 
+# APFS uses all complete 4096-byte blocks unless -O total_blocks=… is set
+fstool create -t apfs ./rootfs -o disk.apfs --size 32MiB -O volume_name=Work
+
 # Write a v0x200 GRF with deflate level 9
 fstool create -t grf ./rootfs -o out.grf -O version=0x200,compression_level=9
 

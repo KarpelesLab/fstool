@@ -463,7 +463,7 @@ impl Apfs {
     ///
     /// `total_blocks * block_size` must fit inside `dev.total_size()`.
     /// `block_size` follows the same constraints as
-    /// [`write::ApfsWriter::new`] (power of two between 512 and 65 536;
+    /// [`write::ApfsWriter::new`] (power of two between 4096 and 65 536;
     /// 4096 is the conventional value).
     ///
     /// Note: the image is only written to `dev` when `flush()` is
@@ -2748,7 +2748,16 @@ impl crate::fs::FilesystemFactory for Apfs {
     type FormatOpts = ApfsFormatOpts;
 
     fn format(dev: &mut dyn BlockDevice, opts: &Self::FormatOpts) -> Result<Self> {
-        Apfs::format(dev, opts.total_blocks, opts.block_size, &opts.volume_name)
+        let blocks = if opts.total_blocks == 0 {
+            dev.total_size()
+                .checked_div(u64::from(opts.block_size))
+                .ok_or_else(|| {
+                    crate::Error::InvalidArgument("apfs: block_size cannot be zero".into())
+                })?
+        } else {
+            opts.total_blocks
+        };
+        Apfs::format(dev, blocks, opts.block_size, &opts.volume_name)
     }
 
     fn open(dev: &mut dyn BlockDevice) -> Result<Self> {
@@ -2762,10 +2771,11 @@ impl crate::fs::FilesystemFactory for Apfs {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ApfsFormatOpts {
-    /// Image size in blocks. Must satisfy
+    /// Image size in blocks. Zero uses every complete block on the device.
+    /// Explicit counts must satisfy
     /// `total_blocks * block_size <= dev.total_size()`.
     pub total_blocks: u64,
-    /// Block size in bytes. Power of two between 512 and 65 536.
+    /// Block size in bytes. Power of two between 4096 and 65 536.
     /// 4096 is the conventional APFS value.
     pub block_size: u32,
     /// Volume label written into the APSB.
@@ -2773,11 +2783,10 @@ pub struct ApfsFormatOpts {
 }
 
 impl Default for ApfsFormatOpts {
-    /// Sensible defaults: 64 blocks × 4096 bytes = 256 KiB image,
-    /// volume named "APFS".
+    /// Use the whole device, 4096-byte blocks and the volume name "APFS".
     fn default() -> Self {
         Self {
-            total_blocks: 64,
+            total_blocks: 0,
             block_size: 4096,
             volume_name: "APFS".to_string(),
         }
@@ -2790,7 +2799,9 @@ impl ApfsFormatOpts {
     /// left in the map for the caller to flag.
     pub fn apply_options(&mut self, map: &mut crate::format_opts::OptionMap) -> crate::Result<()> {
         if let Some(sz) = map.take_size("block_size")? {
-            self.block_size = sz as u32;
+            self.block_size = u32::try_from(sz).map_err(|_| {
+                crate::Error::InvalidArgument(format!("apfs: block_size {sz} is too large"))
+            })?;
         }
         if let Some(n) = map.take_u64("total_blocks")? {
             self.total_blocks = n;
@@ -3810,6 +3821,42 @@ mod tests {
     use super::*;
     use crate::block::MemoryBackend;
     use crate::fs::apfs::obj::OBJECT_TYPE_NX_SUPERBLOCK;
+
+    #[test]
+    fn factory_sizes_volume_from_complete_blocks_or_explicit_count() {
+        use crate::fs::{Filesystem, FilesystemFactory};
+        for (block_size, total_blocks, expected) in
+            [(4096, 0, 512), (8192, 0, 256), (4096, 128, 128)]
+        {
+            let mut dev = MemoryBackend::new(512 * 4096 + 123);
+            let opts = ApfsFormatOpts {
+                block_size,
+                total_blocks,
+                ..Default::default()
+            };
+            let mut fs = <Apfs as FilesystemFactory>::format(&mut dev, &opts).unwrap();
+            fs.flush(&mut dev).unwrap();
+            let reopened = Apfs::open(&mut dev).unwrap();
+            assert_eq!(reopened.total_bytes(), expected * u64::from(block_size));
+        }
+    }
+
+    #[test]
+    fn factory_rejects_invalid_geometry() {
+        use crate::fs::FilesystemFactory;
+        let mut dev = MemoryBackend::new(128 * 4096);
+        for (block_size, total_blocks) in [(0, 0), (512, 0), (1024, 0), (4096, 129), (4096, 63)] {
+            let opts = ApfsFormatOpts {
+                block_size,
+                total_blocks,
+                ..Default::default()
+            };
+            assert!(<Apfs as FilesystemFactory>::format(&mut dev, &opts).is_err());
+        }
+        let mut opts = ApfsFormatOpts::default();
+        let mut map = crate::format_opts::OptionMap::from_cli("block_size=4294971392").unwrap();
+        assert!(opts.apply_options(&mut map).is_err());
+    }
 
     /// `probe` returns false for a blank device.
     #[test]

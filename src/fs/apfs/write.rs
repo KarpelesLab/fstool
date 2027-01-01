@@ -730,16 +730,16 @@ pub(crate) fn build_symlink_xattr_record(oid: u64, target: &str) -> Result<(Vec<
 impl<'a> ApfsWriter<'a> {
     /// Create a writer over `dev`. `total_blocks * block_size` must fit
     /// inside `dev.total_size()`. `block_size` must be a power of two
-    /// between 512 and 65 536; APFS in the wild is always 4096.
+    /// between 4096 and 65 536; APFS in the wild is always 4096.
     pub fn new(
         dev: &'a mut dyn BlockDevice,
         total_blocks: u64,
         block_size: u32,
         volume_name: &str,
     ) -> Result<Self> {
-        if !(512..=65_536).contains(&block_size) || !block_size.is_power_of_two() {
+        if !(4096..=65_536).contains(&block_size) || !block_size.is_power_of_two() {
             return Err(crate::Error::InvalidArgument(format!(
-                "apfs writer: block_size {block_size} is not a sensible power of two"
+                "apfs writer: block_size {block_size} must be a power of two from 4096 to 65536"
             )));
         }
         let needed = total_blocks.checked_mul(block_size as u64).ok_or_else(|| {
@@ -842,9 +842,9 @@ impl<'a> ApfsWriter<'a> {
         nxsb_template: Vec<u8>,
         volume_index: usize,
     ) -> Result<Self> {
-        if !(512..=65_536).contains(&block_size) || !block_size.is_power_of_two() {
+        if !(4096..=65_536).contains(&block_size) || !block_size.is_power_of_two() {
             return Err(crate::Error::InvalidArgument(format!(
-                "apfs writer: block_size {block_size} is not a sensible power of two"
+                "apfs writer: block_size {block_size} must be a power of two from 4096 to 65536"
             )));
         }
         if bump_block_start < BUMP_BLOCK_START || bump_block_start >= total_blocks {
