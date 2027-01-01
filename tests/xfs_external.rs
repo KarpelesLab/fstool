@@ -111,23 +111,8 @@ fn populate_sampler(xfs: &mut Xfs, dev: &mut dyn BlockDevice) {
     xfs.add_xattr(dev, file_ino, "trusted.tag", b"v1").unwrap();
 }
 
-/// Run `xfs_repair -n <path>` and assert two things:
-///   1. It runs all the way through phase 7 — proven by the presence of
-///      the `"No modify flag set, skipping filesystem flush and exiting."`
-///      banner xfs_repair emits at the very end. This rules out
-///      catastrophic image corruption (dirty log, unparsable headers,
-///      etc.) since those force an early exit.
-///   2. Exit status is NOT `2` (dirty log) — a dirty log would mean our
-///      writer left the journal in a state the kernel would have to
-///      replay before mount, which would defeat the whole point of
-///      shipping clean images. Exit `1` (minor non-fatal findings that
-///      `-n` mode reports but does not act on) is accepted and the
-///      diagnostic message is included in the test log so regressions
-///      are visible without failing CI on every transient warning.
-///
-/// The two-part check matches what `tests/ext4_external.rs` does for
-/// `e2fsck -fn` — minus the strict zero-exit because xfs_repair has a
-/// substantially noisier reporting model than e2fsck does.
+/// Require a complete check with no proposed corrections. Reaching
+/// phase 7 is possible even when the filesystem needs repair.
 #[cfg(unix)]
 fn assert_xfs_repair_clean(path: &std::path::Path) {
     // `-o force_geometry` is required for single-AG images: recent
@@ -136,6 +121,7 @@ fn assert_xfs_repair_clean(path: &std::path::Path) {
     // exit 1 + an empty stdout. Passing it unconditionally has no
     // effect on multi-AG runs.
     let out = Command::new("xfs_repair")
+        .env("LC_ALL", "C")
         .args(["-n", "-o", "force_geometry"])
         .arg(path)
         .output()
@@ -143,27 +129,11 @@ fn assert_xfs_repair_clean(path: &std::path::Path) {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     let combined = format!("{stdout}{stderr}");
-    let code = out.status.code();
-    assert_ne!(
-        code,
-        Some(2),
-        "xfs_repair reports dirty log (exit 2):\n{combined}"
-    );
     assert!(
-        combined.contains("No modify flag set"),
-        "xfs_repair did not complete through phase 7 \
-         (missing 'No modify flag set' marker, exit={code:?}):\n{combined}"
+        out.status.success() && combined.contains("Phase 7"),
+        "xfs_repair failed or did not complete phase 7 ({:?}):\n{combined}",
+        out.status.code()
     );
-    if !out.status.success() {
-        // Non-zero exit with the completion marker means xfs_repair
-        // surfaced findings (typically "would zero unused portion of
-        // ...") but ran to the end. Surface them as test diagnostics
-        // — they're tracked separately as writer-side TODOs.
-        eprintln!(
-            "xfs_repair completed with non-zero exit {code:?} but finished \
-             phase 7 cleanly; surfaced findings:\n{combined}"
-        );
-    }
 }
 
 /// Format a fresh single-AG XFS image, populate it with the sampler

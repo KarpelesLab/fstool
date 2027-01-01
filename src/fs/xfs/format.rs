@@ -21,21 +21,23 @@
 //!   Sector 3 (byte 1536) AGFL                 (XAFL, v5 header + free-list u32s)
 //! ```
 //!
-//! AG-blocks 1..6 are reserved for the AG B+tree roots:
+//! Each AG reserves the following blocks for metadata and its free list:
 //!
 //! ```text
+//!   Blocks 1..3, 8..11   AGFL reserve
 //!   Block 4      BNO btree root       (magic AB3B, level 0, 1 leaf record)
 //!   Block 5      CNT btree root       (magic AB3C, level 0, 1 leaf record)
 //!   Block 6      INOBT root           (magic IAB3, level 0, 1 leaf record)
+//!   Block 7      REFCNTBT root        (magic R3FC)
 //! ```
 //!
 //! In AG 0 only:
 //!
 //! ```text
-//!   Block 8..15      Root inode chunk (64 v3 inodes, 32 KiB)
-//!   Block 16         Root dir block   (XDB3, "." + "..")
-//!   Block 17..528    Internal journal log (DEFAULT_LOG_BLOCKS = 512)
-//!   Block 529..      Free pool (bump-pointer allocator)
+//!   Block 12..523    Internal journal log (DEFAULT_LOG_BLOCKS = 512)
+//!   Block 524..531   Root inode chunk (64 v3 inodes, 32 KiB)
+//!   Block 532        Root dir block   (XDB3, "." + "..")
+//!   Block 533..      Free pool (bump-pointer allocator)
 //! ```
 //!
 //! Defaults: 4 KiB FS blocks, 512-byte v5 inodes (the v5 minimum), AG
@@ -45,7 +47,7 @@ use crate::Result;
 use crate::block::BlockDevice;
 
 use super::Xfs;
-use super::dir::{dahashname, encode_v5_block_dir, stamp_v5_dir_block_crc};
+use super::dir::encode_v5_block_dir;
 use super::inode::{V3DinodeBuilder, XfsTimestamp, stamp_v3_inode_crc};
 use super::journal::{DEFAULT_LOG_BLOCKS, write_empty_log};
 use super::superblock::Superblock;
@@ -146,7 +148,11 @@ pub const XFS_INOPBLOCK: u16 = (XFS_BLOCKSIZE / XFS_INODESIZE as u32) as u16;
 /// Reserved per-AG metadata blocks. SB/AGF/AGI/AGFL live in sectors
 /// 0..3 of AG-block 0; BNO/CNT/INOBT live at AG-blocks 4/5/6;
 /// REFCNTBT (reflink) lives at AG-block 7.
-pub const AG0_METADATA_BLOCKS: u32 = 8;
+pub const AG0_METADATA_BLOCKS: u32 = 12;
+
+/// AG-relative blocks held on the AG free list. These are free for btree
+/// maintenance and are counted in sb_fdblocks but not agf_freeblks.
+const AGFL_BLOCKS: [u32; 7] = [1, 2, 3, 8, 9, 10, 11];
 
 /// AG-relative block where the per-AG REFCNTBT root lives. Stamped
 /// empty (`numrecs = 0`) on a freshly-formatted volume; the
@@ -154,13 +160,12 @@ pub const AG0_METADATA_BLOCKS: u32 = 8;
 /// reflinked.
 pub const REFCNTBT_AGBLOCK: u32 = 7;
 
-/// AG-relative block where the root-inode chunk lives. 64 inodes × 512 B
-/// = 32 KiB = 8 FS blocks at 4 KiB. Aligned to a multiple of 8 because
-/// `sb_inoalignmt` requires inode chunks to be 16 KiB-aligned at minimum
-/// (we use 32 KiB for safety). mkfs.xfs puts the root chunk at AG-block
-/// 8 for v5 images of this geometry; we match that so xfs_repair's
-/// "calculated root inode" heuristic agrees with our layout.
-pub const ROOT_CHUNK_AGBLOCK: u32 = 8;
+/// AG 0's log comes before the first inode chunk, as expected by
+/// xfs_repair when an internal log lives in the root AG.
+pub const LOG_AGBLOCK: u32 = AG0_METADATA_BLOCKS;
+
+/// First inode chunk after the AG headers, free-list reserve and log.
+pub const ROOT_CHUNK_AGBLOCK: u32 = LOG_AGBLOCK + DEFAULT_LOG_BLOCKS;
 
 /// Inode-chunk start alignment in FS blocks (`sb_inoalignmt`): every inode
 /// chunk must begin at a multiple of this so `xfs_repair`'s inode-cluster
@@ -173,10 +178,8 @@ pub const INODE_CHUNK_ALIGN: u32 = 4;
 /// cleanly inside the inode's single-extent literal area.
 pub const ROOT_DIR_AGBLOCK: u32 = ROOT_CHUNK_AGBLOCK + 8;
 
-/// AG-relative block where the internal journal log starts in AG 0.
-/// Sits immediately after the root dir block (i.e. at
-/// ROOT_CHUNK_AGBLOCK + 8 + 1 = 17).
-pub const LOG_AGBLOCK: u32 = ROOT_DIR_AGBLOCK + 1;
+/// First block available for allocations after the root directory.
+pub const AG0_FREE_START: u32 = ROOT_DIR_AGBLOCK + 1;
 
 /// Threshold above which [`format()`] starts creating multiple
 /// allocation groups. Devices > 256 MiB get one AG per 65 536 FS
@@ -208,7 +211,7 @@ pub fn format(dev: &mut dyn BlockDevice, opts: &FormatOpts) -> Result<Xfs> {
     // We need at minimum: the static metadata, the root inode chunk,
     // the log, plus one free block for the root dir block.
     let log_blocks_u64 = DEFAULT_LOG_BLOCKS as u64;
-    let min_blocks = LOG_AGBLOCK as u64 + log_blocks_u64 + 1;
+    let min_blocks = u64::from(AG0_FREE_START) + 1;
     if dev_bytes < blocksize * min_blocks {
         return Err(crate::Error::InvalidArgument(format!(
             "xfs: device of {dev_bytes} bytes is too small to format a fresh XFS image",
@@ -232,21 +235,14 @@ pub fn format(dev: &mut dyn BlockDevice, opts: &FormatOpts) -> Result<Xfs> {
     let agblklog = ceil_log2_u32(agblocks);
     let dblocks = total_blocks as u64;
 
-    // Zero the entire metadata region of AG 0 + the log + a generous
-    // head of "future allocations". The rest of every AG (including
-    // the metadata sectors of AG 1..agcount-1) gets zeroed on demand
-    // as we write each AG below.
-    let metadata_end = (LOG_AGBLOCK as u64 + log_blocks_u64 + 1) * blocksize;
-    dev.zero_range(0, metadata_end.min(dev_bytes))?;
-
     let rootino = (ROOT_CHUNK_AGBLOCK as u64) * (XFS_INOPBLOCK as u64);
     // Internal log starts at AG 0 block LOG_AGBLOCK. The on-disk FSB is
     // (ag << agblklog) | agblk = LOG_AGBLOCK (ag = 0).
     let logstart_fsb = LOG_AGBLOCK as u64;
     let logblocks = DEFAULT_LOG_BLOCKS;
-    // In AG 0 the free area begins right after the log; everywhere else
+    // In AG 0 the free area begins after the root directory; everywhere else
     // it begins right after the static metadata.
-    let free_pool_ag0 = LOG_AGBLOCK + logblocks;
+    let free_pool_ag0 = AG0_FREE_START;
     let free_pool_other = AG0_METADATA_BLOCKS;
 
     // -- Build + write the primary superblock -----------------------------
@@ -286,12 +282,10 @@ pub fn format(dev: &mut dyn BlockDevice, opts: &FormatOpts) -> Result<Xfs> {
         };
         let free_blocks = this_ag_blocks.saturating_sub(post_chunk);
 
-        // AG 1+ still needs the static blocks zeroed so the magic
-        // checks below land on a clean slate.
-        if ag != 0 {
-            let zero_end = ((AG0_METADATA_BLOCKS + 1) as u64) * blocksize;
-            dev.zero_range(ag_byte, zero_end.min(dev_bytes - ag_byte))?;
-        }
+        // Clear the two free-list runs on reused media. Other static
+        // blocks are fully overwritten, including the entire header block.
+        dev.zero_range(ag_byte + blocksize, 3 * blocksize)?;
+        dev.zero_range(ag_byte + 8 * blocksize, 4 * blocksize)?;
 
         // Secondary superblocks live at AG-relative block 0 of every
         // AG. The kernel uses them for `xfs_repair` fallback.
@@ -408,13 +402,10 @@ pub fn format(dev: &mut dyn BlockDevice, opts: &FormatOpts) -> Result<Xfs> {
         dev.write_at(ag_byte + (REFCNTBT_AGBLOCK as u64) * blocksize, &refc_buf)?;
     }
 
-    // -- Inode chunk: 8 contiguous blocks holding 64 v3 inodes (AG 0) ---
-    // Build all 64 inodes as "free" (di_magic 0, mode 0). xfs_repair
-    // recognises this pattern. Then overwrite slot 0 with the actual
-    // root inode.
-    let chunk_byte = (ROOT_CHUNK_AGBLOCK as u64) * blocksize;
-    let chunk_bytes = (XFS_INODES_PER_CHUNK as u64) * (XFS_INODESIZE as u64);
-    dev.zero_range(chunk_byte, chunk_bytes)?;
+    // Assemble the 64 CRC-stamped inodes in one 32 KiB chunk.
+    let chunk_byte = u64::from(ROOT_CHUNK_AGBLOCK) * blocksize;
+    let isize = XFS_INODESIZE as usize;
+    let mut chunk = vec![0u8; XFS_INODES_PER_CHUNK as usize * isize];
 
     // -- Log area (AG 0, starting at LOG_AGBLOCK) -----------------------
     let log_byte_off = (LOG_AGBLOCK as u64) * blocksize;
@@ -483,8 +474,7 @@ pub fn format(dev: &mut dyn BlockDevice, opts: &FormatOpts) -> Result<Xfs> {
     };
     root_inode[176..176 + 16].copy_from_slice(&ext.encode()?);
     stamp_v3_inode_crc(&mut root_inode);
-    let root_byte = chunk_byte; // slot 0
-    dev.write_at(root_byte, &root_inode)?;
+    chunk[..isize].copy_from_slice(&root_inode);
 
     // -- rbmino (slot 1) + rsumino (slot 2): empty real-time bitmap +
     // summary inodes. Both are S_IFREG, size 0. They have to exist
@@ -519,35 +509,23 @@ pub fn format(dev: &mut dyn BlockDevice, opts: &FormatOpts) -> Result<Xfs> {
         }
         .build();
         stamp_v3_inode_crc(&mut buf);
-        let byte = chunk_byte + (slot as u64) * (XFS_INODESIZE as u64);
-        dev.write_at(byte, &buf)?;
+        let offset = slot as usize * isize;
+        chunk[offset..offset + isize].copy_from_slice(&buf);
     }
 
     // -- Free inode slots (3..63): mkfs.xfs stamps every free slot
     //    with a "null" v3 inode (di_magic = IN, version = 3, mode 0,
     //    di_next_unlinked = -1, valid CRC). xfs_repair validates the
     //    CRC even on free slots, so we follow the same convention.
-    for slot in 3u32..64u32 {
-        let mut buf = vec![0u8; XFS_INODESIZE as usize];
+    for (slot, buf) in chunk.chunks_exact_mut(isize).enumerate().skip(3) {
         buf[0..2].copy_from_slice(&super::inode::XFS_DINODE_MAGIC.to_be_bytes());
-        buf[4] = 3; // di_version
-        // di_next_unlinked at 96..100 = NULL (-1)
+        buf[4] = 3;
         buf[96..100].copy_from_slice(&u32::MAX.to_be_bytes());
-        // di_ino at 152..160
-        let ino_num = rootino + (slot as u64);
-        buf[152..160].copy_from_slice(&ino_num.to_be_bytes());
+        buf[152..160].copy_from_slice(&(rootino + slot as u64).to_be_bytes());
         buf[160..176].copy_from_slice(&opts.uuid);
-        stamp_v3_inode_crc(&mut buf);
-        let byte = chunk_byte + (slot as u64) * (XFS_INODESIZE as u64);
-        dev.write_at(byte, &buf)?;
+        stamp_v3_inode_crc(buf);
     }
-
-    // Stamp CRC on the dir-block (already done by encode_v5_block_dir).
-    // Sanity: nothing else needs writing right now; the bump-pointer
-    // allocator state will be tracked in-memory and persisted by
-    // Xfs::flush.
-    let _ = dahashname; // touch so the linker keeps the symbol in the binary.
-    let _ = stamp_v5_dir_block_crc;
+    dev.write_at(chunk_byte, &chunk)?;
 
     // -- Re-open the image through the read path to validate.
     let mut xfs = Xfs::open(dev)?;
@@ -629,8 +607,9 @@ fn build_v5_superblock(
     buf[128..136].copy_from_slice(&64u64.to_be_bytes());
     buf[136..144].copy_from_slice(&61u64.to_be_bytes());
     // The last AG can be shorter than agblocks.
-    let metadata = u64::from(LOG_AGBLOCK + logblocks)
-        + u64::from(AG0_METADATA_BLOCKS) * u64::from(agcount.saturating_sub(1));
+    let metadata = u64::from(AG0_FREE_START)
+        + u64::from(AG0_METADATA_BLOCKS) * u64::from(agcount.saturating_sub(1))
+        - AGFL_BLOCKS.len() as u64 * u64::from(agcount);
     let total_free = dblocks.saturating_sub(metadata);
     buf[144..152].copy_from_slice(&total_free.to_be_bytes());
     // sb_uquotino / sb_gquotino — zero when quotas are disabled, as
@@ -647,7 +626,7 @@ fn build_v5_superblock(
     // XFS_INODE_BIG_CLUSTER_SIZE = 16 KiB. For our 4 KiB blocks that's
     // 4 — NOT the chunk size (which is 32 KiB / 8 blocks). Any other
     // value triggers "inconsistent inode alignment" in xfs_repair.
-    buf[180..184].copy_from_slice(&4u32.to_be_bytes());
+    buf[180..184].copy_from_slice(&INODE_CHUNK_ALIGN.to_be_bytes());
     // sb_unit / sb_width zero
     // sb_dirblklog (192) - we use 1 dir block per FS block, so 0.
     buf[192] = 0;
@@ -673,8 +652,8 @@ fn build_v5_superblock(
     // sb_pquotino (232..240) — zero when projid quotas are disabled.
     buf[232..240].copy_from_slice(&0u64.to_be_bytes());
     // sb_lsn (240..248) zero
-    // sb_meta_uuid (248..264) - copy of sb_uuid since META_UUID not set.
-    buf[248..264].copy_from_slice(uuid);
+    // sb_meta_uuid (248..264) stays zero without the META_UUID feature.
+    // Metadata blocks use sb_uuid directly.
     buf
 }
 
@@ -700,10 +679,10 @@ fn build_agf(
     buf[28..32].copy_from_slice(&1u32.to_be_bytes());
     buf[32..36].copy_from_slice(&1u32.to_be_bytes());
     buf[36..40].copy_from_slice(&0u32.to_be_bytes()); // rmap level
-    // agf_flfirst/last/count at 40..52 - empty AGFL.
-    buf[40..44].copy_from_slice(&0u32.to_be_bytes()); // flfirst
-    buf[44..48].copy_from_slice(&0u32.to_be_bytes()); // fllast
-    buf[48..52].copy_from_slice(&0u32.to_be_bytes()); // flcount
+    // First entry at slot zero, last at flcount - 1.
+    let count = AGFL_BLOCKS.len() as u32;
+    buf[44..48].copy_from_slice(&(count - 1).to_be_bytes());
+    buf[48..52].copy_from_slice(&count.to_be_bytes());
     buf[52..56].copy_from_slice(&free_blocks.to_be_bytes()); // freeblks
     buf[56..60].copy_from_slice(&free_blocks.to_be_bytes()); // longest
     buf[60..64].copy_from_slice(&0u32.to_be_bytes()); // btreeblks
@@ -762,10 +741,7 @@ fn build_agi(
     // dirino at 36..40 — deprecated, set to -1.
     buf[36..40].copy_from_slice(&u32::MAX.to_be_bytes());
     // unlinked[64] table at 40..40+256 — all -1.
-    for i in 0..64 {
-        let off = 40 + i * 4;
-        buf[off..off + 4].copy_from_slice(&u32::MAX.to_be_bytes());
-    }
+    buf[40..296].fill(0xff);
     // v5 fields: uuid(16) crc(4) pad32(4) lsn(8) free_root(4) free_level(4)
     // iblocks(4) fblocks(4)  → starting at offset 296.
     buf[296..312].copy_from_slice(uuid);
@@ -791,10 +767,11 @@ fn build_agfl(uuid: &[u8; 16], ag: u32) -> Vec<u8> {
     buf[8..24].copy_from_slice(uuid);
     // lsn at 24..32 zero
     // crc at 32..36 zero (stamp later)
-    // entries start at 36 — all -1 (empty list).
+    // Slots after the reserve hold NULLAGBLOCK.
     for i in 0..XFS_AGFL_NSLOTS_512 {
         let off = 36 + i * 4;
-        buf[off..off + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        let entry = AGFL_BLOCKS.get(i).copied().unwrap_or(u32::MAX);
+        buf[off..off + 4].copy_from_slice(&entry.to_be_bytes());
     }
     buf
 }

@@ -67,7 +67,7 @@ use super::dir::{
     stamp_v5_dir_block_crc,
 };
 use super::format::{
-    AG0_METADATA_BLOCKS, INODE_CHUNK_ALIGN, LOG_AGBLOCK, ROOT_CHUNK_AGBLOCK, XFS_ABTB_CRC_MAGIC,
+    AG0_FREE_START, AG0_METADATA_BLOCKS, INODE_CHUNK_ALIGN, ROOT_CHUNK_AGBLOCK, XFS_ABTB_CRC_MAGIC,
     XFS_ABTC_CRC_MAGIC, XFS_BLOCKSIZE, XFS_BTREE_SBLOCK_V5_SIZE, XFS_IBT_CRC_MAGIC,
     XFS_INODES_PER_CHUNK, XFS_INODESIZE, XFS_INOPBLOCK, stamp_v5_btree_block_crc,
 };
@@ -75,7 +75,6 @@ use super::inode::{
     S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG, S_IFSOCK, V3DinodeBuilder, XfsTimestamp,
     stamp_v3_inode_crc,
 };
-use super::journal::DEFAULT_LOG_BLOCKS;
 use super::rw::MAX_INLINE_EXTENTS;
 use super::symlink::XFS_SYMLINK_HDR_SIZE;
 
@@ -495,13 +494,11 @@ impl WriteState {
     /// other AG starts with no inode chunks and the bump pointer at
     /// the end of static metadata.
     pub fn initial(uuid: [u8; 16], agcount: u32) -> Self {
-        let log_blocks = DEFAULT_LOG_BLOCKS;
         let mut ags = Vec::with_capacity(agcount as usize);
         for ag in 0..agcount {
             let (next_agblock, chunks) = if ag == 0 {
                 (
-                    // Free pool starts right after the log.
-                    LOG_AGBLOCK + log_blocks,
+                    AG0_FREE_START,
                     vec![InodeChunk {
                         startino_ag: ROOT_CHUNK_AGBLOCK * (XFS_INOPBLOCK as u32),
                         // Slots 0 (root), 1 (rbmino), 2 (rsumino) are
@@ -2743,9 +2740,10 @@ impl Xfs {
             agf[28..32].copy_from_slice(&1u32.to_be_bytes());
             agf[32..36].copy_from_slice(&1u32.to_be_bytes());
             agf[36..40].copy_from_slice(&0u32.to_be_bytes()); // rmap level
-            agf[40..44].copy_from_slice(&0u32.to_be_bytes());
-            agf[44..48].copy_from_slice(&0u32.to_be_bytes());
-            agf[48..52].copy_from_slice(&0u32.to_be_bytes());
+            // The allocator never consumes the AGFL. Retain the actual
+            // ring pointers and count, including older images with no reserve.
+            dev.read_at(ag_byte + sect + 40, &mut agf[40..52])?;
+            total_free_blocks_u64 += u64::from(u32::from_be_bytes(agf[48..52].try_into().unwrap()));
             agf[52..56].copy_from_slice(&total_free_in_ag.to_be_bytes());
             agf[56..60].copy_from_slice(&longest.to_be_bytes());
             agf[60..64].copy_from_slice(&0u32.to_be_bytes());

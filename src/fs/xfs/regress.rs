@@ -567,13 +567,6 @@ fn file_larger_than_the_longest_free_run_spans_several_extents() {
     assert!(out == body, "multi-extent file did not round-trip");
 }
 
-/// `sb_fdblocks` as last stamped by `flush_writes`.
-fn free_blocks(dev: &mut MemoryBackend) -> u64 {
-    let mut sb = [0u8; 512];
-    dev.read_at(0, &mut sb).unwrap();
-    u64::from_be_bytes(sb[144..152].try_into().unwrap())
-}
-
 #[test]
 fn file_too_fragmented_for_the_inline_fork_reports_the_limit() {
     let (mut dev, mut xfs) = fresh(16 * 1024 * 1024);
@@ -594,19 +587,22 @@ fn file_too_fragmented_for_the_inline_fork_reports_the_limit() {
         names.push(name);
     }
     xfs.flush_writes(&mut dev).unwrap();
-    let mut hog = free_blocks(&mut dev);
-    loop {
-        assert!(hog > 0, "could not hog the AG tail");
-        let bytes = hog * bs;
-        let mut src = std::io::Cursor::new(vec![b'h'; bytes as usize]);
-        if xfs
-            .add_file(&mut dev, root, "hog", EntryMeta::default(), bytes, &mut src)
-            .is_ok()
-        {
-            break;
-        }
-        hog = hog * 9 / 10;
-    }
+    // Use agf_longest for the actual tail. sb_fdblocks includes the
+    // metadata reserve, which cannot be allocated to files.
+    let mut longest = [0; 4];
+    dev.read_at(u64::from(super::format::XFS_SECTSIZE) + 56, &mut longest)
+        .unwrap();
+    let bytes = u64::from(u32::from_be_bytes(longest)) * bs;
+    assert!(bytes > 0);
+    xfs.add_file(
+        &mut dev,
+        root,
+        "hog",
+        EntryMeta::default(),
+        bytes,
+        &mut std::io::repeat(b'h'),
+    )
+    .unwrap();
     xfs.flush_writes(&mut dev).unwrap();
     for name in names.iter().step_by(2) {
         xfs.remove(&mut dev, root, name).unwrap();
