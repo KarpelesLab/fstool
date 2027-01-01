@@ -372,6 +372,9 @@ impl Hfs {
             if key.len() < 6 || data.is_empty() || key[5] > 31 || 6 + key[5] as usize > key.len() {
                 return Err(Error::InvalidImage("hfs: invalid catalog record".into()));
             }
+            if matches!(data[0], 1 | 2) && Node::decode(data).is_none() {
+                return Err(Error::InvalidImage("hfs: short catalog entry".into()));
+            }
             let key = OwnedKey {
                 parid: be32(key, 1),
                 name: key[6..6 + key[5] as usize].to_vec(),

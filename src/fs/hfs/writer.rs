@@ -207,36 +207,34 @@ impl HfsWriter {
         Ok(w)
     }
 
-    /// Number of entries directly in the root (`drNmFls`).
-    fn root_valence(&self) -> u16 {
-        self.catalog
-            .keys()
-            .filter(|k| k.parid == ROOT_CNID && !k.name.is_empty())
-            .count() as u16
-    }
-
-    /// Volume-wide catalog counts for the MDB: `(total files, total dirs
-    /// excluding root, dirs directly in root)`.
-    fn counts(&self) -> (u32, u32, u16) {
+    /// Files and directories (excluding the root), then the corresponding
+    /// counts of immediate children of the root.
+    fn counts(&self) -> (u32, u32, u16, u16) {
+        let mut root_files = 0u16;
         let mut files = 0u32;
         let mut dirs = 0u32;
         let mut root_dirs = 0u16;
         for (key, body) in &self.catalog {
             match body.first().copied() {
-                Some(CDR_FILE) => files += 1,
+                Some(CDR_FILE) => {
+                    files += 1;
+                    if key.parid == ROOT_CNID {
+                        root_files = root_files.saturating_add(1);
+                    }
+                }
                 Some(CDR_DIR) => {
                     let cnid = u32::from_be_bytes([body[6], body[7], body[8], body[9]]);
                     if cnid != ROOT_CNID {
                         dirs += 1;
                     }
                     if key.parid == ROOT_CNID {
-                        root_dirs += 1;
+                        root_dirs = root_dirs.saturating_add(1);
                     }
                 }
                 _ => {}
             }
         }
-        (files, dirs, root_dirs)
+        (files, dirs, root_files, root_dirs)
     }
 
     // ---- allocation -----------------------------------------------------
@@ -280,6 +278,7 @@ impl HfsWriter {
         }
         let mut runs = Vec::new();
         let mut need = n;
+        let saved_cursor = self.next_alloc;
         let mut cur = self.next_alloc.min(self.total_blocks);
         while need > 0 {
             // Skip used blocks.
@@ -293,6 +292,11 @@ impl HfsWriter {
                     cur += 1;
                 }
                 if cur >= self.total_blocks {
+                    // A stale free-block count can disagree with the bitmap.
+                    for (start, count) in runs {
+                        self.free_run(start, count);
+                    }
+                    self.next_alloc = saved_cursor;
                     return Err(Error::Unsupported("hfs: volume full".into()));
                 }
             }
@@ -374,6 +378,9 @@ impl HfsWriter {
     /// Like [`Self::split_parent_leaf`] but errors if the target already exists.
     fn parent_and_leaf(&self, path: &str) -> Result<(u32, Vec<u8>)> {
         let (parent, name) = self.split_parent_leaf(path)?;
+        if self.next_cnid == u32::MAX {
+            return Err(Error::Unsupported("hfs: catalog IDs exhausted".into()));
+        }
         if self.catalog.contains_key(&OwnedKey {
             parid: parent,
             name: name.clone(),
@@ -397,6 +404,7 @@ impl HfsWriter {
             .catalog
             .get(&key)
             .ok_or_else(|| Error::InvalidArgument(format!("hfs: no such path {path:?}")))?;
+        let valence = self.next_valence(parent, -1)?;
         match body.first().copied() {
             Some(CDR_DIR) => {
                 let valence = u16::from_be_bytes([body[4], body[5]]);
@@ -446,7 +454,7 @@ impl HfsWriter {
                 )));
             }
         }
-        self.bump_valence(parent, -1)?;
+        self.set_valence(valence);
         Ok(())
     }
 
@@ -493,7 +501,7 @@ impl HfsWriter {
         }
     }
 
-    fn bump_valence(&mut self, dir_cnid: u32, delta: i32) -> Result<()> {
+    fn next_valence(&self, dir_cnid: u32, delta: i32) -> Result<(OwnedKey, u16)> {
         // The directory record is keyed (its-parent, its-name); find it via the
         // thread record (keyed by the dir's own CNID). This works for the root
         // too — its thread (parID 2) points at (parID 1, volume name) — and
@@ -505,24 +513,38 @@ impl HfsWriter {
                 name: Vec::new(),
             })
             .ok_or_else(|| Error::InvalidImage("hfs: missing directory thread".into()))?;
-        let parent = u32::from_be_bytes([thread[10], thread[11], thread[12], thread[13]]);
-        let name = thread[15..15 + thread[14] as usize].to_vec();
+        if thread.len() < 15
+            || thread[0] != CDR_DIR_THREAD
+            || thread.len() < 15 + thread[14] as usize
+        {
+            return Err(Error::InvalidImage("hfs: invalid directory thread".into()));
+        }
+        let key = OwnedKey {
+            parid: super::be32(thread, 10),
+            name: thread[15..15 + thread[14] as usize].to_vec(),
+        };
         let body = self
             .catalog
-            .get_mut(&OwnedKey {
-                parid: parent,
-                name,
+            .get(&key)
+            .filter(|body| {
+                body.len() >= 10 && body[0] == CDR_DIR && super::be32(body, 6) == dir_cnid
             })
             .ok_or_else(|| Error::InvalidImage("hfs: missing directory record".into()))?;
-        let val = u16::from_be_bytes([body[4], body[5]]);
-        let nv = (val as i32 + delta).clamp(0, u16::MAX as i32) as u16;
-        put_u16(body, 4, nv);
-        Ok(())
+        let value = i32::from(super::be16(body, 4)) + delta;
+        let count = u16::try_from(value)
+            .map_err(|_| Error::Unsupported("hfs: directory count out of range".into()))?;
+        Ok((key, count))
+    }
+
+    fn set_valence(&mut self, (key, count): (OwnedKey, u16)) {
+        // next_valence checked this parent before the child was changed.
+        put_u16(self.catalog.get_mut(&key).unwrap(), 4, count);
     }
 
     /// Create an empty directory at canonical `path`; returns its CNID.
     pub fn insert_dir(&mut self, path: &str, mtime: u32) -> Result<u32> {
         let (parent, name) = self.parent_and_leaf(path)?;
+        let valence = self.next_valence(parent, 1)?;
         let cnid = self.next_cnid;
         self.next_cnid += 1;
         let t = mac_time(mtime);
@@ -540,7 +562,7 @@ impl HfsWriter {
             },
             encode_thread(parent, &name),
         );
-        self.bump_valence(parent, 1)?;
+        self.set_valence(valence);
         Ok(cnid)
     }
 
@@ -555,6 +577,7 @@ impl HfsWriter {
         mtime: u32,
     ) -> Result<u32> {
         let (parent, name) = self.parent_and_leaf(path)?;
+        let valence = self.next_valence(parent, 1)?;
         let cnid = self.next_cnid;
         let (extents, total_blocks) = self.stream_data(dev, src, len, cnid)?;
         self.next_cnid += 1;
@@ -566,7 +589,7 @@ impl HfsWriter {
             },
             encode_file(cnid, len, t, &extents, total_blocks, self.block_size),
         );
-        self.bump_valence(parent, 1)?;
+        self.set_valence(valence);
         Ok(cnid)
     }
 
@@ -585,39 +608,19 @@ impl HfsWriter {
         let total_blocks = u16::try_from(total_blocks_u64).map_err(|_| {
             Error::Unsupported("hfs: file too large for a 16-bit block count".into())
         })?;
-        let runs = if total_blocks == 0 {
-            Vec::new()
-        } else {
-            self.allocate(total_blocks)?
-        };
-
-        // Stream bytes into the allocated runs.
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut written = 0u64;
-        for &(start, count) in &runs {
-            let mut off = self.alloc_base + u64::from(start) * bs;
-            let mut run_remaining = u64::from(count) * bs;
-            while run_remaining > 0 && written < len {
-                let want = (len - written).min(run_remaining).min(buf.len() as u64) as usize;
-                let mut filled = 0;
-                while filled < want {
-                    let n = src.read(&mut buf[filled..want])?;
-                    if n == 0 {
-                        return Err(Error::InvalidArgument(
-                            "hfs: source ended before declared length".into(),
-                        ));
-                    }
-                    filled += n;
-                }
-                dev.write_at(off, &buf[..filled])?;
-                off += filled as u64;
-                run_remaining -= filled as u64;
-                written += filled as u64;
+        if total_blocks_u64 * bs > u64::from(u32::MAX) {
+            return Err(Error::Unsupported(
+                "hfs: physical fork length exceeds 32 bits".into(),
+            ));
+        }
+        let saved_cursor = self.next_alloc;
+        let runs = self.allocate(total_blocks)?;
+        if let Err(error) = self.write_runs(dev, src, len, &runs) {
+            for (start, count) in runs {
+                self.free_run(start, count);
             }
-            // Zero the slack in this run's tail.
-            if run_remaining > 0 {
-                dev.zero_range(off, run_remaining)?;
-            }
+            self.next_alloc = saved_cursor;
+            return Err(error);
         }
 
         // Pack into 3 inline extents; the rest into extents-overflow.
@@ -643,19 +646,50 @@ impl HfsWriter {
         Ok((inline, total_blocks))
     }
 
+    fn write_runs(
+        &self,
+        dev: &mut dyn BlockDevice,
+        src: &mut dyn std::io::Read,
+        len: u64,
+        runs: &[(u16, u16)],
+    ) -> Result<()> {
+        let bs = u64::from(self.block_size);
+        let mut buf = vec![0u8; len.min(64 * 1024) as usize];
+        let mut written = 0u64;
+        for &(start, count) in runs {
+            let mut off = self.alloc_base + u64::from(start) * bs;
+            let mut run_remaining = u64::from(count) * bs;
+            while run_remaining > 0 && written < len {
+                let want = (len - written).min(run_remaining).min(buf.len() as u64) as usize;
+                let mut filled = 0;
+                while filled < want {
+                    let n = src.read(&mut buf[filled..want])?;
+                    if n == 0 {
+                        return Err(Error::InvalidArgument(
+                            "hfs: source ended before declared length".into(),
+                        ));
+                    }
+                    filled += n;
+                }
+                dev.write_at(off, &buf[..filled])?;
+                off += filled as u64;
+                run_remaining -= filled as u64;
+                written += filled as u64;
+            }
+            // Zero the slack in this run's tail.
+            if run_remaining > 0 {
+                dev.zero_range(off, run_remaining)?;
+            }
+        }
+
+        Ok(())
+    }
+
     // ---- flush ----------------------------------------------------------
 
     /// Rebuild the catalog + extents-overflow B-trees, the volume bitmap, and
     /// the (primary + alternate) MDB, and write everything to `dev`.
     pub fn flush(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
-        // Free the previous B-tree files so a re-flush re-allocates cleanly.
-        for (s, c) in std::mem::take(&mut self.cat_extents) {
-            self.free_run(s, c);
-        }
-        for (s, c) in std::mem::take(&mut self.ext_extents) {
-            self.free_run(s, c);
-        }
-
         let ext_records = self
             .overflow
             .iter()
@@ -672,8 +706,22 @@ impl HfsWriter {
         let bs = u64::from(self.block_size);
         let ext_blocks = ((ext_nodes.len() * NODE) as u64).div_ceil(bs) as u16;
         let cat_blocks = ((cat_nodes.len() * NODE) as u64).div_ceil(bs) as u16;
-        let ext_extents = self.alloc_btree_file(ext_blocks)?;
-        let cat_extents = self.alloc_btree_file(cat_blocks)?;
+        // The entire bitmap is at most 8 KiB. Restore both reservations if
+        // either tree cannot fit, including the three-extent MDB limit.
+        let saved = (self.bitmap.clone(), self.free_blocks, self.next_alloc);
+        for (start, count) in self.cat_extents.into_iter().chain(self.ext_extents) {
+            self.free_run(start, count);
+        }
+        let trees = self
+            .alloc_btree_file(ext_blocks)
+            .and_then(|ext| self.alloc_btree_file(cat_blocks).map(|cat| (ext, cat)));
+        let (ext_extents, cat_extents) = match trees {
+            Ok(trees) => trees,
+            Err(error) => {
+                (self.bitmap, self.free_blocks, self.next_alloc) = saved;
+                return Err(error);
+            }
+        };
         self.ext_extents = ext_extents;
         self.ext_size = ext_blocks as u32 * self.block_size;
         self.cat_extents = cat_extents;
@@ -716,7 +764,6 @@ impl HfsWriter {
         put_u32(&mut m, 2, self.create_date); // drCrDate
         put_u32(&mut m, 6, self.create_date); // drLsMod
         put_u16(&mut m, 10, 1 << 8); // drAtrb: "volume unmounted cleanly"
-        put_u16(&mut m, 12, self.root_valence()); // drNmFls
         put_u16(&mut m, 14, self.vbm_start as u16); // drVBMSt
         put_u16(&mut m, 16, self.next_alloc); // drAllocPtr
         put_u16(&mut m, 18, self.total_blocks); // drNmAlBlks
@@ -727,7 +774,8 @@ impl HfsWriter {
         put_u16(&mut m, 34, self.free_blocks); // drFreeBks
         // Volume-wide counts (validated by fsck): drNmRtDirs @82, drFilCnt @84,
         // drDirCnt @88.
-        let (files, dirs, root_dirs) = self.counts();
+        let (files, dirs, root_files, root_dirs) = self.counts();
+        put_u16(&mut m, 12, root_files); // drNmFls
         put_u16(&mut m, 82, root_dirs);
         put_u32(&mut m, 84, files);
         put_u32(&mut m, 88, dirs);
@@ -935,7 +983,7 @@ fn build_btree(
     }
     let root = nodes.len() - 1;
     let (total, maps) = tree_layout(nodes.len() as u64, u64::from(block_size));
-    if total > u64::from(u32::MAX) / NODE as u64
+    if total > super::MAX_TREE_BYTES / NODE as u64
         || total / u64::from(block_size / NODE as u32) > u64::from(u16::MAX)
     {
         return Err(Error::Unsupported("hfs: B-tree file too large".into()));
@@ -1114,6 +1162,81 @@ mod tests {
             parid,
             name: name.as_bytes().to_vec(),
         }
+    }
+
+    #[test]
+    fn short_input_and_invalid_parent_leave_allocator_and_catalog_intact() {
+        let mut dev = crate::block::MemoryBackend::new(1024 * 1024);
+        let mut w = HfsWriter::format(&mut dev, &Default::default()).unwrap();
+        w.flush(&mut dev).unwrap();
+        let saved = (w.bitmap.clone(), w.free_blocks, w.next_alloc, w.next_cnid);
+        for _ in 0..3 {
+            assert!(
+                w.insert_file(&mut dev, "/partial", &mut &[9; 65537][..], 70000, 0)
+                    .is_err()
+            );
+            assert_eq!(
+                (w.bitmap.clone(), w.free_blocks, w.next_alloc, w.next_cnid),
+                saved
+            );
+            assert_eq!(w.catalog.len(), 2);
+        }
+        w.catalog.remove(&key(ROOT_CNID, ""));
+        assert!(
+            w.insert_file(&mut dev, "/bad", &mut &[1][..], 1, 0)
+                .is_err()
+        );
+        assert!(w.insert_dir("/bad", 0).is_err());
+        assert_eq!(
+            (w.bitmap.clone(), w.free_blocks, w.next_alloc, w.next_cnid),
+            saved
+        );
+        assert_eq!(w.catalog.len(), 1);
+    }
+
+    #[test]
+    fn full_catalog_can_shrink_and_retry_without_leaking_metadata() {
+        let mut dev = crate::block::MemoryBackend::new(16 * 512);
+        let mut w = HfsWriter::format(&mut dev, &Default::default()).unwrap();
+        w.flush(&mut dev).unwrap();
+        let saved = (
+            w.bitmap.clone(),
+            w.free_blocks,
+            w.next_alloc,
+            w.cat_extents,
+            w.ext_extents,
+        );
+        for i in 0..64 {
+            w.insert_dir(&format!("/d{i}"), 0).unwrap();
+        }
+        for _ in 0..3 {
+            assert!(w.flush(&mut dev).is_err());
+            assert_eq!(
+                (
+                    w.bitmap.clone(),
+                    w.free_blocks,
+                    w.next_alloc,
+                    w.cat_extents,
+                    w.ext_extents
+                ),
+                saved
+            );
+        }
+        for i in 1..64 {
+            w.remove(&format!("/d{i}")).unwrap();
+        }
+        w.insert_file(&mut dev, "/a", &mut &[1][..], 1, 0).unwrap();
+        w.insert_file(&mut dev, "/d0/b", &mut &[2][..], 1, 0)
+            .unwrap();
+        w.flush(&mut dev).unwrap();
+        for offset in [1024, 14 * 512] {
+            let m = &dev.as_slice()[offset..];
+            assert_eq!(super::super::be16(m, 12), 1);
+            assert_eq!(super::super::be16(m, 82), 1);
+            assert_eq!(super::super::be32(m, 84), 2);
+            assert_eq!(super::super::be32(m, 88), 1);
+        }
+        super::super::Hfs::open(&mut dev).unwrap();
     }
 
     /// `remove` used to free only the data fork (`filExtRec` at +74),
