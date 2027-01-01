@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.4](https://github.com/KarpelesLab/fstool/compare/v0.6.3...v0.6.4) - 2027-01-01
+
+### Other
+
+- Describe file-backed Wasm bindings and document the streaming override on the correct trait method
+- Paginate large selections, cancel folder scans and verify fallback downloads in Chromium
+- Pass borrowed file bodies straight to ZIP, 7z, cpio and ar builders and reject short input
+- Document browser tool selection, large-file storage, format limits and local browser tests
+- Exercise production archive creation, conversion and local storage cleanup in Chromium before publishing
+- Batch sequential browser writes and coalesce in-buffer archive header patches
+- Give Create and Repack separate browser workflows with file staging and local exports
+- Add file-backed Wasm creation and repack workers, partition selection and 7z export
+- Stream archive and optical outputs to growable devices and keep large read counts intact on wasm32
+
 ### Added
 
 - Create ZIP, 7z, tar, compressed tar, cpio, ar, ISO 9660, UDF, SquashFS, cramfs and GRF from local files and folders in the browser.
