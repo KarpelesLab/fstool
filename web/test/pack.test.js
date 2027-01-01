@@ -48,6 +48,23 @@ test('directory drops drain every batch and keep empty directories', async () =>
   assert.equal(batches.length, 0)
 })
 
+test('cancelling a folder scan stops before reading the next batch', async () => {
+  const controller = new AbortController()
+  let batches = 0
+  const root = {
+    isDirectory: true, name: 'folder',
+    createReader: () => ({
+      readEntries(ok) {
+        batches++
+        ok([{ name: 'first', isFile: true, file(done) { controller.abort(); done({}) } }])
+      },
+    }),
+  }
+  await assert.rejects(droppedEntries({ items: [{ webkitGetAsEntry: () => root }] }, controller.signal),
+    { name: 'AbortError' })
+  assert.equal(batches, 1)
+})
+
 test('high offsets, small header reads and sequential file slices remain bounded', () => {
   const offset = 2 ** 33 + 7
   const slices = []

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { baseName, download, humanSize, sortEntries } from '../fstool.js'
 import { addEntries, buildOutput, droppedEntries, manifest, outputDirectory, removeEntry, runWorker } from '../pack.js'
 import FileDrop from './FileDrop.vue'
@@ -9,6 +9,8 @@ const props = defineProps({ repack: Boolean, targets: Array })
 const emit = defineEmits(['busy'])
 const files = shallowRef(new Map())
 const folder = ref('')
+const page = ref(0)
+const pageSize = 100
 const input = ref(null)
 const directoryInput = ref(null)
 const over = ref(false)
@@ -27,13 +29,22 @@ const storage = ref(null)
 let controller
 
 const formats = computed(() => props.targets.filter((t) => t.streaming))
-const target = computed(() => formats.value.find((t) => t.id === selected.value) || formats.value[0])
+watch(formats, (list) => {
+  if (list.length && !list.some((t) => t.id === selected.value)) selected.value = list[0].id
+}, { immediate: true })
+const target = computed(() => formats.value.find((t) => t.id === selected.value))
 const ext = computed(() => target.value?.ext || '')
 const disc = computed(() => ['iso', 'udf'].includes(target.value?.id))
 const defaultName = computed(() => source.value ? baseName(source.value.name) : disc.value ? 'disc' : 'archive')
+const hasExtension = computed(() => title.value.trim().toLowerCase().endsWith('.' + ext.value))
 const filename = computed(() => {
   const name = title.value.trim() || defaultName.value || 'archive'
-  return name.toLowerCase().endsWith('.' + ext.value) ? name : name + '.' + ext.value
+  return hasExtension.value ? name : name + '.' + ext.value
+})
+watch(ext, (_, old) => {
+  if (old && title.value.trim().toLowerCase().endsWith('.' + old)) {
+    title.value = title.value.trim().slice(0, -old.length - 1)
+  }
 })
 const summary = computed(() => {
   let count = 0
@@ -51,6 +62,12 @@ const listing = computed(() => {
     entries.push({ path, name: path.slice(cut + 1), kind: file ? 'file' : 'dir', file })
   }
   return sortEntries(entries)
+})
+// Keep the DOM bounded even for a folder with thousands of siblings.
+const visible = computed(() => listing.value.slice(page.value * pageSize, (page.value + 1) * pageSize))
+watch(folder, () => { page.value = 0 })
+watch(listing, (entries) => {
+  page.value = Math.max(0, Math.min(page.value, Math.ceil(entries.length / pageSize) - 1))
 })
 const crumbs = computed(() => {
   let path = ''
@@ -70,6 +87,10 @@ const issue = computed(() => {
 
 function busy(text) {
   status.value = text
+  if (!text) {
+    progress.value = null
+    controller = null
+  }
   emit('busy', !!text)
 }
 function fail(e) {
@@ -89,9 +110,10 @@ function picked(event) {
 async function drop(data) {
   over.value = false
   if (status.value) return
+  controller = new AbortController()
   busy('Reading names…')
   try {
-    add(await droppedEntries(data))
+    add(await droppedEntries(data, controller.signal))
   } catch (e) { fail(e) }
   finally { busy('') }
 }
@@ -139,7 +161,6 @@ defineExpose({ load })
 async function build() {
   if (status.value || !target.value || issue.value) return
   error.value = ''
-  progress.value = null
   discard()
   controller = new AbortController()
   busy(props.repack ? 'Repacking…' : 'Creating…')
@@ -222,14 +243,19 @@ onBeforeUnmount(() => { controller?.abort(); discard() })
             <strong>Drop files or folders here</strong>
             <span class="drop-hint">Folder structure is preserved</span>
           </button>
-          <div v-else class="staged">
-            <div v-for="e in listing" :key="e.path" class="file-line">
+          <div v-else :key="folder + ':' + page" class="staged">
+            <div v-for="e in visible" :key="e.path" class="file-line">
               <Icon :name="e.kind === 'dir' ? 'folder' : 'file'" />
               <button v-if="!e.file" class="crumb file-name" @click="folder = e.path">{{ e.name }}</button>
               <span v-else class="file-name">{{ e.name }}</span>
               <span class="file-size">{{ e.file ? humanSize(e.file.size) : '' }}</span>
               <button class="ghost-btn" :aria-label="'Remove ' + e.name" @click="remove(e)"><Icon name="close" /></button>
             </div>
+          </div>
+          <div v-if="listing.length > pageSize" class="pager">
+            <button class="ghost-btn" :disabled="!page" @click="page--">Previous</button>
+            <span aria-live="polite">{{ page * pageSize + 1 }}–{{ page * pageSize + visible.length }} of {{ listing.length }}</span>
+            <button class="ghost-btn" :disabled="(page + 1) * pageSize >= listing.length" @click="page++">Next</button>
           </div>
           <div v-if="files.size" class="edit-bar below">
             <button class="ghost-btn" @click="confirmClear">Clear all</button>
@@ -248,7 +274,7 @@ onBeforeUnmount(() => { controller?.abort(); discard() })
             </select>
           </label>
           <label class="stack">Filename
-            <span class="filename-input"><input v-model="title" :placeholder="defaultName" /><span>.{{ ext }}</span></span>
+            <span class="filename-input"><input v-model="title" :placeholder="defaultName" /><span v-if="ext && !hasExtension">.{{ ext }}</span></span>
           </label>
           <label v-if="disc" class="stack">Volume label
             <input v-model="volume" maxlength="32" placeholder="FSTOOL" />
@@ -265,6 +291,8 @@ onBeforeUnmount(() => { controller?.abort(); discard() })
         <div v-if="status" class="progress" role="status">
           <span class="spinner"></span>{{ status }}
           <button v-if="controller" class="ghost-btn" @click="controller.abort()">Cancel</button>
+          <progress v-if="progress && !repack && summary.size" aria-label="Input read"
+                    :value="progress.read" :max="summary.size"></progress>
           <span v-if="progress" class="file-size">{{ humanSize(progress.read) }} read · {{ humanSize(progress.written) }} written</span>
         </div>
         <p v-if="storage" class="hint">Uses temporary local storage. Clear the output when your download finishes.</p>

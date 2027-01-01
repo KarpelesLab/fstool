@@ -36,19 +36,23 @@ export function manifest(entries) {
 
 // DataTransfer is only accessible synchronously inside the drop event.
 // Capture all entries before awaiting the first directory batch.
-export async function droppedEntries(data) {
+export async function droppedEntries(data, signal) {
+  signal?.throwIfAborted()
   const roots = Array.from(data.items || [], (item) => item.webkitGetAsEntry?.()).filter(Boolean)
   if (!roots.length) return Array.from(data.files, (file) => ({ path: file.name, file }))
   const additions = []
   async function visit(entry, path) {
+    signal?.throwIfAborted()
     if (entry.isFile) {
       const file = await new Promise((resolve, reject) => entry.file(resolve, reject))
+      signal?.throwIfAborted()
       additions.push({ path, file })
     } else if (entry.isDirectory) {
       additions.push({ path, file: null })
       const reader = entry.createReader()
       while (true) {
         const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject))
+        signal?.throwIfAborted()
         if (!batch.length) break
         for (const child of batch) await visit(child, path + '/' + child.name)
       }
@@ -64,7 +68,7 @@ export async function droppedEntries(data) {
 let directory
 export function outputDirectory() {
   directory ??= (async () => {
-    if (!navigator.storage?.getDirectory || !navigator.locks) return null
+    if (!navigator.storage?.getDirectory || !navigator.locks?.request || !crypto.randomUUID) return null
     const root = await navigator.storage.getDirectory()
     const dir = await root.getDirectoryHandle('fstool-exports', { create: true })
     for await (const name of dir.keys()) {

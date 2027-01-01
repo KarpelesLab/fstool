@@ -367,6 +367,11 @@ input[type=checkbox] { width: 1rem; height: 1rem; accent-color: var(--action); }
 .stack .primary-btn { padding: 0.7rem; }
 .hint { color: var(--muted); margin: 1rem 0 0; font-size: 0.85rem; }
 .staged { max-height: 43vh; overflow: auto; }
+.pager {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+  gap: 0.4rem; margin-top: 0.8rem; font-size: 0.85rem; color: var(--muted);
+}
+.pager button:disabled { opacity: 0.5; }
 .staged .file-line { padding: 0.45rem 0; border-top: 1px solid var(--border); font-size: 0.9rem; }
 .file-line .glyph { color: var(--accent); }
 .staged .file-name { text-align: left; }
@@ -378,7 +383,9 @@ input[type=checkbox] { width: 1rem; height: 1rem; accent-color: var(--action); }
   display: flex; align-items: center; gap: 0.55rem; flex-wrap: wrap; margin-top: 1rem;
   padding: 0.9rem; background: var(--tint); border-radius: 8px; font-size: 0.85rem;
 }
-.result strong, .progress .file-size { width: 100%; }
+.result strong, .progress .file-size, .progress progress { width: 100%; }
+.progress progress { accent-color: var(--action); }
+.progress .file-size { white-space: normal; }
 .result .crumb { font-family: var(--mono); text-align: left; }
 .source label { margin-top: 1rem; }
 .builder .panel + .panel { margin-top: 1rem; }
