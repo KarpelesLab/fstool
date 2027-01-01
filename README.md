@@ -506,8 +506,9 @@ Cross-checked against `qemu-img check` and `qemu-io` in both directions.
 
 `imageops::image_checksum_with_progress(path, algorithm, &options, callback)`
 passes the bytes hashed and total bytes to the callback before reading and
-after each chunk. Return `false` to receive `Error::Cancelled` without a
-partial digest. `fstool checksum disk.img --progress` writes progress to
+after each chunk or skipped CRC-32 zero run. Return `false` to receive
+`Error::Cancelled` without a partial digest.
+`fstool checksum disk.img --progress` writes progress to
 stderr and keeps the checksum on stdout. [Tree operations](docs/tree.md)
 also support progress and cancellation.
 
@@ -2515,6 +2516,28 @@ cargo test                    # unit tests + external cross-checks if tools pres
 CI runs the full suite on Linux (with `apt`-installed `e2fsprogs`,
 `dosfstools`, `mtools`, `gdisk`, `qemu-utils` for cross-validation) plus a
 build + test pass on macOS (Homebrew `qemu`) and Windows.
+
+### Cross-format repack checks
+
+[The matrix tool](tools/repack_matrix.py) generates a temporary directory
+of regular files, builds each selected format, then repacks every ordered
+pair, including each format into itself. Python's tar reader checks the
+exported paths and SHA-256 digests after each conversion. A missing,
+duplicate, extra or changed regular file fails the run. This checks file
+contents only. Use the external filesystem validators for disk structure.
+
+```sh
+cargo build --locked --release
+python3 tools/repack_matrix.py --formats ext4 exfat hfs zip
+python3 tools/repack_matrix.py --files 2048
+python3 tools/repack_matrix.py --files 8192 --exclude fat12
+```
+
+Use Python 3.9 or newer. The default run uses 64 files and all 25
+formats. Large runs can take tens of minutes and need temporary space
+for one image per format, an output image and a tar export. The
+8,192-file tree exceeds FAT12 capacity. Use `--binary PATH` for a build
+outside `target/release`.
 
 ## Licence
 
