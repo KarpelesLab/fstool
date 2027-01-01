@@ -36,9 +36,9 @@
 //!
 //! ## Common
 //!
-//! Entries with `flags & GRF_FLAG_FILE == 0` or `size == 0` are
-//! directory markers / bogus rows — libgrf discards them on read
-//! and we do the same.
+//! Entries without the file flag are directory markers. A file with
+//! zero logical bytes may still have a valid compressed empty stream.
+//! Ignore only zero-size rows with no compressed data at all.
 
 use crate::Result;
 use crate::fs::grf::crypt;
@@ -165,9 +165,7 @@ pub(crate) fn decode_v200(buf: &[u8]) -> Result<Vec<Entry>> {
         let raw = RawEntry::decode(&buf[pos..pos + RawEntry::SIZE])?;
         pos += RawEntry::SIZE;
 
-        if raw.flags & GRF_FLAG_FILE == 0 || raw.size == 0 {
-            // Directory marker or empty bogus row — libgrf skips
-            // these and so do we.
+        if raw.flags & GRF_FLAG_FILE == 0 || (raw.size == 0 && raw.len == 0) {
             continue;
         }
 
@@ -228,7 +226,7 @@ pub(crate) fn decode_v102(buf: &[u8]) -> Result<Vec<Entry>> {
         let raw = RawEntry::decode(&buf[pos..pos + RawEntry::SIZE])?;
         pos += RawEntry::SIZE;
 
-        if raw.flags & GRF_FLAG_FILE == 0 || raw.size == 0 {
+        if raw.flags & GRF_FLAG_FILE == 0 || (raw.size == 0 && raw.len <= 715) {
             continue;
         }
 

@@ -101,7 +101,7 @@ CLI.
 | cramfs     | ✅    | ✅     | —              | Linux compressed ROM FS: zlib blocks, either byte order on read, superblock at byte 0 or 512; `create -t cramfs` / `repack` write v2 images (sorted dirs, CRC) in either byte order (`-O endian=big`), optionally behind a 512-byte boot pad (`-O boot_pad=true`), and pass `fsck.cramfs`; `info` checks the CRC. Format limits: 16 MiB per file, every file must start within the first 256 MiB, uid 16-bit / gid 8-bit (truncated like `mkfs.cramfs`), device major/minor ≤ 255, no timestamps; repack-only |
 | ISO 9660   | ✅    | ✅     | —              | PVD + Joliet (UCS-2) + Rock Ridge (PX/NM/SL/TF) + El Torito boot catalog; repack-only                              |
 | UDF        | ✅    | ✅     | —              | **Read**: UDF 1.02–2.60 on 512/1024/2048/4096-byte blocks — physical, sparable, virtual (VAT, write-once media) and metadata (2.50+, mirror fallback) partitions; FE/EFE, ICB strategy 4/4096, short/long/extended/embedded ADs + AED chains, sparse extents, CS0 8/16-bit names, symlinks, hard links, devices, permissions, timestamps; every tag checksum + CRC verified, hostile input bounded. **Write**: 1.02 / 1.50 / 2.01 / 2.50 (metadata partition + duplicated mirror), each validated with `fsck_udf` and a macOS kernel mount; >4 GiB and sparse files, labels; xattrs are reported as unsupported. `fstool::fs::udf::layout` records a UDF view over payload a hybrid-image planner already placed; repack-only |
-| GRF        | ✅    | ✅     | ✅              | Gravity Ragnarok Online archive — v0x102 / v0x103 / v0x200; permutation cipher (`MIXCRYPT` / `DES`); CP949 filenames |
+| GRF        | ✅    | ✅     | ✅              | Gravity Ragnarok Online archive. Reads v0x102, v0x103 and v0x200. Writes v0x200. Permutation cipher (`MIXCRYPT` / `DES`); CP949 filenames |
 | zip        | ✅    | ✅     | —              | central-directory index, ZIP64, Unix mode/symlinks, uid/gid + Unix timestamps (`UT` / `ux` / NTFS extras), UTF-8/Shift-JIS/EUC-JP filename detection (+ Unicode-path extra); every method id recognised — Stored always, Deflate / Deflate64 / bzip2 / LZMA / XZ / Zstandard read **and** written, the PKZIP 1.x methods (Shrink / Reduce / Implode) read, each behind its codec feature; PPMd lists but has no decoder; encrypted members (traditional PKWARE, WinZip AES) read and written with `--password`; split archives (`.z01`…, `.001`…) read as a set and written with `-O split=`; repack-only writer |
 | cpio       | ✅    | ✅     | —              | newc / newc-crc / odc read; newc write; repack-only                                                              |
 | ar         | ✅    | ✅     | —              | GNU + BSD long names (read), GNU write; flat (no directories); repack-only                                       |
@@ -228,8 +228,8 @@ fstool create -t squashfs ./rootfs -o out.sqsh \
 # A big-endian cramfs for an old MIPS board, with a volume name
 fstool create -t cramfs ./rootfs -o out.cramfs -O endian=big,name=rootfs
 
-# Force a v0x103 GRF with deflate level 9
-fstool create -t grf ./rootfs -o out.grf -O version=0x103,compression_level=9
+# Write a v0x200 GRF with deflate level 9
+fstool create -t grf ./rootfs -o out.grf -O version=0x200,compression_level=9
 
 # littlefs sized to a flash part: 64 KiB erase blocks, 256-byte pages
 fstool create -t littlefs ./rootfs -o out.img -O block_size=65536,prog_size=256
@@ -1409,6 +1409,10 @@ image is read-only). SquashFS, cramfs, ISO 9660, and tar
 are repack-only (their `MutationCapability` is `Immutable` or
 `Streaming`, so `add` / `rm` fail fast with an actionable error and
 the user is steered to `repack`).
+
+GRF stores directory paths in member names, so empty directories do
+not survive a GRF round trip. fstool preserves zero-length regular files
+with compressed bodies. Some readers, including libgrf, omit these files.
 
 ## Layered merge with whiteouts
 

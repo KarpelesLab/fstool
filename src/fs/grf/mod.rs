@@ -689,6 +689,39 @@ mod tests {
     }
 
     #[test]
+    fn empty_members_remain_visible_and_readable() {
+        let mut dev = MemoryBackend::new(64 * 1024);
+        let mut grf = Grf::format(&mut dev, &FormatOpts::default()).unwrap();
+        let path = std::path::Path::new("/data/empty");
+        grf.create_file(
+            &mut dev,
+            path,
+            FileSource::Reader {
+                reader: Box::new(std::io::empty()),
+                len: 0,
+            },
+            FileMeta::default(),
+        )
+        .unwrap();
+        grf.flush(&mut dev).unwrap();
+        let mut reopened = Grf::open(&mut dev).unwrap();
+        let entry = reopened.entries.get("data/empty").unwrap();
+        assert_eq!(entry.size, 0);
+        assert!(entry.len > 0);
+        assert!(reopened.read_entry(&mut dev, entry).unwrap().is_empty());
+        let mut body = Vec::new();
+        reopened
+            .read_file(&mut dev, path)
+            .unwrap()
+            .read_to_end(&mut body)
+            .unwrap();
+        assert!(body.is_empty());
+        let list = reopened.list(&mut dev, "/data".as_ref()).unwrap();
+        assert_eq!(list[0].name, "empty");
+        assert_eq!(list[0].kind, crate::fs::EntryKind::Regular);
+    }
+
+    #[test]
     fn each_member_is_one_padded_write() {
         use crate::block::test_util::Counting;
         let mut dev = Counting::new(MemoryBackend::new(256 * 1024));
