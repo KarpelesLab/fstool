@@ -41,8 +41,10 @@
 //! Hard links from tar and host-dir layers are preserved: the model
 //! records the first occurrence's body and emits subsequent links via
 //! `put_hardlink`, falling back to `materialise_copy` on destinations that
-//! can't represent links (FAT/exFAT). Image-source layers remain
-//! unsupported (use tar or host-dir layers).
+//! can't represent links (FAT/exFAT). Filesystem image layers use the
+//! repack walker for metadata, opening surviving bodies only on pass two.
+
+mod index;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -64,7 +66,7 @@ pub(crate) struct Node {
     pub(crate) dev_major: u32,
     pub(crate) dev_minor: u32,
     /// Symlink target (only for `EntryKind::Symlink`).
-    pub(crate) target: Option<PathBuf>,
+    pub(crate) target: Option<Vec<u8>>,
     /// Carried through to the destination sink. Tar xattrs are picked up
     /// here so they survive the merge.
     pub(crate) xattrs: Vec<(String, Vec<u8>)>,
@@ -77,10 +79,19 @@ pub(crate) struct Node {
 pub(crate) enum BodyRef {
     /// No body (directories, symlinks, devices).
     None,
-    /// Zero-length regular file — emit an empty body.
+    /// Zero-length tar member.
+    #[cfg(feature = "tar")]
     Empty,
     /// Host filesystem path; opened directly during pass 2.
-    Host(PathBuf),
+    Host { path: PathBuf, size: u64 },
+    /// Retain the original path and inode even if the winning output
+    /// name is a hard link to an entry that has since been hidden.
+    Image {
+        layer: usize,
+        path: String,
+        ino: u32,
+        size: u64,
+    },
     /// A tar entry inside `layers[layer]`. Matched in pass 2 by body offset
     /// to disambiguate duplicate paths within a layer (last write wins).
     #[cfg(feature = "tar")]
@@ -115,9 +126,11 @@ impl MergeModel {
     /// is ever read — only metadata. RAM stays bounded by tree size.
     pub fn build(layers: &[Source]) -> Result<Self> {
         let mut model = Self::new();
-        let mut layer_idx = 0usize;
-        for layer in layers {
-            apply_layer(layer, &mut model, &mut layer_idx)?;
+        let mut flat = Vec::new();
+        Self::flatten_layers(layers, &mut flat);
+        let markers = flat.len() > 1;
+        for (idx, layer) in flat.into_iter().enumerate() {
+            apply_layer(layer, &mut model, idx, markers)?;
         }
         model.synthesize_parents();
         // Choose one surviving name per file to receive its bytes. Use
@@ -140,10 +153,8 @@ impl MergeModel {
 
     /// The layers in model order, with any nested [`Source::Layered`]
     /// expanded in place — the same numbering `build` assigns, so the
-    /// per-layer tar walk in [`Self::walk_into_sink`] lines up with the
-    /// `layer` index stored on each tar body. Only the tar walk needs
-    /// it; without that backend no tar layer can reach the model.
-    #[cfg(feature = "tar")]
+    /// body walk in [`Self::walk_into_sink`] lines up with tar offsets
+    /// and source image inodes.
     fn flatten_layers<'a>(layers: &'a [Source], out: &mut Vec<&'a Source>) {
         for layer in layers {
             match layer {
@@ -261,7 +272,8 @@ impl MergeModel {
                     let size = match &node.body {
                         #[cfg(feature = "tar")]
                         BodyRef::Tar { size, .. } => *size,
-                        BodyRef::Host(p) => std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+                        BodyRef::Host { size, .. } | BodyRef::Image { size, .. } => *size,
+                        #[cfg(feature = "tar")]
                         BodyRef::Empty => 0,
                         BodyRef::None => 0,
                         BodyRef::HardLink(_) => 0,
@@ -284,11 +296,7 @@ impl MergeModel {
                     a.symlinks += 1;
                     #[cfg(feature = "ext")]
                     {
-                        let len = node
-                            .target
-                            .as_ref()
-                            .map(|t| t.to_string_lossy().len())
-                            .unwrap_or(0);
+                        let len = node.target.as_ref().map(Vec::len).unwrap_or(0);
                         a.plan.add_symlink(len);
                     }
                 }
@@ -354,8 +362,8 @@ impl MergeModel {
         // (2) Per-layer forward tar walk for regular-file bodies. (Without
         //     the `tar` backend no tar layer can have reached the model —
         //     `apply_layer` refuses them — so there is nothing to stream.)
-        #[cfg(not(feature = "tar"))]
-        let _ = layers;
+        let mut flat = Vec::new();
+        Self::flatten_layers(layers, &mut flat);
         let wants_bodies = sink.reads_bodies();
         #[cfg(feature = "tar")]
         {
@@ -377,8 +385,6 @@ impl MergeModel {
                     });
                 }
             }
-            let mut flat = Vec::new();
-            Self::flatten_layers(layers, &mut flat);
             for (idx, mut files) in winners {
                 files.sort_unstable_by_key(|f| f.offset);
                 if wants_bodies {
@@ -404,6 +410,63 @@ impl MergeModel {
             }
         }
 
+        // Reopen only image layers with surviving data. Keep at most
+        // one image open, and use the source inode for fast ext reads.
+        let mut images = BTreeMap::<usize, Vec<(&Path, &Node)>>::new();
+        for (path, node) in &self.nodes {
+            if let BodyRef::Image { layer, .. } = node.body {
+                images.entry(layer).or_default().push((path, node));
+            }
+        }
+        for (idx, files) in images {
+            let Some(Source::Image(target)) = flat.get(idx) else {
+                return Err(crate::Error::InvalidArgument(
+                    "merge: missing image layer".into(),
+                ));
+            };
+            let mut emit =
+                |source: Option<(&mut crate::inspect::AnyFs, &mut dyn BlockDevice)>| -> Result<()> {
+                    let mut source = source;
+                    for (path, node) in &files {
+                        let BodyRef::Image {
+                            path: original,
+                            ino,
+                            size,
+                            ..
+                        } = &node.body
+                        else {
+                            unreachable!()
+                        };
+                        let output = path_str(path)?;
+                        let send = |body: &mut dyn std::io::Read| {
+                            sink.put_file(&output, body, *size, to_meta(node), &to_xattrs(node))
+                        };
+                        if let Some((fs, dev)) = &mut source {
+                            if !crate::repack::emit_source_body(
+                                fs, *dev, original, *ino, *size, send,
+                            )? {
+                                continue;
+                            }
+                        } else {
+                            let mut send = send;
+                            send(&mut std::io::empty())?;
+                        }
+                        crate::repack::note(&output);
+                        crate::repack::note_bytes(*size);
+                    }
+                    Ok(())
+                };
+            if wants_bodies {
+                crate::inspect::with_repack_source(target, |dev, _| {
+                    let mut fs =
+                        crate::inspect::AnyFs::open_with_password(dev, target.password.as_deref())?;
+                    emit(Some((&mut fs, dev)))
+                })?;
+            } else {
+                emit(None)?;
+            }
+        }
+
         // (3) Host-backed regular files (random access).
         for (path, node) in &self.nodes {
             if !matches!(node.kind, EntryKind::Regular) {
@@ -411,22 +474,30 @@ impl MergeModel {
             }
             let p_str = path_str(path)?;
             match &node.body {
-                BodyRef::Host(host) => {
-                    let len = if wants_bodies {
-                        // `fstat` on the open handle: no second path walk.
+                BodyRef::Host { path: host, size } => {
+                    if wants_bodies {
                         let mut f = std::fs::File::open(host)?;
-                        let len = f.metadata()?.len();
-                        sink.put_file(&p_str, &mut f, len, to_meta(node), &to_xattrs(node))?;
-                        len
+                        if f.metadata()?.len() != *size {
+                            return Err(crate::Error::InvalidArgument(format!(
+                                "merge: {} changed size while repacking",
+                                host.display()
+                            )));
+                        }
+                        sink.put_file(&p_str, &mut f, *size, to_meta(node), &to_xattrs(node))?;
                     } else {
-                        let len = std::fs::metadata(host)?.len();
-                        let mut empty = std::io::empty();
-                        sink.put_file(&p_str, &mut empty, len, to_meta(node), &to_xattrs(node))?;
-                        len
-                    };
+                        sink.put_file(
+                            &p_str,
+                            &mut std::io::empty(),
+                            *size,
+                            to_meta(node),
+                            &to_xattrs(node),
+                        )?;
+                    }
                     crate::repack::note(&p_str);
-                    crate::repack::note_bytes(len);
+                    crate::repack::note_bytes(*size);
                 }
+                BodyRef::Image { .. } => {}
+                #[cfg(feature = "tar")]
                 BodyRef::Empty => {
                     let mut empty: &[u8] = &[];
                     sink.put_file(&p_str, &mut empty, 0, to_meta(node), &to_xattrs(node))?;
@@ -471,12 +542,12 @@ impl MergeModel {
             let p_str = path_str(path)?;
             match node.kind {
                 EntryKind::Symlink => {
-                    let t = node
-                        .target
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    sink.put_symlink(&p_str, &t, to_meta(node), &to_xattrs(node))?;
+                    sink.put_symlink_raw(
+                        &p_str,
+                        node.target.as_deref().unwrap_or_default(),
+                        to_meta(node),
+                        &to_xattrs(node),
+                    )?;
                     crate::repack::note(&p_str);
                 }
                 EntryKind::Char => {
@@ -634,148 +705,33 @@ impl Layer<'_> {
     }
 }
 
-fn apply_layer(layer: &Source, model: &mut MergeModel, layer_idx: &mut usize) -> Result<()> {
-    if let Source::Layered(nested) = layer {
-        for s in nested {
-            apply_layer(s, model, layer_idx)?;
-        }
-        return Ok(());
-    }
+fn apply_layer(layer: &Source, model: &mut MergeModel, number: usize, markers: bool) -> Result<()> {
     let mut delta = Layer {
         lower: model,
         added: MergeModel::new(),
     };
     match layer {
-        Source::HostDir(p) => apply_host_dir(p, &mut delta)?,
-        #[cfg(feature = "tar")]
-        Source::TarArchive { path, codec } => {
-            apply_tar_layer(path, *codec, *layer_idx, &mut delta)?
+        Source::HostDir(_) | Source::Image(_) => {
+            let host = if let Source::HostDir(root) = layer {
+                Some(root.as_path())
+            } else {
+                None
+            };
+            let mut index = index::Index {
+                layer: &mut delta,
+                number,
+                host,
+                markers,
+            };
+            crate::repack::walk_source_into_sink(layer, &mut index)?;
         }
+        #[cfg(feature = "tar")]
+        Source::TarArchive { path, codec } => apply_tar_layer(path, *codec, number, &mut delta)?,
         #[cfg(not(feature = "tar"))]
         Source::TarArchive { .. } => return Err(crate::inspect::missing_feature("tar", "tar")),
-        Source::Image(_) => {
-            return Err(crate::Error::Unsupported(
-                "merge: FS-image source layers are not yet wired (use tar layers or host dirs)"
-                    .into(),
-            ));
-        }
-        Source::Layered(_) => unreachable!(),
+        Source::Layered(_) => unreachable!("layers are flattened before indexing"),
     }
-    *layer_idx += 1;
     delta.finish()
-}
-
-fn apply_host_dir(root: &Path, model: &mut Layer<'_>) -> Result<()> {
-    // Track inodes seen with nlink > 1: the first occurrence emits a real
-    // file (BodyRef::Host); subsequent ones become hardlinks pointing back
-    // to the first path. Scoped per host-dir layer and keyed on
-    // (device, inode), since inode numbers only identify a file within
-    // one filesystem and a tree can span a mount.
-    #[cfg(unix)]
-    let mut link_map: std::collections::HashMap<(u64, u64), PathBuf> =
-        std::collections::HashMap::new();
-    let mut stack: Vec<(PathBuf, PathBuf)> = vec![(root.to_path_buf(), PathBuf::from("/"))];
-    while let Some((host, fs)) = stack.pop() {
-        for entry in std::fs::read_dir(&host)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy().into_owned();
-            let dest = join_path(&fs, &name_str);
-            let meta = entry.metadata()?;
-            let ft = meta.file_type();
-            if let Some(action) = whiteout_action(&fs, &name_str) {
-                apply_action(action, model.lower);
-                continue;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{FileTypeExt, MetadataExt};
-                if ft.is_char_device() && meta.rdev() == 0 {
-                    model.lower.remove_subtree(&dest);
-                    continue;
-                }
-            }
-            let (uid, gid, mode, mtime) = host_attrs(&meta);
-            if ft.is_dir() {
-                model.insert(
-                    dest.clone(),
-                    Node {
-                        kind: EntryKind::Dir,
-                        mode,
-                        uid,
-                        gid,
-                        mtime,
-                        dev_major: 0,
-                        dev_minor: 0,
-                        target: None,
-                        xattrs: Vec::new(),
-                        body: BodyRef::None,
-                    },
-                );
-                stack.push((entry.path(), dest));
-            } else if ft.is_symlink() {
-                let target = std::fs::read_link(entry.path())?;
-                model.insert(
-                    dest,
-                    Node {
-                        kind: EntryKind::Symlink,
-                        mode,
-                        uid,
-                        gid,
-                        mtime,
-                        dev_major: 0,
-                        dev_minor: 0,
-                        target: Some(target),
-                        xattrs: Vec::new(),
-                        body: BodyRef::None,
-                    },
-                );
-            } else if ft.is_file() {
-                // On Unix, files with nlink > 1 sharing an inode are hard
-                // links; record the first path and emit subsequent ones
-                // as BodyRef::HardLink so the destination preserves the
-                // shared inode (or copies, on FAT/exFAT).
-                #[cfg(unix)]
-                let body = {
-                    use std::os::unix::fs::MetadataExt;
-                    if meta.nlink() > 1 {
-                        let key = (meta.dev(), meta.ino());
-                        match link_map.get(&key) {
-                            Some(first) => BodyRef::HardLink(first.clone()),
-                            None => {
-                                link_map.insert(key, dest.clone());
-                                BodyRef::Host(entry.path())
-                            }
-                        }
-                    } else {
-                        BodyRef::Host(entry.path())
-                    }
-                };
-                #[cfg(not(unix))]
-                let body = if meta.len() == 0 {
-                    BodyRef::Empty
-                } else {
-                    BodyRef::Host(entry.path())
-                };
-                model.insert(
-                    dest,
-                    Node {
-                        kind: EntryKind::Regular,
-                        mode,
-                        uid,
-                        gid,
-                        mtime,
-                        dev_major: 0,
-                        dev_minor: 0,
-                        target: None,
-                        xattrs: Vec::new(),
-                        body,
-                    },
-                );
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(feature = "tar")]
@@ -877,7 +833,7 @@ fn apply_tar_layer(
                         mtime,
                         dev_major: 0,
                         dev_minor: 0,
-                        target: Some(PathBuf::from(target)),
+                        target: Some(target.into_bytes()),
                         xattrs,
                         body: BodyRef::None,
                     },
@@ -1099,17 +1055,6 @@ fn basename_of_str(path: &str) -> String {
         Some((_, b)) => b.to_string(),
         None => path.to_string(),
     }
-}
-
-#[cfg(unix)]
-fn host_attrs(meta: &std::fs::Metadata) -> (u32, u32, u32, i64) {
-    use std::os::unix::fs::MetadataExt;
-    (meta.uid(), meta.gid(), meta.mode(), meta.mtime())
-}
-
-#[cfg(not(unix))]
-fn host_attrs(_meta: &std::fs::Metadata) -> (u32, u32, u32, i64) {
-    (0, 0, 0o644, 0)
 }
 
 #[cfg(test)]

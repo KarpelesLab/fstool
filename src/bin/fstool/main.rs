@@ -886,10 +886,9 @@ enum Command {
         /// of ~33 MiB still applies).
         #[arg(long)]
         shrink: bool,
-        /// Destination filesystem type. Defaults to the source's type
-        /// (ext2/3/4 → matching ext flavour; FAT32 → FAT32). Pass an
-        /// explicit value to convert filesystem types (loses
-        /// per-inode metadata on ext → FAT32). `-t` is accepted as for `create`.
+        /// Destination filesystem type. Overrides suffixes such as .iso,
+        /// .zip, .tar and .ext4. With a generic name, keep the source
+        /// filesystem or default to ext4 for directories, tar and layers.
         #[arg(short = 't', long, value_name = "TYPE")]
         fs_type: Option<String>,
         /// ext block size (1024/2048/4096); ignored for FAT32 output.
@@ -2604,16 +2603,23 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
     }
     require_force_for_device(dst, fstool::block::file::is_block_device(dst), force)?;
 
-    // Multi-source: fold the layers into an in-memory `MergeModel`
-    // (metadata only — no file bodies in RAM) and drive the destination
-    // straight from it. Each tar layer is read **forward only**, in the
-    // order entries appear in it, so no random access (and no tempfile)
-    // is ever needed for the merged source.
-    if srcs.len() > 1 {
-        let layers: Vec<fstool::repack::Source> = srcs
-            .iter()
-            .map(|s| Ok(fstool::repack::Source::detect(s)?.with_password(password)))
-            .collect::<fstool::Result<_>>()?;
+    // A host directory has no source image size or default filesystem.
+    // Use the layer metadata pass to size it, preserving literal whiteout
+    // filenames when the directory is the only input.
+    let mut sources = srcs
+        .iter()
+        .map(|s| Ok(fstool::repack::Source::detect(s)?.with_password(password)))
+        .collect::<fstool::Result<Vec<_>>>()?;
+    use fstool::repack::Source;
+    if sources.len() > 1 || matches!(sources[0], Source::HostDir(_) | Source::Layered(_)) {
+        let layers = if sources.len() == 1 && matches!(sources[0], Source::Layered(_)) {
+            let Source::Layered(layers) = sources.pop().unwrap() else {
+                unreachable!()
+            };
+            layers
+        } else {
+            sources
+        };
         return repack_layered_to_dst(
             layers,
             dst,
@@ -2664,14 +2670,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
             // a tar source defaults to ext4 when nothing else specifies one.
             let target_fs = fs_type_override
                 .map(|s| s.to_string())
-                .or_else(|| {
-                    dst.extension()
-                        .and_then(|s| s.to_str())
-                        .filter(|e| e.eq_ignore_ascii_case("tar"))
-                        .map(|_| "tar".to_string())
-                })
-                .or_else(|| tar_output_codec(dst).map(|_| "tar".to_string()))
-                .or_else(|| sevenz_output_type(dst))
+                .or_else(|| repack_output_type(dst))
                 .unwrap_or_else(|| "ext4".to_string());
             let lower = target_fs.to_ascii_lowercase();
             require_fs_feature("repack", &lower)?;
@@ -2740,14 +2739,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
         let dst_tar_codec = tar_output_codec(dst);
         let target_fs_str = fs_type_override
             .map(|s| s.to_string())
-            .or_else(|| {
-                dst.extension()
-                    .and_then(|s| s.to_str())
-                    .filter(|e| e.eq_ignore_ascii_case("tar"))
-                    .map(|_| "tar".to_string())
-            })
-            .or_else(|| dst_tar_codec.map(|_| "tar".to_string()))
-            .or_else(|| sevenz_output_type(dst))
+            .or_else(|| repack_output_type(dst))
             .unwrap_or_else(|| {
                 // Default destination FS when nothing else specifies one:
                 // preserve the source FS, unless the source is tar (in
@@ -3379,14 +3371,7 @@ fn repack_layered_to_dst(
     let dst_tar_codec = tar_output_codec(dst);
     let target_fs = fs_type_override
         .map(|s| s.to_string())
-        .or_else(|| {
-            dst.extension()
-                .and_then(|s| s.to_str())
-                .filter(|e| e.eq_ignore_ascii_case("tar"))
-                .map(|_| "tar".to_string())
-        })
-        .or_else(|| dst_tar_codec.map(|_| "tar".to_string()))
-        .or_else(|| sevenz_output_type(dst))
+        .or_else(|| repack_output_type(dst))
         .unwrap_or_else(|| "ext4".to_string());
     let lower = target_fs.to_ascii_lowercase();
     require_fs_feature("repack", &lower)?;
@@ -4011,19 +3996,23 @@ fn is_stream_repack_target(fs: &str) -> bool {
     }
 }
 
-/// `Some("7z")` when `dst` ends in `.7z` and this build has the 7z
-/// writer: repack then defaults to a 7z archive, as `.tar` defaults to tar.
-fn sevenz_output_type(dst: &std::path::Path) -> Option<String> {
-    let is_7z = dst
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("7z"));
-    (cfg!(feature = "sevenz-write") && is_7z).then(|| "7z".to_string())
+/// One destination hint for every repack source. Recognized suffixes
+/// still select the named writer when it was compiled out, so the caller
+/// receives a feature error instead of an image of an unrelated type.
+fn repack_output_type(dst: &std::path::Path) -> Option<String> {
+    if tar_output_codec(dst).is_some() {
+        return Some("tar".into());
+    }
+    let ext = dst.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "tar" | "zip" | "7z" | "cpio" | "grf" | "iso" | "iso9660" | "udf" | "squashfs"
+        | "cramfs" | "ext2" | "ext3" | "ext4" | "fat12" | "fat16" | "fat32" | "vfat" | "xfs"
+        | "f2fs" | "hfsplus" | "ntfs" | "littlefs" => Some(ext),
+        "sqfs" => Some("squashfs".into()),
+        _ => None,
+    }
 }
 
-/// Repack-source error for the four read-only FSes (xfs/exfat/hfs+/apfs)
-/// — they're inspectable via ls/cat/info but not yet wired into the
-/// FS-to-FS copy walkers.
 /// If `path` looks like a compressed tar (`.tar.gz`, `.tar.zst`,
 /// `.tar.xz`, `.tar.bz2`, `.tgz`, `.txz`, `.tbz2`, `.tar.lz4`, `.tar.lzma`,
 /// `.tar.lzo`),

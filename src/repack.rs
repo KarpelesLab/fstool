@@ -604,6 +604,10 @@ impl Source {
             && let Ok(meta) = std::fs::metadata(bare_path)
             && meta.is_dir()
         {
+            #[cfg(feature = "sparse-image")]
+            if crate::block::SparseBundleBackend::probe(bare_path)? {
+                return Ok(Self::Image(crate::inspect::Target::parse(spec)));
+            }
             return Ok(Self::HostDir(bare_path.to_path_buf()));
         }
         if let Some(codec) = tar_output_codec(bare_path) {
@@ -745,6 +749,19 @@ pub trait RepackSink {
         meta: RepackMeta,
         xattrs: &[XattrPair],
     ) -> Result<()>;
+    /// A regular file during a metadata-only image walk. The inode
+    /// number can be used to open just the selected bodies on pass two.
+    /// The default supplies the empty reader expected by sizing sinks.
+    fn describe_file(
+        &mut self,
+        path: &str,
+        _ino: u32,
+        len: u64,
+        meta: RepackMeta,
+        xattrs: &[XattrPair],
+    ) -> Result<()> {
+        self.put_file(path, &mut std::io::empty(), len, meta, xattrs)
+    }
     fn put_symlink(
         &mut self,
         path: &str,
@@ -1504,18 +1521,13 @@ pub fn walk_anyfs(
                     // else: first of its links, or the sink can't link —
                     // copy the body.
                     if wants_bodies {
-                        let Some(mut body) = salvage(
-                            &child,
-                            "open",
-                            "skipping it",
-                            src_body(src_fs, src_dev, &child, ino),
-                        ) else {
+                        if !emit_source_body(src_fs, src_dev, &child, ino, attrs.size, |body| {
+                            sink.put_file(&child, body, attrs.size, meta, &xattrs)
+                        })? {
                             continue;
-                        };
-                        let mut body = SalvageReader::new(&mut *body, attrs.size, &child);
-                        sink.put_file(&child, &mut body, attrs.size, meta, &xattrs)?;
+                        }
                     } else {
-                        sink.put_file(&child, &mut std::io::empty(), attrs.size, meta, &xattrs)?;
+                        sink.describe_file(&child, ino, attrs.size, meta, &xattrs)?;
                     }
                     // Only a body that made it out can be linked to.
                     if let Some(k) = link_key {
@@ -1744,6 +1756,23 @@ fn src_body<'a>(
     #[cfg(not(feature = "ext"))]
     let _ = ino;
     fs.open_body_reader(dev, path)
+}
+
+/// Open and stream one selected source body, with the same short-read
+/// handling and per-operation reporting for standalone and layered walks.
+pub(crate) fn emit_source_body(
+    fs: &mut crate::inspect::AnyFs,
+    dev: &mut dyn BlockDevice,
+    path: &str,
+    ino: u32,
+    size: u64,
+    emit: impl FnOnce(&mut dyn Read) -> Result<()>,
+) -> Result<bool> {
+    let Some(mut body) = salvage(path, "open", "skipping it", src_body(fs, dev, path, ino)) else {
+        return Ok(false);
+    };
+    emit(&mut SalvageReader::new(&mut *body, size, path))?;
+    Ok(true)
 }
 
 /// [`crate::fs::FileAttrs`] for ext inode `ino` — exactly what ext's
@@ -2207,10 +2236,10 @@ fn walk_host_dir(root: &Path, sink: &mut dyn RepackSink) -> Result<()> {
                 stack.push((entry.path(), dest));
             } else if ft.is_symlink() {
                 let target = std::fs::read_link(entry.path())?;
-                let t = target.to_str().ok_or_else(|| {
-                    crate::Error::InvalidArgument("repack: non-UTF-8 symlink target".into())
-                })?;
-                sink.put_symlink(&dest, t, rmeta, &[])?;
+                #[cfg(unix)]
+                sink.put_symlink_raw(&dest, target.as_os_str().as_encoded_bytes(), rmeta, &[])?;
+                #[cfg(not(unix))]
+                sink.put_symlink(&dest, &target.to_string_lossy(), rmeta, &[])?;
             } else if ft.is_file() {
                 #[cfg(unix)]
                 {

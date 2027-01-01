@@ -349,3 +349,127 @@ fn merge_handles_forward_links_and_refuses_dangling_or_cyclic_links() {
         assert!(std::fs::read(dir.join("output.tar")).unwrap() == old);
     }
 }
+
+#[cfg(feature = "iso9660")]
+#[test]
+fn merge_iso_with_tar_and_infer_destinations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir(dir.join("root")).unwrap();
+    for name in ["keep", "change", "delete"] {
+        std::fs::write(dir.join("root").join(name), b"old").unwrap();
+    }
+    write_layer(dir, "patch.tar", |w| {
+        layer_file(w, "change", b"patched");
+        layer_file(w, ".wh.delete", b"");
+    });
+    for args in [
+        &["root", "disc.iso"][..],
+        &["disc.iso", "patch.tar", "updated.ISO"],
+        &["updated.ISO", "final.tar"],
+    ] {
+        let out = Command::new(fstool())
+            .current_dir(dir)
+            .arg("repack")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let mut img =
+        fstool::memconv::MemImage::open(std::fs::read(dir.join("final.tar")).unwrap()).unwrap();
+    assert_eq!(img.read_file("/keep").unwrap(), b"old");
+    assert_eq!(img.read_file("/change").unwrap(), b"patched");
+    assert!(img.read_file("/delete").is_err());
+}
+
+#[cfg(all(feature = "ext", feature = "archive"))]
+#[test]
+fn merge_images_and_host_directories_with_suffix_overrides() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir(dir.join("tree")).unwrap();
+    std::fs::write(dir.join("tree/.wh.literal"), b"literal").unwrap();
+    std::fs::write(dir.join("tree/one"), b"1").unwrap();
+    let mut ws = fstool::memedit::Workspace::new_disk(24 << 20, "gpt").unwrap();
+    ws.add_partition(Some(8 << 20), "linux", None, "ext4", "")
+        .unwrap();
+    ws.add_file("/two", b"2".to_vec()).unwrap();
+    std::fs::write(dir.join("disk.img"), ws.export().unwrap()).unwrap();
+    for args in [
+        &["tree", "single.zip"][..],
+        &["disk.img:1", "tree", "both.zip"],
+        &["disk.img:1", "convert.ZIP"],
+        &["tree", "override.iso", "-t", "zip"],
+    ] {
+        let out = Command::new(fstool())
+            .current_dir(dir)
+            .arg("repack")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let zip = |name: &str| {
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        assert!(bytes.starts_with(b"PK"), "{name}");
+        fstool::memconv::MemImage::open(bytes).unwrap()
+    };
+    assert_eq!(
+        zip("single.zip").read_file("/.wh.literal").unwrap(),
+        b"literal"
+    );
+    assert_eq!(zip("override.iso").read_file("/one").unwrap(), b"1");
+    assert_eq!(zip("convert.ZIP").read_file("/two").unwrap(), b"2");
+    let mut both = zip("both.zip");
+    assert_eq!(both.read_file("/one").unwrap(), b"1");
+    assert_eq!(both.read_file("/two").unwrap(), b"2");
+    assert!(both.read_file("/.wh.literal").is_err());
+}
+
+#[cfg(feature = "archive")]
+#[test]
+fn merge_reads_only_surviving_image_bodies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::write(
+        dir.join("unsupported.zip"),
+        include_bytes!("../src/fs/archive/testdata/zip_ppmd.zip"),
+    )
+    .unwrap();
+    let run = || {
+        Command::new(fstool())
+            .current_dir(dir)
+            .args(["repack", "unsupported.zip", "top.tar", "out.tar"])
+            .output()
+            .unwrap()
+    };
+    write_layer(dir, "top.tar", |w| layer_file(w, "a.txt", b"replacement"));
+    let result = run();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let before = std::fs::read(dir.join("out.tar")).unwrap();
+    assert_eq!(
+        fstool::memconv::MemImage::open(before.clone())
+            .unwrap()
+            .read_file("/a.txt")
+            .unwrap(),
+        b"replacement"
+    );
+    write_layer(dir, "top.tar", |w| layer_file(w, "other", b"ok"));
+    let result = run();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("/a.txt"));
+    assert_eq!(before, std::fs::read(dir.join("out.tar")).unwrap());
+}

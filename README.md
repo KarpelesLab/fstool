@@ -1357,9 +1357,12 @@ Reclamation does not securely erase data.
 
 ## Cross-FS repack
 
-`fstool repack` walks the source filesystem and rebuilds the tree into a
-fresh image. With `--fs-type` it changes filesystem on the fly; `--shrink`
-auto-sizes the output to the minimum that fits the content.
+`fstool repack` rebuilds a host directory, filesystem or archive into a
+fresh image. `--fs-type` overrides the output suffix. Recognized suffixes
+include `.iso`, `.udf`, `.zip`, `.7z`, `.tar`, `.tar.gz`, `.ext4` and
+`.squashfs`. Generic names such as `.img` retain the source filesystem,
+with ext4 as the default for directories, tar inputs and layered builds.
+`--shrink` sizes the output to fit its content.
 
 By default, `repack`, TOML builds and `MemImage::convert` fail if the
 source walker skips an unreadable entry or has to zero-fill a file after a
@@ -1421,7 +1424,7 @@ auto-detected:
 | tar-OCI    | `.wh.<name>` in directory D | delete `D/<name>` |
 | tar-OCI    | `.wh..wh..opq` in directory D | drop all lower-layer children of D before this layer's own land |
 | OverlayFS  | character device with major=0, minor=0 | delete this path |
-| OverlayFS  | directory PAX xattr `trusted.overlay.opaque=y` or `user.overlay.opaque=y` | omit children from lower layers |
+| OverlayFS  | directory PAX or image xattr `trusted.overlay.opaque=y` or `user.overlay.opaque=y` | omit children from lower layers |
 
 The tombstones themselves never appear in the output. Sources may be
 host directories, tar archives (compressed or plain), or filesystem
@@ -1444,7 +1447,9 @@ link, the other names keep the original bytes. Cyclic or missing hard-link
 targets stop the merge.
 
 The merge keeps a metadata index in memory. It reads the surviving tar
-bodies in archive order and opens surviving host files directly. A layer
+bodies in archive order and opens surviving host files and image entries
+directly. Image layers support the same `disk.img:N` partition selection
+as single-image reads. A layer
 with no surviving file data needs no second pass.
 
 ## ISO 9660
