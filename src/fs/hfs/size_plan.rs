@@ -137,7 +137,8 @@ impl HfsClassicSizePlan {
     /// Total content allocation blocks at block size `bs` (catalog + the empty
     /// extents-overflow header node + data).
     fn content_blocks(&self, bs: u64) -> u64 {
-        let cat_blocks = (self.catalog_nodes() * NODE).div_ceil(bs);
+        let (nodes, _) = super::writer::tree_layout(self.catalog_nodes(), bs);
+        let cat_blocks = (nodes * NODE) / bs;
         let ext_blocks = NODE.div_ceil(bs); // empty extents tree = 1 header node
         cat_blocks + ext_blocks + self.data_blocks(bs)
     }

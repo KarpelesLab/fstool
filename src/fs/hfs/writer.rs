@@ -649,21 +649,16 @@ impl HfsWriter {
             self.free_run(s, c);
         }
 
-        // Build the extents-overflow B-tree (leaf records sorted by key).
-        let ext_records: Vec<Vec<u8>> = self
+        let ext_records = self
             .overflow
             .iter()
-            .map(|(&(fork, cnid, start), ext)| encode_extent_record(fork, cnid, start, ext))
-            .collect();
-        let ext_nodes = build_btree(&ext_records, 7)?;
-
-        // Build the catalog B-tree.
-        let cat_records: Vec<Vec<u8>> = self
+            .map(|(&(fork, cnid, start), ext)| encode_extent_record(fork, cnid, start, ext));
+        let ext_nodes = build_btree(ext_records, 7, self.block_size)?;
+        let cat_records = self
             .catalog
             .iter()
-            .map(|(k, body)| encode_leaf_record(k, body))
-            .collect();
-        let cat_nodes = build_btree(&cat_records, 37)?;
+            .map(|(k, body)| encode_leaf_record(k, body));
+        let cat_nodes = build_btree(cat_records, 37, self.block_size)?;
 
         // Allocate blocks (up to 3 extents each — what the MDB can record) for
         // each B-tree file and write the nodes across them.
@@ -841,135 +836,134 @@ fn encode_extent_record(fork: u8, cnid: u32, start: u16, ext: &ExtRec) -> Vec<u8
 /// the 512-byte header node). A B-tree larger than this needs map nodes.
 const HEADER_MAP_BITS: usize = (504 - 248) * 8;
 
-/// Build a complete B-tree (header + leaf + index nodes) from sorted leaf
-/// `records`. `key_len_max` is the B-tree's `bthKeyLen`. Returns the node images
-/// in node-number order (node 0 = header).
-fn build_btree(records: &[Vec<u8>], key_len_max: u16) -> Result<Vec<[u8; NODE]>> {
-    // An empty B-tree (e.g. an extents-overflow file with no overflow records)
-    // is a single header node with no root/first/last leaf — *not* a header
-    // plus an empty leaf, which `fsck` rejects.
-    if records.is_empty() {
-        return Ok(vec![write_header_node(0, 0, 0, 0, 0, 1, key_len_max)]);
-    }
+/// One map record spans bytes 14..506. Two reserved bytes and
+/// two record offsets follow it.
+const MAP_BITS: usize = (NODE - DESC - 6) * 8;
+const ND_MAP: u8 = 2;
 
-    // Pack the leaves first; their node numbers start at 1 (0 = header).
-    let leaves = pack_level(records, ND_LEAF, 1);
-    let leaf_count = leaves.len();
-    let mut levels: Vec<Vec<PackedNode>> = vec![leaves];
-
-    // Build index levels until the top level has a single node.
-    let mut height = 2u8;
-    while levels.last().unwrap().len() > 1 {
-        let child_level = levels.last().unwrap();
-        // child node numbers: assigned later, but index records need them, so
-        // compute the absolute node numbers of this child level now.
-        let child_start = 1 + levels[..levels.len() - 1]
-            .iter()
-            .map(|l| l.len())
-            .sum::<usize>() as u32;
-        let idx_records: Vec<Vec<u8>> = child_level
-            .iter()
-            .enumerate()
-            .map(|(i, n)| {
-                encode_index_record(&n.first_key, child_start + i as u32, key_len_max as usize)
-            })
-            .collect();
-        let idx_nodes = pack_level(&idx_records, ND_INDEX, height);
-        levels.push(idx_nodes);
-        height += 1;
-    }
-
-    // Assign node numbers (header = 0, then each level in order) and emit bytes.
-    let total_nodes = 1 + levels.iter().map(|l| l.len()).sum::<usize>();
-    // The header node's allocation bitmap is the 256 bytes between the
-    // BTHeaderRec and the offset table (bytes 248..504), i.e. 2048
-    // bits. Past that the writes below would run into the offset table
-    // and then off the end of the node. A real HFS B-tree chains extra
-    // map nodes (`ndType` 2) off the header's `ndFLink`; we don't emit
-    // those, so refuse rather than corrupt the tree.
-    if total_nodes > HEADER_MAP_BITS {
-        return Err(Error::Unsupported(format!(
-            "hfs: B-tree needs {total_nodes} nodes but the header node's allocation              bitmap only covers {HEADER_MAP_BITS} (map nodes are not implemented)"
-        )));
-    }
-    let mut nodes: Vec<[u8; NODE]> = Vec::with_capacity(total_nodes);
-    nodes.push([0u8; NODE]); // placeholder header
-
-    let mut node_no = 1u32;
-    // Record the node number ranges per level for f/b-link chaining.
-    let mut level_ranges: Vec<(u32, u32)> = Vec::new();
-    for level in &levels {
-        let start = node_no;
-        for (i, pn) in level.iter().enumerate() {
-            let prev = if i == 0 { 0 } else { node_no - 1 };
-            let next = if i + 1 == level.len() { 0 } else { node_no + 1 };
-            nodes.push(write_node(pn, prev, next));
-            node_no += 1;
+/// Include the map nodes themselves in the bitmap and cover every spare
+/// node in the last allocation block. A map can push the file over another
+/// block or bitmap boundary, so resolve both counts together.
+pub(super) fn tree_layout(required: u64, block_size: u64) -> (u64, u64) {
+    let per_block = block_size / NODE as u64;
+    let mut maps = 0;
+    loop {
+        let total = (required + maps).next_multiple_of(per_block);
+        let needed = total
+            .saturating_sub(HEADER_MAP_BITS as u64)
+            .div_ceil(MAP_BITS as u64);
+        if needed == maps {
+            return (total, maps);
         }
-        level_ranges.push((start, node_no - 1));
+        maps = needed;
     }
+}
 
-    let root = node_no - 1; // last node of the top level
-    let depth = levels.len() as u16;
-    let first_leaf = level_ranges[0].0;
-    let last_leaf = level_ranges[0].1;
-    let leaf_records = records.len() as u32;
+/// Pack sorted records directly into their final node buffers. Retain
+/// only the first key per node for constructing the next index level.
+fn pack_level(
+    nodes: &mut Vec<[u8; NODE]>,
+    records: impl Iterator<Item = Vec<u8>>,
+    height: u8,
+    key_len: u16,
+) -> Result<Vec<Vec<u8>>> {
+    let mut parents = Vec::new();
+    let mut count = 0;
+    let mut off = DESC;
+    for record in records {
+        if record.len() > NODE - DESC - 4 {
+            return Err(Error::Unsupported(
+                "hfs: record too large for a B-tree node".into(),
+            ));
+        }
+        if count == 0 || off + record.len() + 2 * (count + 2) > NODE {
+            let number = nodes.len() as u32;
+            let mut node = [0; NODE];
+            if count != 0 {
+                put_u32(nodes.last_mut().unwrap(), 0, number);
+                put_u32(&mut node, 4, number - 1);
+            }
+            node[8] = if height == 1 { ND_LEAF } else { ND_INDEX };
+            node[9] = height;
+            nodes.push(node);
+            parents.push(encode_index_record(
+                &record[1..1 + record[0] as usize],
+                number,
+                key_len as usize,
+            ));
+            off = DESC;
+            count = 0;
+        }
+        let node = nodes.last_mut().unwrap();
+        node[off..off + record.len()].copy_from_slice(&record);
+        count += 1;
+        put_u16(node, NODE - 2 * count, off as u16);
+        off += record.len();
+        put_u16(node, NODE - 2 * (count + 1), off as u16);
+        put_u16(node, 10, count as u16);
+    }
+    Ok(parents)
+}
+
+/// Node 0 is the header. Leaves and index levels follow it in order.
+/// Continuation map nodes form a separate chain from the header.
+fn build_btree(
+    records: impl ExactSizeIterator<Item = Vec<u8>>,
+    key_len_max: u16,
+    block_size: u32,
+) -> Result<Vec<[u8; NODE]>> {
+    let leaf_records = u32::try_from(records.len())
+        .map_err(|_| Error::Unsupported("hfs: too many B-tree records".into()))?;
+    let mut nodes = vec![[0u8; NODE]];
+    let mut index = pack_level(&mut nodes, records, 1, key_len_max)?;
+    let last_leaf = index.len() as u32;
+    let mut depth = u8::from(last_leaf != 0);
+    while index.len() > 1 {
+        depth += 1;
+        index = pack_level(&mut nodes, index.into_iter(), depth, key_len_max)?;
+    }
+    let root = nodes.len() - 1;
+    let (total, maps) = tree_layout(nodes.len() as u64, u64::from(block_size));
+    if total > u64::from(u32::MAX) / NODE as u64
+        || total / u64::from(block_size / NODE as u32) > u64::from(u16::MAX)
+    {
+        return Err(Error::Unsupported("hfs: B-tree file too large".into()));
+    }
+    let used = nodes.len() + maps as usize;
     nodes[0] = write_header_node(
-        depth,
-        root,
+        u16::from(depth),
+        root as u32,
         leaf_records,
-        first_leaf,
+        u32::from(last_leaf != 0),
         last_leaf,
-        total_nodes as u32,
+        total as u32,
+        used as u32,
         key_len_max,
     );
-    let _ = leaf_count;
+    let mut prev = 0;
+    for map in 0..maps as usize {
+        let number = nodes.len();
+        put_u32(&mut nodes[prev], 0, number as u32);
+        let mut node = [0; NODE];
+        put_u32(&mut node, 4, prev as u32);
+        node[8] = ND_MAP;
+        put_u16(&mut node, 10, 1);
+        put_u16(&mut node, NODE - 2, DESC as u16);
+        put_u16(&mut node, NODE - 4, (NODE - 6) as u16);
+        let start = HEADER_MAP_BITS + map * MAP_BITS;
+        mark_prefix(&mut node[DESC..NODE - 6], used.saturating_sub(start));
+        nodes.push(node);
+        prev = number;
+    }
     Ok(nodes)
 }
 
-struct PackedNode {
-    first_key: Vec<u8>,
-    records: Vec<Vec<u8>>,
-    kind: u8,
-    height: u8,
-}
-
-/// Greedily pack pre-encoded `records` into 512-byte nodes.
-fn pack_level(records: &[Vec<u8>], kind: u8, height: u8) -> Vec<PackedNode> {
-    let mut out = Vec::new();
-    let mut cur: Vec<Vec<u8>> = Vec::new();
-    let mut used = DESC;
-    for rec in records {
-        // node bytes = DESC + sum(record sizes) + 2*(nrecs+1) offset table.
-        let with = used + rec.len() + 2 * (cur.len() + 2);
-        if with > NODE && !cur.is_empty() {
-            out.push(finish_node(&mut cur, kind, height));
-            used = DESC;
-        }
-        used += rec.len();
-        cur.push(rec.clone());
+fn mark_prefix(bits: &mut [u8], used: usize) {
+    let full = (used / 8).min(bits.len());
+    bits[..full].fill(0xff);
+    if full < bits.len() && !used.is_multiple_of(8) {
+        bits[full] = 0xff << (8 - used % 8);
     }
-    if !cur.is_empty() {
-        out.push(finish_node(&mut cur, kind, height));
-    }
-    out
-}
-
-fn finish_node(cur: &mut Vec<Vec<u8>>, kind: u8, height: u8) -> PackedNode {
-    let recs = std::mem::take(cur);
-    let first_key = key_of(&recs[0]);
-    PackedNode {
-        first_key,
-        records: recs,
-        kind,
-        height,
-    }
-}
-
-/// The key **content** (the bytes after the keyLen byte) of an encoded record.
-fn key_of(rec: &[u8]) -> Vec<u8> {
-    let kl = rec[0] as usize;
-    rec[1..1 + kl].to_vec()
 }
 
 /// An HFS index record: a **fixed-length** key (keyLen byte = `key_len`, the
@@ -985,27 +979,6 @@ fn encode_index_record(key_content: &[u8], child: u32, key_len: usize) -> Vec<u8
     r
 }
 
-fn write_node(pn: &PackedNode, blink: u32, flink: u32) -> [u8; NODE] {
-    let mut node = [0u8; NODE];
-    put_u32(&mut node, 0, flink); // ndFLink
-    put_u32(&mut node, 4, blink); // ndBLink
-    node[8] = pn.kind; // ndType
-    node[9] = pn.height; // ndNHeight
-    put_u16(&mut node, 10, pn.records.len() as u16); // ndNRecs
-    let mut off = DESC;
-    let mut offsets = vec![DESC as u16];
-    for rec in &pn.records {
-        node[off..off + rec.len()].copy_from_slice(rec);
-        off += rec.len();
-        offsets.push(off as u16);
-    }
-    // Offset table grows downward from the end of the node.
-    for (i, &o) in offsets.iter().enumerate() {
-        put_u16(&mut node, NODE - 2 * (i + 1), o);
-    }
-    node
-}
-
 #[allow(clippy::too_many_arguments)]
 fn write_header_node(
     depth: u16,
@@ -1014,6 +987,7 @@ fn write_header_node(
     first_leaf: u32,
     last_leaf: u32,
     total_nodes: u32,
+    used_nodes: u32,
     key_len_max: u16,
 ) -> [u8; NODE] {
     let mut node = [0u8; NODE];
@@ -1029,13 +1003,8 @@ fn write_header_node(
     put_u16(&mut node, h + 18, NODE as u16); // bthNodeSize
     put_u16(&mut node, h + 20, key_len_max); // bthKeyLen
     put_u32(&mut node, h + 22, total_nodes); // bthNNodes
-    put_u32(&mut node, h + 26, 0); // bthFree (we size files exactly)
-    // Node-allocation bitmap at +248: mark the used nodes. `build_btree`
-    // has already refused anything that wouldn't fit in HEADER_MAP_BITS.
-    let bm = 248;
-    for n in 0..(total_nodes as usize).min(HEADER_MAP_BITS) {
-        node[bm + n / 8] |= 0x80 >> (n % 8);
-    }
+    put_u32(&mut node, h + 26, total_nodes - used_nodes); // bthFree
+    mark_prefix(&mut node[248..504], used_nodes as usize);
     // Offset table: records at 14, 120, 248, free space at 504.
     put_u16(&mut node, NODE - 2, 14);
     put_u16(&mut node, NODE - 4, 120);
@@ -1210,29 +1179,37 @@ mod tests {
         assert_eq!(w.free_blocks, before + 1, "only the in-range block frees");
     }
 
-    /// The header node's node-allocation bitmap covers only 2048 nodes.
-    /// Past that the bitmap writes used to run into the offset table
-    /// (silent corruption) and then off the end of the node (panic).
-    /// Until map nodes exist, the builder must refuse.
     #[test]
-    fn build_btree_refuses_more_nodes_than_the_header_bitmap_covers() {
-        let mut entries: Vec<(OwnedKey, Vec<u8>)> = (0..24_000)
-            .map(|i| (key(2, &format!("file{i:06}")), vec![0u8; 40]))
-            .collect();
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        let records: Vec<Vec<u8>> = entries
-            .iter()
-            .map(|(k, b)| encode_leaf_record(k, b))
-            .collect();
-        let err = build_btree(&records, 37).unwrap_err();
-        assert!(
-            matches!(err, Error::Unsupported(ref m) if m.contains("map nodes")),
-            "{err}"
-        );
-        // And the largest tree that does fit still builds cleanly.
-        let small: Vec<Vec<u8>> = records[..2_000].to_vec();
-        let nodes = build_btree(&small, 37).unwrap();
-        assert!(nodes.len() <= HEADER_MAP_BITS);
+    fn continuation_maps_cover_their_own_nodes_and_spare_capacity() {
+        assert_eq!(tree_layout(2048, 512), (2048, 0));
+        assert_eq!(tree_layout(2049, 512), (2050, 1));
+        assert_eq!(tree_layout(2048 + 3936, 512), (5986, 2));
+        for files in [0, 90, 8_192, 24_000] {
+            let records =
+                (0..files).map(|i| encode_leaf_record(&key(2, &format!("file{i:06}")), &[0; 102]));
+            let nodes = build_btree(records, 37, 4096).unwrap();
+            let number = |i: usize, offset| {
+                u32::from_be_bytes(nodes[i][offset..offset + 4].try_into().unwrap()) as usize
+            };
+            let total = number(0, 36);
+            assert_eq!(total, nodes.len().next_multiple_of(8));
+            assert_eq!(number(0, 40), total - nodes.len());
+            let mut bits = nodes[0][248..504].to_vec();
+            let mut prev = 0;
+            while number(prev, 0) != 0 {
+                let i = number(prev, 0);
+                assert!(i > prev && i > number(0, 16));
+                assert_eq!(number(i, 4), prev);
+                assert_eq!(&nodes[i][8..12], &[ND_MAP, 0, 0, 1]);
+                assert_eq!(&nodes[i][506..], &[0, 0, 1, 250, 0, 14]);
+                bits.extend_from_slice(&nodes[i][14..506]);
+                prev = i;
+            }
+            assert!(bits.len() * 8 >= total);
+            for i in 0..bits.len() * 8 {
+                assert_eq!(bits[i / 8] & (0x80 >> (i % 8)) != 0, i < nodes.len());
+            }
+        }
     }
 
     /// The B-tree builder must emit a structurally valid, strictly key-ordered
@@ -1254,7 +1231,7 @@ mod tests {
             .iter()
             .map(|(k, b)| encode_leaf_record(k, b))
             .collect();
-        let nodes = build_btree(&records, 37).unwrap();
+        let nodes = build_btree(records.into_iter(), 37, 512).unwrap();
 
         // Header node consistency.
         assert_eq!(nodes[0][8], ND_HEADER);
@@ -1305,7 +1282,7 @@ mod tests {
             idx = u32::from_be_bytes(node[0..4].try_into().unwrap());
         }
         assert!(leaves > 1, "expected multiple leaf nodes, got {leaves}");
-        assert_eq!(all.len(), records.len(), "lost records walking the chain");
+        assert_eq!(all.len(), entries.len(), "lost records walking the chain");
 
         // Strictly increasing by (parID, case-insensitive MacRoman name).
         for w in all.windows(2) {
