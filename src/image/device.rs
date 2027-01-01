@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::block::SlicedBackend;
-use crate::inspect::{self, Target};
+use crate::inspect;
 
 /// Properties the generic BlockDevice interface does not carry.
 #[derive(Clone, Copy)]
@@ -15,8 +15,9 @@ pub(super) struct Source {
 }
 
 impl Source {
+    #[cfg(feature = "ext")]
     pub fn journal(self, path: &Path) -> PathBuf {
-        inspect::ext_journal_path(&Target {
+        inspect::ext_journal_path(&inspect::Target {
             path: path.to_owned(),
             partition: self.partition,
             password: None,

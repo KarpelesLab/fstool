@@ -140,14 +140,14 @@ fn ext_is(path: &Path, want: &str) -> bool {
 pub(crate) fn open_auto(
     path: &Path,
     read_only: bool,
-) -> crate::Result<Option<alloc::boxed::Box<dyn super::BlockDevice>>> {
+) -> crate::Result<Option<super::host::OpenedImage>> {
     if SparseBundleBackend::probe(path)? {
         let b = if read_only {
             SparseBundleBackend::open_read_only(path)?
         } else {
             SparseBundleBackend::open(path)?
         };
-        return Ok(Some(alloc::boxed::Box::new(b)));
+        return Ok(Some(super::host::OpenedImage::plain("sparsebundle", b)));
     }
     refuse_encrypted_image(path)?;
     if SparseImageBackend::probe(path)? {
@@ -156,7 +156,7 @@ pub(crate) fn open_auto(
         } else {
             SparseImageBackend::open(path)?
         };
-        return Ok(Some(alloc::boxed::Box::new(b)));
+        return Ok(Some(super::host::OpenedImage::plain("sparseimage", b)));
     }
     Ok(None)
 }

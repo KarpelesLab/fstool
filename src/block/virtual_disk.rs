@@ -47,12 +47,18 @@ pub(super) fn detect(path: &Path) -> Result<Option<ImageKind>> {
     )
 }
 
-pub(super) fn open(path: &Path) -> Result<Option<Box<dyn super::BlockDevice>>> {
+pub(super) fn open(path: &Path) -> Result<Option<super::host::OpenedImage>> {
     match detect(path)? {
         #[cfg(feature = "vmdk")]
-        Some(ImageKind::Vmdk) => Ok(Some(Box::new(super::VmdkBackend::open_read_only(path)?))),
+        Some(ImageKind::Vmdk) => Ok(Some(super::host::OpenedImage::plain(
+            "vmdk",
+            super::VmdkBackend::open_read_only(path)?,
+        ))),
         #[cfg(feature = "vhdx")]
-        Some(ImageKind::Vhdx) => Ok(Some(Box::new(super::VhdxBackend::open_read_only(path)?))),
+        Some(ImageKind::Vhdx) => Ok(Some(super::host::OpenedImage::plain(
+            "vhdx",
+            super::VhdxBackend::open_read_only(path)?,
+        ))),
         Some(kind) => Err(Error::Unsupported(format!(
             "{} images need the `{}` feature",
             kind.name(),

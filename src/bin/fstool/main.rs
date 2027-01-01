@@ -446,6 +446,9 @@ enum Command {
     /// (no `:N`), prints the partition table; with `:N`, prints the
     /// filesystem summary for that partition.
     Info {
+        /// Skip the qcow2 reclamation scan. Leaves reclaimable_bytes null.
+        #[arg(long, requires = "json")]
+        fast: bool,
         /// Emit storage statistics as JSON, with byte sizes and a one-based partition.
         #[arg(long)]
         json: bool,
@@ -1431,24 +1434,21 @@ fn run(cli: Cli, status: &mut ExitCode) -> fstool::Result<()> {
             cli.path_style,
             password.as_deref(),
         ),
-        Command::Info { image, json } => {
+        Command::Info { image, json, fast } => {
             if json {
-                #[cfg(feature = "ext")]
-                {
-                    let target = fstool::inspect::Target::parse(&image).with_password(password);
-                    let mut stats = fstool::image::stats(&target)?;
-                    stats.partition = stats.partition.map(|n| n + 1);
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&stats)
-                            .map_err(|e| fstool::Error::Io(std::io::Error::other(e)))?
-                    );
-                    return Ok(());
-                }
-                #[cfg(not(feature = "ext"))]
-                return Err(fstool::Error::Unsupported(
-                    "info --json requires the ext feature".into(),
-                ));
+                let target = fstool::inspect::Target::parse(&image).with_password(password);
+                let mut stats = if fast {
+                    fstool::inspect::stats_fast(&target)?
+                } else {
+                    fstool::inspect::stats(&target)?
+                };
+                stats.partition = stats.partition.map(|n| n + 1);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&stats)
+                        .map_err(|e| fstool::Error::Io(std::io::Error::other(e)))?
+                );
+                return Ok(());
             }
             info(&image, password.as_deref())
         }

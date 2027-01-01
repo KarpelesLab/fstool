@@ -1103,24 +1103,33 @@ It refuses encrypted autogrow and encrypted snapshot parents. Use
 
 ### Storage statistics
 
-`Image::stats()` and `fstool::image::stats(&target)` return `ImageStats`.
 `fstool info --json work.qcow2` and `fstool info --json disk.img:1`
-expose the same fields in a build with `ext`. CLI partition numbers
-start at one. The Rust index starts at zero. Missing measurements
-serialize to `null`.
+report the same fields as `fstool::inspect::stats(&target)`. These work
+with any compiled filesystem reader, including builds without `ext`.
+The read-only opener recognizes raw, LUKS, qcow2, VMDK, VHDX, Android
+sparse, UDIF, Apple sparse images and bundles, DiskCopy and split sets.
+Compressed inputs are expanded into memory. CLI partition numbers start
+at one. Rust indices start at zero. Missing measurements serialize to
+`null`.
+
+`Image::stats()` reports the same fields for an open handle.
+`fstool::image::stats` remains available as a re-export.
 
 | Field | Meaning |
 |---|---|
 | `container`, `encrypted`, `partition`, `filesystem` | Selected volume and container type |
 | `virtual_bytes` | Capacity visible after decryption and partition selection |
-| `allocated_bytes` | Unix host allocation of the entire current file, excluding parents and journals |
+| `allocated_bytes` | Unix host allocation of the current file, excluding parents and journals. Unavailable for bundles and split sets |
 | `free_bytes` | Free space reported by the selected filesystem |
 | `growth_limit` | Ceiling for the open session, or the potential layout and backend limit on read-only opens |
 | `reclaimable_bytes` | Private qcow2 guest bytes eligible for reclamation according to a dry run on a supported settled read-only volume |
 | `backing_chain` | Resolved parent paths from immediate parent to oldest base |
 
 Collecting reclaimable bytes scans allocation metadata and can be
-expensive. The storage the host actually recovers may differ.
+expensive. Use `fstool info --json --fast work.qcow2` or
+`fstool::inspect::stats_fast(&target)` to skip this scan and return
+`null` for `reclaimable_bytes`. The storage the host actually recovers
+may differ.
 
 ### Working directly with the block device
 

@@ -158,40 +158,7 @@ mod host {
         path: &Path,
         password: Option<&str>,
     ) -> crate::Result<Box<dyn BlockDevice>> {
-        #[cfg(feature = "sparse-image")]
-        if let Some(dev) = super::sparse::open_auto(path, false)? {
-            return Ok(dev);
-        }
-        reject_sparse_without_feature(path)?;
-        // A split archive's volume set reads as one device; `path` may
-        // name any volume of it.
-        if let Some(set) = super::split::SplitBackend::open_volume_set(path, false)? {
-            return Ok(Box::new(set));
-        }
-        if android::probe(path)? {
-            return Ok(Box::new(AndroidSparse::open(path)?));
-        }
-        #[cfg(feature = "qcow2")]
-        if Qcow2Backend::probe(path)? {
-            return open_qcow2(path, password, false);
-        }
-        #[cfg(feature = "dmg")]
-        if dmg::probe(path)? {
-            return Ok(Box::new(DmgBackend::open(path)?));
-        }
-        #[cfg(feature = "diskcopy")]
-        if diskcopy::probe(path)? {
-            // DiskCopy 4.2 wraps a raw volume; expose its data fork so detection
-            // sees the inner filesystem (classic HFS / MFS) transparently.
-            return Ok(Box::new(DiskCopy42Backend::new(Box::new(
-                FileBackend::open(path)?,
-            ))?));
-        }
-        if let Some(dev) = virtual_disk::open(path)? {
-            return Ok(dev);
-        }
-        let file = FileBackend::open(path)?;
-        open_maybe_luks(file, path, password, false)
+        Ok(open_host_image(path, password, false)?.dev)
     }
 
     /// Without the `sparse-image` feature, refuse a sparse image by name
@@ -207,62 +174,149 @@ mod host {
         Ok(())
     }
 
-    /// Open a qcow2 image, with or without a passphrase.
-    #[cfg(feature = "qcow2")]
-    fn open_qcow2(
+    /// Preserve information known at dispatch time for storage statistics.
+    /// Both public open modes use this path, so reporting needs no second
+    /// probe or separate list of supported formats.
+    pub(crate) struct OpenedImage {
+        pub dev: Box<dyn BlockDevice>,
+        pub container: &'static str,
+        pub encrypted: bool,
+        #[cfg(feature = "ext")]
+        pub growth_limit: Option<u64>,
+    }
+
+    impl OpenedImage {
+        pub(super) fn plain(container: &'static str, dev: impl BlockDevice + 'static) -> Self {
+            Self {
+                dev: Box::new(dev),
+                container,
+                encrypted: false,
+                #[cfg(feature = "ext")]
+                growth_limit: None,
+            }
+        }
+    }
+
+    fn open_host_image(
         path: &Path,
         password: Option<&str>,
         read_only: bool,
-    ) -> crate::Result<Box<dyn BlockDevice>> {
-        #[cfg(feature = "qcow2-crypto")]
-        if let Some(password) = password {
-            return Ok(if read_only {
-                Box::new(Qcow2Backend::open_encrypted_read_only(path, password)?)
-            } else {
-                Box::new(Qcow2Backend::open_encrypted(path, password)?)
+    ) -> crate::Result<OpenedImage> {
+        #[cfg(feature = "sparse-image")]
+        if let Some(image) = super::sparse::open_auto(path, read_only)? {
+            return Ok(image);
+        }
+        reject_sparse_without_feature(path)?;
+        if let Some(set) = SplitBackend::open_volume_set(path, read_only)? {
+            return Ok(OpenedImage::plain("split", set));
+        }
+        if android::probe(path)? {
+            return Ok(OpenedImage::plain(
+                "android-sparse",
+                AndroidSparse::open(path)?,
+            ));
+        }
+        #[cfg(feature = "qcow2")]
+        if Qcow2Backend::probe(path)? {
+            let disk = match (read_only, password) {
+                #[cfg(feature = "qcow2-crypto")]
+                (true, Some(p)) => Qcow2Backend::open_encrypted_read_only(path, p)?,
+                #[cfg(feature = "qcow2-crypto")]
+                (false, Some(p)) => Qcow2Backend::open_encrypted(path, p)?,
+                (true, _) => Qcow2Backend::open_read_only(path)?,
+                (false, _) => Qcow2Backend::open(path)?,
+            };
+            return Ok(OpenedImage {
+                container: "qcow2",
+                encrypted: disk.header().crypt_method != 0,
+                #[cfg(feature = "ext")]
+                growth_limit: Some(disk.format_limit()),
+                dev: Box::new(disk),
             });
         }
-        let _ = password;
-        Ok(if read_only {
-            Box::new(Qcow2Backend::open_read_only(path)?)
-        } else {
-            Box::new(Qcow2Backend::open(path)?)
-        })
+        #[cfg(feature = "dmg")]
+        if dmg::probe(path)? {
+            return Ok(OpenedImage::plain("udif", DmgBackend::open(path)?));
+        }
+        let open_file = || {
+            if read_only {
+                FileBackend::open_read_only(path)
+            } else {
+                FileBackend::open(path)
+            }
+        };
+        #[cfg(feature = "diskcopy")]
+        if diskcopy::probe(path)? {
+            let disk = DiskCopy42Backend::new(Box::new(open_file()?))?;
+            return Ok(OpenedImage::plain("diskcopy42", disk));
+        }
+        if let Some(image) = virtual_disk::open(path)? {
+            return Ok(image);
+        }
+        #[cfg_attr(not(feature = "ext"), allow(unused_mut))]
+        let mut image = open_maybe_luks(open_file()?, path, password, read_only, "raw")?;
+        #[cfg(feature = "ext")]
+        if !image.encrypted {
+            image.growth_limit = Some(u64::MAX);
+        }
+        Ok(image)
     }
 
-    /// If `file` turns out to be a LUKS container, unlock it; otherwise hand
-    /// it back unchanged.
-    #[cfg(feature = "luks")]
     fn open_maybe_luks(
-        mut file: FileBackend,
+        mut dev: impl BlockDevice + 'static,
         path: &Path,
         password: Option<&str>,
         read_only: bool,
-    ) -> crate::Result<Box<dyn BlockDevice>> {
-        let Some(version) = luks::probe(&mut file) else {
-            return Ok(Box::new(file));
-        };
-        let Some(password) = password else {
-            return Err(crate::Error::InvalidArgument(format!(
-                "{}: this is a {version} volume — open it with a passphrase",
-                path.display()
-            )));
-        };
-        Ok(if read_only {
-            Box::new(LuksBackend::open_read_only(file, password)?)
-        } else {
-            Box::new(LuksBackend::open(file, password)?)
-        })
+        container: &'static str,
+    ) -> crate::Result<OpenedImage> {
+        #[cfg(feature = "luks")]
+        if let Some(version) = luks::probe(&mut dev) {
+            let p = password.ok_or_else(|| {
+                crate::Error::InvalidArgument(format!(
+                    "{}: this is a {version} volume — open it with a passphrase",
+                    path.display()
+                ))
+            })?;
+            let disk = if read_only {
+                LuksBackend::open_read_only(dev, p)?
+            } else {
+                LuksBackend::open(dev, p)?
+            };
+            let mut image = OpenedImage::plain(
+                if container == "raw" {
+                    "luks"
+                } else {
+                    container
+                },
+                disk,
+            );
+            image.encrypted = true;
+            return Ok(image);
+        }
+        #[cfg(not(feature = "luks"))]
+        let _ = (&mut dev, path, password, read_only);
+        Ok(OpenedImage::plain(container, dev))
     }
 
-    #[cfg(not(feature = "luks"))]
-    fn open_maybe_luks(
-        file: FileBackend,
-        _path: &Path,
-        _password: Option<&str>,
-        _read_only: bool,
-    ) -> crate::Result<Box<dyn BlockDevice>> {
-        Ok(Box::new(file))
+    pub(crate) fn open_maybe_compressed(
+        path: &Path,
+        password: Option<&str>,
+        read_only: bool,
+    ) -> crate::Result<OpenedImage> {
+        match crate::compression::detect_path(path)? {
+            Some(algo) => {
+                let bytes = crate::compression::decompress_to_memory(path, algo)?;
+                // The decompressed copy is private and is never written back.
+                open_maybe_luks(
+                    MemoryBackend::from_bytes(bytes),
+                    path,
+                    password,
+                    false,
+                    algo.name(),
+                )
+            }
+            None => open_host_image(path, password, read_only),
+        }
     }
 
     /// Like [`open_image`], but transparently decompresses `.gz` / `.zst` /
@@ -283,42 +337,7 @@ mod host {
         path: &Path,
         password: Option<&str>,
     ) -> crate::Result<Box<dyn BlockDevice>> {
-        match crate::compression::detect_path(path)? {
-            Some(algo) => {
-                let bytes = crate::compression::decompress_to_memory(path, algo)?;
-                open_memory_maybe_luks(MemoryBackend::from_bytes(bytes), path, password)
-            }
-            None => open_image_with_password(path, password),
-        }
-    }
-
-    /// The [`MemoryBackend`] counterpart of `open_maybe_luks`, for the
-    /// decompress-into-RAM paths.
-    #[cfg(feature = "luks")]
-    fn open_memory_maybe_luks(
-        mut mem: MemoryBackend,
-        path: &Path,
-        password: Option<&str>,
-    ) -> crate::Result<Box<dyn BlockDevice>> {
-        let Some(version) = luks::probe(&mut mem) else {
-            return Ok(Box::new(mem));
-        };
-        let Some(password) = password else {
-            return Err(crate::Error::InvalidArgument(format!(
-                "{}: this is a {version} volume — open it with a passphrase",
-                path.display()
-            )));
-        };
-        Ok(Box::new(LuksBackend::open(mem, password)?))
-    }
-
-    #[cfg(not(feature = "luks"))]
-    fn open_memory_maybe_luks(
-        mem: MemoryBackend,
-        _path: &Path,
-        _password: Option<&str>,
-    ) -> crate::Result<Box<dyn BlockDevice>> {
-        Ok(Box::new(mem))
+        Ok(open_maybe_compressed(path, password, false)?.dev)
     }
 
     /// Read-only counterpart of [`open_image`]. Picks the same backend
@@ -334,39 +353,7 @@ mod host {
         path: &Path,
         password: Option<&str>,
     ) -> crate::Result<Box<dyn BlockDevice>> {
-        #[cfg(feature = "sparse-image")]
-        if let Some(dev) = super::sparse::open_auto(path, true)? {
-            return Ok(dev);
-        }
-        reject_sparse_without_feature(path)?;
-        if let Some(set) = super::split::SplitBackend::open_volume_set(path, true)? {
-            return Ok(Box::new(set));
-        }
-        if android::probe(path)? {
-            return Ok(Box::new(AndroidSparse::open(path)?));
-        }
-        #[cfg(feature = "qcow2")]
-        if Qcow2Backend::probe(path)? {
-            return open_qcow2(path, password, true);
-        }
-        #[cfg(feature = "dmg")]
-        if dmg::probe(path)? {
-            // DmgBackend has no write surface to gate — it's already
-            // read-only by construction.
-            return Ok(Box::new(DmgBackend::open(path)?));
-        }
-        #[cfg(feature = "diskcopy")]
-        if diskcopy::probe(path)? {
-            // Read-only container by construction (writes are rejected).
-            return Ok(Box::new(DiskCopy42Backend::new(Box::new(
-                FileBackend::open_read_only(path)?,
-            ))?));
-        }
-        if let Some(dev) = virtual_disk::open(path)? {
-            return Ok(dev);
-        }
-        let file = FileBackend::open_read_only(path)?;
-        open_maybe_luks(file, path, password, true)
+        Ok(open_host_image(path, password, true)?.dev)
     }
 
     /// Read-only counterpart of [`open_image_maybe_compressed`]. For a
@@ -386,15 +373,7 @@ mod host {
         path: &Path,
         password: Option<&str>,
     ) -> crate::Result<Box<dyn BlockDevice>> {
-        match crate::compression::detect_path(path)? {
-            Some(algo) => {
-                let bytes = crate::compression::decompress_to_memory(path, algo)?;
-                // The decompressed copy is a throwaway, so an unlock over it
-                // is read-only in effect whatever we ask for.
-                open_memory_maybe_luks(MemoryBackend::from_bytes(bytes), path, password)
-            }
-            None => open_image_read_only_with_password(path, password),
-        }
+        Ok(open_maybe_compressed(path, password, true)?.dev)
     }
 
     /// Options for [`create_image`].
@@ -674,6 +653,8 @@ mod host {
     }
 }
 
+#[cfg(feature = "std")]
+pub(crate) use host::open_maybe_compressed;
 #[cfg(feature = "std")]
 pub use host::{
     CreateOpts, EncryptOpts, create_image, is_qcow2_path, is_sparse_image_path, open_image,

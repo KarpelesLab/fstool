@@ -31,8 +31,8 @@ mod volume;
 
 use volume::{Format, Volume};
 
+pub use crate::inspect::{ImageStats, stats, stats_fast};
 use device::{Disk, Source};
-pub use stats::{ImageStats, stats};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf, absolute};
 

@@ -7,6 +7,9 @@
 //! check; opening the image with the chosen backend is still where actual
 //! validation happens.
 
+mod stats;
+pub use stats::{ImageStats, stats, stats_fast};
+
 use std::path::{Path, PathBuf};
 
 use crate::Result;
