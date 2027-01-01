@@ -61,7 +61,7 @@ cargo install wasm-bindgen-cli --locked --version 0.2.130   # match the crate
 # from the repo root — build the wasm and generate bindings into web/src/wasm:
 cargo rustc --release --lib --crate-type cdylib --target wasm32-unknown-unknown \
   --no-default-features \
-  --features wasm,filesystems,qcow2,dmg,diskcopy,gzip,xz,lzma,lz4,zstd,lzo,cab,amiga-lzx,lha,arc,sit,sevenz,rar,dmg-bzip2,dmg-lzfse,dmg-encrypted
+  --features wasm,filesystems,qcow2,dmg,diskcopy,gzip,xz,lzma,lz4,zstd,lzo,cab,amiga-lzx,lha,arc,sit,sevenz-write,rar,dmg-bzip2,dmg-lzfse,dmg-encrypted
 wasm-bindgen --target bundler --no-typescript \
   --out-dir web/src/wasm \
   target/wasm32-unknown-unknown/release/fstool.wasm

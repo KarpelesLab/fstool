@@ -57,3 +57,67 @@ assert.deepEqual(call('wsRead', { path }), new Uint8Array([1, 2]))
 call('wsClose')
 call('unload')
 console.log('Wasm APFS partition round trip passed')
+
+// The file worker receives File objects, never their full byte arrays.
+// Supply only slice() so a whole-file load cannot accidentally pass.
+const { FileIO, MemoryOutput } = await import('../src/file-io.js')
+const { filePartitions, packFiles } = await import('../src/wasm/fstool.js')
+const reader = { readAsArrayBuffer: (slice) => slice }
+function input(data) {
+  return {
+    size: data.length,
+    slice(start, end) {
+      assert.ok(end - start <= 1024 * 1024)
+      return data.slice(start, end).buffer
+    },
+  }
+}
+async function pack(files, job) {
+  const output = new MemoryOutput()
+  const io = new FileIO(files, output, null, reader)
+  const size = packFiles(io, JSON.stringify(job))
+  return new Uint8Array(await output.blob(size).arrayBuffer())
+}
+const single = [{ path, size: bytes.length }]
+const entries = [{ path: '/dir' }, { path: '/dir/data.txt', size: bytes.length }, { path: '/empty', size: 0 }]
+const staged = [null, input(bytes), input(new Uint8Array())]
+for (const { id: target } of call('targets').filter((t) => t.streaming)) {
+  const flat = target === 'ar'
+  const out = flat
+    ? await pack([input(bytes)], { target, entries: single })
+    : await pack(staged, { target, entries })
+  call('load', { buffer: out.buffer })
+  call('open')
+  assert.deepEqual(call('read', { path: flat ? path : '/dir/data.txt' }), bytes, target)
+  call('unload')
+}
+for (const target of ['iso', 'zip']) {
+  const out = await pack([], { target, entries: [] })
+  call('load', { buffer: out.buffer })
+  call('open')
+  assert.deepEqual(call('list', { path: '/' }).filter((e) => !['.', '..'].includes(e.name)), [])
+  call('unload')
+}
+
+const zip = await pack(staged, { target: 'zip', storeZip: true, entries })
+assert.equal(zip[8], 0)
+const iso = await pack([input(zip)], { target: 'iso', volumeId: 'EXAMPLE', sourceSize: zip.length })
+assert.equal(new TextDecoder().decode(iso.subarray(32808, 32815)), 'EXAMPLE')
+for (const data of [iso, await pack(staged, { target: 'tar.gz', entries })]) {
+  const out = await pack([input(data)], { target: 'zip', sourceSize: data.length })
+  call('load', { buffer: out.buffer })
+  call('open')
+  assert.deepEqual(call('read', { path: '/dir/data.txt' }), bytes)
+  call('unload')
+}
+const parts = JSON.parse(filePartitions(new FileIO([input(disk)], null, null, reader), disk.length))
+assert.equal(parts[0].index, 1)
+const partition = await pack([input(disk)], { target: 'tar', sourceSize: disk.length, partition: 1 })
+call('load', { buffer: partition.buffer })
+call('open')
+assert.deepEqual(call('read', { path }), bytes)
+call('unload')
+await assert.rejects(pack([input(disk)], { target: 'zip', sourceSize: disk.length }), /partition/)
+await assert.rejects(pack([input(bytes)], { target: 'zip', entries: [{ path, size: 99 }] }), /Short read/)
+await assert.rejects(pack([null], { target: 'iso', entries: [{ path, size: 2 ** 32 }] }), /UDF/)
+console.log('File-backed creation and repack round trips passed')

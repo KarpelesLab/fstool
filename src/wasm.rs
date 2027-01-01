@@ -30,6 +30,8 @@
 //! const disk = ws.export();                           // Uint8Array
 //! ```
 
+mod files;
+
 use wasm_bindgen::prelude::*;
 
 use crate::memconv::{self, MemImage};
