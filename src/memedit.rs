@@ -297,8 +297,15 @@ fn canonical_fs_id(fs_type: &str) -> String {
     feature = "grf",
     feature = "udf"
 ))]
-fn format_blank(fs_type: &str, dev: &mut MemoryBackend, options: &str) -> Result<AnyFs> {
+fn format_blank(
+    fs_type: &str,
+    dev: &mut MemoryBackend,
+    options: &str,
+    partition_start: u64,
+) -> Result<AnyFs> {
     let id = canonical_fs_id(fs_type);
+    #[cfg(not(feature = "exfat"))]
+    let _ = partition_start;
     // Every arm but F2FS's takes knobs off the bag; F2FS only consumes it.
     #[cfg_attr(
         not(any(
@@ -379,7 +386,10 @@ fn format_blank(fs_type: &str, dev: &mut MemoryBackend, options: &str) -> Result
         #[cfg(feature = "exfat")]
         "exfat" => {
             use crate::fs::exfat::{Exfat, FormatOpts};
-            let mut opts = FormatOpts::default();
+            let mut opts = FormatOpts {
+                partition_start,
+                ..Default::default()
+            };
             opts.apply_options(&mut bag)?;
             bag.check_empty(&id)?;
             AnyFs::Exfat(Box::new(Exfat::format(dev, &opts)?))
@@ -531,7 +541,12 @@ fn format_blank(fs_type: &str, dev: &mut MemoryBackend, options: &str) -> Result
     feature = "grf",
     feature = "udf"
 )))]
-fn format_blank(fs_type: &str, _dev: &mut MemoryBackend, _options: &str) -> Result<AnyFs> {
+fn format_blank(
+    fs_type: &str,
+    _dev: &mut MemoryBackend,
+    _options: &str,
+    _partition_start: u64,
+) -> Result<AnyFs> {
     Err(cannot_create(&canonical_fs_id(fs_type)))
 }
 
@@ -738,7 +753,7 @@ impl Workspace {
             )));
         }
         let mut dev = MemoryBackend::new(size);
-        let fs = format_blank(&id, &mut dev, options)?;
+        let fs = format_blank(&id, &mut dev, options, 0)?;
         let disk = vec![0u8; size as usize];
         let mut ws = Self {
             disk,
@@ -862,7 +877,7 @@ impl Workspace {
     /// Append a partition and, when `fs_type` is non-empty, format it.
     ///
     /// `size` is in bytes; `None` claims all remaining space. `kind` is a
-    /// partition-type name (`"linux"`, `"esp"`, `"fat32"`, `"msdata"`, a
+    /// partition-type name (`"linux"`, `"esp"`, `"fat32"`, `"exfat"`, `"apfs"`, `"msdata"`, a
     /// raw `"0x83"`, or a GPT type UUID). Returns the new 1-indexed
     /// partition number.
     pub fn add_partition(
@@ -964,7 +979,7 @@ impl Workspace {
         fs_options: &str,
     ) -> Result<OpenFs> {
         let mut dev = MemoryBackend::new(len);
-        let mut fs = format_blank(fs_type, &mut dev, fs_options)?;
+        let mut fs = format_blank(fs_type, &mut dev, fs_options, start)?;
         fs.flush(&mut dev)?;
         if dev.total_size() != len {
             return Err(Error::InvalidArgument(

@@ -641,6 +641,48 @@ fstool build disk.toml -o disk.img
 sgdisk -v disk.img             # "No problems found."
 ```
 
+Partition starts are 1 MiB aligned. The last partition can use
+`size = "remaining"` to fill every usable sector, so its end may fall
+between alignment boundaries. Specify a multiple of 1 MiB for its size
+if you need both ends aligned.
+
+For example, build a shared exFAT volume and an APFS volume on one GPT
+disk with the following spec. The outer `type` selects the partition
+type and the nested `type` selects the formatter. `exfat` maps to Microsoft
+Basic Data on GPT and to 0x07 on MBR. `apfs` selects the Apple APFS GUID
+on GPT. An incompatible table and type combination fails before writing.
+
+```toml
+[image]
+size = "64MiB"
+partition_table = "gpt"
+
+[[partitions]]
+type = "exfat"
+name = "Exchange"
+size = "16MiB"
+[partitions.filesystem]
+type = "exfat"
+source = "./media"
+volume_label = "MEDIA"
+[partitions.filesystem.options]
+bytes_per_sector_shift = 12
+
+[[partitions]]
+type = "apfs"
+name = "Documents"
+size = "remaining"
+[partitions.filesystem]
+type = "apfs"
+source = "./docs"
+volume_label = "Work"
+```
+
+Both formats also work in a bare `[filesystem]` table. exFAT records
+the partition offset in logical sectors in both boot regions. APFS uses
+the whole number of blocks that fit unless you specify `total_blocks`
+in the options table.
+
 ### `source` — what to populate the FS with
 
 `source` accepts three shapes, auto-detected by what the string points at:
@@ -671,8 +713,11 @@ matching Cargo feature). For images, the `:N` suffix selects partition
 *N* (1-indexed); without it, the source is opened as a bare filesystem.
 The source FS may be any readable type — `ext{2,3,4}`, FAT12/16/32, exFAT,
 XFS, HFS+, APFS, NTFS, F2FS, littlefs, SquashFS, cramfs, ISO 9660, tar, or GRF — and the
-destination is sized automatically to fit unless `size` is set
-explicitly.
+partition size always takes precedence over a nested filesystem size.
+For bare builds, ext and FAT can size from the source. exFAT starts at
+16 MiB and grows to fit. Other factory-based formats default to 256 MiB
+and can grow beyond it if the backend supplies a size estimate. Set
+`size` explicitly for a larger APFS volume.
 
 ### `[filesystem.options]` — FS-specific tunables
 

@@ -4938,8 +4938,6 @@ fn create_cmd(
     require_force_for_device(args.output, is_device, args.force)?;
     require_fs_feature("create", &fs_type)?;
 
-    let create_opts = args.create_opts;
-
     // Build the option bag. `--label` is a shortcut for the standard
     // `volume_label` key so the same flag works for every FS that
     // accepts a label (even when the underlying field has a different
@@ -4970,7 +4968,7 @@ fn create_cmd(
             args.size,
             opts,
             is_device,
-            create_opts,
+            args.create_opts,
         )?,
         #[cfg(feature = "fat")]
         "fat12" | "fat16" | "fat32" | "vfat" => create_fat(
@@ -4980,7 +4978,7 @@ fn create_cmd(
             args.size,
             opts,
             is_device,
-            create_opts,
+            args.create_opts,
         )?,
         #[cfg(feature = "exfat")]
         "exfat" => create_via_factory::<fstool::fs::exfat::Exfat>(
@@ -5233,8 +5231,8 @@ fn create_cmd(
                 o.apply_options(m)?;
                 if o.split.is_some()
                     && (is_device
-                        || create_opts.encrypt.is_some()
-                        || create_opts.backing.is_some()
+                        || args.create_opts.encrypt.is_some()
+                        || args.create_opts.backing.is_some()
                         || !args
                             .output
                             .extension()
@@ -5291,7 +5289,7 @@ fn create_cmd(
         // `?` rather than `return`, so the match never diverges: a build may
         // compile every arm above out, and the code below must stay reachable.
         other => Err(fstool::Error::InvalidArgument(format!(
-            "create: unknown --type {other:?} (try ext4, fat32, exfat, hfs+, ntfs, \
+            "create: unknown --type {other:?} (try ext4, fat32, exfat, hfs, hfs+, affs, ntfs, \
              f2fs, littlefs, squashfs, cramfs, xfs, iso, udf, grf, apfs, zip, 7z, cpio, ar)"
         )))?,
     }

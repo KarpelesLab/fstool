@@ -3,8 +3,7 @@
 //! A spec describes *what to put in an image* declaratively. Two shapes:
 //!
 //! 1. **Bare filesystem** — a top-level `[filesystem]` table. The whole
-//!    image is one ext2/3/4 filesystem with no partition table. This is
-//!    the `genext2fs` replacement.
+//!    image contains one filesystem or archive with no partition table.
 //!
 //!    ```toml
 //!    [filesystem]
@@ -18,7 +17,7 @@
 //!    entries. Partitions are laid out 1 MiB-aligned in declaration order;
 //!    exactly one may use `size = "remaining"` (and it must be last). Each
 //!    partition optionally carries a nested `[partitions.filesystem]` table
-//!    whose ext filesystem is formatted to fill the partition.
+//!    which formats a filesystem within that partition.
 //!
 //! Sizes accept a human suffix: `512`, `4KiB`, `256MiB`, `1GiB`, `2GB`
 //! (decimal `KB/MB/GB` and binary `KiB/MiB/GiB`; bare numbers are bytes).
@@ -86,7 +85,7 @@ pub struct ImageSpec {
 pub struct PartitionSpec {
     pub name: Option<String>,
     /// Partition type: `"esp"`, `"linux"`, `"linux-swap"`, `"bios-boot"`,
-    /// `"fat"`, or a raw `"0x83"` / GPT UUID string.
+    /// `"fat"`, `"exfat"`, `"apfs"`, or a raw `"0x83"` / GPT UUID string.
     #[serde(rename = "type")]
     pub kind: String,
     /// Partition size, e.g. `"256MiB"` or `"remaining"`.
@@ -111,13 +110,13 @@ pub struct PartitionSpec {
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct FilesystemSpec {
-    /// `"ext2"`, `"ext3"`, `"ext4"`, or `"fat32"`.
+    /// Filesystem type, for example `"ext4"`, `"exfat"` or `"apfs"`.
     #[serde(rename = "type")]
     pub fs_type: String,
-    /// Host directory whose contents become the filesystem's tree.
-    /// Omitted → an empty filesystem (just `/` and `/lost+found`).
+    /// Host directory, tar archive or image to populate from.
+    /// Omit for a freshly formatted filesystem.
     pub source: Option<PathBuf>,
-    /// FS block size in bytes (1024 / 2048 / 4096). Default 1024. (ext only.)
+    /// Block size in bytes for formats such as ext (default 1024) and APFS (default 4096).
     pub block_size: Option<u32>,
     /// Journal size in blocks (ext3/ext4 only). Default 1024.
     pub journal_blocks: Option<u32>,
@@ -131,11 +130,11 @@ pub struct FilesystemSpec {
     /// When true, regular files are written sparsely — all-zero blocks
     /// become holes instead of consuming data blocks. Default false. (ext only.)
     pub sparse: Option<bool>,
-    /// Explicit filesystem size, e.g. `"64MiB"`. Required for FAT32 in
-    /// bare-FS mode (FAT32 has a ~33 MiB minimum and no streaming auto-size).
+    /// Explicit filesystem size, e.g. `"64MiB"`. Required for bare FAT
+    /// volumes when there is no source to size from.
     /// Ignored when the FS sits in a partition (the partition size wins).
     pub size: Option<String>,
-    /// FAT32 volume ID / serial number. Default 0 for reproducible output.
+    /// FAT or exFAT volume ID / serial number.
     pub volume_id: Option<u32>,
     /// Filesystem-specific options, as a free-form TOML table. Keyed by
     /// the same names accepted by the CLI's `-O key=val` flag and by
@@ -271,6 +270,8 @@ fn build_bare_fs(fs: &FilesystemSpec, output: BuildTarget<'_>) -> Result<()> {
     #[cfg(not(any(
         feature = "ext",
         feature = "fat",
+        feature = "exfat",
+        feature = "apfs",
         feature = "hfs-plus",
         feature = "hfs",
         feature = "affs",
@@ -291,6 +292,12 @@ fn build_bare_fs(fs: &FilesystemSpec, output: BuildTarget<'_>) -> Result<()> {
         "ext2" | "ext3" | "ext4" => build_bare_ext(fs, output),
         #[cfg(feature = "fat")]
         "fat12" | "fat16" | "fat32" | "vfat" => build_bare_fat(fs, output),
+        #[cfg(feature = "exfat")]
+        "exfat" => {
+            build_bare_via_trait::<crate::fs::exfat::Exfat>(fs, output, exfat_format_opts(fs, 0)?)
+        }
+        #[cfg(feature = "apfs")]
+        "apfs" => build_bare_via_trait::<crate::fs::apfs::Apfs>(fs, output, apfs_format_opts(fs)?),
         #[cfg(feature = "hfs-plus")]
         "hfsplus" | "hfs+" => build_bare_via_trait::<crate::fs::hfs_plus::HfsPlus>(
             fs,
@@ -384,6 +391,10 @@ const COMPILED_OUT_FS: &[(&[&str], &str)] = &[
     (&["ext2", "ext3", "ext4"], "ext"),
     #[cfg(not(feature = "fat"))]
     (&["fat12", "fat16", "fat32", "vfat"], "fat"),
+    #[cfg(not(feature = "exfat"))]
+    (&["exfat"], "exfat"),
+    #[cfg(not(feature = "apfs"))]
+    (&["apfs"], "apfs"),
     #[cfg(not(feature = "hfs-plus"))]
     (&["hfsplus", "hfs+"], "hfs-plus"),
     #[cfg(not(feature = "hfs"))]
@@ -485,6 +496,8 @@ fn ar_format_opts(fs: &FilesystemSpec) -> Result<crate::fs::archive::ar::ArForma
     feature = "spec",
     any(
         feature = "fat",
+        feature = "exfat",
+        feature = "apfs",
         feature = "hfs-plus",
         feature = "affs",
         feature = "littlefs",
@@ -552,6 +565,8 @@ fn udf_format_opts(fs: &FilesystemSpec) -> Result<crate::fs::udf::FormatOpts> {
 #[cfg(all(
     feature = "spec",
     any(
+        feature = "exfat",
+        feature = "apfs",
         feature = "hfs-plus",
         feature = "hfs",
         feature = "affs",
@@ -572,15 +587,24 @@ fn build_bare_via_trait<F: crate::fs::FilesystemFactory>(
     output: BuildTarget<'_>,
     opts: F::FormatOpts,
 ) -> Result<()> {
-    let bytes = match fs.size.as_deref() {
-        Some(s) => parse_size(s)?,
-        None => 256 * 1024 * 1024,
+    let source = fs.source.as_deref().map(source_from_spec).transpose()?;
+    let minimum = if fs.fs_type.eq_ignore_ascii_case("exfat") {
+        16 << 20
+    } else {
+        256 << 20
+    };
+    let bytes = match (fs.size.as_deref(), &source) {
+        (Some(s), _) => parse_size(s)?,
+        (None, Some(src)) => match F::size_plan(&opts) {
+            Some(mut plan) => crate::analyze::plan_size(src, plan.as_mut())?.max(minimum),
+            None => minimum,
+        },
+        (None, None) => minimum,
     };
     let mut dev = output.create(bytes)?;
     let mut fs_obj = F::format(dev.as_mut(), &opts)?;
-    if let Some(src) = &fs.source {
-        let source = source_from_spec(src)?;
-        crate::repack::populate_fs_from_source(dev.as_mut(), &mut fs_obj, &source)?;
+    if let Some(src) = &source {
+        crate::repack::populate_fs_from_source(dev.as_mut(), &mut fs_obj, src)?;
     }
     fs_obj.flush(dev.as_mut())?;
     dev.sync()?;
@@ -602,6 +626,8 @@ fn build_bare_via_trait<F: crate::fs::FilesystemFactory>(
 #[cfg(all(
     feature = "spec",
     any(
+        feature = "exfat",
+        feature = "apfs",
         feature = "hfs-plus",
         feature = "hfs",
         feature = "affs",
@@ -636,6 +662,8 @@ fn truncate_archive_file(output: BuildTarget<'_>, len: u64) -> Result<()> {
 #[cfg(all(
     feature = "spec",
     any(
+        feature = "exfat",
+        feature = "apfs",
         feature = "hfs-plus",
         feature = "hfs",
         feature = "affs",
@@ -753,6 +781,36 @@ pub(crate) fn parse_littlefs_version(v: &str) -> Result<u32> {
             "littlefs: unknown disk version {other:?} (use 2.0 or 2.1)"
         ))),
     }
+}
+
+#[cfg(all(feature = "spec", feature = "exfat"))]
+fn exfat_format_opts(
+    fs: &FilesystemSpec,
+    partition_start: u64,
+) -> Result<crate::fs::exfat::FormatOpts> {
+    let mut bag = options_bag_for(fs)?;
+    let mut opts = crate::fs::exfat::FormatOpts {
+        partition_start,
+        ..Default::default()
+    };
+    if let Some(id) = fs.volume_id {
+        opts.volume_serial_number = id;
+    }
+    opts.apply_options(&mut bag)?;
+    bag.check_empty("exfat")?;
+    Ok(opts)
+}
+
+#[cfg(all(feature = "spec", feature = "apfs"))]
+fn apfs_format_opts(fs: &FilesystemSpec) -> Result<crate::fs::apfs::ApfsFormatOpts> {
+    let mut bag = options_bag_for(fs)?;
+    let mut opts = crate::fs::apfs::ApfsFormatOpts::default();
+    if let Some(bs) = fs.block_size {
+        opts.block_size = bs;
+    }
+    opts.apply_options(&mut bag)?;
+    bag.check_empty("apfs")?;
+    Ok(opts)
 }
 
 #[cfg(all(feature = "spec", feature = "hfs-plus"))]
@@ -1087,6 +1145,8 @@ fn build_partitioned(
     #[cfg(any(
         feature = "ext",
         feature = "fat",
+        feature = "exfat",
+        feature = "apfs",
         feature = "hfs-plus",
         feature = "hfs",
         feature = "affs",
@@ -1191,6 +1251,8 @@ fn build_partitioned(
     #[cfg(any(
         feature = "ext",
         feature = "fat",
+        feature = "exfat",
+        feature = "apfs",
         feature = "hfs-plus",
         feature = "hfs",
         feature = "affs",
@@ -1236,6 +1298,23 @@ fn build_partitioned(
                 let label = fat32_volume_label(fs.volume_label.as_deref());
                 let volume_id = fs.volume_id.unwrap_or(0);
                 format_fat_into(&mut slice, fs, total_sectors, volume_id, label)?;
+            }
+            #[cfg(feature = "exfat")]
+            "exfat" => {
+                let start = table_obj.partitions()[i].start_lba * SECTOR;
+                format_in_partition_via_trait::<crate::fs::exfat::Exfat>(
+                    &mut slice,
+                    fs,
+                    exfat_format_opts(fs, start)?,
+                )?;
+            }
+            #[cfg(feature = "apfs")]
+            "apfs" => {
+                format_in_partition_via_trait::<crate::fs::apfs::Apfs>(
+                    &mut slice,
+                    fs,
+                    apfs_format_opts(fs)?,
+                )?;
             }
             #[cfg(feature = "hfs-plus")]
             "hfsplus" | "hfs+" => {
@@ -1317,6 +1396,8 @@ fn build_partitioned(
     #[cfg(not(any(
         feature = "ext",
         feature = "fat",
+        feature = "exfat",
+        feature = "apfs",
         feature = "hfs-plus",
         feature = "hfs",
         feature = "affs",
@@ -1352,7 +1433,12 @@ pub fn parse_partition_kind(s: &str) -> Result<crate::part::PartitionKind> {
         "linux-swap" | "swap" => PartitionKind::LinuxSwap,
         "bios-boot" | "bios" => PartitionKind::BiosBoot,
         "fat" | "fat12" | "fat16" | "fat32" => PartitionKind::Fat32,
-        "msdata" | "microsoft-basic-data" | "basic-data" => PartitionKind::MicrosoftBasicData,
+        "exfat" | "msdata" | "microsoft-basic-data" | "basic-data" => {
+            PartitionKind::MicrosoftBasicData
+        }
+        "apfs" | "apple-apfs" => PartitionKind::Gpt(uuid::Uuid::from_u128(
+            0x7C3457EF_0000_11AA_AA11_00306543ECAC,
+        )),
         "empty" => PartitionKind::Empty,
         other => {
             // Accept a raw MBR byte ("0x83") or a GPT type UUID.
