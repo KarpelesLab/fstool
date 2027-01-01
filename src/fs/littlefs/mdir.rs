@@ -153,11 +153,11 @@ impl Mdir {
         }
     }
 
-    /// Find an entry by name, returning its id.
-    pub fn find(&self, name: &[u8]) -> Option<usize> {
+    /// First file or directory whose raw name reaches the search key.
+    /// Non-file records (the root superblock) precede all real entries.
+    pub fn lower_bound(&self, name: &[u8]) -> usize {
         self.entries
-            .iter()
-            .position(|e| e.is_file() && e.name == name)
+            .partition_point(|entry| !entry.is_file() || entry.name.as_slice() < name)
     }
 }
 

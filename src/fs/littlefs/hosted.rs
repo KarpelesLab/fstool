@@ -147,6 +147,15 @@ struct MdirCache {
     map: BTreeMap<[u32; 2], Mdir>,
     order: VecDeque<[u32; 2]>,
     cap: usize,
+    /// Last seek into a split directory. A sequential import or export
+    /// can continue from this pair instead of rescanning the entire chain.
+    cursor: Option<DirCursor>,
+}
+
+struct DirCursor {
+    head: [u32; 2],
+    pair: [u32; 2],
+    key: Vec<u8>,
 }
 
 impl MdirCache {
@@ -155,6 +164,7 @@ impl MdirCache {
             map: BTreeMap::new(),
             order: VecDeque::new(),
             cap,
+            cursor: None,
         }
     }
 
@@ -186,6 +196,8 @@ impl MdirCache {
 
     fn remove(&mut self, pair: [u32; 2]) {
         let k = Self::key(pair);
+        // A removed pair can be reassigned to another directory.
+        self.cursor = None;
         self.map.remove(&k);
         self.order.retain(|p| *p != k);
     }
@@ -633,31 +645,60 @@ impl LittleFs {
         Ok((dir, (*name).to_string()))
     }
 
-    /// Find `name` in the directory whose chain starts at `head`.
+    /// Locate a name or its insertion slot. Splitting moves records only
+    /// forward in a directory, so an earlier seek remains a valid starting
+    /// point for the same or a greater key. Removals invalidate the cursor
+    /// before the underlying pair can be reused.
+    fn seek_name(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        head: [u32; 2],
+        name: &[u8],
+    ) -> Result<([u32; 2], usize, bool)> {
+        let key = MdirCache::key(head);
+        let mut pair = self
+            .cache
+            .cursor
+            .as_ref()
+            .filter(|cursor| cursor.head == key && cursor.key.as_slice() <= name)
+            .map_or(head, |cursor| cursor.pair);
+        for _ in 0..self.geom.block_count {
+            let m = self.fetch_ref(dev, pair)?;
+            let id = m.lower_bound(name);
+            if id == m.entries.len()
+                && m.hard
+                && let Some(tail) = m.tail
+            {
+                pair = tail;
+                continue;
+            }
+            let found = m.entries.get(id).is_some_and(|entry| entry.name == name);
+            if MdirCache::key(pair) != key {
+                self.cache.cursor = Some(DirCursor {
+                    head: key,
+                    pair,
+                    key: name.to_vec(),
+                });
+            }
+            return Ok((pair, id, found));
+        }
+        Err(Error::InvalidImage(
+            "littlefs: cycle in a directory's metadata chain".into(),
+        ))
+    }
+
     fn find_in_dir(
         &mut self,
         dev: &mut dyn BlockDevice,
         head: [u32; 2],
         name: &[u8],
     ) -> Result<Option<(Mdir, usize)>> {
-        // Walked through the cache by reference: only the pair holding the
-        // match is cloned, not every pair of the directory.
-        let mut pair = Some(head);
-        let mut hops = 0u32;
-        while let Some(p) = pair {
-            let m = self.fetch_ref(dev, p)?;
-            if let Some(id) = m.find(name) {
-                return Ok(Some((m.clone(), id)));
-            }
-            pair = if m.hard { m.tail } else { None };
-            hops += 1;
-            if hops > self.geom.block_count {
-                return Err(Error::InvalidImage(
-                    "littlefs: cycle in a directory's metadata chain".into(),
-                ));
-            }
+        let (pair, id, found) = self.seek_name(dev, head, name)?;
+        if found {
+            Ok(Some((self.fetch(dev, pair)?, id)))
+        } else {
+            Ok(None)
         }
-        Ok(None)
     }
 
     /// Every metadata pair of one directory, following its hard tails.
@@ -709,30 +750,15 @@ impl LittleFs {
         head: [u32; 2],
         entry: Entry,
     ) -> Result<()> {
-        let mut pair = head;
-        loop {
-            let mut m = self.fetch(dev, pair)?;
-            // The superblock shares the root's pair as id 0 and takes no
-            // part in the ordering, so entries start after it.
-            let start = m.entries.iter().take_while(|e| !e.is_file()).count();
-            let pos = m.entries[start..]
-                .iter()
-                .position(|e| e.name.as_slice() > entry.name.as_slice())
-                .map(|p| p + start);
-            match pos {
-                Some(p) => {
-                    m.entries.insert(p, entry);
-                    return self.commit(dev, &mut m);
-                }
-                None => match (m.hard, m.tail) {
-                    (true, Some(t)) => pair = t,
-                    _ => {
-                        m.entries.push(entry);
-                        return self.commit(dev, &mut m);
-                    }
-                },
-            }
+        let (pair, pos, found) = self.seek_name(dev, head, &entry.name)?;
+        if found {
+            return Err(Error::InvalidArgument(
+                "littlefs: entry already exists".into(),
+            ));
         }
+        let mut m = self.fetch(dev, pair)?;
+        m.entries.insert(pos, entry);
+        self.commit(dev, &mut m)
     }
 
     /// Shared body of `create_file` / `create_file_streaming`.
@@ -752,36 +778,33 @@ impl LittleFs {
             )));
         }
 
-        let existing = self.find_in_dir(dev, head, name.as_bytes())?;
-        if let Some((m, id)) = &existing
-            && m.entries[*id].kind == tag::TYPE_DIR as u8
-        {
+        let (pair, id, found) = self.seek_name(dev, head, name.as_bytes())?;
+        let mut m = self.fetch(dev, pair)?;
+        if found && m.entries[id].kind == tag::TYPE_DIR as u8 {
             return Err(Error::InvalidArgument(format!(
                 "littlefs: {name:?} already exists as a directory"
             )));
         }
-
         let data = self.write_data(dev, body, len)?;
-        match existing {
-            // Replacing a file keeps its id — only the struct changes.
-            Some((mut m, id)) => {
-                if let Some(old) = m.entries[id].data.clone() {
-                    self.free_data(dev, &old)?;
-                }
-                m.entries[id].data = Some(data);
-                self.commit(dev, &mut m)
-            }
-            None => self.insert_entry(
-                dev,
-                head,
+        let old = if found {
+            m.entries[id].data.replace(data)
+        } else {
+            m.entries.insert(
+                id,
                 Entry {
                     kind: tag::TYPE_REG as u8,
                     name: name.into_bytes(),
                     data: Some(data),
                     attrs: Vec::new(),
                 },
-            ),
+            );
+            None
+        };
+        self.commit(dev, &mut m)?;
+        if let Some(old) = old {
+            self.free_data(dev, &old)?;
         }
+        Ok(())
     }
 
     /// Stream `len` bytes of file data into the volume, inlining it when it

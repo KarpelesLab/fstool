@@ -1020,3 +1020,29 @@ fn planning_follows_pair_splits_in_insertion_order() {
         }
     }
 }
+
+#[test]
+fn ordered_directory_walk_does_not_rescan_earlier_pairs() {
+    let (mut dev, mut fs) = small_blocks();
+    // Enough metadata pairs to overflow the 32-pair cache several times.
+    for i in 0..768 {
+        write_file(&mut fs, &mut dev, &format!("/f{i:04}"), &[i as u8; 30]);
+    }
+    let mut fs = LittleFs::open(&mut dev).unwrap();
+    dev.reset();
+    for i in 0..768 {
+        assert_eq!(
+            read_file(&mut fs, &mut dev, &format!("/f{i:04}")),
+            vec![i as u8; 30]
+        );
+    }
+    assert!(dev.reads < 1536, "ordered walk took {} reads", dev.reads);
+    // Moving backwards, replacing, and splitting again must find the
+    // original entry even when the two halves of a pair have swapped.
+    for i in [10, 760, 300, 0, 501] {
+        let path = format!("/f{i:04}");
+        write_file(&mut fs, &mut dev, &path, &[77; 56]);
+        assert_eq!(read_file(&mut fs, &mut dev, &path), vec![77; 56]);
+    }
+    assert_eq!(names(&mut fs, &mut dev, "/").len(), 768);
+}
