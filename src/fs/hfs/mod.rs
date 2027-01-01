@@ -1,5 +1,5 @@
 //! Classic **HFS** (Hierarchical File System, Mac OS ≤ 8 / System ≤ 8) —
-//! read-only reader.
+//! reading, formatting and editing existing volumes.
 //!
 //! Distinct from HFS+ (`src/fs/hfs_plus/`): classic HFS uses 512-byte B-tree
 //! nodes, MacRoman Pascal names (≤ 31 chars), 16-bit allocation-block addressing
@@ -7,12 +7,9 @@
 //! `BD` (0x4244). Recognised by `detect_fs`; commonly found inside DiskCopy 4.2
 //! images (see `src/block/diskcopy.rs`), which this reader sees transparently.
 //!
-//! Strategy: classic HFS volumes are small (floppies / small disks), so at
-//! `open` we read the whole catalog + extents-overflow B-trees into memory and
-//! build a parent→children map. That sidesteps HFS's exact key-ordering table
-//! (we match names by case-insensitive scan, never by B-tree key comparison)
-//! and keeps `list`/`cat` simple. Both the **data fork** and the **resource
-//! fork** are readable: the data fork is the file body, and the resource fork
+//! Parse catalog and extents records once at open. Reads and pending edits
+//! use the same ordered maps, with a range per directory. The data fork
+//! is the file body. The resource fork
 //! is reached via `open_resource_fork_reader` and surfaced as the
 //! `com.apple.ResourceFork` xattr (see also the `resfork` parser).
 
@@ -24,7 +21,11 @@ pub use writer::HfsFormatOpts;
 mod size_plan;
 pub use size_plan::HfsClassicSizePlan;
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
+use writer::OwnedKey;
+
+type Catalog = BTreeMap<OwnedKey, Vec<u8>>;
+type Overflow = BTreeMap<(u8, u32, u16), ExtRec>;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -69,7 +70,6 @@ fn ext_rec(b: &[u8], o: usize) -> ExtRec {
 
 /// One indexed catalog entry (a child of some directory).
 struct Node {
-    name: String,
     cnid: u32,
     is_dir: bool,
     /// Data-fork logical size (files only).
@@ -83,9 +83,34 @@ struct Node {
     rsrc_inline: ExtRec,
 }
 
-/// Classic HFS volume. Read-only when opened via [`Hfs::open`]; gains write
-/// capability (the `writer` is `Some`) after [`Hfs::format`] (and, in a later
-/// phase, an in-place writable open).
+impl Node {
+    fn decode(data: &[u8]) -> Option<Self> {
+        match data.first()? {
+            1 if data.len() >= 18 => Some(Node {
+                cnid: be32(data, 6),
+                is_dir: true,
+                size: 0,
+                mtime: be32(data, 14),
+                inline: [(0, 0); 3],
+                rsrc_size: 0,
+                rsrc_inline: [(0, 0); 3],
+            }),
+            2 if data.len() >= 98 => Some(Node {
+                cnid: be32(data, 20),
+                is_dir: false,
+                size: u64::from(be32(data, 26)),
+                mtime: be32(data, 48),
+                inline: ext_rec(data, 74),
+                rsrc_size: u64::from(be32(data, 36)),
+                rsrc_inline: ext_rec(data, 86),
+            }),
+            _ => None, // Thread records have no directory entry.
+        }
+    }
+}
+
+/// Classic HFS volume. [`Hfs::open`] is read-only. [`Hfs::format`] and
+/// [`Hfs::open_writable`] expose a mutable catalog.
 pub struct Hfs {
     /// Allocation block size in bytes (`drAlBlkSiz`).
     block_size: u32,
@@ -93,11 +118,9 @@ pub struct Hfs {
     alloc_base: u64,
     /// Volume name (`drVN`, MacRoman-decoded).
     pub volume_name: String,
-    /// parentCNID → children. The read index; kept in sync with `writer`'s
-    /// catalog after each mutation.
-    children: HashMap<u32, Vec<Node>>,
-    /// Extents-overflow map: (forkType, CNID, startBlock) → 3 extents.
-    overflow: HashMap<(u8, u32, u16), ExtRec>,
+    /// Moved to the writer when the image becomes mutable.
+    catalog: Catalog,
+    overflow: Overflow,
     /// Present (and authoritative for mutation) when the volume is writable.
     writer: Option<writer::HfsWriter>,
 }
@@ -155,8 +178,8 @@ impl Hfs {
             block_size,
             alloc_base,
             volume_name,
-            children: HashMap::new(),
-            overflow: HashMap::new(),
+            catalog: Catalog::new(),
+            overflow: Overflow::new(),
             writer: None,
         };
 
@@ -202,6 +225,11 @@ impl Hfs {
             out.push((off, len));
             acc += len;
         }
+        if acc != logical {
+            return Err(Error::InvalidImage(format!(
+                "hfs: extents cover {acc} of {logical} fork bytes"
+            )));
+        }
         Ok(out)
     }
 
@@ -235,13 +263,11 @@ impl Hfs {
         let mut exts: Vec<(u16, u16)> = inline.iter().copied().filter(|&(_, c)| c != 0).collect();
         let mut covered: u32 = exts.iter().map(|&(_, c)| c as u32).sum();
         let need = logical.div_ceil(self.block_size.max(1) as u64) as u32;
-        let mut guard = 0u32;
-        while covered < need {
-            guard += 1;
-            if guard > 8192 {
-                break;
-            }
-            let Some(rec) = self.overflow.get(&(fork_type, cnid, covered as u16)) else {
+        let overflow = self.writer.as_ref().map_or(&self.overflow, |w| &w.overflow);
+        // Each group advances by at least one block. The search key is
+        // 16 bits, so never wrap it back onto the first overflow record.
+        while covered < need && covered <= u32::from(u16::MAX) {
+            let Some(rec) = overflow.get(&(fork_type, cnid, covered as u16)) else {
                 break;
             };
             let mut progressed = false;
@@ -324,7 +350,7 @@ impl Hfs {
     }
 
     fn build_overflow(&mut self, buf: &[u8]) -> Result<()> {
-        let mut map = HashMap::new();
+        let mut map = Overflow::new();
         Self::walk_leaves(buf, |key, data| {
             // Extents key: forkType(1), fileNum(4), startBlock(2).
             if key.len() < 7 || data.len() < 12 {
@@ -341,87 +367,39 @@ impl Hfs {
     }
 
     fn build_catalog(&mut self, buf: &[u8]) -> Result<()> {
-        let mut children: HashMap<u32, Vec<Node>> = HashMap::new();
         Self::walk_leaves(buf, |key, data| {
-            // Catalog key: reserved(1), parentID(4), name (Pascal MacRoman).
-            if key.len() < 6 || data.is_empty() {
-                return Ok(());
+            // Catalog key = reserved byte, parent CNID, Pascal name.
+            if key.len() < 6 || data.is_empty() || key[5] > 31 || 6 + key[5] as usize > key.len() {
+                return Err(Error::InvalidImage("hfs: invalid catalog record".into()));
             }
-            let parent = be32(key, 1);
-            let name_len = (key[5] as usize).min(31);
-            if 6 + name_len > key.len() {
-                return Ok(());
-            }
-            // Classic HFS uses `:` as the path separator, so `/` (0x2F) is a
-            // *legal* character inside a filename (e.g. "A/ROSE Includes").
-            // fstool — like every POSIX tool — separates path components with
-            // `/`, so a raw `/` in a name would be mis-split. Swap it to `:`,
-            // exactly as macOS's own BSD layer does when surfacing HFS names
-            // (Finder shows `/`, the shell shows `:`). `:` itself can never
-            // appear in a raw HFS name, so the mapping is unambiguous.
-            let name = macroman::decode(&key[6..6 + name_len]).replace('/', ":");
-
-            match data[0] {
-                1 if data.len() >= 18 => {
-                    // Directory record: dirDirID @ +6, dirMdDat @ +14.
-                    children.entry(parent).or_default().push(Node {
-                        name,
-                        cnid: be32(data, 6),
-                        is_dir: true,
-                        size: 0,
-                        mtime: be32(data, 14),
-                        inline: [(0, 0); 3],
-                        rsrc_size: 0,
-                        rsrc_inline: [(0, 0); 3],
-                    });
-                }
-                2 if data.len() >= 98 => {
-                    // File record (after cdrType + cdrResrv2 at @0/@1):
-                    // filFlNum @ +20, filLgLen (data fork) @ +26, filRLgLen
-                    // (resource fork) @ +36, filMdDat @ +48, data-fork filExtRec
-                    // @ +74, resource-fork filRExtRec @ +86.
-                    children.entry(parent).or_default().push(Node {
-                        name,
-                        cnid: be32(data, 20),
-                        is_dir: false,
-                        size: be32(data, 26) as u64,
-                        mtime: be32(data, 48),
-                        inline: ext_rec(data, 74),
-                        rsrc_size: be32(data, 36) as u64,
-                        rsrc_inline: ext_rec(data, 86),
-                    });
-                }
-                _ => {} // thread records (3/4) and anything else: ignore
+            let key = OwnedKey {
+                parid: be32(key, 1),
+                name: key[6..6 + key[5] as usize].to_vec(),
+            };
+            if self.catalog.insert(key, data.to_vec()).is_some() {
+                return Err(Error::InvalidImage("hfs: duplicate catalog key".into()));
             }
             Ok(())
-        })?;
-        self.children = children;
-        Ok(())
+        })
     }
 
-    /// Resolve a slash path to a catalog node (and its parent CNID for `/`).
-    fn resolve(&self, path: &str) -> Option<Resolved<'_>> {
+    fn catalog(&self) -> &Catalog {
+        self.writer.as_ref().map_or(&self.catalog, |w| &w.catalog)
+    }
+
+    fn resolve(&self, path: &str) -> Option<Resolved> {
         let mut cnid = ROOT_CNID;
-        let comps: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
-        if comps.is_empty() {
-            return Some(Resolved::Dir(ROOT_CNID));
-        }
-        for (i, comp) in comps.iter().enumerate() {
-            let kids = self.children.get(&cnid)?;
-            let node = kids
-                .iter()
-                .find(|n| macroman::eq_ignore_case(&n.name, comp))?;
-            let last = i + 1 == comps.len();
-            if node.is_dir {
-                cnid = node.cnid;
-                if last {
-                    return Some(Resolved::Dir(node.cnid));
-                }
-            } else if last {
-                return Some(Resolved::File(node));
-            } else {
-                return None; // a file in the middle of the path
+        let mut components = path.split('/').filter(|c| !c.is_empty()).peekable();
+        while let Some(comp) = components.next() {
+            let key = OwnedKey {
+                parid: cnid,
+                name: writer::encode_component(comp).ok()?,
+            };
+            let node = Node::decode(self.catalog().get(&key)?)?;
+            if !node.is_dir {
+                return components.peek().is_none().then_some(Resolved::File(node));
             }
+            cnid = node.cnid;
         }
         Some(Resolved::Dir(cnid))
     }
@@ -441,10 +419,18 @@ impl Hfs {
             }
         };
         let mut out = Vec::new();
-        if let Some(kids) = self.children.get(&cnid) {
-            for n in kids {
+        let first = OwnedKey {
+            parid: cnid,
+            name: Vec::new(),
+        };
+        for (key, body) in self.catalog().range(first..) {
+            if key.parid != cnid {
+                break;
+            }
+            if let Some(n) = Node::decode(body) {
                 out.push(DirEntry {
-                    name: n.name.clone(),
+                    // Finder permits literal slashes. Use the BSD spelling.
+                    name: macroman::decode(&key.name).replace('/', ":"),
                     inode: n.cnid,
                     kind: if n.is_dir {
                         EntryKind::Dir
@@ -564,33 +550,6 @@ impl Hfs {
         let mut bitmap = vec![0u8; (total_blocks as usize).div_ceil(8)];
         dev.read_at(vbm_start * 512, &mut bitmap)?;
 
-        // Walk the catalog, capturing every record (file/dir/thread) by key.
-        let cat_extents = ro.full_extents(4, 0, &cat_ext, cat_size as u64);
-        let cat_bytes = ro.read_fork(dev, &cat_extents, cat_size as u64, dev_len)?;
-        let mut catalog = std::collections::BTreeMap::new();
-        Self::walk_leaves(&cat_bytes, |key, data| {
-            if key.len() < 6 || data.is_empty() {
-                return Ok(());
-            }
-            let parid = be32(key, 1);
-            let name_len = (key[5] as usize).min(31);
-            if 6 + name_len > key.len() {
-                return Ok(());
-            }
-            catalog.insert(
-                writer::OwnedKey {
-                    parid,
-                    name: key[6..6 + name_len].to_vec(),
-                },
-                data.to_vec(),
-            );
-            Ok(())
-        })?;
-
-        // The read-only open already parsed the extents-overflow records.
-        let overflow: std::collections::BTreeMap<_, _> =
-            ro.overflow.iter().map(|(&k, &v)| (k, v)).collect();
-
         let w = writer::HfsWriter::adopt(
             block_size,
             ro.alloc_base,
@@ -600,9 +559,9 @@ impl Hfs {
             bitmap,
             free_blocks,
             next_cnid,
-            catalog,
-            overflow,
-            ro.volume_name.clone(),
+            ro.catalog,
+            ro.overflow,
+            ro.volume_name,
             be32(&m, 2),
             cat_ext,
             cat_size,
@@ -612,70 +571,21 @@ impl Hfs {
         Ok(Self::from_writer(w))
     }
 
-    /// Build a writable `Hfs` around an [`writer::HfsWriter`], seeding the read
-    /// index from its catalog.
     fn from_writer(w: writer::HfsWriter) -> Self {
-        let mut hfs = Hfs {
+        Hfs {
             block_size: w.block_size,
             alloc_base: w.alloc_base,
             volume_name: w.volume_name.clone(),
-            children: HashMap::new(),
-            overflow: HashMap::new(),
+            catalog: Catalog::new(),
+            overflow: Overflow::new(),
             writer: Some(w),
-        };
-        hfs.rebuild_index();
-        hfs
-    }
-
-    /// Rebuild the read index (`children` / `overflow`) from the writer's
-    /// in-memory catalog, so `list`/`cat` reflect pending mutations. Cheap on
-    /// the small volumes classic HFS targets.
-    fn rebuild_index(&mut self) {
-        let Some(w) = self.writer.as_ref() else {
-            return;
-        };
-        let mut children: HashMap<u32, Vec<Node>> = HashMap::new();
-        for (key, body) in &w.catalog {
-            if body.is_empty() {
-                continue;
-            }
-            let name = macroman::decode(&key.name).replace('/', ":");
-            match body[0] {
-                1 if body.len() >= 18 => {
-                    children.entry(key.parid).or_default().push(Node {
-                        name,
-                        cnid: be32(body, 6),
-                        is_dir: true,
-                        size: 0,
-                        mtime: be32(body, 14),
-                        inline: [(0, 0); 3],
-                        rsrc_size: 0,
-                        rsrc_inline: [(0, 0); 3],
-                    });
-                }
-                2 if body.len() >= 98 => {
-                    children.entry(key.parid).or_default().push(Node {
-                        name,
-                        cnid: be32(body, 20),
-                        is_dir: false,
-                        size: be32(body, 26) as u64,
-                        mtime: be32(body, 48),
-                        inline: ext_rec(body, 74),
-                        rsrc_size: be32(body, 36) as u64,
-                        rsrc_inline: ext_rec(body, 86),
-                    });
-                }
-                _ => {}
-            }
         }
-        self.children = children;
-        self.overflow = w.overflow.iter().map(|(&k, &v)| (k, v)).collect();
     }
 }
 
-enum Resolved<'a> {
+enum Resolved {
     Dir(u32),
-    File(&'a Node),
+    File(Node),
 }
 
 /// Streaming reader over a file's data fork (extent byte ranges).
@@ -774,7 +684,6 @@ impl Filesystem for Hfs {
         let len = src.len()?;
         let (mut reader, _) = src.open()?;
         w.insert_file(dev, s, &mut reader, len, meta.mtime)?;
-        self.rebuild_index();
         Ok(())
     }
 
@@ -796,7 +705,6 @@ impl Filesystem for Hfs {
             op: "add",
         })?;
         w.insert_file(dev, s, body, len, meta.mtime)?;
-        self.rebuild_index();
         Ok(())
     }
 
@@ -814,7 +722,6 @@ impl Filesystem for Hfs {
             op: "mkdir",
         })?;
         w.insert_dir(s, meta.mtime)?;
-        self.rebuild_index();
         Ok(())
     }
 
@@ -856,7 +763,6 @@ impl Filesystem for Hfs {
             op: "rm",
         })?;
         w.remove(s)?;
-        self.rebuild_index();
         Ok(())
     }
 
@@ -918,7 +824,6 @@ impl Filesystem for Hfs {
     fn flush(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
         if let Some(w) = self.writer.as_mut() {
             w.flush(dev)?;
-            self.rebuild_index();
         }
         Ok(())
     }
@@ -1136,6 +1041,47 @@ mod tests {
         let mut out = Vec::new();
         std::io::Read::read_to_end(&mut r, &mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn large_writable_catalog_uses_current_records_and_reopens() -> Result<()> {
+        use crate::fs::{FileMeta, FsSizePlan};
+        let opts = HfsFormatOpts::default();
+        let mut plan = HfsClassicSizePlan::new(&opts);
+        plan.add_dir("/Sub");
+        let path = |i| format!("/Sub/large-catalog-test-{i:05}");
+        for i in 0..8192 {
+            plan.add_file(&path(i), 4);
+        }
+        let mut dev = MemoryBackend::new(plan.total_size());
+        let mut hfs = Hfs::format(&mut dev, &opts)?;
+        hfs.create_dir(&mut dev, Path::new("/Sub"), FileMeta::default())?;
+        for i in (0..8192u32).rev() {
+            hfs.create_file_streaming(
+                &mut dev,
+                Path::new(&path(i)),
+                &mut i.to_be_bytes().as_slice(),
+                4,
+                FileMeta::default(),
+            )?;
+        }
+        assert_eq!(hfs.list_path("/sub")?.len(), 8192);
+        assert_eq!(
+            read_all(&mut hfs, &mut dev, &path(8180)),
+            8180u32.to_be_bytes()
+        );
+        hfs.flush(&mut dev)?;
+        let mut hfs = Hfs::open_writable(&mut dev)?;
+        hfs.remove(&mut dev, Path::new(&path(12).to_ascii_uppercase()))?;
+        assert!(hfs.resolve(&path(12)).is_none());
+        hfs.flush(&mut dev)?;
+        let mut hfs = Hfs::open(&mut dev)?;
+        assert_eq!(hfs.list_path("/SUB")?.len(), 8191);
+        assert!(hfs.resolve(&path(12)).is_none());
+        for i in [0u32, 543, 7133, 8191] {
+            assert_eq!(read_all(&mut hfs, &mut dev, &path(i)), i.to_be_bytes());
+        }
+        Ok(())
     }
 
     /// Format a fresh HFS volume with the writer, add a dir + two files, flush,

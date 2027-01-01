@@ -71,12 +71,19 @@ impl Default for HfsFormatOpts {
 /// In-memory catalog key: `(parentID, name)` ordered the way the HFS catalog
 /// B-tree orders records — parent ID numerically, then the name by the
 /// case-insensitive MacRoman collation ([`macroman::cmp_ci`]).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub(super) struct OwnedKey {
     pub parid: u32,
     /// Name as MacRoman bytes (empty for thread records).
     pub name: Vec<u8>,
 }
+
+impl PartialEq for OwnedKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for OwnedKey {}
 
 impl Ord for OwnedKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
@@ -741,8 +748,12 @@ impl HfsWriter {
 /// Encode a `/`-separated path **component** to MacRoman catalog bytes,
 /// reversing the reader's `/`→`:` canonicalisation (a `:` in the canonical name
 /// is a real `/` on disk).
-fn encode_component(comp: &str) -> Result<Vec<u8>> {
-    macroman::encode(&comp.replace(':', "/"))
+pub(super) fn encode_component(comp: &str) -> Result<Vec<u8>> {
+    if comp.is_ascii() && !comp.contains(':') {
+        Ok(comp.as_bytes().to_vec())
+    } else {
+        macroman::encode(&comp.replace(':', "/"))
+    }
 }
 
 // ---- record encoders ----------------------------------------------------
