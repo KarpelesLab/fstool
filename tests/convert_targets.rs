@@ -103,3 +103,20 @@ fn streaming_tar_rejects_image_capacity_limit() {
     assert!(err.contains("--max-size"), "{err}");
     assert!(!dir.join("out.tar").exists());
 }
+
+#[cfg(any(not(feature = "sparse-image"), not(feature = "qcow2")))]
+#[test]
+fn unavailable_containers_are_never_copied_as_raw_sectors() {
+    let dir = tempfile::tempdir().unwrap();
+    for magic in [
+        #[cfg(not(feature = "sparse-image"))]
+        b"sprs",
+        #[cfg(not(feature = "qcow2"))]
+        b"QFI\xfb",
+    ] {
+        std::fs::write(dir.path().join("disk.bin"), magic).unwrap();
+        let message = run(dir.path(), &["convert", "disk.bin", "disk.raw"], false);
+        assert!(message.contains("feature"), "{message}");
+        assert!(!dir.path().join("disk.raw").exists());
+    }
+}

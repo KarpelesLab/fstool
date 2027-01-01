@@ -129,9 +129,7 @@ mod host {
     ///   [`SparseBundleBackend`] / [`SparseImageBackend`]
     /// - Android sparse magic at offset 0 → [`AndroidSparse`] (read-only)
     /// - qcow2 magic `"QFI\xfb"` at offset 0   → [`Qcow2Backend`]
-    /// - UDIF `koly` trailer at `file_size-512` → [`DmgBackend`] (scaffold:
-    ///   parses the trailer; reads return `Unsupported` until the chunk
-    ///   decoder lands)
+    /// - UDIF `koly` trailer at `file_size-512` → [`DmgBackend`]
     /// - LUKS magic at offset 0                 → [`luks::LuksBackend`]
     /// - standalone VMDK / VHDX disks → read-only logical disks
     /// - everything else (regular file, block device, raw image) →
@@ -161,16 +159,38 @@ mod host {
         Ok(open_host_image(path, password, false)?.dev)
     }
 
-    /// Without the `sparse-image` feature, refuse a sparse image by name
-    /// rather than reading its band table as a raw disk.
-    fn reject_sparse_without_feature(path: &Path) -> crate::Result<()> {
+    /// A regular file may have an arbitrary suffix after an explicit
+    /// conversion. Refuse unsupported containers by content, and reserve
+    /// the bundle suffix for directories only.
+    #[cfg(any(not(feature = "sparse-image"), not(feature = "qcow2")))]
+    fn reject_unavailable_container(path: &Path) -> crate::Result<()> {
+        use std::io::Read;
+        let metadata = path.metadata()?;
         #[cfg(not(feature = "sparse-image"))]
-        if is_sparse_image_path(path) {
+        if metadata.is_dir() && (is_sparse_image_path(path) || path.join("Info.plist").exists()) {
             return Err(crate::Error::Unsupported(
                 "Apple sparse images need the `sparse-image` feature".into(),
             ));
         }
-        let _ = path;
+        if metadata.is_file() && metadata.len() >= 4 {
+            let mut magic = [0; 4];
+            std::fs::File::open(path)?.read_exact(&mut magic)?;
+            match &magic {
+                #[cfg(not(feature = "sparse-image"))]
+                b"sprs" => {
+                    return Err(crate::Error::Unsupported(
+                        "Apple sparse images need the `sparse-image` feature".into(),
+                    ));
+                }
+                #[cfg(not(feature = "qcow2"))]
+                b"QFI\xfb" => {
+                    return Err(crate::Error::Unsupported(
+                        "qcow2 images need the `qcow2` feature".into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
         Ok(())
     }
 
@@ -206,7 +226,8 @@ mod host {
         if let Some(image) = super::sparse::open_auto(path, read_only)? {
             return Ok(image);
         }
-        reject_sparse_without_feature(path)?;
+        #[cfg(any(not(feature = "sparse-image"), not(feature = "qcow2")))]
+        reject_unavailable_container(path)?;
         if let Some(set) = SplitBackend::open_volume_set(path, read_only)? {
             return Ok(OpenedImage::plain("split", set));
         }

@@ -1087,6 +1087,7 @@ mod tests {
     fn incomplete_conversions_require_explicit_salvage() {
         for data in [
             &include_bytes!("fs/archive/testdata/zip_ppmd.zip")[..],
+            #[cfg(feature = "lha")]
             &include_bytes!("fs/archive/testdata/comp5.lzh")[..],
         ] {
             let mut img = MemImage::open(data.to_vec()).unwrap();
