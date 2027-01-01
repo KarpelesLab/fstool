@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.5](https://github.com/KarpelesLab/fstool/compare/v0.6.4...v0.6.5) - 2027-01-01
+
+### Fixed
+
+- *(ci)* let the tar test fixture's writer borrow end after finish
+
 ## [0.6.4](https://github.com/KarpelesLab/fstool/compare/v0.6.3...v0.6.4) - 2027-01-01
 
 ### Other
