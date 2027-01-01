@@ -32,7 +32,7 @@
 //!     - `.wh..wh..opq` in directory D → drop everything previously
 //!       contributed to `D/*`; this layer's own children of D survive.
 //! - **OverlayFS native:** char device with major=0, minor=0 → delete;
-//!   `trusted.overlay.opaque == "y"` xattr on a dir → opaque (planned).
+//!   `trusted.overlay.opaque=y` or `user.overlay.opaque=y` in tar PAX metadata → opaque.
 //!
 //! Layering is bottom→top: the first source is the base, later sources
 //! override files of the same path and apply tombstones to the running
@@ -44,8 +44,9 @@
 //! can't represent links (FAT/exFAT). Image-source layers remain
 //! unsupported (use tar or host-dir layers).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::Result;
 use crate::block::BlockDevice;
@@ -53,6 +54,7 @@ use crate::fs::EntryKind;
 use crate::repack::Source;
 
 /// One node in the merged tree.
+#[derive(Clone)]
 pub(crate) struct Node {
     pub(crate) kind: EntryKind,
     pub(crate) mode: u32,
@@ -71,6 +73,7 @@ pub(crate) struct Node {
 }
 
 /// Locator for a regular file's bytes during pass 2.
+#[derive(Clone)]
 pub(crate) enum BodyRef {
     /// No body (directories, symlinks, devices).
     None,
@@ -96,7 +99,9 @@ pub(crate) enum BodyRef {
 /// Running state of the merge. Public surface is small: build, analyse,
 /// walk into a sink. Construction is private to this module.
 pub struct MergeModel {
-    nodes: BTreeMap<PathBuf, Node>,
+    // Until the last layer is applied, every hard link shares the node
+    // that held its data at link time, independent of later path changes.
+    nodes: BTreeMap<PathBuf, Arc<Node>>,
 }
 
 impl MergeModel {
@@ -115,6 +120,21 @@ impl MergeModel {
             apply_layer(layer, &mut model, &mut layer_idx)?;
         }
         model.synthesize_parents();
+        // Choose one surviving name per file to receive its bytes. Use
+        // pointer identity only while the first Arc is retained in nodes.
+        let mut names = HashMap::new();
+        for (path, node) in &mut model.nodes {
+            if Arc::strong_count(node) > 1 {
+                match names.entry(Arc::as_ptr(node)) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(path.clone());
+                    }
+                    std::collections::hash_map::Entry::Occupied(e) => {
+                        Arc::make_mut(node).body = BodyRef::HardLink(e.get().clone());
+                    }
+                }
+            }
+        }
         Ok(model)
     }
 
@@ -161,13 +181,11 @@ impl MergeModel {
         }
     }
 
-    fn insert(&mut self, path: PathBuf, node: Node) {
-        // Replacing a directory with a non-directory wipes the old subtree.
-        if let Some(existing) = self.nodes.get(&path)
-            && matches!(existing.kind, EntryKind::Dir)
-            && !matches!(node.kind, EntryKind::Dir)
-        {
-            self.remove_subtree(&path);
+    fn insert(&mut self, path: PathBuf, node: Arc<Node>) {
+        // The old directory might be implicit (a tar can omit its
+        // directory records). Replacing it hides all its children.
+        if !matches!(node.kind, EntryKind::Dir) {
+            self.make_opaque(&path);
         }
         self.nodes.insert(path, node);
     }
@@ -183,23 +201,26 @@ impl MergeModel {
                     break;
                 }
                 let stop = p == Path::new("/");
-                if !self.nodes.contains_key(&p) {
-                    self.nodes.insert(
-                        p.clone(),
-                        Node {
-                            kind: EntryKind::Dir,
-                            mode: 0o755,
-                            uid: 0,
-                            gid: 0,
-                            mtime: 0,
-                            dev_major: 0,
-                            dev_minor: 0,
-                            target: None,
-                            xattrs: Vec::new(),
-                            body: BodyRef::None,
-                        },
-                    );
+                // Parents precede their children in this sorted walk.
+                // An existing directory already has all its ancestors.
+                if self.nodes.get(&p).is_some_and(|n| n.kind == EntryKind::Dir) {
+                    break;
                 }
+                self.nodes.insert(
+                    p.clone(),
+                    Arc::new(Node {
+                        kind: EntryKind::Dir,
+                        mode: 0o755,
+                        uid: 0,
+                        gid: 0,
+                        mtime: 0,
+                        dev_major: 0,
+                        dev_minor: 0,
+                        target: None,
+                        xattrs: Vec::new(),
+                        body: BodyRef::None,
+                    }),
+                );
                 if stop {
                     break;
                 }
@@ -227,7 +248,7 @@ impl MergeModel {
             plan: BuildPlan::new(block_size, FsKind::Ext4),
         };
         for (path, node) in &self.nodes {
-            if path == &PathBuf::from("/") {
+            if path == Path::new("/") {
                 continue;
             }
             match node.kind {
@@ -323,7 +344,7 @@ impl MergeModel {
         //     precede children. The model's BTreeMap iteration is already
         //     sorted; just filter to dirs.
         for (path, node) in &self.nodes {
-            if matches!(node.kind, EntryKind::Dir) && path != &PathBuf::from("/") {
+            if matches!(node.kind, EntryKind::Dir) && path != Path::new("/") {
                 let p = path_str(path)?;
                 sink.put_dir(&p, to_meta(node), &to_xattrs(node))?;
                 crate::repack::note(&p);
@@ -337,45 +358,49 @@ impl MergeModel {
         let _ = layers;
         let wants_bodies = sink.reads_bodies();
         #[cfg(feature = "tar")]
-        if wants_bodies {
-            let mut flat = Vec::new();
-            Self::flatten_layers(layers, &mut flat);
-            for (idx, layer) in flat.into_iter().enumerate() {
-                if let Source::TarArchive { path, codec } = layer {
-                    stream_tar_layer_winners(self, idx, path, *codec, sink, to_meta, &to_xattrs)?;
+        {
+            // The output name can differ from the archive member's name
+            // after a whiteout or replacement. Body offsets stay stable.
+            let mut winners = BTreeMap::<usize, Vec<TarWinner<'_>>>::new();
+            for (path, node) in &self.nodes {
+                if let BodyRef::Tar {
+                    layer,
+                    body_offset,
+                    size,
+                } = node.body
+                {
+                    winners.entry(layer).or_default().push(TarWinner {
+                        offset: body_offset,
+                        size,
+                        path: path_str(path)?,
+                        node,
+                    });
                 }
             }
-        } else {
-            // A sink that never reads bodies (sizing / analysis) gets the
-            // winners straight from the model, in the very order the
-            // forward walk would emit them — layer by layer, archive order
-            // within a layer — without decompressing any layer again.
-            let mut winners: Vec<(usize, u64, u64, &Path, &Node)> = self
-                .nodes
-                .iter()
-                .filter_map(|(p, n)| match n.body {
-                    BodyRef::Tar {
-                        layer,
-                        body_offset,
-                        size,
-                    } if matches!(n.kind, EntryKind::Regular) => {
-                        Some((layer, body_offset, size, p.as_path(), n))
+            let mut flat = Vec::new();
+            Self::flatten_layers(layers, &mut flat);
+            for (idx, mut files) in winners {
+                files.sort_unstable_by_key(|f| f.offset);
+                if wants_bodies {
+                    let Some(Source::TarArchive { path, codec }) = flat.get(idx) else {
+                        return Err(crate::Error::InvalidArgument(
+                            "merge: missing tar layer".into(),
+                        ));
+                    };
+                    stream_tar_layer_winners(&files, path, *codec, sink, to_meta, &to_xattrs)?;
+                } else {
+                    for file in files {
+                        sink.put_file(
+                            &file.path,
+                            &mut std::io::empty(),
+                            file.size,
+                            to_meta(file.node),
+                            &to_xattrs(file.node),
+                        )?;
+                        crate::repack::note(&file.path);
+                        crate::repack::note_bytes(file.size);
                     }
-                    _ => None,
-                })
-                .collect();
-            winners.sort_unstable_by_key(|w| (w.0, w.1));
-            for (_, _, size, path, node) in winners {
-                let p = path_str(path)?;
-                sink.put_file(
-                    &p,
-                    &mut std::io::empty(),
-                    size,
-                    to_meta(node),
-                    &to_xattrs(node),
-                )?;
-                crate::repack::note(&p);
-                crate::repack::note_bytes(size);
+                }
             }
         }
 
@@ -428,17 +453,7 @@ impl MergeModel {
                 BodyRef::HardLink(t) => t,
                 _ => continue,
             };
-            // Resolve through hardlink chains so the sink sees a real file.
-            let resolved = resolve_hardlink_target(&self.nodes, target, 8);
-            let Some(resolved_path) = resolved else {
-                eprintln!(
-                    "merge: hardlink {} → {} skipped (target missing from merged tree)",
-                    path.display(),
-                    target.display(),
-                );
-                continue;
-            };
-            let resolved_str = path_str(&resolved_path)?;
+            let resolved_str = path_str(target)?;
             let p_str = path_str(path)?;
             let linked =
                 sink.put_hardlink(&p_str, &resolved_str, to_meta(node), &to_xattrs(node))?;
@@ -525,34 +540,132 @@ impl MergeModel {
     }
 }
 
-fn apply_layer(layer: &Source, model: &mut MergeModel, layer_idx: &mut usize) -> Result<()> {
-    match layer {
-        Source::HostDir(p) => {
-            apply_host_dir(p, model)?;
-            *layer_idx += 1;
-            Ok(())
-        }
-        #[cfg(feature = "tar")]
-        Source::TarArchive { path, codec } => {
-            apply_tar_layer(path, *codec, *layer_idx, model)?;
-            *layer_idx += 1;
-            Ok(())
-        }
-        #[cfg(not(feature = "tar"))]
-        Source::TarArchive { .. } => Err(crate::inspect::missing_feature("tar", "tar")),
-        Source::Image(_) => Err(crate::Error::Unsupported(
-            "merge: FS-image source layers are not yet wired (use tar layers or host dirs)".into(),
-        )),
-        Source::Layered(nested) => {
-            for s in nested {
-                apply_layer(s, model, layer_idx)?;
+/// Whiteouts modify only the lower tree. Add the current layer after
+/// reading all of its entries, regardless of archive or read_dir order.
+struct Layer<'a> {
+    lower: &'a mut MergeModel,
+    added: MergeModel,
+}
+
+impl Layer<'_> {
+    fn lookup(&self, path: &Path) -> Option<&Arc<Node>> {
+        self.added
+            .nodes
+            .get(path)
+            .or_else(|| self.lower.nodes.get(path))
+    }
+
+    fn insert(&mut self, path: PathBuf, mut node: Node) {
+        if node.kind == EntryKind::Dir {
+            let mut opaque = false;
+            node.xattrs.retain(|(name, value)| {
+                if matches!(
+                    name.as_str(),
+                    "trusted.overlay.opaque" | "user.overlay.opaque"
+                ) && value == b"y"
+                {
+                    opaque = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            if opaque {
+                self.lower.make_opaque(&path);
             }
-            Ok(())
         }
+        // Bind immediately when possible. A later entry, even within the
+        // same archive, can replace the target without changing this link.
+        let shared = match &node.body {
+            BodyRef::HardLink(target) => self
+                .lookup(target)
+                .filter(|n| n.kind == EntryKind::Regular && !matches!(n.body, BodyRef::HardLink(_)))
+                .cloned(),
+            _ => None,
+        };
+        self.added
+            .insert(path, shared.unwrap_or_else(|| Arc::new(node)));
+    }
+
+    fn finish(mut self) -> Result<()> {
+        // Forward references can only name entries in this layer or a
+        // lower one. Collapse a whole chain in one pass, rejecting cycles.
+        let pending: Vec<_> = self
+            .added
+            .nodes
+            .iter()
+            .filter(|(_, n)| matches!(n.body, BodyRef::HardLink(_)))
+            .map(|(p, _)| p.clone())
+            .collect();
+        for path in pending {
+            let mut seen = HashSet::new();
+            let mut cur = &path;
+            let source = loop {
+                let node = self
+                    .lookup(cur)
+                    .filter(|n| n.kind == EntryKind::Regular)
+                    .ok_or_else(|| {
+                        crate::Error::InvalidImage(format!(
+                            "merge: missing regular hard link target {}",
+                            cur.display()
+                        ))
+                    })?;
+                match &node.body {
+                    BodyRef::HardLink(next) => {
+                        if !seen.insert(cur.clone()) {
+                            return Err(crate::Error::InvalidImage(format!(
+                                "merge: hard link cycle at {}",
+                                cur.display()
+                            )));
+                        }
+                        cur = next;
+                    }
+                    _ => break node.clone(),
+                }
+            };
+            for name in seen {
+                self.added.nodes.insert(name, source.clone());
+            }
+        }
+        for (path, node) in self.added.nodes {
+            self.lower.insert(path, node);
+        }
+        Ok(())
     }
 }
 
-fn apply_host_dir(root: &Path, model: &mut MergeModel) -> Result<()> {
+fn apply_layer(layer: &Source, model: &mut MergeModel, layer_idx: &mut usize) -> Result<()> {
+    if let Source::Layered(nested) = layer {
+        for s in nested {
+            apply_layer(s, model, layer_idx)?;
+        }
+        return Ok(());
+    }
+    let mut delta = Layer {
+        lower: model,
+        added: MergeModel::new(),
+    };
+    match layer {
+        Source::HostDir(p) => apply_host_dir(p, &mut delta)?,
+        #[cfg(feature = "tar")]
+        Source::TarArchive { path, codec } => {
+            apply_tar_layer(path, *codec, *layer_idx, &mut delta)?
+        }
+        #[cfg(not(feature = "tar"))]
+        Source::TarArchive { .. } => return Err(crate::inspect::missing_feature("tar", "tar")),
+        Source::Image(_) => {
+            return Err(crate::Error::Unsupported(
+                "merge: FS-image source layers are not yet wired (use tar layers or host dirs)"
+                    .into(),
+            ));
+        }
+        Source::Layered(_) => unreachable!(),
+    }
+    *layer_idx += 1;
+    delta.finish()
+}
+
+fn apply_host_dir(root: &Path, model: &mut Layer<'_>) -> Result<()> {
     // Track inodes seen with nlink > 1: the first occurrence emits a real
     // file (BodyRef::Host); subsequent ones become hardlinks pointing back
     // to the first path. Scoped per host-dir layer and keyed on
@@ -571,8 +684,16 @@ fn apply_host_dir(root: &Path, model: &mut MergeModel) -> Result<()> {
             let meta = entry.metadata()?;
             let ft = meta.file_type();
             if let Some(action) = whiteout_action(&fs, &name_str) {
-                apply_action(action, model);
+                apply_action(action, model.lower);
                 continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{FileTypeExt, MetadataExt};
+                if ft.is_char_device() && meta.rdev() == 0 {
+                    model.lower.remove_subtree(&dest);
+                    continue;
+                }
             }
             let (uid, gid, mode, mtime) = host_attrs(&meta);
             if ft.is_dir() {
@@ -617,9 +738,7 @@ fn apply_host_dir(root: &Path, model: &mut MergeModel) -> Result<()> {
                 #[cfg(unix)]
                 let body = {
                     use std::os::unix::fs::MetadataExt;
-                    if meta.len() == 0 {
-                        BodyRef::Empty
-                    } else if meta.nlink() > 1 {
+                    if meta.nlink() > 1 {
                         let key = (meta.dev(), meta.ino());
                         match link_map.get(&key) {
                             Some(first) => BodyRef::HardLink(first.clone()),
@@ -664,7 +783,7 @@ fn apply_tar_layer(
     path: &Path,
     codec: Option<crate::compression::Algo>,
     layer: usize,
-    model: &mut MergeModel,
+    model: &mut Layer<'_>,
 ) -> Result<()> {
     use crate::fs::tar::EntryKind as TarKind;
 
@@ -688,7 +807,7 @@ fn apply_tar_layer(
         let parent = parent_of_str(&canon);
         let base = basename_of_str(&canon);
         if let Some(action) = whiteout_action(Path::new(&parent), &base) {
-            apply_action(action, model);
+            apply_action(action, model.lower);
             continue;
         }
         let p = PathBuf::from(&canon);
@@ -768,7 +887,7 @@ fn apply_tar_layer(
                 // OverlayFS deletes are encoded as character device 0/0.
                 if matches!(e.kind, TarKind::CharDev) && e.device_major == 0 && e.device_minor == 0
                 {
-                    model.remove_subtree(&p);
+                    model.lower.remove_subtree(&p);
                     continue;
                 }
                 let kind = if matches!(e.kind, TarKind::CharDev) {
@@ -839,32 +958,6 @@ fn apply_tar_layer(
     Ok(())
 }
 
-/// Follow a hardlink chain in the model until reaching a real file body
-/// or running out of hops. Returns the resolved path, or `None` when the
-/// target is missing (e.g. whited out by an upper layer) or the chain
-/// dead-ends in another hardlink within the hop budget.
-fn resolve_hardlink_target(
-    nodes: &BTreeMap<PathBuf, Node>,
-    start: &Path,
-    mut hops: usize,
-) -> Option<PathBuf> {
-    let mut cur = start.to_path_buf();
-    while hops > 0 {
-        let n = nodes.get(&cur)?;
-        match &n.body {
-            #[cfg(feature = "tar")]
-            BodyRef::Tar { .. } => return Some(cur),
-            BodyRef::Host(_) | BodyRef::Empty => return Some(cur),
-            BodyRef::HardLink(next) => {
-                cur = next.clone();
-                hops -= 1;
-            }
-            BodyRef::None => return None,
-        }
-    }
-    None
-}
-
 #[cfg(feature = "tar")]
 fn normalise_tar_path(p: &str) -> String {
     let mut out = String::new();
@@ -878,12 +971,18 @@ fn normalise_tar_path(p: &str) -> String {
     if out.is_empty() { "/".to_string() } else { out }
 }
 
-/// Pass-2 helper: stream tar layer `idx` from disk forward, emitting any
-/// regular-file entries whose model winner is this (layer, body_offset).
+/// A surviving tar body and its chosen destination name.
+#[cfg(feature = "tar")]
+struct TarWinner<'a> {
+    offset: u64,
+    size: u64,
+    path: String,
+    node: &'a Node,
+}
+
 #[cfg(feature = "tar")]
 fn stream_tar_layer_winners<F, G>(
-    model: &MergeModel,
-    idx: usize,
+    files: &[TarWinner<'_>],
     path: &Path,
     codec: Option<crate::compression::Algo>,
     sink: &mut dyn crate::repack::RepackSink,
@@ -899,38 +998,37 @@ where
 
     let mut reader = crate::repack::open_tar_stream(path, codec)?;
     let mut tsr = TarStreamReader::new(&mut reader);
-    while let Some(mut se) = tsr.next_entry()? {
-        if !matches!(se.entry.kind, TarKind::Regular) {
-            continue;
+    for file in files {
+        loop {
+            let Some(mut se) = tsr.next_entry()? else {
+                return Err(crate::Error::InvalidImage(format!(
+                    "merge: missing body for {}",
+                    file.path
+                )));
+            };
+            if se.body_offset < file.offset {
+                continue;
+            }
+            if se.body_offset != file.offset
+                || !matches!(se.entry.kind, TarKind::Regular)
+                || se.entry.size != file.size
+            {
+                return Err(crate::Error::InvalidImage(format!(
+                    "merge: changed body for {}",
+                    file.path
+                )));
+            }
+            sink.put_file(
+                &file.path,
+                &mut se,
+                file.size,
+                to_meta(file.node),
+                &to_xattrs(file.node),
+            )?;
+            crate::repack::note(&file.path);
+            crate::repack::note_bytes(file.size);
+            break;
         }
-        // `StreamEntry::body_offset` is captured by the reader when the
-        // entry's header finishes decoding — the exact value pass 1
-        // recorded via `TarStreamIndex`, so a winner matches byte-for-byte.
-        let body_offset = se.body_offset;
-        let canon = normalise_tar_path(&se.entry.path);
-        if canon.is_empty() {
-            continue;
-        }
-        let p = PathBuf::from(&canon);
-        let node = match model.nodes.get(&p) {
-            Some(n) => n,
-            None => continue,
-        };
-        let winner = match &node.body {
-            BodyRef::Tar {
-                layer,
-                body_offset: bo,
-                ..
-            } => *layer == idx && *bo == body_offset,
-            _ => false,
-        };
-        if !winner {
-            continue;
-        }
-        let size = se.entry.size;
-        sink.put_file(&canon, &mut se, size, to_meta(node), &to_xattrs(node))?;
-        crate::repack::note(&canon);
-        crate::repack::note_bytes(size);
     }
     Ok(())
 }
@@ -1036,7 +1134,7 @@ mod tests {
     fn model_of(paths: &[(&str, EntryKind)]) -> MergeModel {
         let mut m = MergeModel::new();
         for (p, k) in paths {
-            m.nodes.insert(PathBuf::from(p), node(*k));
+            m.nodes.insert(PathBuf::from(p), Arc::new(node(*k)));
         }
         m
     }

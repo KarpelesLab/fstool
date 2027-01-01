@@ -190,3 +190,162 @@ fn merge_opaque_dir_drops_lower_children() {
         "no .wh.* tombstones leak through"
     );
 }
+
+/// Build members in a fixed order, independent of host directory iteration.
+fn write_layer(
+    dir: &std::path::Path,
+    name: &str,
+    f: impl FnOnce(&mut fstool::fs::tar::TarStreamWriter<Vec<u8>>),
+) {
+    let mut w = fstool::fs::tar::TarStreamWriter::new(Vec::new());
+    f(&mut w);
+    w.finish().unwrap();
+    std::fs::write(dir.join(name), w.into_inner()).unwrap();
+}
+
+fn layer_file(w: &mut fstool::fs::tar::TarStreamWriter<Vec<u8>>, name: &str, mut data: &[u8]) {
+    let size = data.len() as u64;
+    w.add_file(name, &mut data, size, Default::default(), &[])
+        .unwrap();
+}
+
+fn merge_to(dir: &std::path::Path, output: &str, ty: &str) -> std::path::PathBuf {
+    let out = Command::new(fstool())
+        .current_dir(dir)
+        .args(["repack", "lower.tar", "upper.tar", output, "-t", ty])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    dir.join(output)
+}
+
+#[test]
+fn merge_whiteouts_only_affect_lower_layers_in_either_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write_layer(dir, "lower.tar", |w| {
+        layer_file(w, "d/old", b"gone");
+        layer_file(w, "a", b"old");
+    });
+    for order in 0..4 {
+        write_layer(dir, "upper.tar", |w| {
+            if order == 0 {
+                layer_file(w, "d/.wh..wh..opq", b"");
+                layer_file(w, ".wh.a", b"");
+            }
+            layer_file(w, "d/new", b"new");
+            layer_file(w, "a", b"kept");
+            if order == 1 {
+                layer_file(w, "d/.wh..wh..opq", b"");
+                layer_file(w, ".wh.a", b"");
+            }
+            if order >= 2 {
+                let key = if order == 2 {
+                    "trusted.overlay.opaque"
+                } else {
+                    "user.overlay.opaque"
+                };
+                w.add_dir(
+                    "d",
+                    Default::default(),
+                    &[fstool::fs::xattr::Xattr::new(key, b"y")],
+                )
+                .unwrap();
+            }
+        });
+        let mut img = fstool::memconv::MemImage::open(
+            std::fs::read(merge_to(dir, "output.tar", "tar")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(img.read_file("/a").unwrap(), b"kept");
+        assert_eq!(img.read_file("/d/new").unwrap(), b"new");
+        assert!(img.read_file("/d/old").is_err(), "case {order}");
+        assert!(img.read_file("/.wh.a").is_err());
+    }
+}
+
+#[test]
+fn merge_retains_old_body_when_target_is_deleted_or_replaced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write_layer(dir, "lower.tar", |w| {
+        layer_file(w, "a", b"original");
+        w.add_hardlink("b", "a", Default::default(), &[]).unwrap();
+        w.add_hardlink("c", "b", Default::default(), &[]).unwrap();
+    });
+    for replace in [false, true] {
+        write_layer(dir, "upper.tar", |w| {
+            if replace {
+                layer_file(w, "a", b"replacement");
+            } else {
+                layer_file(w, ".wh.a", b"");
+            }
+        });
+        let mut img = fstool::memconv::MemImage::open(
+            std::fs::read(merge_to(dir, "output.tar", "tar")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(img.read_file("/b").unwrap(), b"original");
+        if replace {
+            assert_eq!(img.read_file("/a").unwrap(), b"replacement");
+        } else {
+            assert!(img.read_file("/a").is_err());
+        }
+        #[cfg(feature = "ext")]
+        {
+            let mut disk =
+                fstool::Image::open_read_only(merge_to(dir, "output.img", "ext4")).unwrap();
+            assert_eq!(disk.read("/b").unwrap(), b"original");
+            assert_eq!(disk.read("/c").unwrap(), b"original");
+            let files = disk.list("/").unwrap();
+            let ino = |name: &str| files.iter().find(|e| e.name == name).unwrap().inode;
+            assert_eq!(ino("b"), ino("c"));
+            if replace {
+                assert_ne!(ino("a"), ino("b"));
+            }
+        }
+    }
+}
+
+#[test]
+fn merge_handles_forward_links_and_refuses_dangling_or_cyclic_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write_layer(dir, "lower.tar", |w| layer_file(w, "other", b"ok"));
+    write_layer(dir, "upper.tar", |w| {
+        for i in 0..12 {
+            w.add_hardlink(
+                &format!("link{i}"),
+                &format!("link{}", i + 1),
+                Default::default(),
+                &[],
+            )
+            .unwrap();
+        }
+        layer_file(w, "link12", b"original");
+    });
+    let mut img =
+        fstool::memconv::MemImage::open(std::fs::read(merge_to(dir, "output.tar", "tar")).unwrap())
+            .unwrap();
+    assert_eq!(img.read_file("/link0").unwrap(), b"original");
+    let old = std::fs::read(dir.join("output.tar")).unwrap();
+    for target in ["missing", "a"] {
+        write_layer(dir, "upper.tar", |w| {
+            w.add_hardlink("a", "b", Default::default(), &[]).unwrap();
+            w.add_hardlink("b", target, Default::default(), &[])
+                .unwrap();
+        });
+        let out = Command::new(fstool())
+            .current_dir(dir)
+            .args(["repack", "lower.tar", "upper.tar", "output.tar"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("hard link"));
+        assert!(std::fs::read(dir.join("output.tar")).unwrap() == old);
+    }
+}

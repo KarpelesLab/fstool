@@ -1421,7 +1421,7 @@ auto-detected:
 | tar-OCI    | `.wh.<name>` in directory D | delete `D/<name>` |
 | tar-OCI    | `.wh..wh..opq` in directory D | drop all lower-layer children of D before this layer's own land |
 | OverlayFS  | character device with major=0, minor=0 | delete this path |
-| OverlayFS  | xattr `trusted.overlay.opaque = "y"` on a dir | opaque-dir semantics on that dir |
+| OverlayFS  | directory PAX xattr `trusted.overlay.opaque=y` or `user.overlay.opaque=y` | omit children from lower layers |
 
 The tombstones themselves never appear in the output. Sources may be
 host directories, tar archives (compressed or plain), or filesystem
@@ -1438,10 +1438,14 @@ fstool repack disc.iso patch.tar updated.iso --fs-type iso
 fstool repack layer*.tar merged.tar
 ```
 
-Internally the merge folds all layers into a single uncompressed tar
-held in a tempfile, then drives the existing single-source repack
-pipeline; the destination FS doesn't know it came from multiple
-sources.
+Markers apply only to earlier layers, even if the archive puts the marker
+after a new file. When a layer deletes or replaces one name of a hard
+link, the other names keep the original bytes. Cyclic or missing hard-link
+targets stop the merge.
+
+The merge keeps a metadata index in memory. It reads the surviving tar
+bodies in archive order and opens surviving host files directly. A layer
+with no surviving file data needs no second pass.
 
 ## ISO 9660
 
