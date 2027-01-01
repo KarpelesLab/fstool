@@ -1,5 +1,6 @@
 //! Streaming container conversion.
 
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use super::{COPY_CHUNK, open_source, same_file, write_beside};
@@ -158,6 +159,10 @@ pub struct ConvertOptions {
     /// Target kind; `None` takes it from the destination's extension
     /// ([`ImageKind::from_extension`]).
     pub target: Option<ImageKind>,
+    /// Logical output capacity in bytes. Defaults to the source size.
+    /// A larger value appends zeros without changing any partitions or
+    /// filesystems. A smaller value is rejected.
+    pub size: Option<u64>,
     /// Maximum logical capacity, checked before creating any output.
     pub max_size: Option<u64>,
     /// Cluster size in bytes for qcow2 output. Zero selects 64 KiB.
@@ -193,6 +198,7 @@ impl Default for ConvertOptions {
     fn default() -> Self {
         Self {
             target: None,
+            size: None,
             max_size: None,
             cluster_size: 0,
             qcow2_compression: None,
@@ -219,7 +225,7 @@ pub struct ConvertReport {
     pub source: ImageKind,
     /// The target's kind.
     pub target: ImageKind,
-    /// Logical bytes converted (the source's virtual size).
+    /// Logical bytes written, including any zero extension.
     pub bytes: u64,
     /// Source resource types dropped (regenerated ones, or all of them
     /// under [`ResourcePolicy::Drop`]).
@@ -382,13 +388,28 @@ pub fn convert_image_with_progress(
     }
 
     let mut dev = open_source(src, opts.password.as_deref())?;
-    let total = dev.total_size();
+    let original = dev.total_size();
+    let total = opts.size.unwrap_or(original);
+    if total < original {
+        return Err(crate::Error::InvalidArgument(format!(
+            "convert: requested size {total} is smaller than source's {original} bytes, use repack --shrink instead"
+        )));
+    }
     if let Some(max) = opts.max_size
         && total > max
     {
         return Err(crate::Error::InvalidArgument(format!(
             "convert: logical size {total} exceeds the growth limit of {max} bytes"
         )));
+    }
+
+    if total > original {
+        dev = Box::new(ExtendedSource {
+            source: dev,
+            original,
+            total,
+            pos: 0,
+        });
     }
 
     #[allow(unused_mut)]
@@ -420,7 +441,10 @@ pub fn convert_image_with_progress(
                 #[cfg(feature = "dmg")]
                 if let Some(info) = &src_info {
                     if opts.preserve_layout {
-                        wo.layout = super::resize::layout_of(info, None)?;
+                        wo.layout = super::resize::layout_of(
+                            info,
+                            (total > original).then_some(total / 512),
+                        )?;
                         if let crate::block::dmg::UdifLayout::WholeDevice = wo.layout
                             && let Some(b) = info.blkx.first()
                             && !b.name.is_empty()
@@ -517,6 +541,77 @@ pub fn convert_image_with_progress(
         }
     }
     Ok(report)
+}
+
+/// Read-only logical source with a zero tail. All writers, including
+/// compressed and streaming ones, see the requested capacity from the
+/// outset. Never allocate or read the extension just to provide zeros.
+struct ExtendedSource {
+    source: Box<dyn BlockDevice>,
+    original: u64,
+    total: u64,
+    pos: u64,
+}
+
+impl Read for ExtendedSource {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let len = (self.total - self.pos).min(bytes.len() as u64) as usize;
+        let n = self.original.saturating_sub(self.pos).min(len as u64) as usize;
+        if n > 0 {
+            self.source
+                .read_at(self.pos, &mut bytes[..n])
+                .map_err(io::Error::other)?;
+        }
+        bytes[n..len].fill(0);
+        self.pos += len as u64;
+        Ok(len)
+    }
+}
+
+impl Seek for ExtendedSource {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let pos = match from {
+            SeekFrom::Start(pos) => i128::from(pos),
+            SeekFrom::Current(n) => i128::from(self.pos) + i128::from(n),
+            SeekFrom::End(n) => i128::from(self.total) + i128::from(n),
+        };
+        if !(0..=i128::from(self.total)).contains(&pos) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.pos = pos as u64;
+        Ok(self.pos)
+    }
+}
+
+impl Write for ExtendedSource {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::PermissionDenied.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl BlockDevice for ExtendedSource {
+    fn total_size(&self) -> u64 {
+        self.total
+    }
+
+    fn block_size(&self) -> u32 {
+        self.source.block_size()
+    }
+
+    fn next_data_range(&mut self, offset: u64) -> Result<Option<std::ops::Range<u64>>> {
+        if offset >= self.original {
+            return Ok(None);
+        }
+        self.source.next_data_range(offset)
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Copy all source sectors and zero-extend to `size` bytes on an already

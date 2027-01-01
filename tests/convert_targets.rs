@@ -190,3 +190,76 @@ fn compress_explicit_and_inferred_qcow2_directly() {
     );
     assert!(!dir.join("bad.qcow2").exists());
 }
+
+#[test]
+fn grow_explicit_targets_and_check_capacity_before_publication() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path();
+    let mut expected = vec![0; (1 << 20) + 512];
+    expected[0] = 42;
+    expected[1 << 20..].fill(19);
+    std::fs::write(dir.join("disk.raw"), &expected).unwrap();
+    expected.resize(2 << 20, 0);
+    for target in [
+        "raw",
+        "android-sparse",
+        #[cfg(feature = "qcow2")]
+        "qcow2",
+        #[cfg(feature = "sparse-image")]
+        "sparseimage",
+        #[cfg(feature = "sparse-image")]
+        "sparsebundle",
+        #[cfg(feature = "vmdk")]
+        "vmdk",
+        #[cfg(feature = "vhdx")]
+        "vhdx",
+        #[cfg(feature = "dmg-write")]
+        "dmg",
+    ] {
+        let name = format!("{target}.out");
+        let mut args = vec![
+            "convert",
+            "disk.raw",
+            &name,
+            "--to",
+            target,
+            "--size",
+            "2MiB",
+            "--max-size",
+            "2MiB",
+            "--progress",
+        ];
+        if target == "dmg" {
+            args.extend(["--dmg-format", "UDRO"]);
+        }
+        if target == "qcow2" && cfg!(feature = "gzip") {
+            args.push("--compress=zlib");
+        }
+        let msg = run(dir, &args, true);
+        assert!(msg.contains("convert 2097152/2097152"), "{msg}");
+        run(dir, &["convert", &name, "back.raw", "--to", "raw"], true);
+        assert!(
+            std::fs::read(dir.join("back.raw")).unwrap() == expected,
+            "{target}"
+        );
+    }
+    for size in ["1MiB", "3MiB"] {
+        std::fs::write(dir.join("keep"), b"keep").unwrap();
+        run(
+            dir,
+            &[
+                "convert",
+                "disk.raw",
+                "keep",
+                "--to",
+                "raw",
+                "--size",
+                size,
+                "--max-size",
+                "2MiB",
+            ],
+            false,
+        );
+        assert_eq!(std::fs::read(dir.join("keep")).unwrap(), b"keep");
+    }
+}

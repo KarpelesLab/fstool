@@ -667,8 +667,8 @@ enum Command {
     /// every logical sector from SRC to DST; no filesystem awareness, so
     /// this works on partitioned disks just as well as bare filesystems.
     /// From a partitioned `.dmg` to `.dmg` the blkx map is kept. Use
-    /// `repack` instead if you want to shrink the filesystem — `convert`
-    /// can only grow it (and `resize` changes only the container).
+    /// `--size` to append zero bytes without changing partitions or filesystems.
+    /// Use `repack --shrink` to build a smaller filesystem.
     Convert {
         /// Source image or block device. Image format is detected by content.
         #[arg(value_name = "SRC")]
@@ -682,7 +682,7 @@ enum Command {
         /// Report logical bytes converted on stderr.
         #[arg(long)]
         progress: bool,
-        /// Override the extension for a standalone, same-size conversion.
+        /// Override the extension for a standalone conversion.
         /// Accepts raw, qcow2, dmg, vmdk, vhdx, sparseimage, sparsebundle
         /// and android-sparse (4096-byte blocks).
         #[arg(long, value_name = "FORMAT")]
@@ -1699,14 +1699,10 @@ fn run(cli: Cli, status: &mut ExitCode) -> fstool::Result<()> {
             use fstool::block::imageops::ImageKind;
             let target = to.unwrap_or_else(|| ImageKind::from_extension(&dst));
             #[cfg(feature = "qcow2")]
-            let direct_compression = if size.is_none() {
-                compress
-                    .as_deref()
-                    .map(parse_compression_spec)
-                    .transpose()?
-            } else {
-                None
-            };
+            let direct_compression = compress
+                .as_deref()
+                .map(parse_compression_spec)
+                .transpose()?;
             #[cfg(not(feature = "qcow2"))]
             let direct_compression: Option<(u8, u8)> = None;
             let standalone = matches!(target, ImageKind::Vmdk | ImageKind::Vhdx)
@@ -1717,13 +1713,12 @@ fn run(cli: Cli, status: &mut ExitCode) -> fstool::Result<()> {
                 let opts = container.create_opts(&cluster_size)?;
                 #[cfg(not(feature = "qcow2"))]
                 let opts = container.create_opts()?;
-                if size.is_some()
-                    || opts.encrypt.is_some()
+                if opts.encrypt.is_some()
                     || opts.backing.is_some()
                     || fstool::block::file::is_block_device(&dst)
                 {
                     return Err(fstool::Error::InvalidArgument(
-                        "explicit format, VMDK and VHDX conversions require a standalone, unencrypted file at the original size".into(),
+                        "explicit format, compressed, VMDK and VHDX conversions require a standalone, unencrypted file".into(),
                     ));
                 }
                 #[cfg(feature = "qcow2")]
@@ -1750,6 +1745,7 @@ fn run(cli: Cli, status: &mut ExitCode) -> fstool::Result<()> {
                     let mut options = ConvertOptions::default();
                     options.password = password;
                     options.target = to;
+                    options.size = size.as_deref().map(fstool::spec::parse_size).transpose()?;
                     options.max_size = opts.max_size;
                     options.cluster_size = opts.cluster_size;
                     options.qcow2_compression = direct_compression;
@@ -1791,7 +1787,7 @@ fn run(cli: Cli, status: &mut ExitCode) -> fstool::Result<()> {
                 // a qcow2 destination is inferred from its extension.
                 let lib_path = standalone
                     || to_dmg
-                    || (from_dmg && size.is_none() && !fstool::block::file::is_block_device(&dst));
+                    || (from_dmg && !fstool::block::file::is_block_device(&dst));
                 if lib_path {
                     if to_dmg && compressing {
                         return Err(fstool::Error::InvalidArgument(
@@ -1811,19 +1807,10 @@ fn run(cli: Cli, status: &mut ExitCode) -> fstool::Result<()> {
                                 .into(),
                         ));
                     }
-                    if let Some(sz) = &size {
-                        let src_size = imgops_size(&src, password.as_deref())?;
-                        if fstool::spec::parse_size(sz)? != src_size {
-                            return Err(fstool::Error::Unsupported(
-                                "convert: --size is not supported for a .dmg destination; \
-                                 convert, then `fstool resize` the container"
-                                    .into(),
-                            ));
-                        }
-                    }
                     return imgops::lib_convert(imgops::LibConvert {
                         progress,
                         target: if to_dmg { Some(ImageKind::Udif) } else { to },
+                        size: size.as_deref().map(fstool::spec::parse_size).transpose()?,
                         max_size: create_opts.max_size,
                         cluster_size: create_opts.cluster_size,
                         compression: direct_compression,
@@ -2621,12 +2608,6 @@ fn convert_cmd(
 #[cfg(feature = "dmg-write")]
 fn is_dmg_path(p: &std::path::Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dmg"))
-}
-
-/// The virtual size of the image at `path`.
-#[cfg(feature = "dmg")]
-fn imgops_size(path: &std::path::Path, password: Option<&str>) -> fstool::Result<u64> {
-    Ok(fstool::block::open_image_read_only_with_password(path, password)?.total_size())
 }
 
 /// Stream an ext destination without a sizing pass. All source types

@@ -399,6 +399,7 @@ pub fn resize_cmd(
 pub struct LibConvert<'a> {
     pub progress: bool,
     pub target: Option<fstool::block::imageops::ImageKind>,
+    pub size: Option<u64>,
     pub max_size: Option<u64>,
     pub cluster_size: u32,
     pub compression: Option<(u8, u8)>,
@@ -421,6 +422,7 @@ pub fn lib_convert(a: LibConvert<'_>) -> fstool::Result<()> {
     use fstool::block::imageops::{ConvertOptions, ResourcePolicy, convert_image_with_progress};
     let mut o = ConvertOptions::default();
     o.target = a.target;
+    o.size = a.size;
     o.max_size = a.max_size;
     o.cluster_size = a.cluster_size;
     o.qcow2_compression = a.compression;

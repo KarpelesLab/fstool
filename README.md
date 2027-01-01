@@ -305,9 +305,9 @@ unprocessed tail. `--no-progress` hides the live display only.
   RAM); a write to a compressed cluster copies it out to a plain cluster. To
   *produce* a compressed image, pass `--compress` to `create` / `build` /
   `repack` / `convert` (e.g. `--compress`, `--compress=9`, `--compress=zstd`,
-  `--compress=zstd:9`). For a same-size conversion, omit `--size` to
-  compress directly from the source without an uncompressed temporary
-  disk. This also works with `--to qcow2` and an arbitrary output suffix.
+  `--compress=zstd:9`). Conversion compresses directly from the
+  source without an uncompressed temporary disk. This also works with
+  `--size`, `--to qcow2` and an arbitrary output suffix.
   In Rust, set `ConvertOptions::qcow2_compression` to `Some((0, 6))` for
   deflate or `Some((1, 0))` for zstd. The writer streams payloads, keeping
   one L2 table, the L1 table and two bytes per host cluster for refcounts.
@@ -396,15 +396,19 @@ so a failure never clobbers an existing file; credentials, checksum
 algorithms and anything that loses data (a shrink over data, a code
 signature, resources a target can't hold) are explicit options.
 
-Use `convert --to` for standalone conversions at the original capacity
-when the filename does not indicate the destination format. The available
+Use `convert --to` for standalone conversions when the filename does
+not indicate the destination format. The available
 formats depend on the compiled features. The library equivalent is
 `ConvertOptions::target`. Both interfaces check the logical capacity
 against `--max-size` or `ConvertOptions::max_size` before writing.
+Set `--size` or `ConvertOptions::size` to grow the destination with zeros
+in the same pass. The requested size must satisfy the output format's
+alignment and capacity limits. Partitions and filesystems retain their
+original sizes. Conversion refuses to truncate the source.
 
 ```sh
 fstool convert disk.raw machine.bin --to qcow2 --cluster-size 128KiB --progress
-fstool convert machine.bin android.img --to android-sparse
+fstool convert machine.bin android.img --to android-sparse --size 4GiB
 fstool convert android.img backup.bin --to raw --max-size 4GiB
 ```
 
