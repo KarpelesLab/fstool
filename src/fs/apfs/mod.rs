@@ -2739,13 +2739,9 @@ impl crate::fs::Filesystem for Apfs {
             // only with no remove or partial-write hooks. WholeFileOnly
             // is the closest fit ("can add whole files, can't patch").
             ApfsState::PendingWrite(_) => crate::fs::MutationCapability::WholeFileOnly,
-            // Once flushed via `Apfs::open` the image is sealed — the
-            // writer can't re-open and mutate. Mirrors ISO 9660 / SquashFS.
+            // A fresh format becomes a read-only view on flush.
+            // Reopen with open_writable to commit subsequent edits.
             ApfsState::Read(_) => crate::fs::MutationCapability::Immutable,
-            // After `Apfs::open_writable` we can patch existing files'
-            // bytes via `open_file_rw`. Create / remove of whole files
-            // isn't wired yet, but partial writes work, so `Mutable`
-            // is the closest fit.
             ApfsState::Write(_) => crate::fs::MutationCapability::Mutable,
         }
     }

@@ -42,6 +42,7 @@ use crate::block::{BlockDevice, MemoryBackend};
     feature = "exfat",
     feature = "ntfs",
     feature = "xfs",
+    feature = "apfs",
     feature = "hfs-plus",
     feature = "hfs",
     feature = "affs",
@@ -162,7 +163,16 @@ pub fn creatable_filesystems() -> Vec<FsTypeInfo> {
             min_size: 16 << 20,
             default_size: 64 << 20,
             editable: true,
-            options: "volume_label",
+            options: "volume_label,volume_serial_number,bytes_per_sector_shift,sectors_per_cluster_shift",
+        },
+        #[cfg(feature = "apfs")]
+        FsTypeInfo {
+            id: "apfs",
+            label: "APFS",
+            min_size: 256 << 10,
+            default_size: 32 << 20,
+            editable: true,
+            options: "volume_label,block_size,total_blocks",
         },
         #[cfg(feature = "ntfs")]
         FsTypeInfo {
@@ -289,6 +299,7 @@ fn canonical_fs_id(fs_type: &str) -> String {
     feature = "exfat",
     feature = "ntfs",
     feature = "xfs",
+    feature = "apfs",
     feature = "hfs-plus",
     feature = "hfs",
     feature = "affs",
@@ -314,6 +325,7 @@ fn format_blank(
             feature = "exfat",
             feature = "ntfs",
             feature = "xfs",
+            feature = "apfs",
             feature = "hfs-plus",
             feature = "hfs",
             feature = "affs",
@@ -393,6 +405,21 @@ fn format_blank(
             opts.apply_options(&mut bag)?;
             bag.check_empty(&id)?;
             AnyFs::Exfat(Box::new(Exfat::format(dev, &opts)?))
+        }
+        #[cfg(feature = "apfs")]
+        "apfs" => {
+            use crate::fs::apfs::{Apfs, ApfsFormatOpts};
+            use crate::fs::{Filesystem, FilesystemFactory};
+            let mut opts = ApfsFormatOpts::default();
+            opts.apply_options(&mut bag)?;
+            bag.check_empty(&id)?;
+            // The one-pass formatter becomes a reader on flush. Reopen
+            // the initial checkpoint with the in-place writer so the
+            // workspace remains editable across exports.
+            let mut initial = <Apfs as FilesystemFactory>::format(dev, &opts)?;
+            initial.flush(dev)?;
+            drop(initial);
+            AnyFs::Apfs(Box::new(Apfs::open_writable(dev)?))
         }
         #[cfg(feature = "ntfs")]
         "ntfs" => {
@@ -533,6 +560,7 @@ fn format_blank(
     feature = "exfat",
     feature = "ntfs",
     feature = "xfs",
+    feature = "apfs",
     feature = "hfs-plus",
     feature = "hfs",
     feature = "affs",
@@ -558,6 +586,7 @@ fn fs_feature(id: &str) -> Option<&'static str> {
         "ext2" | "ext3" | "ext4" => "ext",
         "fat12" | "fat16" | "fat32" => "fat",
         "exfat" => "exfat",
+        "apfs" => "apfs",
         "ntfs" => "ntfs",
         "xfs" => "xfs",
         "hfs+" => "hfs-plus",
@@ -1339,6 +1368,41 @@ mod tests {
                 info.id
             );
         }
+    }
+
+    #[cfg(feature = "apfs")]
+    #[test]
+    fn apfs_workspace_survives_exports_replacements_and_an_oversized_write() {
+        let mut ws = Workspace::new_filesystem("apfs", 4 << 20, "volume_label=Work").unwrap();
+        assert!(ws.editable());
+        ws.mkdir("/project").unwrap();
+        ws.add_file("/project/item", b"old".to_vec()).unwrap();
+        ws.export().unwrap();
+        ws.add_file("/project/item", b"new".to_vec()).unwrap();
+        let old = ws.export().unwrap();
+        assert!(ws.add_file("/project/item", vec![7; 5 << 20]).is_err());
+        assert!(ws.export().unwrap() == old);
+        assert_eq!(ws.read_file("/project/item").unwrap(), b"new");
+        let mut ws = Workspace::from_bytes(old).unwrap();
+        ws.remove("/project/item").unwrap();
+        ws.remove("/project").unwrap();
+        let mut ws = Workspace::from_bytes(ws.export().unwrap()).unwrap();
+        assert!(ws.read_file("/project/item").is_err());
+        assert!(ws.editable());
+    }
+
+    #[cfg(feature = "apfs")]
+    #[test]
+    fn apfs_partition_remains_editable_on_reopen() {
+        let mut ws = Workspace::new_disk(12 << 20, "gpt").unwrap();
+        ws.add_partition(None, "apfs", Some("Work"), "apfs", "block_size=8192")
+            .unwrap();
+        ws.add_file("/note", b"v1".to_vec()).unwrap();
+        let mut ws = Workspace::from_bytes(ws.export().unwrap()).unwrap();
+        ws.open_partition(1).unwrap();
+        assert_eq!(ws.read_file("/note").unwrap(), b"v1");
+        ws.add_file("/note", b"v2".to_vec()).unwrap();
+        assert_eq!(ws.read_file("/note").unwrap(), b"v2");
     }
 
     /// The exported bytes must re-open as the filesystem we asked for, with

@@ -6,7 +6,7 @@
 // this component only mirrors it. Every mutating call resolves with a fresh
 // `info()`, so there is one source of truth and no separate refresh step.
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
-import { humanSize, parseSize, download, sortEntries, joinPath } from '../fstool.js'
+import { humanSize, parseSize, download, sortEntries, joinPath, partitionTypes, defaultPartitionType } from '../fstool.js'
 
 const props = defineProps({
   fstool: { type: Object, required: true },
@@ -29,7 +29,7 @@ const form = reactive({ fsType: 'ext4', size: '64MiB', options: '', table: 'gpt'
 const part = reactive({
   size: '',
   rest: true,
-  kind: 'linux',
+  kind: 'auto',
   name: '',
   fsType: 'ext4',
   options: '',
@@ -40,14 +40,11 @@ const cwd = ref('/')
 const entries = ref([])
 const fileInput = ref(null)
 
-const PARTITION_KINDS = [
-  { id: 'linux', label: 'Linux filesystem' },
-  { id: 'esp', label: 'EFI System (ESP)' },
-  { id: 'msdata', label: 'Microsoft basic data' },
-  { id: 'fat32', label: 'FAT32 (MBR 0x0c)' },
-  { id: 'swap', label: 'Linux swap' },
-  { id: 'bios-boot', label: 'BIOS boot' },
-]
+const partitionChoices = computed(() => partitionTypes(info.value?.table))
+const suggestedType = computed(() => {
+  const id = defaultPartitionType(info.value?.table, part.fsType)
+  return partitionChoices.value.find((k) => k.id === id)
+})
 
 const selected = computed(() => fsTypes.value.find((f) => f.id === form.fsType))
 const partFsInfo = computed(() => fsTypes.value.find((f) => f.id === part.fsType))
@@ -136,6 +133,7 @@ async function createDisk() {
   const size = sizeOr(form.size, 256 << 20)
   if (size == null) return
   cwd.value = '/'
+  part.kind = 'auto'
   await run('Creating disk…', () => props.fstool.newDisk(size, form.table))
 }
 
@@ -150,11 +148,16 @@ async function addPartition() {
       return
     }
   }
+  const kind = part.kind === 'auto' ? suggestedType.value?.id : part.kind
+  if (!kind) {
+    error.value = 'APFS uses a GPT partition type. Choose a GPT disk or set the partition type manually.'
+    return
+  }
   cwd.value = '/'
   await run('Adding partition…', () =>
     props.fstool.addPartition({
       size,
-      kind: part.kind,
+      kind,
       name: part.name,
       fsType: part.fsType,
       fsOptions: part.options,
@@ -353,8 +356,7 @@ async function startOver() {
 
         <span></span>
         <p class="form-hint">
-          Creates an empty table; add partitions next, each with its own
-          filesystem.
+          Create an empty table, then add partitions with their own filesystems.
         </p>
 
         <span></span>
@@ -436,7 +438,8 @@ async function startOver() {
 
           <label for="p-kind">Type</label>
           <select id="p-kind" v-model="part.kind">
-            <option v-for="k in PARTITION_KINDS" :key="k.id" :value="k.id">
+            <option value="auto">Automatic ({{ suggestedType?.label || 'requires GPT' }})</option>
+            <option v-for="k in partitionChoices" :key="k.id" :value="k.id">
               {{ k.label }}
             </option>
           </select>

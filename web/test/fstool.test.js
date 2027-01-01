@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { Fstool, parseSize, sortEntries } from '../src/fstool.js'
+import { Fstool, parseSize, sortEntries, partitionTypes, defaultPartitionType } from '../src/fstool.js'
 
 class WorkerMock {
   messages = []
@@ -82,4 +82,20 @@ test('tree and editor hide directory self and parent links', () => {
   entries.unshift({ name: 'first', kind: 'file' })
   assert.deepEqual(sortEntries(entries).map((e) => e.name), ['a', 'z', 'first'])
   assert.equal(entries.length, 5)
+})
+
+test('automatic partition types are available for the selected table', () => {
+  assert.equal(defaultPartitionType('gpt', 'apfs'), 'apfs')
+  assert.equal(defaultPartitionType('mbr', 'apfs'), null)
+  assert.equal(defaultPartitionType('gpt', 'exfat'), 'msdata')
+  assert.equal(defaultPartitionType('mbr', 'fat16'), '0x0e')
+  assert.equal(defaultPartitionType('gpt', 'fat16'), 'msdata')
+  for (const table of ['mbr', 'gpt']) {
+    const ids = partitionTypes(table).map((t) => t.id)
+    for (const fs of ['fat12', 'fat16', 'fat32', 'exfat', 'ntfs', 'ext4', 'hfs', 'hfs+']) {
+      assert.ok(ids.includes(defaultPartitionType(table, fs)))
+    }
+    assert.equal(ids.includes('bios-boot'), table === 'gpt')
+    assert.equal(ids.includes('apfs'), table === 'gpt')
+  }
 })

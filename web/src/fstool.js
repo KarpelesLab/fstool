@@ -184,3 +184,39 @@ export function download(bytes, filename) {
   a.remove()
   setTimeout(() => URL.revokeObjectURL(url), 4000)
 }
+
+// The type in the partition table and the filesystem in the partition
+// are independent. Keep explicit choices (such as an EFI system partition)
+// available alongside the conventional type for each filesystem.
+export function partitionTypes(table) {
+  const gpt = table === 'gpt'
+  return [
+    { id: 'linux', label: 'Linux filesystem' },
+    { id: 'esp', label: 'EFI System (ESP)' },
+    { id: 'msdata', label: gpt ? 'Microsoft basic data' : 'NTFS / exFAT (0x07)' },
+    { id: 'swap', label: 'Linux swap' },
+    ...(gpt
+      ? [
+          { id: 'bios-boot', label: 'BIOS boot' },
+          { id: 'apfs', label: 'Apple APFS' },
+          { id: '48465300-0000-11aa-aa11-00306543ecac', label: 'Apple HFS / HFS+' },
+        ]
+      : [
+          { id: '0x01', label: 'FAT12 (0x01)' },
+          { id: '0x0e', label: 'FAT16 LBA (0x0e)' },
+          { id: 'fat32', label: 'FAT32 LBA (0x0c)' },
+          { id: '0xaf', label: 'Apple HFS / HFS+ (0xaf)' },
+        ]),
+  ]
+}
+
+export function defaultPartitionType(table, fs) {
+  if (fs === 'apfs') return table === 'gpt' ? 'apfs' : null
+  if (fs === 'hfs' || fs === 'hfs+') {
+    return table === 'gpt' ? '48465300-0000-11aa-aa11-00306543ecac' : '0xaf'
+  }
+  if (fs === 'exfat' || fs === 'ntfs') return 'msdata'
+  const fat = { fat12: '0x01', fat16: '0x0e', fat32: 'fat32' }
+  if (Object.hasOwn(fat, fs)) return table === 'gpt' ? 'msdata' : fat[fs]
+  return 'linux'
+}
