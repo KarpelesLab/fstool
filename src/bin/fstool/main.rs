@@ -4983,13 +4983,16 @@ fn create_cmd(
             create_opts,
         )?,
         #[cfg(feature = "exfat")]
-        "exfat" => create_exfat(
+        "exfat" => create_via_factory::<fstool::fs::exfat::Exfat>(
+            "exfat",
             source.as_ref(),
-            args.output,
-            args.size,
+            &args,
             opts,
             is_device,
-            create_opts,
+            volumes,
+            fstool::fs::exfat::FormatOpts::default(),
+            |o, m| o.apply_options(m),
+            16 << 20,
         )?,
         #[cfg(feature = "hfs-plus")]
         "hfs+" | "hfsplus" => create_via_factory::<fstool::fs::hfs_plus::HfsPlus>(
@@ -5610,43 +5613,11 @@ fn create_fat(
     Ok(())
 }
 
-/// exFAT arm of `create`. Routes through [`populate_fs_from_source_dyn`]
-/// since exFAT doesn't implement [`FilesystemFactory`] yet.
-#[cfg(feature = "exfat")]
-fn create_exfat(
-    source: Option<&fstool::repack::Source>,
-    output: &std::path::Path,
-    size_arg: Option<&str>,
-    mut bag: fstool::format_opts::OptionMap,
-    is_device: bool,
-    create_opts: &fstool::block::CreateOpts,
-) -> fstool::Result<()> {
-    use fstool::fs::exfat::{Exfat, FormatOpts as ExFormat};
-
-    let mut format_opts = ExFormat::default();
-    format_opts.apply_options(&mut bag)?;
-    bag.check_empty("exfat")?;
-
-    let bytes = resolve_size_for_dev(output, size_arg, is_device, 16 * 1024 * 1024)?;
-    let mut dev = fstool::block::create_image(output, bytes, create_opts)?;
-    let mut exfat = Exfat::format(dev.as_mut(), &format_opts)?;
-    if let Some(src) = source {
-        fstool::repack::populate_fs_from_source_dyn(dev.as_mut(), &mut exfat, src)?;
-    }
-    exfat.flush(dev.as_mut())?;
-    dev.sync()?;
-    eprintln!(
-        "formatted {} bytes (exfat{})",
-        bytes,
-        if is_device { ", block device" } else { "" }
-    );
-    Ok(())
-}
-
 /// Format + populate any FS that implements [`FilesystemFactory`].
 /// `apply` is the per-FS `FormatOpts::apply_options` closure (avoids
 /// adding the method to the trait surface).
 #[cfg(any(
+    feature = "exfat",
     feature = "affs",
     feature = "apfs",
     feature = "archive",

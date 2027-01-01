@@ -31,6 +31,7 @@ use crate::repack::TarStreamSink;
 #[cfg(any(
     feature = "ext",
     feature = "fat",
+    feature = "exfat",
     feature = "hfs-plus",
     feature = "hfs",
     feature = "ntfs",
@@ -49,6 +50,7 @@ use crate::repack::TarStreamSink;
 use crate::repack::{FsSink, walk_anyfs};
 use crate::{Error, Result};
 #[cfg(any(
+    feature = "exfat",
     feature = "hfs-plus",
     feature = "hfs",
     feature = "ntfs",
@@ -378,6 +380,14 @@ impl MemImage {
             "ext2" | "ext3" | "ext4" => self.convert_ext(&t),
             #[cfg(feature = "fat")]
             "fat32" | "vfat" => self.convert_fat32(),
+            #[cfg(feature = "exfat")]
+            "exfat" => {
+                let opts = crate::fs::exfat::FormatOpts::default();
+                let mut plan = crate::fs::exfat::Exfat::size_plan(&opts).expect("default geometry");
+                let size =
+                    crate::analyze::plan_size_fs(&mut self.fs, &mut self.dev, plan.as_mut())?;
+                self.build_generic::<crate::fs::exfat::Exfat>(&opts, size)
+            }
             #[cfg(feature = "hfs-plus")]
             "hfs+" | "hfsplus" => {
                 let sz = self.geometry_size()?;
@@ -616,6 +626,7 @@ impl MemImage {
     /// streaming writer can exceed it; the result is truncated to the FS's
     /// reported `image_len`.
     #[cfg(any(
+        feature = "exfat",
         feature = "hfs-plus",
         feature = "hfs",
         feature = "ntfs",
@@ -828,6 +839,13 @@ pub fn supported_targets() -> Vec<TargetInfo> {
             ext: "img",
             streaming: false,
         },
+        #[cfg(feature = "exfat")]
+        TargetInfo {
+            id: "exfat",
+            label: "exFAT",
+            ext: "img",
+            streaming: false,
+        },
         #[cfg(feature = "xfs")]
         TargetInfo {
             id: "xfs",
@@ -965,6 +983,7 @@ fn target_feature(id: &str) -> Option<&'static str> {
         t if t.starts_with("tar.") => "tar",
         "ext2" | "ext3" | "ext4" => "ext",
         "fat32" | "vfat" => "fat",
+        "exfat" => "exfat",
         "hfs+" | "hfsplus" => "hfs-plus",
         "hfs" => "hfs",
         "ntfs" => "ntfs",

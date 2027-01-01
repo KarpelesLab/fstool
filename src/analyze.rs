@@ -339,14 +339,11 @@ impl RepackSink for SizingSink<'_> {
     fn put_hardlink(
         &mut self,
         path: &str,
-        _target: &str,
+        target: &str,
         _m: RepackMeta,
         _x: &[XattrPair],
     ) -> Result<bool> {
-        // Charge a directory entry for the extra link; its data is shared with
-        // the already-counted target (FSes that can't share copy a small
-        // amount we absorb in rounding).
-        self.plan.add_file(path, 0);
+        self.plan.add_hardlink(path, target);
         Ok(true)
     }
     fn reads_bodies(&self) -> bool {
@@ -384,6 +381,10 @@ fn size_plan_for(fs_type: &str) -> Option<Box<dyn FsSizePlan>> {
         ))),
         #[cfg(feature = "fat")]
         "fat32" | "vfat" => Some(Box::new(crate::fs::fat::FatSizePlan::new())),
+        #[cfg(feature = "exfat")]
+        "exfat" => <crate::fs::exfat::Exfat as crate::fs::FilesystemFactory>::size_plan(
+            &crate::fs::exfat::FormatOpts::default(),
+        ),
         _ => None,
     }
 }

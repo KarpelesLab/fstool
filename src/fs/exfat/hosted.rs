@@ -36,6 +36,8 @@ pub mod fat;
 pub mod format;
 #[path = "rw.rs"]
 pub mod rw;
+#[path = "size_plan.rs"]
+mod size_plan;
 #[path = "upcase.rs"]
 pub mod upcase;
 
@@ -622,6 +624,7 @@ impl Exfat {
 
     /// Check a workspace upload destination through the writer index.
     /// Includes unflushed entries, without decoding the whole directory.
+    #[cfg(feature = "std")]
     pub(crate) fn upload_target_is_dir(
         &mut self,
         dev: &mut dyn BlockDevice,
@@ -1906,6 +1909,22 @@ impl Exfat {
             | Error::InvalidPath => crate::Error::InvalidArgument(format!("exfat: {path}: {e}")),
             _ => crate::Error::InvalidImage(format!("exfat: {e}")),
         })
+    }
+}
+
+impl crate::fs::FilesystemFactory for Exfat {
+    type FormatOpts = FormatOpts;
+
+    fn format(dev: &mut dyn BlockDevice, opts: &Self::FormatOpts) -> Result<Self> {
+        Exfat::format(dev, opts)
+    }
+
+    fn open(dev: &mut dyn BlockDevice) -> Result<Self> {
+        Exfat::open(dev)
+    }
+
+    fn size_plan(opts: &Self::FormatOpts) -> Option<Box<dyn crate::fs::FsSizePlan>> {
+        Some(Box::new(size_plan::ExfatSizePlan::new(opts)?))
     }
 }
 

@@ -223,6 +223,12 @@ pub trait FsSizePlan {
     fn add_dir(&mut self, path: &str);
     /// Record a regular file of `len` bytes at `path`.
     fn add_file(&mut self, path: &str, len: u64);
+    /// Record a hard link. The default charges only the extra name.
+    /// Writers that materialize the body again can charge its full size.
+    fn add_hardlink(&mut self, path: &str, target: &str) {
+        let _ = target;
+        self.add_file(path, 0);
+    }
     /// Record a symbolic link at `path` pointing at `target`.
     fn add_symlink(&mut self, path: &str, target: &str);
     /// Record a device / special node at `path`.

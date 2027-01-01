@@ -228,6 +228,9 @@ fstool create -t squashfs ./rootfs -o out.sqsh \
 # A big-endian cramfs for an old MIPS board, with a volume name
 fstool create -t cramfs ./rootfs -o out.cramfs -O endian=big,name=rootfs
 
+# exFAT grows past the 16 MiB default to fit the input tree
+fstool create -t exfat ./rootfs -o disk.exfat --label MEDIA
+
 # APFS uses all complete 4096-byte blocks unless -O total_blocks=… is set
 fstool create -t apfs ./rootfs -o disk.apfs --size 32MiB -O volume_name=Work
 
