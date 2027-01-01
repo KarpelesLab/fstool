@@ -36,7 +36,7 @@
 use crate::Result;
 use crate::block::BlockDevice;
 
-use super::constants::{F2FS_BLKSIZE, NAT_ENTRY_PER_BLOCK, NAT_ENTRY_SIZE};
+use super::constants::{F2FS_BLKSIZE, NAT_ENTRY_PER_BLOCK, NAT_ENTRY_SIZE, SIT_ENTRIES_PER_BLOCK};
 use super::superblock::{F2FS_MAGIC, F2FS_ROOT_INO_DEFAULT, SB_OFFSET_BACKUP, SB_OFFSET_PRIMARY};
 
 /// User-facing format knobs. Anything not in here is derived from the
@@ -173,7 +173,7 @@ impl Geometry {
 /// Use the total segment count as a conservative bound for table sizes.
 pub(super) fn metadata_segments(segments: u32, bps: u32) -> [u32; 4] {
     let ckpt = 2.max(8u32.div_ceil(bps));
-    let sit = 2 * segments.div_ceil(bps * (F2FS_BLKSIZE as u32 / 74)).max(1);
+    let sit = 2 * segments.div_ceil(bps * SIT_ENTRIES_PER_BLOCK as u32).max(1);
     // The checkpoint head has limited bitmap space. Leave space for SIT
     // even on large volumes. A NAT page holds 455 inode / node locations.
     let nat = 2 * segments

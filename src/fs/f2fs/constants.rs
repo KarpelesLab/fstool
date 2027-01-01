@@ -52,6 +52,10 @@ pub const NAT_ENTRY_SIZE: usize = 9;
 /// NAT entries per NAT page: floor(4096 / 9) = 455.
 pub const NAT_ENTRY_PER_BLOCK: usize = F2FS_BLKSIZE / NAT_ENTRY_SIZE;
 
+/// Segment information entry: type and block count, validity map and mtime.
+pub const SIT_ENTRY_SIZE: usize = 2 + 64 + 8;
+pub const SIT_ENTRIES_PER_BLOCK: usize = F2FS_BLKSIZE / SIT_ENTRY_SIZE;
+
 /// Summary-block layout (`struct f2fs_summary_block`). 512 seven-byte
 /// `f2fs_summary` entries, then the journal, then a five-byte footer.
 pub const SUMMARY_SIZE: usize = 7;

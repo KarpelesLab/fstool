@@ -12,7 +12,7 @@
 //!    KiB pump buffer at any one time).
 //! 3. [`super::F2fs::flush`] rewrites the changed inodes / direct nodes,
 //!    rebuilds the NAT page(s) for the affected nids, and stamps a fresh
-//!    CP0 head + summary. Calling `flush` repeatedly is idempotent.
+//!    pair of checkpoint packs. Calling `flush` repeatedly is idempotent.
 //!
 //! ## Inline-data fast path
 //!
@@ -54,7 +54,7 @@ use super::constants::{
     F2FS_INLINE_DATA, F2FS_INLINE_DENTRY, F2FS_SLOT_LEN, NID_DIRECT_1, NID_DIRECT_2,
     NID_INDIRECT_1, NID_INDIRECT_2, NID_TRIPLE_INDIRECT, NIDS_PER_BLOCK, NIDS_PER_INODE,
     NR_DENTRY_IN_BLOCK, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG, S_IFSOCK,
-    SIZE_OF_DIR_ENTRY,
+    SIT_ENTRIES_PER_BLOCK, SIT_ENTRY_SIZE, SIZE_OF_DIR_ENTRY,
 };
 use super::dir::INLINE_DENTRY_NR;
 use super::format::Geometry;
@@ -1587,9 +1587,14 @@ impl Writer {
         // Only write the pages covering segments this writer has touched.
         let sit_stride = self.geom.segment_count_sit / 2 * bps;
         let mut valid_blocks = 0u64;
-        for (idx, entries) in segments.chunks(F2FS_BLKSIZE / 74).enumerate() {
+        for (idx, entries) in segments.chunks(SIT_ENTRIES_PER_BLOCK).enumerate() {
             let mut page = [0u8; F2FS_BLKSIZE];
-            for (record, seg) in page.chunks_exact_mut(74).zip(entries) {
+            for (record, seg) in page
+                .as_chunks_mut::<SIT_ENTRY_SIZE>()
+                .0
+                .iter_mut()
+                .zip(entries)
+            {
                 record[..2].copy_from_slice(&((seg.kind << 10) | seg.count).to_le_bytes());
                 record[2..66].copy_from_slice(&seg.valid);
                 valid_blocks += u64::from(seg.count);
@@ -1645,8 +1650,8 @@ impl Writer {
         let valid_node_count =
             (self.inodes.len() + self.direct_nodes.len() + self.indirect_nodes.len()) as u32;
         let valid_inode_count = self.inodes.len() as u32;
-        // Free segments: every main segment that isn't a curseg "home"
-        // AND isn't a spillover segment we've used.
+        // Every current segment is reserved, even if empty. Other segments
+        // count as occupied only while they contain live blocks.
         let cursegs: [u32; 6] = [
             cur_data_segno[0],
             cur_data_segno[1],
