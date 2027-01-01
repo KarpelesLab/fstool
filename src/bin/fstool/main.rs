@@ -398,10 +398,14 @@ enum Command {
         progress: bool,
     },
     /// Stage and verify a copy of an existing image with new and changed files.
-    /// Retain destination-only entries. Requires space for a full copy.
+    /// Keep extra entries by default. Requires space for a full copy.
     Sync {
         source: String,
         destination: String,
+        /// Remove destination-only regular files and directories, including
+        /// their contents. Preview with --dry-run before applying.
+        #[arg(long)]
+        delete: bool,
         #[arg(long, short = 'n')]
         dry_run: bool,
         #[arg(long)]
@@ -1397,10 +1401,19 @@ fn run(cli: Cli, status: &mut ExitCode) -> fstool::Result<()> {
             destination,
             json,
             progress,
-        } => tree_compare(&source, &destination, password, false, json, progress),
+        } => tree_compare(
+            &source,
+            &destination,
+            password,
+            false,
+            false,
+            json,
+            progress,
+        ),
         Command::Sync {
             source,
             destination,
+            delete,
             dry_run,
             json,
             progress,
@@ -1411,7 +1424,15 @@ fn run(cli: Cli, status: &mut ExitCode) -> fstool::Result<()> {
                         .into(),
                 ));
             }
-            tree_compare(&source, &destination, password, !dry_run, json, progress)
+            tree_compare(
+                &source,
+                &destination,
+                password,
+                !dry_run,
+                delete,
+                json,
+                progress,
+            )
         }
         Command::Cat {
             image,
@@ -3977,6 +3998,7 @@ fn tree_compare(
     destination: &str,
     password: Option<String>,
     apply: bool,
+    delete: bool,
     json: bool,
     progress: bool,
 ) -> fstool::Result<()> {
@@ -3984,7 +4006,9 @@ fn tree_compare(
     let b = fstool::inspect::Target::parse(destination).with_password(password);
     let mut cb = tree_progress(progress);
     let changes = if apply {
-        fstool::tree::sync(&a, &b, &mut cb)?
+        let mut options = fstool::tree::SyncOptions::default();
+        options.delete = delete;
+        fstool::tree::sync_with_options(&a, &b, &options, &mut cb)?
     } else {
         fstool::tree::diff(&a, &b, &mut cb)?
     };
@@ -3992,11 +4016,12 @@ fn tree_compare(
         print_json(&changes)?;
     } else {
         for change in changes {
-            println!(
-                "{:?}\t{}",
-                change.difference,
-                safety::sanitize_name(&change.path)
-            );
+            let name = safety::sanitize_name(&change.path);
+            if delete && change.difference == fstool::tree::Difference::DestinationOnly {
+                println!("Delete\t{name}");
+            } else {
+                println!("{:?}\t{name}", change.difference);
+            }
         }
     }
     Ok(())

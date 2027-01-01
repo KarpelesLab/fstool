@@ -155,7 +155,7 @@ through xattrs under `user.ntfs.*` and `system.ntfs_security`.
 | `ls`          | List a directory inside an image; `-R` walks subdirectories recursively. [`--json` emits structured entries](docs/tree.md). |
 | `extract` | Copy regular files and directories from an image to a new host directory. |
 | `diff` | [Compare two image trees](docs/tree.md) by path, type, file contents and symlink targets. Use `--json` in scripts. |
-| `sync` | Apply file and directory changes to a staged copy of an offline image. Keep destination-only entries. Preview with `--dry-run`. |
+| `sync` | Apply file and directory changes to a staged copy of an offline image. Keep extra entries by default. Preview removals with [`--delete --dry-run`](docs/tree.md#remove-extra-files). |
 | `cat`         | Stream a file's bytes out of an image to stdout. `--rsrc` streams the resource fork (HFS / HFS+). |
 | `resources`   | Inventory an HFS / HFS+ file's resource fork (ResEdit-style: `vers`/`ICN#`/`DITL`/… with decoded summaries); `--extract TYPE:ID` dumps one resource. |
 | `add`         | Copy a host file / tree into an existing image (any mutable FS). An ext autogrow image grows to fit; an ext4 image without a journal of its own is protected by a temporary `IMAGE.journal` while fstool writes (`--no-journal` to skip); an ext image a crashed write session left attached to its journal file is recovered first. |

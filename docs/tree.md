@@ -37,7 +37,7 @@ trees matched. All paths use volume-relative names.
 | --- | --- |
 | `source_only` | Create a missing directory or regular file |
 | `content` | Replace regular file contents |
-| `destination_only` | Keep the entry |
+| `destination_only` | Keep the entry by default. Remove it with `--delete`. |
 | `type` | Stop and leave the original destination unchanged |
 
 `sync` applies regular file and directory changes from the first image
@@ -48,6 +48,31 @@ differences without guaranteeing they can be applied. Symlinks are never
 followed in the tree walk. Keep all inputs offline and stable. Never sync
 into a backing image used by other disks.
 
+### Remove extra files
+
+To mirror regular files and directories, review the proposed deletions first.
+
+```sh
+fstool sync source.img:1 destination.img:1 --delete --dry-run
+fstool sync source.img:1 destination.img:1 --delete
+```
+
+**An empty source can empty the selected destination volume.** Check the
+partition numbers. The text preview marks each extra path with `Delete`.
+In JSON, `destination_only` identifies the same paths. The preview lists
+differences even if a later operation may fail.
+
+With `--delete`, fstool removes extra entries from the staged copy before
+adding files, so it can reuse their space. Children are removed before
+their parent directories. Extra symlinks, special files, detected hard links
+and ambiguous removal paths stop the operation. Publication requires an
+empty final diff. Permissions, timestamps and link identity remain outside
+the comparison. In Rust, set `delete` on a default `tree::SyncOptions` and
+call `tree::sync_with_options(&src, &dst, &options, &mut progress)`. The
+progress callback receives a `delete` event before each removal.
+
+### Staging and verification
+
 The destination must be an existing, writable, regular image file.
 Allow space for a second copy of the whole image, even for a single
 partition. On sparse host filesystems the staged copy can take much less
@@ -56,8 +81,8 @@ unallocated. Staging progress counts logical bytes, including skipped regions.
 Settle external journals first. fstool locks the destination,
 copies it to a sibling, applies changes to the copy and reopens it. Before
 renaming the copy over the destination, fstool checks that source files
-match, destination-only paths and types survive, and no external journal
-has appeared. Ambiguous names on the destination can block the operation. A failure or cancellation
+match, any retained destination-only paths and types survive, and no external
+journal has appeared. Ambiguous names on the destination can block the operation. A failure or cancellation
 before publication leaves the original file in place. Existing hard links
 to the host image still name the old image and host metadata can change.
 No tree walk descends more than 256 levels. The directory index consumes

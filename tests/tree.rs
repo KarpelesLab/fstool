@@ -368,3 +368,117 @@ fn staging_keeps_sparse_space_and_unaligned_trailers() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn delete_is_opt_in_child_first_and_cancellable() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let src = floppy(&dir.path().join("a.img"), &[("/same", b"ok")])?;
+    let dst = floppy(
+        &dir.path().join("b.img"),
+        &[
+            ("/same", b"ok"),
+            ("/extra/", b""),
+            ("/extra/sub/", b""),
+            ("/extra/sub/a", b"a"),
+            ("/extra/sub/b", b"b"),
+            ("/extra.txt", b"C"),
+        ],
+    )?;
+    let plan = tree::diff(&src, &dst, &mut |_| true)?;
+    assert_eq!(plan.len(), 5);
+    tree::sync(&src, &dst, &mut |_| true)?;
+    assert_eq!(tree::diff(&src, &dst, &mut |_| true)?, plan);
+    let original = std::fs::read(&dst.path)?;
+    let mut options = tree::SyncOptions::default();
+    options.delete = true;
+    let mut seen = Vec::new();
+    let result = tree::sync_with_options(&src, &dst, &options, &mut |p| {
+        if p.operation == "delete" {
+            seen.push(p.path.to_owned());
+            return p.path != "/extra";
+        }
+        true
+    });
+    assert!(matches!(
+        result,
+        Err(Error::Cancelled {
+            operation: "delete"
+        })
+    ));
+    assert_eq!(seen.len(), 5);
+    assert!(std::fs::read(&dst.path)? == original);
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+    assert_eq!(
+        tree::sync_with_options(&src, &dst, &options, &mut |_| true)?,
+        plan
+    );
+    assert!(tree::diff(&src, &dst, &mut |_| true)?.is_empty());
+    Ok(())
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn delete_preview_and_apply() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    floppy(&dir.path().join("a.img"), &[("/added", b"new")])?;
+    let dst = floppy(&dir.path().join("b.img"), &[("/extra", b"old")])?;
+    let original = std::fs::read(&dst.path)?;
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_fstool"))
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let preview = run(&["sync", "a.img", "b.img", "--delete", "--dry-run"]);
+    assert!(preview.contains("Delete\t/extra"), "{preview}");
+    assert!(std::fs::read(&dst.path)? == original);
+    assert_eq!(run(&["sync", "a.img", "b.img", "--delete"]), preview);
+    assert_eq!(run(&["diff", "a.img", "b.img", "--json"]).trim(), "[]");
+    Ok(())
+}
+
+#[cfg(feature = "ext")]
+#[test]
+fn delete_refuses_extra_symlinks_and_hard_links_after_regular_files() -> Result<()> {
+    use fstool::fs::{Filesystem, ext::Ext};
+    let dir = tempfile::tempdir()?;
+    let src = floppy(&dir.path().join("empty.img"), &[])?;
+    let mut opts = tree::SyncOptions::default();
+    opts.delete = true;
+    for kind in ["symlink", "hardlink"] {
+        let dst = Target::parse(dir.path().join(kind).to_str().unwrap());
+        let mut img = Image::builder().ext4().create(&dst.path)?;
+        img.write("/z", b"ordinary")?;
+        img.write("/a", b"payload")?;
+        img.close()?;
+        fstool::inspect::with_target_device(&dst, |dev| {
+            let mut fs = Ext::open(dev)?;
+            if kind == "symlink" {
+                fs.create_symlink(dev, Path::new("/b"), Path::new("/a"), Default::default())?;
+            } else {
+                fs.hardlink(dev, Path::new("/a"), Path::new("/b"))?;
+            }
+            fs.flush(dev)
+        })?;
+        let original = std::fs::read(&dst.path)?;
+        let mut visited = Vec::new();
+        let result = tree::sync_with_options(&src, &dst, &opts, &mut |p| {
+            if p.operation == "delete" {
+                visited.push(p.path.to_owned());
+            }
+            true
+        });
+        assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+        assert_eq!(visited.first().unwrap(), "/z");
+        assert_eq!(visited.last().unwrap(), "/b");
+        assert!(std::fs::read(&dst.path)? == original);
+    }
+    Ok(())
+}

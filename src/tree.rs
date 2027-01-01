@@ -18,7 +18,7 @@ const CHUNK: usize = 128 * 1024;
 /// Progress at a cancellation point. Return false to cancel.
 #[derive(Debug, Clone, Copy)]
 pub struct Progress<'a> {
-    /// Current operation (scan, compare, stage, extract or sync).
+    /// Current operation (scan, compare, stage, extract, delete or sync).
     pub operation: &'static str,
     /// Absolute path within the volume. A staged image copy uses "/".
     pub path: &'a str,
@@ -41,6 +41,15 @@ fn tick(cb: &mut Observer<'_>, operation: &'static str, path: &str, bytes: u64) 
     }
 }
 
+/// Controls how [`sync_with_options`] handles extra files.
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct SyncOptions {
+    /// Remove destination-only regular files and directories from the staged
+    /// image. Refuse links, special files and ambiguous names. Defaults to false.
+    pub delete: bool,
+}
+
 /// A listing entry, using canonical absolute filesystem paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "json", derive(serde::Serialize))]
@@ -53,7 +62,7 @@ pub struct Entry {
 }
 
 /// A difference from the source to the destination. Destination-only entries
-/// are retained by sync.
+/// are retained by default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     feature = "json",
@@ -271,6 +280,38 @@ impl View<'_> {
         Ok(result)
     }
 
+    fn delete_extra(&mut self, changes: &[Change], cb: &mut Observer<'_>) -> Result<()> {
+        // Paths are sorted. Every child sorts after its parent, even when
+        // unrelated names with the same prefix occur between the two.
+        for change in changes.iter().rev().filter(|c| c.source.is_none()) {
+            let path = &change.path;
+            tick(cb, "delete", path, 0)?;
+            if !matches!(
+                change.destination,
+                Some(EntryKind::Regular | EntryKind::Dir)
+            ) || path.contains(['\\', '\u{fffd}'])
+            {
+                return Err(Error::Unsupported(format!(
+                    "cannot delete {path} during sync"
+                )));
+            }
+            let attrs = self
+                .fs
+                .as_filesystem_mut()
+                .getattr(self.dev, Path::new(path))?;
+            if Some(attrs.kind) != change.destination
+                || (attrs.kind == EntryKind::Regular && attrs.nlink > 1)
+            {
+                return Err(Error::Unsupported(format!(
+                    "refusing to delete changed or hard-linked entry {path}"
+                )));
+            }
+            self.fs.remove(self.dev, path)?;
+            self.fs.flush(self.dev)?;
+        }
+        Ok(())
+    }
+
     fn apply(
         &mut self,
         dst: &mut View<'_>,
@@ -423,6 +464,19 @@ fn stage(path: &Path, tmp: &Path, cb: &mut Observer<'_>) -> Result<()> {
 /// successful comparison, copying and sync. Destination-only paths remain.
 /// Keep paths stable. The destination must not be a live snapshot ancestor.
 pub fn sync(source: &Target, destination: &Target, cb: &mut Observer<'_>) -> Result<Vec<Change>> {
+    sync_with_options(source, destination, &SyncOptions::default(), cb)
+}
+
+/// Apply [`sync`] with an explicit policy for destination-only entries.
+/// Preview the paths with [`diff`]. With [`SyncOptions::delete`], a successful
+/// sync leaves no differences visible to [`diff`]. An empty source removes
+/// every eligible entry on the selected volume. Metadata is outside the comparison.
+pub fn sync_with_options(
+    source: &Target,
+    destination: &Target,
+    options: &SyncOptions,
+    cb: &mut Observer<'_>,
+) -> Result<Vec<Change>> {
     inspect::reject_compressed_for_mutation(destination)?;
     if !fs::symlink_metadata(&destination.path)?.is_file() {
         return Err(Error::Unsupported(
@@ -454,16 +508,21 @@ pub fn sync(source: &Target, destination: &Target, cb: &mut Observer<'_>) -> Res
                     ext.flush(dst.dev)?;
                 }
                 let changes = src.diff(&mut dst, cb, true)?;
+                if options.delete {
+                    // Free space before allocating replacements. Changes only
+                    // affect the staged image until verification succeeds.
+                    dst.delete_extra(&changes, cb)?;
+                }
                 src.apply(&mut dst, &changes, cb)?;
                 Ok(changes)
             })?;
             // Reopen the persisted image independently of the writer's
-            // caches. All destination-only names and kinds must survive too.
+            // caches. Only explicitly retained names and kinds may differ.
             let remaining = read_view(&staged, |dst| src.diff(dst, cb, false))?;
-            if remaining
+            let retained = changes
                 .iter()
-                .ne(changes.iter().filter(|change| change.source.is_none()))
-            {
+                .filter(|change| !options.delete && change.source.is_none());
+            if remaining.iter().ne(retained) {
                 return Err(Error::InvalidImage("sync verification failed".into()));
             }
             tick(cb, "sync", "/", 0)?;
