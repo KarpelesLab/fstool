@@ -340,9 +340,23 @@ impl MemImage {
     /// represent (a symlink into FAT, a device node into zip, …) is dropped
     /// with a `log::warn!` rather than failing the whole convert.
     ///
+    /// An unreadable source entry makes conversion fail with the affected
+    /// paths. For explicit partial recovery, see [`Self::convert_salvage`].
+    ///
     /// A target whose writer is not compiled into this build (its Cargo
     /// feature is off) fails with [`Error::Unsupported`] naming the feature.
     pub fn convert(&mut self, target: &str) -> Result<Vec<u8>> {
+        crate::repack::require_complete(|| self.convert_inner(target))
+    }
+
+    /// Convert as much of the source as possible. Return the finished
+    /// bytes and the paths skipped or zero-filled due to read failures.
+    /// Destination errors still abort the conversion.
+    pub fn convert_salvage(&mut self, target: &str) -> Result<(Vec<u8>, Vec<String>)> {
+        crate::repack::collect_unreadable(|| self.convert_inner(target))
+    }
+
+    fn convert_inner(&mut self, target: &str) -> Result<Vec<u8>> {
         let t = target.trim().to_ascii_lowercase();
 
         // tar / tar.<codec> — streaming archive, no pre-sized device.
@@ -1056,6 +1070,23 @@ mod tests {
     use super::*;
     #[cfg(feature = "ramfs")]
     use crate::repack::RepackSink;
+
+    #[cfg(feature = "archive")]
+    #[test]
+    fn incomplete_conversions_require_explicit_salvage() {
+        for data in [
+            &include_bytes!("fs/archive/testdata/zip_ppmd.zip")[..],
+            &include_bytes!("fs/archive/testdata/comp5.lzh")[..],
+        ] {
+            let mut img = MemImage::open(data.to_vec()).unwrap();
+            let err = img.convert("tar").unwrap_err().to_string();
+            let (bytes, skipped) = img.convert_salvage("tar").unwrap();
+            assert!(!skipped.is_empty());
+            assert!(err.contains(&skipped[0]), "{err}");
+            assert!(bytes.len() >= 1024);
+            assert!(crate::repack::take_unreadable().is_empty());
+        }
+    }
 
     /// Build a small in-memory tar archive to use as a conversion source,
     /// without depending on any external fixture.

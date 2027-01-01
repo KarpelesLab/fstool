@@ -843,3 +843,22 @@ fn recovered_files_survive_ext_create_and_repack() {
         assert_eq!(img.read("/lost+found/saved").unwrap(), b"recovered");
     }
 }
+
+#[test]
+#[cfg(all(feature = "archive", feature = "tar"))]
+fn salvage_is_opt_in_for_unreadable_archive_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let input = "src/fs/archive/testdata/zip_ppmd.zip";
+    let output = tmp.path().join("result.tar");
+    let path = output.to_str().unwrap();
+    std::fs::write(&output, b"old").unwrap();
+    let (ok, err) = run(&["repack", input, path]);
+    assert!(!ok && err.contains("/a.txt"), "{err}");
+    assert_eq!(std::fs::read(&output).unwrap(), b"old");
+    let (ok, err) = run(&["repack", input, path, "--salvage"]);
+    assert!(
+        ok && err.contains("/a.txt") && err.contains("partial recovery"),
+        "{err}"
+    );
+    assert!(std::fs::metadata(output).unwrap().len() >= 1024);
+}

@@ -229,12 +229,14 @@ pub fn build_with_compression(
         source_from_spec(src)?.check_destination(output)?;
     }
     crate::block::imageops::write_image(output, options, compression, |path| {
-        let target = BuildTarget { path, options };
-        match (&spec.filesystem, &spec.image) {
-            (Some(fs), None) => build_bare_fs(fs, target),
-            (None, Some(image)) => build_partitioned(image, &spec.partitions, target),
-            _ => unreachable!("Spec::validate ensures filesystem xor image"),
-        }
+        crate::repack::require_complete(|| {
+            let target = BuildTarget { path, options };
+            match (&spec.filesystem, &spec.image) {
+                (Some(fs), None) => build_bare_fs(fs, target),
+                (None, Some(image)) => build_partitioned(image, &spec.partitions, target),
+                _ => unreachable!("Spec::validate ensures filesystem xor image"),
+            }
+        })
     })
 }
 

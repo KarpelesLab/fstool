@@ -296,3 +296,21 @@ fn build_empty_ext2_from_spec() {
         String::from_utf8_lossy(&res.stdout)
     );
 }
+
+#[test]
+#[cfg(all(feature = "archive", feature = "ext"))]
+fn failed_source_read_preserves_existing_build_output() {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/fs/archive/testdata/zip_ppmd.zip");
+    let spec = fstool::spec::Spec::parse(&format!(
+        "[filesystem]\ntype = 'ext4'\nsource = '{}'\n",
+        source.display()
+    ))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("old.img");
+    std::fs::write(&output, b"old").unwrap();
+    let err = fstool::spec::build(&spec, &output).unwrap_err();
+    assert!(err.to_string().contains("/a.txt"), "{err}");
+    assert_eq!(std::fs::read(output).unwrap(), b"old");
+}

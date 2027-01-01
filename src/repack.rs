@@ -459,6 +459,39 @@ pub fn take_unreadable() -> Vec<String> {
     UNREADABLE.with(|set| std::mem::take(&mut *set.borrow_mut()).into_iter().collect())
 }
 
+/// Run a set of source walks as a single operation. Return the unique
+/// paths skipped or zero-filled by those walks, in sorted order. Nested
+/// operations and earlier calls to low-level walkers are kept separate.
+pub fn collect_unreadable<T>(op: impl FnOnce() -> Result<T>) -> Result<(T, Vec<String>)> {
+    struct Restore(std::collections::BTreeSet<String>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNREADABLE.with(|set| set.replace(std::mem::take(&mut self.0)));
+        }
+    }
+
+    let _restore = Restore(UNREADABLE.with(|set| set.take()));
+    let value = op()?;
+    Ok((value, take_unreadable()))
+}
+
+/// Like [`collect_unreadable`], but fail the operation if even one entry
+/// could not be read in full. Use inside an atomic output callback, before
+/// the destination is published.
+pub fn require_complete<T>(op: impl FnOnce() -> Result<T>) -> Result<T> {
+    let (value, paths) = collect_unreadable(op)?;
+    if paths.is_empty() {
+        Ok(value)
+    } else {
+        Err(crate::Error::InvalidImage(format!(
+            "{} source entr{} could not be read in full: {paths:?}",
+            paths.len(),
+            if paths.len() == 1 { "y" } else { "ies" }
+        )))
+    }
+}
+
 /// A file body that always delivers exactly `len` bytes, so one bad block
 /// cannot abort the whole repack or leave a sink with a half-written
 /// entry: once the source fails, or ends short, the rest reads as zeros
@@ -2960,6 +2993,26 @@ mod ticker_layout_tests {
 
 #[cfg(test)]
 mod salvage_tests {
+    #[test]
+    fn unreadable_scopes_are_independent_even_after_errors() {
+        let _ = take_unreadable();
+        super::unreadable("/outer", format_args!("test"), "skipping");
+        let (_, paths) = super::collect_unreadable(|| {
+            super::unreadable("/nested", format_args!("test"), "skipping");
+            super::require_complete(|| Ok(()))?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(paths, ["/nested"]);
+        let err = super::require_complete(|| {
+            super::unreadable("/missing", format_args!("test"), "skipping");
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("/missing"));
+        assert_eq!(take_unreadable(), ["/outer"]);
+    }
+
     use super::{SalvageReader, take_unreadable};
     use std::io::Read;
 

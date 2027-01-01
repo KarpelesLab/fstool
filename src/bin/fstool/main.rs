@@ -857,11 +857,8 @@ enum Command {
         relocate: bool,
     },
 
-    /// Repack an image into a fresh filesystem at a (possibly different)
-    /// size. Walks SRC's filesystem, stages each file into a host
-    /// tempdir, then formats DST from scratch. Use this when you need to
-    /// shrink an image — `convert` can only do byte copies, while
-    /// `repack` actually rewrites the filesystem.
+    /// Rebuild a filesystem or archive, optionally changing format or
+    /// shrinking the output. File data streams from source to destination.
     Repack {
         /// One or more sources followed by a destination. With one
         /// source, repacks normally. With two or more, the sources are
@@ -871,6 +868,10 @@ enum Command {
         /// expands them in source-then-destination order.
         #[arg(value_name = "PATH", num_args = 2.., required = true)]
         paths: Vec<String>,
+        /// Publish partial recovery even when the source has unreadable
+        /// entries. Warn about skipped paths and zero-filled file tails.
+        #[arg(long)]
+        salvage: bool,
         /// Destination size. Default: same as source's filesystem size.
         /// Mutually exclusive with `--shrink`.
         #[arg(long, value_name = "SIZE", conflicts_with = "shrink")]
@@ -1808,6 +1809,7 @@ fn run(cli: Cli) -> fstool::Result<()> {
         }
         Command::Repack {
             mut paths,
+            salvage,
             size,
             shrink,
             fs_type,
@@ -1838,29 +1840,34 @@ fn run(cli: Cli) -> fstool::Result<()> {
                 // it emits a refreshing status line in TTY mode and stays
                 // quiet for pipes/logs.
                 fstool::repack::enter(fstool::repack::Progress::auto());
-                let res = repack_cmd(RepackArgs {
-                    srcs: &srcs,
-                    dst: path,
-                    size_arg: size.as_deref(),
-                    shrink,
-                    fs_type_override: fs_type.as_deref(),
-                    block_size,
-                    options: &options,
-                    password: password.as_deref(),
-                    force,
-                    create_opts: &create_opts,
-                });
+                let copy = || {
+                    repack_cmd(RepackArgs {
+                        srcs: &srcs,
+                        dst: path,
+                        size_arg: size.as_deref(),
+                        shrink,
+                        fs_type_override: fs_type.as_deref(),
+                        block_size,
+                        options: &options,
+                        password: password.as_deref(),
+                        force,
+                        create_opts: &create_opts,
+                    })
+                };
+                let res = if salvage {
+                    fstool::repack::collect_unreadable(copy).map(|(_, paths)| {
+                        if !paths.is_empty() {
+                            eprintln!(
+                                "repack: partial recovery, {} unreadable source entries",
+                                paths.len()
+                            );
+                        }
+                    })
+                } else {
+                    fstool::repack::require_complete(copy)
+                };
                 fstool::repack::leave();
-                let unreadable = fstool::repack::take_unreadable();
-                res?;
-                if !unreadable.is_empty() {
-                    return Err(fstool::Error::InvalidImage(format!(
-                        "{} source entr{} could not be read in full (reported above)",
-                        unreadable.len(),
-                        if unreadable.len() == 1 { "y" } else { "ies" },
-                    )));
-                }
-                Ok(())
+                res
             })?;
             report_output(&dst, report);
             Ok(())

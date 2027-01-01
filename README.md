@@ -1344,6 +1344,13 @@ Reclamation does not securely erase data.
 fresh image. With `--fs-type` it changes filesystem on the fly; `--shrink`
 auto-sizes the output to the minimum that fits the content.
 
+By default, `repack`, TOML builds and `MemImage::convert` fail if the
+source walker skips an unreadable entry or has to zero-fill a file after a
+read error. For partial recovery, run `fstool repack damaged.img recovered.tar
+--salvage` and check stderr for affected paths. Rust callers can use
+`MemImage::convert_salvage` to receive the bytes and the list of paths.
+Destination write errors still fail the operation.
+
 The pipeline is **one generic walker feeding one of two sinks** — a
 streaming-tar sink (tar / `.tar.<codec>`) or a block-device `Filesystem`
 sink — with no per-`(source,dest)`-type special cases. So **any readable
