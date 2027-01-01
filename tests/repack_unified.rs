@@ -798,3 +798,48 @@ fn add_dir_tree_lands_under_destination() {
         .unwrap();
     assert_eq!(body, b"body{}");
 }
+
+#[cfg(feature = "ext")]
+#[test]
+fn recovered_files_survive_ext_create_and_repack() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("root/lost+found");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("saved"), b"recovered").unwrap();
+    for args in [
+        &[
+            "create",
+            "-t",
+            "ext4",
+            "root",
+            "--size",
+            "8MiB",
+            "-o",
+            "first.img",
+        ][..],
+        &["repack", "first.img", "next.img", "-t", "ext4"],
+    ] {
+        let out = Command::new(FSTOOL)
+            .current_dir(work.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    for file in ["first.img", "next.img"] {
+        let mut img = fstool::Image::open_read_only(work.path().join(file)).unwrap();
+        assert_eq!(
+            img.list("/")
+                .unwrap()
+                .iter()
+                .filter(|e| e.name == "lost+found")
+                .count(),
+            1
+        );
+        assert_eq!(img.read("/lost+found/saved").unwrap(), b"recovered");
+    }
+}

@@ -276,6 +276,8 @@ pub(super) fn verify_inner(
         seen: vec![0; map_bytes as usize],
         links: links::Links::default(),
         shared_attrs: std::collections::BTreeMap::new(),
+        names: Default::default(),
+        name_bytes: 0,
         budget: 0,
         tail,
     };
@@ -317,6 +319,9 @@ struct Walk<'a> {
     seen: Vec<u8>,
     links: links::Links,
     shared_attrs: std::collections::BTreeMap<u64, u32>,
+    // A directory can span many blocks (or two inline regions).
+    names: std::collections::BTreeSet<Box<[u8]>>,
+    name_bytes: u64,
     budget: u64,
     tail: Option<&'a mut Tail>,
 }
@@ -584,6 +589,8 @@ impl Walk<'_> {
                         );
                     }
                 }
+                self.names.clear();
+                self.budget += std::mem::take(&mut self.name_bytes);
                 let kind = item.mode & k::S_IFMT;
                 self.links.inode(ino, item.links_count, kind == k::S_IFDIR);
                 let inline = self.attributes(ino, &item, slot)?;
@@ -979,6 +986,27 @@ impl Walk<'_> {
                 } else {
                     ino != k::INO_ROOT_DIR || entry.inode == ino
                 };
+            } else {
+                // Include tree-node and allocation overhead in the same
+                // working-memory limit as the inode and link tables.
+                let bytes = 64 + entry.name.len() as u64;
+                if self.budget < bytes {
+                    self.c.report.truncate(Truncation::Memory);
+                    return;
+                }
+                if self.names.insert(entry.name.into()) {
+                    self.budget -= bytes;
+                    self.name_bytes += bytes;
+                } else {
+                    self.c.error(
+                        Code::RecordInvalid,
+                        loc.clone(),
+                        format!(
+                            "duplicate directory entry {:?}",
+                            String::from_utf8_lossy(entry.name)
+                        ),
+                    );
+                }
             }
             self.links.entry(ino, entry.inode, entry.name);
         }

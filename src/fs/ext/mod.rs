@@ -511,6 +511,9 @@ pub struct Ext {
     /// directory by every path that frees space in, rewrites, or releases
     /// its existing blocks; see [`Self::forget_dir_fill`].
     dir_fill_hints: std::collections::HashMap<u32, DirFillHint>,
+    /// Complete name index for the current destination directory. A bulk
+    /// import checks each new name without rescanning earlier siblings.
+    insert_index: Option<dirscan::InsertIndex>,
     /// Everything besides a group's own state that its encoded descriptor
     /// depends on (checksum seed, UUID, checksum flavour), as of the last
     /// flush. If any of it changed since — `sb` is a public field — every
@@ -795,6 +798,7 @@ impl Ext {
             inode_tails: std::collections::HashMap::new(),
             data_block_idx: std::collections::HashMap::new(),
             dir_fill_hints: std::collections::HashMap::new(),
+            insert_index: None,
             gdt_ctx: None,
             alloc_group_hint: 0,
             dir_block_set: std::collections::HashSet::new(),
@@ -1717,6 +1721,13 @@ impl Ext {
     /// Forget the [`DirFillHint`] of directory `dir_ino`: called before
     /// anything frees room in, rewrites or releases its existing blocks.
     fn forget_dir_fill(&mut self, dir_ino: u32) {
+        if self
+            .insert_index
+            .as_ref()
+            .is_some_and(|idx| idx.ino == dir_ino)
+        {
+            self.insert_index = None;
+        }
         if !self.dir_fill_hints.is_empty() {
             self.dir_fill_hints.remove(&dir_ino);
         }
@@ -1735,7 +1746,13 @@ impl Ext {
     /// before it allocates or stages anything: a new inode that then got
     /// no entry would be written by the next flush, owned by nothing.
     fn check_parent_dir(&self, dev: &mut dyn BlockDevice, parent_ino: u32) -> Result<()> {
-        reject_inline_dir(&self.read_inode(dev, parent_ino)?, parent_ino)
+        let parent = self.read_inode(dev, parent_ino)?;
+        if parent.mode & constants::S_IFMT != constants::S_IFDIR {
+            return Err(crate::Error::InvalidArgument(format!(
+                "ext: inode {parent_ino} is not a directory"
+            )));
+        }
+        reject_inline_dir(&parent, parent_ino)
     }
 
     /// Refuse a new entry `name` that [`Self::add_entry_to_dir_block_for`]
@@ -1752,6 +1769,7 @@ impl Ext {
     ) -> Result<()> {
         self.ensure_inode_staged(dev, dir_inode)?;
         let dir = *self.staged_inode(dir_inode).unwrap();
+        self.check_new_name(dev, dir_inode, &dir, name)?;
         if dir.flags & constants::EXT4_INDEX_FL == 0 {
             return Ok(());
         }
@@ -1771,6 +1789,23 @@ impl Ext {
     }
 
     fn add_entry_to_dir_block_for(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        dir_inode: u32,
+        name: &[u8],
+        child_ino: u32,
+        file_type: u8,
+    ) -> Result<()> {
+        self.append_dir_entry(dev, dir_inode, name, child_ino, file_type)?;
+        if let Some(index) = &mut self.insert_index
+            && index.ino == dir_inode
+        {
+            index.record(name, child_ino);
+        }
+        Ok(())
+    }
+
+    fn append_dir_entry(
         &mut self,
         dev: &mut dyn BlockDevice,
         dir_inode: u32,
@@ -3710,6 +3745,7 @@ impl Ext {
         self.check_parent_dir(dev, parent_ino)?;
         let bs = self.layout.block_size;
         self.check_not_stale_after_replay()?;
+        self.check_dir_entry_fits(dev, parent_ino, name)?;
         self.commit_before_allocating(dev, self.blocks_to_allocate_for(1))?;
         let ino = self.alloc_inode()?;
         let blk = match self.alloc_data_block() {
@@ -4536,6 +4572,11 @@ impl Ext {
         // before the new entry is added, not at the removal after it.
         self.check_parent_dir(dev, old_parent_ino)?;
         self.check_parent_dir(dev, new_parent_ino)?;
+        if matches!(old_name, b"." | b"..") {
+            return Err(crate::Error::InvalidArgument(
+                "ext: cannot rename dot entries".into(),
+            ));
+        }
         // Look up the source (names only: no per-sibling inode reads).
         let target_ino = self
             .lookup_dir_entry(dev, old_parent_ino, old_name)?
@@ -4552,18 +4593,30 @@ impl Ext {
         // before either parent is changed.
         if is_dir && old_parent_ino != new_parent_ino {
             reject_inline_dir(&target_inode, target_ino)?;
+            // A directory cannot become its own ancestor. Check the new
+            // parent's chain before adding or removing any entries.
+            let mut ancestor = new_parent_ino;
+            let mut seen = std::collections::HashSet::new();
+            while ancestor != INO_ROOT_DIR {
+                if ancestor == target_ino {
+                    return Err(crate::Error::InvalidArgument(
+                        "ext: cannot move a directory into itself or a descendant".into(),
+                    ));
+                }
+                if !seen.insert(ancestor) {
+                    return Err(crate::Error::InvalidImage(
+                        "ext: cycle in parent directories".into(),
+                    ));
+                }
+                ancestor = self
+                    .lookup_dir_entry(dev, ancestor, b"..")?
+                    .ok_or_else(|| {
+                        crate::Error::InvalidImage("ext: missing parent directory entry".into())
+                    })?;
+            }
         }
 
-        // Ensure new_name doesn't already exist in new_parent_ino.
-        if self
-            .lookup_dir_entry(dev, new_parent_ino, new_name)?
-            .is_some()
-        {
-            return Err(crate::Error::InvalidArgument(format!(
-                "ext: rename target {:?} already exists in dir {new_parent_ino}",
-                String::from_utf8_lossy(new_name)
-            )));
-        }
+        self.check_dir_entry_fits(dev, new_parent_ino, new_name)?;
 
         let file_type = match target_inode.mode & constants::S_IFMT {
             constants::S_IFREG => constants::DENT_REG,
@@ -5164,7 +5217,16 @@ impl Ext {
                 ctime: 0,
             };
             if ft.is_dir() {
-                let child = self.add_dir_to(dev, parent_ino, name_bytes, fmeta)?;
+                let child = if parent_ino == INO_ROOT_DIR
+                    && name_bytes == b"lost+found"
+                    && let Some(ino) = self.lookup_dir_entry(dev, parent_ino, name_bytes)?
+                {
+                    self.check_parent_dir(dev, ino)?;
+                    self.chmod(dev, ino, fmeta.mode)?;
+                    ino
+                } else {
+                    self.add_dir_to(dev, parent_ino, name_bytes, fmeta)?
+                };
                 self.populate_from_host_dir(dev, child, &entry.path())?;
             } else if ft.is_file() {
                 let src_path = entry.path();
@@ -5279,7 +5341,13 @@ impl Ext {
             atime: mtime,
             ctime: mtime,
         };
-        let dev_ino = self.add_dir_to(dev, INO_ROOT_DIR, b"dev", dir_meta)?;
+        let dev_ino = match self.lookup_dir_entry(dev, INO_ROOT_DIR, b"dev")? {
+            Some(ino) => {
+                self.check_parent_dir(dev, ino)?;
+                ino
+            }
+            None => self.add_dir_to(dev, INO_ROOT_DIR, b"dev", dir_meta)?,
+        };
         for e in entries {
             let meta = FileMeta {
                 mode: e.mode,
@@ -5400,6 +5468,7 @@ impl Ext {
             inode_tails: std::collections::HashMap::new(),
             data_block_idx: std::collections::HashMap::new(),
             dir_fill_hints: std::collections::HashMap::new(),
+            insert_index: None,
             gdt_ctx: None,
             alloc_group_hint: 0,
             dir_block_set: std::collections::HashSet::new(),
@@ -5430,6 +5499,7 @@ impl Ext {
     pub(crate) fn reload_groups_from_disk(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
         // A replay may have rewritten directory blocks.
         self.dir_fill_hints.clear();
+        self.insert_index = None;
         self.invalidate_path_cache();
         // ... and inode-table blocks: the next flush writes every staged
         // inode back over them, as it always did.
@@ -5947,6 +6017,13 @@ impl Ext {
         dir_ino: u32,
         name: &[u8],
     ) -> Result<Option<u32>> {
+        if let Some(index) = &self.insert_index
+            && index.ino == dir_ino
+            && !index.full
+            && !matches!(name, b"." | b"..")
+        {
+            return Ok(index.names.get(name).copied());
+        }
         let inode = self.read_inode(dev, dir_ino)?;
         if inode.mode & constants::S_IFMT != constants::S_IFDIR {
             return Err(crate::Error::InvalidArgument(format!(
@@ -6936,6 +7013,11 @@ pub(crate) fn split_path(path: &std::path::Path) -> Result<(std::path::PathBuf, 
             )));
         }
     };
+    if matches!(name, "." | "..") {
+        return Err(crate::Error::InvalidArgument(
+            "ext: cannot modify dot entries".into(),
+        ));
+    }
     Ok((std::path::PathBuf::from(parent), name.to_string()))
 }
 

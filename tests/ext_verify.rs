@@ -344,3 +344,71 @@ fn two_kib_extent_tail_checksum_follows_the_last_possible_entry() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn duplicate_names_are_detected_across_directory_blocks() -> Result<()> {
+    let (mut dev, mut fs) = volume(FsKind::Ext2)?;
+    for n in 0..80 {
+        let name = format!("a-long-name-for-test-{n:02}");
+        fs.add_dir_to(&mut dev, 2, name.as_bytes(), FileMeta::with_mode(0o755))?;
+    }
+    fs.flush(&mut dev)?;
+    clean(&verify_volume(&mut dev, &VerifyOpts::default())?);
+    let root = fs.read_inode(&mut dev, 2)?;
+    let last = fs.file_block(&mut dev, &root, (root.size - 1) / 1024)?;
+    assert_ne!(last, fs.file_block(&mut dev, &root, 0)?);
+    let start = last as usize * 1024;
+    let name = b"a-long-name-for-test-79";
+    let pos = dev.as_slice()[start..start + 1024]
+        .windows(name.len())
+        .position(|w| w == name)
+        .unwrap();
+    dev.write_at((start + pos) as u64, b"a-long-name-for-test-00")?;
+    let report = verify_volume(&mut dev, &VerifyOpts::default())?;
+    assert!(
+        report.errors().any(|d| d.code == DiagCode::RecordInvalid
+            && d.message.contains("duplicate directory entry")),
+        "{report:#?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_inserts_and_moves_leave_ext_trees_clean() -> Result<()> {
+    for kind in [FsKind::Ext2, FsKind::Ext3, FsKind::Ext4] {
+        let (mut dev, mut fs) = volume(kind)?;
+        let dir = fs.path_to_inode(&mut dev, "/dir")?;
+        let file = fs.path_to_inode(&mut dev, "/dir/file")?;
+        let meta = FileMeta::with_mode(0o755);
+        let child = fs.add_dir_to(&mut dev, dir, b"dir", meta)?;
+        fs.add_dir_to(&mut dev, dir, b"raw\xff", meta)?;
+        for name in [
+            &b""[..],
+            b".",
+            b"..",
+            b"a/b",
+            b"a\0b",
+            b"file",
+            b"dir",
+            b"raw\xff",
+            &[42; 256],
+        ] {
+            assert!(fs.add_dir_to(&mut dev, dir, name, meta).is_err());
+            assert!(
+                fs.add_file_to_streaming(&mut dev, dir, name, &mut &b"x"[..], 1, meta)
+                    .is_err()
+            );
+        }
+        assert!(fs.add_dir_to(&mut dev, file, b"bad", meta).is_err());
+        assert!(fs.rename(&mut dev, 2, b"dir", child, b"moved").is_err());
+        assert!(fs.rename(&mut dev, dir, b".", dir, b"moved").is_err());
+        assert!(fs.remove_path(&mut dev, "/dir/dir/.").is_err());
+        fs.rename(&mut dev, dir, b"dir", dir, b"moved")?;
+        fs.add_dir_to(&mut dev, dir, b"dir", meta)?;
+        fs.remove_path(&mut dev, "/dir/moved")?;
+        fs.add_dir_to(&mut dev, dir, b"moved", meta)?;
+        fs.flush(&mut dev)?;
+        clean(&verify_volume(&mut dev, &VerifyOpts::default())?);
+    }
+    Ok(())
+}

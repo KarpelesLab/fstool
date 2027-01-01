@@ -974,6 +974,18 @@ fn remember_inode(map: &mut std::collections::HashMap<String, u32>, path: &str, 
 
 impl RepackSink for FsSink<'_> {
     fn put_dir(&mut self, path: &str, meta: RepackMeta, xattrs: &[XattrPair]) -> Result<()> {
+        // An ext formatter normally creates this directory up front.
+        // Merge the incoming directory, including its metadata, only
+        // when it actually exists and is a directory.
+        if path == "/lost+found"
+            && self
+                .dst
+                .fs()
+                .getattr(self.dev, Path::new(path))
+                .is_ok_and(|a| a.kind == crate::fs::EntryKind::Dir)
+        {
+            return self.update_dir(path, meta, xattrs);
+        }
         self.dst
             .fs()
             .create_dir(self.dev, Path::new(path), meta.to_file_meta())?;
@@ -1444,12 +1456,8 @@ pub fn walk_anyfs(
                         if empty {
                             continue;
                         }
-                        if sink.put_dir(&child, meta, &xattrs).is_err() {
-                            sink.update_dir(&child, meta, &xattrs)?;
-                        }
-                    } else {
-                        sink.put_dir(&child, meta, &xattrs)?;
                     }
+                    sink.put_dir(&child, meta, &xattrs)?;
                     stack.push((child, depth + 1, ino));
                 }
                 EntryKind::Regular => {
@@ -1845,12 +1853,8 @@ pub fn walk_filesystem(
                         if empty {
                             continue;
                         }
-                        if sink.put_dir(&child, meta, &xattrs).is_err() {
-                            sink.update_dir(&child, meta, &xattrs)?;
-                        }
-                    } else {
-                        sink.put_dir(&child, meta, &xattrs)?;
                     }
+                    sink.put_dir(&child, meta, &xattrs)?;
                     stack.push((child, depth + 1));
                 }
                 EntryKind::Regular => {

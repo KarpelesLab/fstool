@@ -20,7 +20,95 @@ pub(crate) struct InodeBlockCache {
     buf: Vec<u8>,
 }
 
+/// A directory being populated. Keep the raw names so that case,
+/// non-UTF-8 bytes and collisions have exactly the on-disk semantics.
+#[derive(Debug, Default)]
+pub(super) struct InsertIndex {
+    pub ino: u32,
+    pub full: bool,
+    pub names: std::collections::HashMap<Box<[u8]>, u32>,
+}
+
+impl InsertIndex {
+    // Bound the memory used for one very large directory. Fall back to
+    // normal lookups if the complete directory won't fit.
+    const MAX: usize = 256 * 1024;
+
+    pub fn record(&mut self, name: &[u8], ino: u32) -> bool {
+        if self.full {
+            return false;
+        }
+        if self.names.len() >= Self::MAX {
+            self.full = true;
+            self.names = Default::default();
+            return false;
+        }
+        self.names.entry(name.into()).or_insert(ino);
+        true
+    }
+}
+
 impl Ext {
+    pub(super) fn check_new_name(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        ino: u32,
+        dir: &Inode,
+        name: &[u8],
+    ) -> Result<()> {
+        if name.is_empty()
+            || name.len() > 255
+            || matches!(name, b"." | b"..")
+            || name.contains(&0)
+            || name.contains(&b'/')
+        {
+            return Err(crate::Error::InvalidArgument(
+                "ext: invalid entry name".into(),
+            ));
+        }
+        if self.insert_index.as_ref().is_none_or(|idx| idx.ino != ino) {
+            let mut index = InsertIndex {
+                ino,
+                ..Default::default()
+            };
+            let blocks = dir
+                .size
+                .div_ceil(self.layout.block_size)
+                .min(self.sb.blocks_count);
+            let typed = self.has_filetype();
+            let inodes = self.sb.inodes_count;
+            self.for_each_dir_block(dev, dir, blocks, |_, _, mut data| {
+                // Decode the entire block. Checksum tails and dx nodes
+                // look like free records and are skipped.
+                while !data.is_empty() {
+                    let Some(entry) = super::dir::decode_entry(data, typed) else {
+                        return Err(crate::Error::InvalidImage(format!(
+                            "ext: invalid entry in directory inode {ino}"
+                        )));
+                    };
+                    if entry.inode > inodes {
+                        return Err(crate::Error::InvalidImage(format!(
+                            "ext: entry in directory {ino} references inode {} beyond inode count {inodes}", entry.inode
+                        )));
+                    }
+                    if entry.inode != 0 && !index.record(entry.name, entry.inode) {
+                        return Ok(false);
+                    }
+                    data = &data[entry.rec_len..];
+                }
+                Ok(true)
+            })?;
+            self.insert_index = Some(index);
+        }
+        if self.lookup_dir_entry(dev, ino, name)?.is_some() {
+            return Err(crate::Error::InvalidArgument(format!(
+                "ext: entry {:?} already exists in directory {ino}",
+                String::from_utf8_lossy(name)
+            )));
+        }
+        Ok(())
+    }
+
     /// Call `f(dev, logical, bytes)` for every mapped block of directory
     /// `inode` among logical blocks `0..n_blocks`, in order; holes are
     /// skipped. Stops early when `f` returns `Ok(false)`.
