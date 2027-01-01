@@ -72,7 +72,13 @@ fn send(device: &mut dyn BlockDevice, output: &mut impl Write) -> fstool::Result
 }
 ```
 
-The encoder reads its source twice with a 1 MiB buffer. The first pass
+For a fresh file or an in-memory cursor, use `android::encode_seekable`.
+It reads the disk once, writes the final CRC32 chunk, then fills in the
+header and restores the output position. Both `pack` and `convert` use
+this path. Consecutive skip blocks and matching fill blocks share one
+chunk even when they span multiple read buffers.
+
+The pipe-compatible `encode` reads its source twice with a 1 MiB buffer. The first pass
 calculates the chunk count and CRC32 needed for the header. The second
 writes the chunks, checks the count and checksum again, then writes a final
 CRC32 chunk. If `encode` fails, discard any bytes already written to the stream.

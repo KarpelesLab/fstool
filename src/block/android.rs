@@ -319,6 +319,63 @@ impl BlockDevice for AndroidSparse {
 /// between 4 and 1 MiB inclusive.
 pub fn encode(src: &mut dyn BlockDevice, dst: &mut impl Write, block_size: u32) -> Result<u64> {
     let size = src.total_size();
+    let blocks = block_count(size, block_size)?;
+    let pass = |_: u64| Ok(());
+    let (chunks, crc) = write_chunks(src, &mut io::sink(), size, block_size as usize, pass)?;
+    write_header(dst, block_size, blocks, chunks, crc)?;
+    if (chunks, crc) != write_chunks(src, dst, size, block_size as usize, pass)?
+        || src.total_size() != size
+    {
+        return Err(invalid("source changed while encoding"));
+    }
+    write_chunk(dst, CRC, 0, &crc.to_le_bytes())?;
+    Ok(size)
+}
+
+/// Encode in one pass, patching the chunk count and checksum in the header.
+/// Start at the current position of a seekable output and leave its cursor
+/// just after the image. Use a fresh or truncated destination without append
+/// mode. Discard the output on error. See [`encode`] for block size limits.
+///
+/// ```
+/// use fstool::block::{android, MemoryBackend};
+/// let mut disk = MemoryBackend::new(8192);
+/// let mut out = std::io::Cursor::new(Vec::new());
+/// android::encode_seekable(&mut disk, &mut out, 4096)?;
+/// assert_eq!(out.position(), out.get_ref().len() as u64);
+/// # Ok::<(), fstool::Error>(())
+/// ```
+pub fn encode_seekable(
+    src: &mut dyn BlockDevice,
+    dst: &mut (impl Write + Seek),
+    block_size: u32,
+) -> Result<u64> {
+    encode_once(src, dst, block_size, |_| Ok(()))
+}
+
+fn encode_once(
+    src: &mut dyn BlockDevice,
+    dst: &mut (impl Write + Seek),
+    block_size: u32,
+    progress: impl FnMut(u64) -> Result<()>,
+) -> Result<u64> {
+    let size = src.total_size();
+    let blocks = block_count(size, block_size)?;
+    let start = dst.stream_position()?;
+    dst.write_all(&[0; FILE_HEADER as usize])?;
+    let (chunks, crc) = write_chunks(src, dst, size, block_size as usize, progress)?;
+    if src.total_size() != size {
+        return Err(invalid("source size changed while encoding"));
+    }
+    write_chunk(dst, CRC, 0, &crc.to_le_bytes())?;
+    let end = dst.stream_position()?;
+    dst.seek(SeekFrom::Start(start))?;
+    write_header(dst, block_size, blocks, chunks, crc)?;
+    dst.seek(SeekFrom::Start(end))?;
+    Ok(size)
+}
+
+fn block_count(size: u64, block_size: u32) -> Result<u32> {
     if block_size == 0
         || !block_size.is_multiple_of(4)
         || block_size > imageops::COPY_CHUNK as u32
@@ -328,9 +385,17 @@ pub fn encode(src: &mut dyn BlockDevice, dst: &mut impl Write, block_size: u32) 
             "Android sparse: block size must be a multiple of 4 in 4..=1048576 and divide the source size".into()
         ));
     }
-    let blocks = u32::try_from(size / u64::from(block_size))
-        .map_err(|_| Error::InvalidArgument("Android sparse: more than u32::MAX blocks".into()))?;
-    let (chunks, crc) = write_chunks(src, &mut io::sink(), size, block_size as usize)?;
+    u32::try_from(size / u64::from(block_size))
+        .map_err(|_| Error::InvalidArgument("Android sparse: more than u32::MAX blocks".into()))
+}
+
+fn write_header(
+    dst: &mut impl Write,
+    block_size: u32,
+    blocks: u32,
+    chunks: u32,
+    crc: u32,
+) -> io::Result<()> {
     dst.write_all(&MAGIC.to_le_bytes())?;
     dst.write_all(&1u16.to_le_bytes())?;
     dst.write_all(&0u16.to_le_bytes())?;
@@ -340,13 +405,7 @@ pub fn encode(src: &mut dyn BlockDevice, dst: &mut impl Write, block_size: u32) 
     dst.write_all(&blocks.to_le_bytes())?;
     dst.write_all(&(chunks + 1).to_le_bytes())?;
     dst.write_all(&crc.to_le_bytes())?;
-    if (chunks, crc) != write_chunks(src, dst, size, block_size as usize)?
-        || src.total_size() != size
-    {
-        return Err(invalid("source changed while encoding"));
-    }
-    write_chunk(dst, CRC, 0, &crc.to_le_bytes())?;
-    Ok(size)
+    Ok(())
 }
 
 fn write_chunk(dst: &mut impl Write, kind: u16, blocks: u32, data: &[u8]) -> io::Result<()> {
@@ -364,23 +423,34 @@ fn write_chunks(
     dst: &mut impl Write,
     size: u64,
     bs: usize,
+    mut progress: impl FnMut(u64) -> Result<()>,
 ) -> Result<(u32, u32)> {
     let mut buf = vec![0; imageops::COPY_CHUNK / bs * bs];
     let mut pos = 0;
     let mut chunks = 0;
     let mut crc = 0;
+    // RAW payloads are bounded by the window. Keep a single pending
+    // FILL or SKIP so arbitrarily long runs take one chunk.
+    let mut pending: Option<([u8; 4], u32)> = None;
+    let flush = |pending: &mut Option<([u8; 4], u32)>, out: &mut _| -> Result<()> {
+        if let Some((word, count)) = pending.take() {
+            if word == [0; 4] {
+                write_chunk(out, SKIP, count, &[])?;
+            } else {
+                write_chunk(out, FILL, count, &word)?;
+            }
+        }
+        Ok(())
+    };
     while pos < size {
         let n = (size - pos).min(buf.len() as u64) as usize;
         src.read_at(pos, &mut buf[..n])?;
-        crc = crc32_append(crc, &buf[..n]);
         let mut blocks = buf[..n]
             .chunks_exact(bs)
             .map(|block| {
-                let words = block.as_chunks::<4>().0;
-                words[1..]
-                    .iter()
-                    .all(|v| *v == words[0])
-                    .then_some(words[0])
+                // Equality with the same slice shifted by one word checks
+                // all repetitions, including a single-word block.
+                (block[4..] == block[..bs - 4]).then(|| block[..4].try_into().unwrap())
             })
             .peekable();
         let mut start = 0;
@@ -389,20 +459,41 @@ fn write_chunks(
             while blocks.next_if_eq(&word).is_some() {
                 end += bs;
             }
+            let count = ((end - start) / bs) as u32;
+            if let Some(word) = word {
+                let repeats = ((end - start) / 4) as u64;
+                crc = if repeats >= 256 {
+                    crc_repeat(crc, word, repeats)
+                } else {
+                    crc32_append(crc, &buf[start..end])
+                };
+                if let Some((prior, blocks)) = &mut pending
+                    && word == *prior
+                {
+                    // The entire image fits in u32::MAX blocks.
+                    *blocks += count;
+                    start = end;
+                    continue;
+                }
+            } else {
+                crc = crc32_append(crc, &buf[start..end]);
+            }
+            flush(&mut pending, dst)?;
             chunks += 1;
             if chunks >= MAX_CHUNKS {
                 return Err(Error::Unsupported("Android sparse: too many chunks".into()));
             }
-            let count = ((end - start) / bs) as u32;
-            match word {
-                None => write_chunk(dst, RAW, count, &buf[start..end])?,
-                Some([0, 0, 0, 0]) => write_chunk(dst, SKIP, count, &[])?,
-                Some(word) => write_chunk(dst, FILL, count, &word)?,
+            if let Some(word) = word {
+                pending = Some((word, count));
+            } else {
+                write_chunk(dst, RAW, count, &buf[start..end])?;
             }
             start = end;
         }
         pos += n as u64;
+        progress(pos)?;
     }
+    flush(&mut pending, dst)?;
     Ok((chunks, crc))
 }
 
@@ -415,7 +506,7 @@ pub fn pack(src: &Path, dst: &Path, block_size: u32) -> Result<u64> {
 
 pub(super) fn write(src: &mut dyn BlockDevice, tmp: &Path, block_size: u32) -> Result<u64> {
     let mut out = BufWriter::new(File::options().write(true).open(tmp)?);
-    let size = encode(src, &mut out, block_size)?;
+    let size = encode_seekable(src, &mut out, block_size)?;
     out.flush()?;
     Ok(size)
 }
@@ -443,4 +534,47 @@ pub fn unpack(src: &Path, dst: &Path) -> Result<u64> {
         }
         Ok(image.len)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::{MemoryBackend, test_util::Counting};
+    use std::io::Cursor;
+
+    #[test]
+    fn seekable_writes_once_from_current_position_and_coalesces_runs() -> Result<()> {
+        // A non-power-of-two block size leaves a tail in the read buffer.
+        let mut input = vec![0; 3 * imageops::COPY_CHUNK];
+        input.extend([1, 2, 3, 4].repeat(3 * 200_000));
+        input.extend(0..12);
+        let size = input.len() as u64;
+        let checksum = crc32(&input);
+        let mut device = Counting::new(MemoryBackend::from_bytes(input));
+        let mut dst = Cursor::new(Vec::new());
+        dst.write_all(b"prefix")?;
+        assert_eq!(encode_seekable(&mut device, &mut dst, 12)?, size);
+        assert_eq!(device.read_bytes, size);
+        assert_eq!(dst.position(), dst.get_ref().len() as u64);
+        assert_eq!(&dst.get_ref()[..6], b"prefix");
+        let bytes = &dst.get_ref()[6..];
+        assert_eq!(&bytes[20..24], &4u32.to_le_bytes());
+        assert_eq!(&bytes[24..28], &checksum.to_le_bytes());
+        assert_eq!(bytes.len(), 28 + 12 + 16 + 24 + 16);
+        let mut pipe = Vec::new();
+        encode(&mut device, &mut pipe, 12)?;
+        assert_eq!(bytes, pipe);
+        Ok(())
+    }
+
+    #[test]
+    fn four_byte_blocks_and_empty_disks() -> Result<()> {
+        for data in [vec![], vec![0; 4], (0..128).collect::<Vec<u8>>()] {
+            let mut out = Cursor::new(Vec::new());
+            let mut device = MemoryBackend::from_bytes(data.clone());
+            encode_seekable(&mut device, &mut out, 4)?;
+            assert_eq!(&out.get_ref()[24..28], &crc32(&data).to_le_bytes());
+        }
+        Ok(())
+    }
 }
