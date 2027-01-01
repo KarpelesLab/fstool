@@ -66,6 +66,29 @@ impl<K: Ord + Clone, E> DirBatch<K, E> {
         }
     }
 
+    /// The oldest directory, when a new key would evict one. A writer
+    /// can flush this first so an error leaves the old batch reachable.
+    pub fn eviction_candidate(&self, key: &K) -> Option<&K> {
+        if self.map.len() >= self.capacity && !self.map.contains_key(key) {
+            self.order.front()
+        } else {
+            None
+        }
+    }
+
+    /// Install an entire batch after making space for it. Used to reserve
+    /// a key during preflight or put a failed flush back into the cache.
+    pub fn insert_batch(&mut self, key: K, entries: Vec<E>) {
+        debug_assert!(self.map.len() < self.capacity && !self.map.contains_key(&key));
+        self.order.push_back(key.clone());
+        self.map.insert(key, entries);
+    }
+
+    /// Iterate over batch keys in key order.
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
+        self.map.keys()
+    }
+
     /// Stage `entry` under directory `key`. If staging a *new* directory
     /// pushes the cache past its capacity, the oldest directory is
     /// evicted and returned as `(key, entries)` for the caller to

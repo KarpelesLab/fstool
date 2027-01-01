@@ -123,6 +123,14 @@ pub(super) fn bests_per_free(block_size: usize) -> usize {
 /// the data-block partition, the sorted hash index, per-block bests, and
 /// the leaf-vs-node decision. Pure — no allocation or byte emission.
 pub fn plan_layout(entries: &[(String, u64, u8)], dir_block_size: usize) -> Result<DirLayout> {
+    plan_owned_layout(entries.to_vec(), dir_block_size)
+}
+
+/// The writer can move the names directly into their final blocks.
+pub(super) fn plan_owned_layout(
+    entries: Vec<(String, u64, u8)>,
+    dir_block_size: usize,
+) -> Result<DirLayout> {
     // Does everything fit a single block-format block? That block holds the
     // header, the packed records, the inline leaf array (`count * 8`) and
     // the 8-byte block tail. If so the caller keeps using the cheaper
@@ -137,7 +145,7 @@ pub fn plan_layout(entries: &[(String, u64, u8)], dir_block_size: usize) -> Resu
     if V5_DATA_HDR_SIZE + records + count * 8 + 8 <= dir_block_size {
         return Ok(DirLayout {
             format: DirFormat::Block,
-            data_blocks: vec![entries.to_vec()],
+            data_blocks: vec![entries],
             bests: Vec::new(),
             leaf_ents: Vec::new(),
             leafn_counts: Vec::new(),
@@ -171,7 +179,7 @@ pub fn plan_layout(entries: &[(String, u64, u8)], dir_block_size: usize) -> Resu
         }
         let db = data_blocks.len();
         leaf_ents.push((dahashname(ent.0.as_bytes()), db_ptr_base(db, pos)));
-        cur.push(ent.clone());
+        cur.push(ent);
         pos += rec;
     }
     // Flush the final data block.

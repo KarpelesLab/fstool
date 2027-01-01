@@ -21,16 +21,14 @@
 //!   with space. [`Xfs::remove`] frees its inode back to the chunk
 //!   bitmap and zeroes the on-disk slot.
 //!
-//! - **Directories.** Every directory is initialised as block-format
-//!   (`encode_v5_block_dir`); growing past one directory block
-//!   returns `Error::Unsupported`. The root directory is always
-//!   block-format. (Promotion to leaf or node format is future work.)
+//! - **Directories.** Start in block format, then promote to leaf and
+//!   node format. The name index covers both staged and existing children.
 //!
 //! - **Symlinks.** ≤ 336 bytes → local (inline). 337 .. 4096 → remote,
 //!   one v5 XSLM-headered block. Longer is `Error::Unsupported`.
 //!
-//! - **Files.** Streamed through a 64 KiB scratch buffer; allocated as
-//!   one contiguous extent in whichever AG the round-robin picks.
+//! - **Files.** Streamed through a 64 KiB scratch buffer across one
+//!   or more extents. The last write includes zero padding.
 //!
 //! - **Xattrs.** [`Xfs::add_xattr`] / [`Xfs::remove_xattr`] /
 //!   [`Xfs::read_xattrs`] support both **shortform** (inline LOCAL
@@ -47,8 +45,7 @@
 //! - Journal — only the empty-unmount-record stub is written; the
 //!   kernel may emit a `dirty log` warning on first mount because we
 //!   don't stamp `h_crc` in the record header. Mounts still succeed.
-//! - Mixed-format directories (leaf, node, B+tree on the write side) —
-//!   only block-format is emitted.
+//! - Directory removal requires a block-format parent.
 //! - Hard links — every directory entry points at a freshly allocated
 //!   inode; calling `add_file` twice with the same target creates two
 //!   independent inodes.
@@ -480,10 +477,8 @@ pub struct WriteState {
     /// N children). Serialized once on eviction or at flush; path lookups
     /// read it as an in-memory overlay so staged children stay visible.
     dir_batch: DirBatch<u64, (String, u64, u8)>,
-    /// `dir_batch` indexed by name: parent inode → (name → first staged
-    /// child inode). Kept in step with every stage / take / drain so
-    /// [`Xfs::pending_child_ino`] is a hash probe rather than a scan of
-    /// a batch that can hold thousands of entries.
+    /// Name index for each directory currently being edited. Includes
+    /// existing children and staged additions and expires with the batch.
     pending_names: std::collections::HashMap<u64, std::collections::HashMap<String, u64>>,
 }
 
@@ -990,12 +985,13 @@ impl Xfs {
         let chunk_blocks = XFS_INODES_PER_CHUNK / (XFS_INOPBLOCK as u32);
         let (ag, agblk) = self.alloc_blocks_in_any_ag_aligned(chunk_blocks, INODE_CHUNK_ALIGN)?;
         let startino_ag = agblk * (XFS_INOPBLOCK as u32);
-        // All 64 slots free; `alloc` takes slot 0. (A previous `!1` here
-        // reserved slot 0 as *used* but it was never written, leaving a
-        // zeroed inode the inode B-tree claimed was allocated — xfs_repair
-        // flagged "bad magic, would clear".) Free slots stay zeroed, which
-        // xfs_repair accepts as the free-inode pattern (matching the
-        // formatter's zeroed root chunk).
+        // Publish this chunk after writing every CRC-stamped free inode.
+        if let Err(err) = self.init_inode_chunk(dev, ag, startino_ag) {
+            self.ws_mut()?.ags[ag as usize]
+                .freed_extents
+                .push((agblk, chunk_blocks));
+            return Err(err);
+        }
         let mut chunk = InodeChunk {
             startino_ag,
             ir_free: !0u64,
@@ -1009,12 +1005,6 @@ impl Xfs {
             ws.inodes_free += 63;
             ws.next_inode_ag = (ag + 1) % (ws.ags.len() as u32);
         }
-        // Initialise all 64 inode slots with valid (free, mode-0) v3 inodes:
-        // XFS v5 verifies the magic + CRC of every inode in a chunk's
-        // cluster, so leaving free slots zeroed makes xfs_repair report
-        // "bad magic / CRC error". The caller overwrites slot 0 with the
-        // real inode; later allocations overwrite the others.
-        self.init_inode_chunk(dev, ag, startino_ag)?;
         Ok(((ag as u64) << (inopblog + agblklog)) | (rel as u64))
     }
 
@@ -1228,39 +1218,64 @@ impl Xfs {
         }))
     }
 
-    /// Read the parent-directory inode, append a new directory entry,
-    /// re-encode the v5 block-format directory, and write it back. The
-    /// caller has already allocated `child_ino`. Returns the updated
-    /// parent's directory size in bytes.
-    /// Stage a directory entry for `parent_ino` instead of rewriting the
-    /// parent's dir block + inode immediately. The batch is serialized
-    /// once — on eviction when a new directory enters a full cache, or at
-    /// flush — and [`resolve_path`](super::Xfs::resolve_path) reads it as
-    /// an overlay so staged children remain visible to path lookups.
-    fn append_dir_entry(
+    /// Validate before allocating. Read the on-disk directory once per
+    /// batch so duplicate detection remains linear over a large import.
+    fn prepare_child(
         &mut self,
         dev: &mut dyn BlockDevice,
+        parent_ino: u64,
+        name: &str,
+    ) -> Result<()> {
+        if matches!(name, "" | "." | "..") || name.len() > 255 || name.contains(['/', '\0']) {
+            return Err(crate::Error::InvalidArgument(format!(
+                "xfs: invalid directory entry name {name:?}"
+            )));
+        }
+        self.ensure_write_state(dev)?;
+        if !self.ws_mut()?.pending_names.contains_key(&parent_ino) {
+            let (buf, core) = self.read_inode(dev, parent_ino)?;
+            if !core.is_dir() {
+                return Err(crate::Error::InvalidArgument(format!(
+                    "xfs: parent inode {parent_ino} is not a directory"
+                )));
+            }
+            let names = self
+                .read_dir_entries(dev, &buf, &core)?
+                .into_iter()
+                .map(|e| (e.name, e.inumber))
+                .collect();
+            if let Some(&oldest) = self.ws_mut()?.dir_batch.eviction_candidate(&parent_ino) {
+                self.flush_one_dir_batch(dev, oldest)?;
+            }
+            let ws = self.ws_mut()?;
+            ws.dir_batch.insert_batch(parent_ino, Vec::new());
+            ws.pending_names.insert(parent_ino, names);
+        }
+        if self.pending_child_ino(parent_ino, name).is_some() {
+            return Err(crate::Error::InvalidArgument(format!(
+                "xfs: entry {name:?} already exists under inode {parent_ino}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Stage in the directory reserved by prepare_child. No I/O remains.
+    fn append_dir_entry(
+        &mut self,
         parent_ino: u64,
         name: &str,
         child_ino: u64,
         ftype: u8,
     ) -> Result<()> {
-        self.ensure_write_state(dev)?;
         let ws = self.ws_mut()?;
-        let victim = ws
+        let evicted = ws
             .dir_batch
             .stage(parent_ino, (name.to_string(), child_ino, ftype));
-        if let Some((victim_ino, _)) = &victim {
-            ws.pending_names.remove(victim_ino);
-        }
+        debug_assert!(evicted.is_none());
         ws.pending_names
             .entry(parent_ino)
             .or_default()
-            .entry(name.to_string())
-            .or_insert(child_ino);
-        if let Some((victim_ino, entries)) = victim {
-            self.serialize_dir(dev, victim_ino, &entries)?;
-        }
+            .insert(name.to_string(), child_ino);
         Ok(())
     }
 
@@ -1292,24 +1307,19 @@ impl Xfs {
         let existing_extents = self.read_extent_list(dev, &parent_buf, &parent_core)?;
         let existing = self.read_dir_entries(dev, &parent_buf, &parent_core)?;
         let mut parent_parent = parent_ino;
-        let mut merged: Vec<(String, u64, u8)> = Vec::with_capacity(existing.len() + staged.len());
+        let mut all = Vec::with_capacity(existing.len() + staged.len());
+        all.push((".".to_string(), parent_ino, XFS_DIR3_FT_DIR));
+        all.push(("..".to_string(), parent_parent, XFS_DIR3_FT_DIR));
         for e in existing {
             match e.name.as_str() {
                 "." => {}
                 ".." => parent_parent = e.inumber,
-                _ => merged.push((e.name, e.inumber, e.ftype)),
+                _ => all.push((e.name, e.inumber, e.ftype)),
             }
         }
-        merged.extend(staged.iter().cloned());
-
-        // Full record list including the synthetic "." / ".." at the front
-        // (data block 0 carries them).
-        let mut all: Vec<(String, u64, u8)> = Vec::with_capacity(merged.len() + 2);
-        all.push((".".to_string(), parent_ino, XFS_DIR3_FT_DIR));
-        all.push(("..".to_string(), parent_parent, XFS_DIR3_FT_DIR));
-        all.extend(merged.iter().cloned());
-
-        let plan = super::dir_build::plan_layout(&all, dir_block_size)?;
+        all[1].1 = parent_parent;
+        all.extend(staged.iter().cloned());
+        let plan = super::dir_build::plan_owned_layout(all, dir_block_size)?;
 
         let new_subdirs = staged
             .iter()
@@ -1333,11 +1343,15 @@ impl Xfs {
                 dir_block_size,
                 parent_ino,
                 parent_parent,
-                &merged,
+                &plan.data_blocks[0][2..],
                 &uuid,
                 phys_byte / 512,
             )?;
             dev.write_at(phys_byte, &new_block)?;
+            if new_subdirs == 0 {
+                // The single-block layout and link count are unchanged.
+                return Ok(());
+            }
             self.rebuild_dir_inode(
                 dev,
                 parent_ino,
@@ -1355,46 +1369,41 @@ impl Xfs {
             return Ok(());
         }
 
-        // ---- Leaf / node format: lay the directory out fresh in
-        // contiguous runs (data | leaf-space | free-space). Free the old
-        // blocks first so repeated promotions don't leak. ----
-        for ext in &existing_extents {
-            self.free_blocks_fsb(ext.startblock, ext.blockcount)?;
-        }
-
+        // Keep old runs live until the new data and index are complete.
+        // A failed allocation or write leaves the old directory readable.
         let n_data = plan.n_data();
         let n_leaf = plan.n_leafspace();
         let n_free = plan.free_blocks_for(dir_block_size);
-        let data_fsb = self.alloc_blocks_fsb(n_data as u32)?;
-        let leaf_fsb = self.alloc_blocks_fsb(n_leaf as u32)?;
-        let free_fsb = if n_free > 0 {
-            self.alloc_blocks_fsb(n_free as u32)?
-        } else {
-            0
-        };
         let leaf_db0 = super::dir_build::leaf_firstdb(dir_block_size);
         let free_db0 = super::dir_build::free_firstdb(dir_block_size);
-
-        // Data blocks at logical 0..n_data.
-        for (i, ents) in plan.data_blocks.iter().enumerate() {
-            let phys = data_fsb + i as u64;
-            let byte = self.fsb_to_byte(phys);
-            let block = super::dir_build::build_data_block(
-                ents,
-                dir_block_size,
-                parent_ino,
-                &uuid,
-                byte / 512,
-            )?;
-            dev.write_at(byte, &block)?;
+        let mut extents = Vec::with_capacity(3);
+        for (offset, blocks) in [(0, n_data), (leaf_db0, n_leaf), (free_db0, n_free)] {
+            if blocks == 0 {
+                continue;
+            }
+            let startblock = match self.alloc_blocks_fsb(blocks as u32) {
+                Ok(block) => block,
+                Err(err) => {
+                    self.free_extent_list(&extents);
+                    return Err(err);
+                }
+            };
+            extents.push(Extent {
+                offset,
+                startblock,
+                blockcount: blocks as u32,
+                unwritten: false,
+            });
         }
-
-        match plan.format {
-            super::dir_build::DirFormat::Leaf => {
-                let byte = self.fsb_to_byte(leaf_fsb);
-                let block = super::dir_build::build_leaf1_block(
-                    &plan.leaf_ents,
-                    &plan.bests,
+        let data_fsb = extents[0].startblock;
+        let leaf_fsb = extents[1].startblock;
+        let result = (|| -> Result<()> {
+            // Data blocks at logical 0..n_data.
+            for (i, ents) in plan.data_blocks.iter().enumerate() {
+                let phys = data_fsb + i as u64;
+                let byte = self.fsb_to_byte(phys);
+                let block = super::dir_build::build_data_block(
+                    ents,
                     dir_block_size,
                     parent_ino,
                     &uuid,
@@ -1402,99 +1411,98 @@ impl Xfs {
                 )?;
                 dev.write_at(byte, &block)?;
             }
-            super::dir_build::DirFormat::Node => {
-                // Node root lives at the first leaf-space block (leaf_db0);
-                // the M leafn blocks follow at leaf_db0 + 1 + j.
-                let m = plan.leafn_counts.len();
-                let mut node_children: Vec<(u32, u32)> = Vec::with_capacity(m);
-                let mut start = 0usize;
-                for (j, &cnt) in plan.leafn_counts.iter().enumerate() {
-                    let slice = &plan.leaf_ents[start..start + cnt];
-                    let leaf_db = leaf_db0 + 1 + j as u64;
-                    let phys = leaf_fsb + 1 + j as u64;
-                    let byte = self.fsb_to_byte(phys);
-                    let forw = if j + 1 < m { (leaf_db + 1) as u32 } else { 0 };
-                    let back = if j > 0 { (leaf_db - 1) as u32 } else { 0 };
-                    let block = super::dir_build::build_leafn_block(
-                        slice,
+
+            match plan.format {
+                super::dir_build::DirFormat::Leaf => {
+                    let byte = self.fsb_to_byte(leaf_fsb);
+                    let block = super::dir_build::build_leaf1_block(
+                        &plan.leaf_ents,
+                        &plan.bests,
                         dir_block_size,
                         parent_ino,
                         &uuid,
                         byte / 512,
-                        forw,
-                        back,
                     )?;
                     dev.write_at(byte, &block)?;
-                    let max_hash = slice.last().map(|(h, _)| *h).unwrap_or(0);
-                    node_children.push((max_hash, leaf_db as u32));
-                    start += cnt;
                 }
-                // Node root.
-                let nbyte = self.fsb_to_byte(leaf_fsb);
-                let node = super::dir_build::build_da_node_block(
-                    &node_children,
-                    dir_block_size,
-                    parent_ino,
-                    &uuid,
-                    nbyte / 512,
-                )?;
-                dev.write_at(nbyte, &node)?;
-                // Each free block describes the next range of data blocks.
-                let per_free = super::dir_build::bests_per_free(dir_block_size);
-                for (idx, bests) in plan.bests.chunks(per_free).enumerate() {
-                    let fbyte = self.fsb_to_byte(free_fsb + idx as u64);
-                    let freeb = super::dir_build::build_free_block(
-                        bests,
-                        (idx * per_free) as u32,
+                super::dir_build::DirFormat::Node => {
+                    // Node root lives at the first leaf-space block (leaf_db0);
+                    // the M leafn blocks follow at leaf_db0 + 1 + j.
+                    let m = plan.leafn_counts.len();
+                    let mut node_children: Vec<(u32, u32)> = Vec::with_capacity(m);
+                    let mut start = 0usize;
+                    for (j, &cnt) in plan.leafn_counts.iter().enumerate() {
+                        let slice = &plan.leaf_ents[start..start + cnt];
+                        let leaf_db = leaf_db0 + 1 + j as u64;
+                        let phys = leaf_fsb + 1 + j as u64;
+                        let byte = self.fsb_to_byte(phys);
+                        let forw = if j + 1 < m { (leaf_db + 1) as u32 } else { 0 };
+                        let back = if j > 0 { (leaf_db - 1) as u32 } else { 0 };
+                        let block = super::dir_build::build_leafn_block(
+                            slice,
+                            dir_block_size,
+                            parent_ino,
+                            &uuid,
+                            byte / 512,
+                            forw,
+                            back,
+                        )?;
+                        dev.write_at(byte, &block)?;
+                        let max_hash = slice.last().map(|(h, _)| *h).unwrap_or(0);
+                        node_children.push((max_hash, leaf_db as u32));
+                        start += cnt;
+                    }
+                    // Node root.
+                    let nbyte = self.fsb_to_byte(leaf_fsb);
+                    let node = super::dir_build::build_da_node_block(
+                        &node_children,
                         dir_block_size,
                         parent_ino,
                         &uuid,
-                        fbyte / 512,
+                        nbyte / 512,
                     )?;
-                    dev.write_at(fbyte, &freeb)?;
+                    dev.write_at(nbyte, &node)?;
+                    // Each free block describes the next range of data blocks.
+                    let per_free = super::dir_build::bests_per_free(dir_block_size);
+                    for (idx, bests) in plan.bests.chunks(per_free).enumerate() {
+                        let fbyte = self.fsb_to_byte(extents[2].startblock + idx as u64);
+                        let freeb = super::dir_build::build_free_block(
+                            bests,
+                            (idx * per_free) as u32,
+                            dir_block_size,
+                            parent_ino,
+                            &uuid,
+                            fbyte / 512,
+                        )?;
+                        dev.write_at(fbyte, &freeb)?;
+                    }
                 }
+                super::dir_build::DirFormat::Block => unreachable!("handled above"),
             }
-            super::dir_build::DirFormat::Block => unreachable!("handled above"),
-        }
 
-        let mut extents: Vec<Extent> = Vec::with_capacity(3);
-        extents.push(Extent {
-            offset: 0,
-            startblock: data_fsb,
-            blockcount: n_data as u32,
-            unwritten: false,
-        });
-        extents.push(Extent {
-            offset: leaf_db0,
-            startblock: leaf_fsb,
-            blockcount: n_leaf as u32,
-            unwritten: false,
-        });
-        if n_free > 0 {
-            extents.push(Extent {
-                offset: free_db0,
-                startblock: free_fsb,
-                blockcount: n_free as u32,
-                unwritten: false,
-            });
+            let total_blocks = (n_data + n_leaf + n_free) as u64;
+            let di_size = (n_data as u64) * dir_block_size as u64;
+            self.rebuild_dir_inode(
+                dev,
+                parent_ino,
+                &parent_buf,
+                &parent_core,
+                nlink,
+                atime,
+                mtime,
+                ctime,
+                di_size,
+                total_blocks,
+                &extents,
+                &uuid,
+            )
+        })();
+        if result.is_ok() {
+            self.free_extent_list(&existing_extents);
+        } else {
+            self.free_extent_list(&extents);
         }
-        let total_blocks = (n_data + n_leaf + n_free) as u64;
-        let di_size = (n_data as u64) * dir_block_size as u64;
-        self.rebuild_dir_inode(
-            dev,
-            parent_ino,
-            &parent_buf,
-            &parent_core,
-            nlink,
-            atime,
-            mtime,
-            ctime,
-            di_size,
-            total_blocks,
-            &extents,
-            &uuid,
-        )?;
-        Ok(())
+        result
     }
 
     /// Rewrite a directory inode in EXTENTS format with the given extent
@@ -1565,41 +1573,38 @@ impl Xfs {
     /// read that needs the on-disk blocks current). No-op without write
     /// state.
     pub(crate) fn flush_dir_batches(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
-        let pending = match self.write_state.as_mut() {
-            Some(ws) => {
-                ws.pending_names.clear();
-                ws.dir_batch.drain_all()
-            }
-            None => return Ok(()),
+        let Some(ws) = &self.write_state else {
+            return Ok(());
         };
-        for (dir_ino, entries) in pending {
-            self.serialize_dir(dev, dir_ino, &entries)?;
+        let dirs: Vec<_> = ws.dir_batch.keys().copied().collect();
+        for dir in dirs {
+            self.flush_one_dir_batch(dev, dir)?;
         }
         Ok(())
     }
 
-    /// Serialize one directory's pending batch, if any. Used before a
-    /// read path (`list` / `remove`) consumes that directory's on-disk
-    /// block.
+    /// Remove the batch and its index only when serialization succeeds.
     pub(crate) fn flush_one_dir_batch(
         &mut self,
         dev: &mut dyn BlockDevice,
         dir_ino: u64,
     ) -> Result<()> {
-        let entries = match self.write_state.as_mut() {
-            Some(ws) => {
-                ws.pending_names.remove(&dir_ino);
-                ws.dir_batch.take(&dir_ino)
-            }
-            None => None,
+        let Some(entries) = self
+            .write_state
+            .as_mut()
+            .and_then(|ws| ws.dir_batch.take(&dir_ino))
+        else {
+            return Ok(());
         };
-        if let Some(entries) = entries {
-            self.serialize_dir(dev, dir_ino, &entries)?;
+        if let Err(err) = self.serialize_dir(dev, dir_ino, &entries) {
+            self.ws_mut()?.dir_batch.insert_batch(dir_ino, entries);
+            return Err(err);
         }
+        self.ws_mut()?.pending_names.remove(&dir_ino);
         Ok(())
     }
 
-    /// Look up a child inode staged (not yet serialized) under `dir_ino`
+    /// Look up a child inode indexed under `dir_ino`
     /// by name. Lets [`resolve_path`](super::Xfs::resolve_path) see
     /// batched children as an in-memory overlay.
     pub(crate) fn pending_child_ino(&self, dir_ino: u64, name: &str) -> Option<u64> {
@@ -1616,6 +1621,29 @@ impl Xfs {
         self.sb.uuid
     }
 
+    /// Return both the inode slot and any unpublished data runs on
+    /// initialization failure. No directory entry is staged until success.
+    fn init_child(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        extents: &[Extent],
+        write: impl FnOnce(&mut Self, &mut dyn BlockDevice, u64) -> Result<()>,
+    ) -> Result<u64> {
+        let ino = match self.alloc_inode(dev) {
+            Ok(ino) => ino,
+            Err(err) => {
+                self.free_extent_list(extents);
+                return Err(err);
+            }
+        };
+        if let Err(err) = write(self, dev, ino) {
+            let _ = self.free_inode(ino);
+            self.free_extent_list(extents);
+            return Err(err);
+        }
+        Ok(ino)
+    }
+
     /// Create a regular file at `name` under the directory inode
     /// `parent_ino`, streaming up to `size` bytes from `src` (which
     /// reads in 64 KiB chunks). Returns the new inode number.
@@ -1628,6 +1656,7 @@ impl Xfs {
         size: u64,
         src: &mut R,
     ) -> Result<u64> {
+        self.prepare_child(dev, parent_ino, name)?;
         let bs = self.sb.blocksize as u64;
         let nblocks = if size == 0 { 0 } else { size.div_ceil(bs) };
 
@@ -1636,72 +1665,66 @@ impl Xfs {
         // extents rather than refused.
         let extents = self.alloc_file_extents(nblocks)?;
 
-        // Stream bytes through a fixed 64 KiB buffer, extent by extent.
-        if nblocks > 0 {
-            let mut scratch = [0u8; SCRATCH_SIZE];
-            let mut remaining = size;
-            for ext in &extents {
-                if remaining == 0 {
-                    break;
-                }
-                let mut dev_offset = self.fsb_to_byte(ext.startblock);
-                let mut ext_left = (ext.blockcount as u64) * bs;
-                while remaining > 0 && ext_left > 0 {
-                    let want = remaining.min(ext_left).min(SCRATCH_SIZE as u64) as usize;
-                    let n = read_exact_or_eof(src, &mut scratch[..want])?;
-                    if n == 0 {
-                        self.free_extent_list(&extents);
-                        return Err(crate::Error::InvalidArgument(format!(
-                            "xfs: source for {name:?} returned EOF before {size} bytes (short by {remaining})"
-                        )));
+        let ino = self.init_child(dev, &extents, |fs, dev, ino| {
+            if nblocks > 0 {
+                let mut scratch = [0u8; SCRATCH_SIZE];
+                let mut remaining = size;
+                for ext in &extents {
+                    let mut dev_offset = fs.fsb_to_byte(ext.startblock);
+                    let mut ext_left = u64::from(ext.blockcount) * bs;
+                    while ext_left > 0 {
+                        let span = ext_left.min(SCRATCH_SIZE as u64) as usize;
+                        let want = remaining.min(span as u64) as usize;
+                        src.read_exact(&mut scratch[..want]).map_err(|err| {
+                            if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                                crate::Error::InvalidArgument(format!(
+                                    "xfs: source for {name:?} returned EOF before {size} bytes"
+                                ))
+                            } else {
+                                err.into()
+                            }
+                        })?;
+                        scratch[want..span].fill(0);
+                        dev.write_at(dev_offset, &scratch[..span])?;
+                        dev_offset += span as u64;
+                        ext_left -= span as u64;
+                        remaining -= want as u64;
                     }
-                    dev.write_at(dev_offset, &scratch[..n])?;
-                    dev_offset += n as u64;
-                    ext_left -= n as u64;
-                    remaining -= n as u64;
-                }
-                // Pad the rest of this extent so blocks we allocated but
-                // did not fill read back as zeros rather than as whatever
-                // the device held before.
-                if ext_left > 0 {
-                    dev.zero_range(dev_offset, ext_left)?;
                 }
             }
-        }
-        // Allocate + write inode.
-        let ino = self.alloc_inode(dev)?;
-        let (atime, mtime, ctime) = meta.ts();
-        let builder = V3DinodeBuilder {
-            nrext64: self.sb.has_nrext64(),
-            inodesize: XFS_INODESIZE as usize,
-            mode: S_IFREG | (meta.mode & 0o7777),
-            format: 2, // EXTENTS
-            uid: meta.uid,
-            gid: meta.gid,
-            nlink: 1,
-            atime,
-            mtime,
-            ctime,
-            crtime: mtime,
-            size,
-            nblocks,
-            extsize: 0,
-            nextents: extents.len() as u32,
-            anextents: 0,
-            forkoff: 0,
-            aformat: 2,
-            flags: 0,
-            generation: 1,
-            di_ino: ino,
-            uuid: self.uuid_for_writes(),
-            flags2: 0,
-        };
-        let mut lit = Vec::with_capacity(extents.len() * 16);
-        for ext in &extents {
-            lit.extend_from_slice(&ext.encode()?);
-        }
-        self.write_inode(dev, ino, builder, &lit)?;
-        self.append_dir_entry(dev, parent_ino, name, ino, XFS_DIR3_FT_REG_FILE)?;
+            let (atime, mtime, ctime) = meta.ts();
+            let builder = V3DinodeBuilder {
+                nrext64: fs.sb.has_nrext64(),
+                inodesize: XFS_INODESIZE as usize,
+                mode: S_IFREG | (meta.mode & 0o7777),
+                format: 2, // EXTENTS
+                uid: meta.uid,
+                gid: meta.gid,
+                nlink: 1,
+                atime,
+                mtime,
+                ctime,
+                crtime: mtime,
+                size,
+                nblocks,
+                extsize: 0,
+                nextents: extents.len() as u32,
+                anextents: 0,
+                forkoff: 0,
+                aformat: 2,
+                flags: 0,
+                generation: 1,
+                di_ino: ino,
+                uuid: fs.uuid_for_writes(),
+                flags2: 0,
+            };
+            let mut lit = Vec::with_capacity(extents.len() * 16);
+            for ext in &extents {
+                lit.extend_from_slice(&ext.encode()?);
+            }
+            fs.write_inode(dev, ino, builder, &lit)
+        })?;
+        self.append_dir_entry(parent_ino, name, ino, XFS_DIR3_FT_REG_FILE)?;
         Ok(ino)
     }
 
@@ -1715,49 +1738,52 @@ impl Xfs {
         name: &str,
         meta: EntryMeta,
     ) -> Result<u64> {
+        self.prepare_child(dev, parent_ino, name)?;
         let dir_block_size = self.sb.dir_block_size() as usize;
         let dir_block_fsb = self.alloc_blocks_fsb(1)?;
-        let ino = self.alloc_inode(dev)?;
-        let uuid = self.uuid_for_writes();
-        let phys_byte = self.fsb_to_byte(dir_block_fsb);
-        let basic_blkno = phys_byte / 512;
-        let block = encode_v5_block_dir(dir_block_size, ino, parent_ino, &[], &uuid, basic_blkno)?;
-        dev.write_at(phys_byte, &block)?;
-
-        let (atime, mtime, ctime) = meta.ts();
-        let builder = V3DinodeBuilder {
-            nrext64: self.sb.has_nrext64(),
-            inodesize: XFS_INODESIZE as usize,
-            mode: S_IFDIR | (meta.mode & 0o7777),
-            format: 2, // EXTENTS
-            uid: meta.uid,
-            gid: meta.gid,
-            nlink: 2,
-            atime,
-            mtime,
-            ctime,
-            crtime: mtime,
-            size: dir_block_size as u64,
-            nblocks: 1,
-            extsize: 0,
-            nextents: 1,
-            anextents: 0,
-            forkoff: 0,
-            aformat: 2,
-            flags: 0,
-            generation: 1,
-            di_ino: ino,
-            uuid,
-            flags2: 0,
-        };
         let ext = Extent {
             offset: 0,
             startblock: dir_block_fsb,
             blockcount: 1,
             unwritten: false,
         };
-        self.write_inode(dev, ino, builder, &ext.encode()?)?;
-        self.append_dir_entry(dev, parent_ino, name, ino, XFS_DIR3_FT_DIR)?;
+        let ino = self.init_child(dev, &[ext], |fs, dev, ino| {
+            let uuid = fs.uuid_for_writes();
+            let phys_byte = fs.fsb_to_byte(dir_block_fsb);
+            let basic_blkno = phys_byte / 512;
+            let block =
+                encode_v5_block_dir(dir_block_size, ino, parent_ino, &[], &uuid, basic_blkno)?;
+            dev.write_at(phys_byte, &block)?;
+
+            let (atime, mtime, ctime) = meta.ts();
+            let builder = V3DinodeBuilder {
+                nrext64: fs.sb.has_nrext64(),
+                inodesize: XFS_INODESIZE as usize,
+                mode: S_IFDIR | (meta.mode & 0o7777),
+                format: 2, // EXTENTS
+                uid: meta.uid,
+                gid: meta.gid,
+                nlink: 2,
+                atime,
+                mtime,
+                ctime,
+                crtime: mtime,
+                size: dir_block_size as u64,
+                nblocks: 1,
+                extsize: 0,
+                nextents: 1,
+                anextents: 0,
+                forkoff: 0,
+                aformat: 2,
+                flags: 0,
+                generation: 1,
+                di_ino: ino,
+                uuid,
+                flags2: 0,
+            };
+            fs.write_inode(dev, ino, builder, &ext.encode()?)
+        })?;
+        self.append_dir_entry(parent_ino, name, ino, XFS_DIR3_FT_DIR)?;
         Ok(ino)
     }
 
@@ -1771,103 +1797,102 @@ impl Xfs {
         target: &str,
         meta: EntryMeta,
     ) -> Result<u64> {
+        self.prepare_child(dev, parent_ino, name)?;
         let lit_max = (XFS_INODESIZE as usize) - 176;
         let target_bytes = target.as_bytes();
         let bs = self.sb.blocksize as usize;
         let max_remote = bs - XFS_SYMLINK_HDR_SIZE;
-        let ino = self.alloc_inode(dev)?;
-        let uuid = self.uuid_for_writes();
-        let (atime, mtime, ctime) = meta.ts();
-        if target_bytes.len() <= lit_max {
-            // Inline (local) symlink.
-            let builder = V3DinodeBuilder {
-                nrext64: self.sb.has_nrext64(),
-                inodesize: XFS_INODESIZE as usize,
-                mode: S_IFLNK | 0o777,
-                format: 1, // LOCAL
-                uid: meta.uid,
-                gid: meta.gid,
-                nlink: 1,
-                atime,
-                mtime,
-                ctime,
-                crtime: mtime,
-                size: target_bytes.len() as u64,
-                nblocks: 0,
-                extsize: 0,
-                nextents: 0,
-                anextents: 0,
-                forkoff: 0,
-                aformat: 2,
-                flags: 0,
-                generation: 1,
-                di_ino: ino,
-                uuid,
-                flags2: 0,
-            };
-            self.write_inode(dev, ino, builder, target_bytes)?;
-        } else if target_bytes.len() <= max_remote {
-            // One remote block.
-            let blk_fsb = self.alloc_blocks_fsb(1)?;
-            let blk_byte = self.fsb_to_byte(blk_fsb);
-            let mut blkbuf = vec![0u8; bs];
-            blkbuf[0..4].copy_from_slice(&super::symlink::XFS_SYMLINK_MAGIC.to_be_bytes());
-            // crc at 4..8 — zero for now (we'll stamp below)
-            // offset at 8..12 (1st block in file = 0)
-            // ino at 16..24 = owner inode
-            blkbuf[16..24].copy_from_slice(&ino.to_be_bytes());
-            // blkno at 24..32 — basic block (FSB << 3)
-            let basic_blkno = blk_byte / 512;
-            blkbuf[24..32].copy_from_slice(&basic_blkno.to_be_bytes());
-            // lsn at 32..40 zero
-            blkbuf[40..56].copy_from_slice(&uuid);
-            // Target bytes after the 56-byte header.
-            blkbuf[XFS_SYMLINK_HDR_SIZE..XFS_SYMLINK_HDR_SIZE + target_bytes.len()]
-                .copy_from_slice(target_bytes);
-            // CRC at byte 4 (le32) of the v5 symlink header (same as
-            // dir blocks).
-            stamp_v5_dir_block_crc(&mut blkbuf);
-            dev.write_at(blk_byte, &blkbuf)?;
-
-            let builder = V3DinodeBuilder {
-                nrext64: self.sb.has_nrext64(),
-                inodesize: XFS_INODESIZE as usize,
-                mode: S_IFLNK | 0o777,
-                format: 2, // EXTENTS
-                uid: meta.uid,
-                gid: meta.gid,
-                nlink: 1,
-                atime,
-                mtime,
-                ctime,
-                crtime: mtime,
-                size: target_bytes.len() as u64,
-                nblocks: 1,
-                extsize: 0,
-                nextents: 1,
-                anextents: 0,
-                forkoff: 0,
-                aformat: 2,
-                flags: 0,
-                generation: 1,
-                di_ino: ino,
-                uuid,
-                flags2: 0,
-            };
-            let ext = Extent {
-                offset: 0,
-                startblock: blk_fsb,
-                blockcount: 1,
-                unwritten: false,
-            };
-            self.write_inode(dev, ino, builder, &ext.encode()?)?;
-        } else {
+        if target_bytes.len() > max_remote {
             return Err(crate::Error::Unsupported(format!(
                 "xfs: symlink target {} bytes > one-block remote limit ({max_remote})",
                 target_bytes.len()
             )));
         }
-        self.append_dir_entry(dev, parent_ino, name, ino, XFS_DIR3_FT_SYMLINK)?;
+        let remote = self.alloc_file_extents(u64::from(target_bytes.len() > lit_max))?;
+        let ino = self.init_child(dev, &remote, |fs, dev, ino| {
+            let uuid = fs.uuid_for_writes();
+            let (atime, mtime, ctime) = meta.ts();
+            if target_bytes.len() <= lit_max {
+                // Inline (local) symlink.
+                let builder = V3DinodeBuilder {
+                    nrext64: fs.sb.has_nrext64(),
+                    inodesize: XFS_INODESIZE as usize,
+                    mode: S_IFLNK | 0o777,
+                    format: 1, // LOCAL
+                    uid: meta.uid,
+                    gid: meta.gid,
+                    nlink: 1,
+                    atime,
+                    mtime,
+                    ctime,
+                    crtime: mtime,
+                    size: target_bytes.len() as u64,
+                    nblocks: 0,
+                    extsize: 0,
+                    nextents: 0,
+                    anextents: 0,
+                    forkoff: 0,
+                    aformat: 2,
+                    flags: 0,
+                    generation: 1,
+                    di_ino: ino,
+                    uuid,
+                    flags2: 0,
+                };
+                fs.write_inode(dev, ino, builder, target_bytes)?;
+            } else {
+                // One remote block.
+                let blk_fsb = remote[0].startblock;
+                let blk_byte = fs.fsb_to_byte(blk_fsb);
+                let mut blkbuf = vec![0u8; bs];
+                blkbuf[0..4].copy_from_slice(&super::symlink::XFS_SYMLINK_MAGIC.to_be_bytes());
+                // crc at 4..8 — zero for now (we'll stamp below)
+                // offset at 8..12 (1st block in file = 0)
+                // ino at 16..24 = owner inode
+                blkbuf[16..24].copy_from_slice(&ino.to_be_bytes());
+                // blkno at 24..32 — basic block (FSB << 3)
+                let basic_blkno = blk_byte / 512;
+                blkbuf[24..32].copy_from_slice(&basic_blkno.to_be_bytes());
+                // lsn at 32..40 zero
+                blkbuf[40..56].copy_from_slice(&uuid);
+                // Target bytes after the 56-byte header.
+                blkbuf[XFS_SYMLINK_HDR_SIZE..XFS_SYMLINK_HDR_SIZE + target_bytes.len()]
+                    .copy_from_slice(target_bytes);
+                // CRC at byte 4 (le32) of the v5 symlink header (same as
+                // dir blocks).
+                stamp_v5_dir_block_crc(&mut blkbuf);
+                dev.write_at(blk_byte, &blkbuf)?;
+
+                let builder = V3DinodeBuilder {
+                    nrext64: fs.sb.has_nrext64(),
+                    inodesize: XFS_INODESIZE as usize,
+                    mode: S_IFLNK | 0o777,
+                    format: 2, // EXTENTS
+                    uid: meta.uid,
+                    gid: meta.gid,
+                    nlink: 1,
+                    atime,
+                    mtime,
+                    ctime,
+                    crtime: mtime,
+                    size: target_bytes.len() as u64,
+                    nblocks: 1,
+                    extsize: 0,
+                    nextents: 1,
+                    anextents: 0,
+                    forkoff: 0,
+                    aformat: 2,
+                    flags: 0,
+                    generation: 1,
+                    di_ino: ino,
+                    uuid,
+                    flags2: 0,
+                };
+                fs.write_inode(dev, ino, builder, &remote[0].encode()?)?;
+            }
+            Ok(())
+        })?;
+        self.append_dir_entry(parent_ino, name, ino, XFS_DIR3_FT_SYMLINK)?;
         Ok(ino)
     }
 
@@ -1884,41 +1909,43 @@ impl Xfs {
         minor: u32,
         meta: EntryMeta,
     ) -> Result<u64> {
-        let ino = self.alloc_inode(dev)?;
-        let uuid = self.uuid_for_writes();
-        let (atime, mtime, ctime) = meta.ts();
-        // For dev nodes the data fork holds a 4-byte big-endian
-        // `xfs_dev_t` in the SysV encoding (`minor | major << 18`) —
-        // see `xfs_dinode_put_rdev` in fs/xfs/libxfs/xfs_inode_buf.c.
-        // FIFOs and sockets use XFS_DINODE_FMT_DEV too, with rdev 0.
-        let lit = super::inode::encode_xfs_dev(major, minor).to_be_bytes();
-        let builder = V3DinodeBuilder {
-            nrext64: self.sb.has_nrext64(),
-            inodesize: XFS_INODESIZE as usize,
-            mode: kind.s_ifmt() | (meta.mode & 0o7777),
-            format: 0, // DEV
-            uid: meta.uid,
-            gid: meta.gid,
-            nlink: 1,
-            atime,
-            mtime,
-            ctime,
-            crtime: mtime,
-            size: 0,
-            nblocks: 0,
-            extsize: 0,
-            nextents: 0,
-            anextents: 0,
-            forkoff: 0,
-            aformat: 2,
-            flags: 0,
-            generation: 1,
-            di_ino: ino,
-            uuid,
-            flags2: 0,
-        };
-        self.write_inode(dev, ino, builder, &lit)?;
-        self.append_dir_entry(dev, parent_ino, name, ino, kind.ftype())?;
+        self.prepare_child(dev, parent_ino, name)?;
+        let ino = self.init_child(dev, &[], |fs, dev, ino| {
+            let uuid = fs.uuid_for_writes();
+            let (atime, mtime, ctime) = meta.ts();
+            // For dev nodes the data fork holds a 4-byte big-endian
+            // `xfs_dev_t` in the SysV encoding (`minor | major << 18`) —
+            // see `xfs_dinode_put_rdev` in fs/xfs/libxfs/xfs_inode_buf.c.
+            // FIFOs and sockets use XFS_DINODE_FMT_DEV too, with rdev 0.
+            let lit = super::inode::encode_xfs_dev(major, minor).to_be_bytes();
+            let builder = V3DinodeBuilder {
+                nrext64: fs.sb.has_nrext64(),
+                inodesize: XFS_INODESIZE as usize,
+                mode: kind.s_ifmt() | (meta.mode & 0o7777),
+                format: 0, // DEV
+                uid: meta.uid,
+                gid: meta.gid,
+                nlink: 1,
+                atime,
+                mtime,
+                ctime,
+                crtime: mtime,
+                size: 0,
+                nblocks: 0,
+                extsize: 0,
+                nextents: 0,
+                anextents: 0,
+                forkoff: 0,
+                aformat: 2,
+                flags: 0,
+                generation: 1,
+                di_ino: ino,
+                uuid,
+                flags2: 0,
+            };
+            fs.write_inode(dev, ino, builder, &lit)
+        })?;
+        self.append_dir_entry(parent_ino, name, ino, kind.ftype())?;
         Ok(ino)
     }
 
@@ -2941,11 +2968,7 @@ impl Xfs {
 
         // 3) Resolve destination parent + leaf; reject if leaf exists.
         let (parent_ino, leaf) = self.split_path_for_create(dev, dst_path)?;
-        if self.dir_entry_exists(dev, parent_ino, &leaf)? {
-            return Err(crate::Error::InvalidArgument(format!(
-                "xfs: clone_file destination {dst_path:?} already exists"
-            )));
-        }
+        self.prepare_child(dev, parent_ino, &leaf)?;
 
         // 4) Allocate the destination inode.
         let dst_ino = self.alloc_inode(dev)?;
@@ -2993,7 +3016,7 @@ impl Xfs {
 
         // 8) Write dst inode + add the entry to dst's parent directory.
         self.write_inode(dev, dst_ino, dst_builder, &lit)?;
-        self.append_dir_entry(dev, parent_ino, &leaf, dst_ino, XFS_DIR3_FT_REG_FILE)?;
+        self.append_dir_entry(parent_ino, &leaf, dst_ino, XFS_DIR3_FT_REG_FILE)?;
 
         // 9) For each shared extent, insert a refcount record with
         //    refcount=2 into the AG that owns it.
@@ -3122,26 +3145,6 @@ impl Xfs {
         Ok(())
     }
 
-    /// Best-effort existence check for `name` under directory `parent_ino`.
-    /// Reads the directory's entries and looks for an exact name match.
-    /// Used by `clone_file_path` to honour the trait contract ("dst
-    /// must not already exist") before allocating any inode.
-    fn dir_entry_exists(
-        &self,
-        dev: &mut dyn BlockDevice,
-        parent_ino: u64,
-        name: &str,
-    ) -> Result<bool> {
-        let (buf, core) = self.read_inode(dev, parent_ino)?;
-        if !core.is_dir() {
-            return Err(crate::Error::InvalidArgument(format!(
-                "xfs: parent inode {parent_ino} is not a directory"
-            )));
-        }
-        let entries = self.read_dir_entries(dev, &buf, &core)?;
-        Ok(entries.iter().any(|e| e.name == name))
-    }
-
     /// Path-based equivalent of [`Self::add_dir`].
     pub fn add_dir_path(
         &mut self,
@@ -3196,16 +3199,13 @@ impl Xfs {
         dev: &mut dyn BlockDevice,
         path: &str,
     ) -> Result<(u64, String)> {
-        let trimmed = path.trim_start_matches('/');
-        if trimmed.is_empty() {
+        let (parent, leaf) = path.rsplit_once('/').unwrap_or(("/", path));
+        let parent = if parent.is_empty() { "/" } else { parent };
+        if leaf.is_empty() {
             return Err(crate::Error::InvalidArgument(
-                "xfs: cannot create entry at root".into(),
+                "xfs: missing entry name".into(),
             ));
         }
-        let (parent, leaf) = match trimmed.rfind('/') {
-            None => ("/", trimmed),
-            Some(i) => (&path[..=i], &trimmed[i + 1..]),
-        };
         let parent_ino = self.lookup_path_ino(dev, parent)?;
         Ok((parent_ino, leaf.to_string()))
     }
@@ -3274,25 +3274,6 @@ fn existing_parent(block: &[u8], is_v5: bool) -> Result<u64> {
     ))
 }
 
-/// Read up to `buf.len()` bytes from `r`, returning how many actually
-/// came back (may be less than `buf.len()` only if `r` hit EOF). Wraps
-/// `Read::read` in a loop because the trait may return short.
-fn read_exact_or_eof<R: Read + ?Sized>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
-    let mut total = 0;
-    while total < buf.len() {
-        let n = r.read(&mut buf[total..])?;
-        if n == 0 {
-            break;
-        }
-        total += n;
-    }
-    Ok(total).map_err(|e: std::convert::Infallible| match e {})
-}
-
-// Reuse this so AG0_METADATA_BLOCKS doesn't show as dead.
-#[allow(dead_code)]
-const _AG0_META: u32 = AG0_METADATA_BLOCKS;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3319,6 +3300,128 @@ mod tests {
         assert!(fs.alloc_blocks_in_any_ag_aligned(2, 4).is_err());
         assert_eq!(fs.alloc_blocks_in_any_ag_aligned(1, 4).unwrap(), (0, 600));
         assert!(fs.alloc_blocks_in_any_ag_aligned(1, 4).is_err());
+    }
+
+    #[test]
+    fn reject_conflicts_and_invalid_parents_before_allocating() {
+        let mut dev = MemoryBackend::new(4 << 20);
+        let mut fs = super::super::format(&mut dev, &Default::default()).unwrap();
+        let root = fs.sb.rootino;
+        let ino = fs
+            .add_file(
+                &mut dev,
+                root,
+                "present",
+                Default::default(),
+                1,
+                &mut &b"x"[..],
+            )
+            .unwrap();
+        for _ in 0..2 {
+            for name in ["", ".", "..", "a/b", "a\0b", "present", &"x".repeat(256)] {
+                assert!(
+                    fs.add_dir(&mut dev, root, name, Default::default())
+                        .is_err()
+                );
+            }
+            assert!(
+                fs.add_file(
+                    &mut dev,
+                    ino,
+                    "child",
+                    Default::default(),
+                    1,
+                    &mut &b"a"[..]
+                )
+                .is_err()
+            );
+            assert!(
+                fs.clone_file_path(&mut dev, "/present", "/present")
+                    .is_err()
+            );
+            assert!(
+                fs.add_symlink_path(&mut dev, "/present", "target", Default::default())
+                    .is_err()
+            );
+            assert_eq!(fs.ws_mut().unwrap().inodes_used, 4);
+            assert_eq!(fs.ws_mut().unwrap().ags[0].next_agblock, AG0_FREE_START + 1);
+            fs.flush_writes(&mut dev).unwrap();
+        }
+        assert_eq!(fs.list_path(&mut dev, "/").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn input_errors_release_data_and_inode_and_retry_pads_tail() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("source error"))
+            }
+        }
+        let mut dev = MemoryBackend::new(4 << 20);
+        let mut fs = super::super::format(&mut dev, &Default::default()).unwrap();
+        let size = SCRATCH_SIZE as u64 + 1;
+        let root = fs.sb.rootino;
+        let first = u64::from(AG0_FREE_START) * u64::from(XFS_BLOCKSIZE);
+        dev.write_at(first, &vec![9; SCRATCH_SIZE + 4096]).unwrap();
+        for mut src in [
+            Box::new(Broken) as Box<dyn Read>,
+            Box::new(std::io::empty()),
+        ] {
+            assert!(
+                fs.add_file(&mut dev, root, "item", Default::default(), size, &mut src)
+                    .is_err()
+            );
+            assert_eq!(fs.ws_mut().unwrap().inodes_used, 3);
+            assert_eq!(fs.pending_child_ino(root, "item"), None);
+        }
+        fs.add_file(
+            &mut dev,
+            root,
+            "item",
+            Default::default(),
+            size,
+            &mut std::io::repeat(42),
+        )
+        .unwrap();
+        fs.flush_writes(&mut dev).unwrap();
+        let mut last = [0; 4096];
+        dev.read_at(first + SCRATCH_SIZE as u64, &mut last).unwrap();
+        assert_eq!(last[0], 42);
+        assert!(last[1..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn failed_promotion_keeps_the_batch_and_old_directory_allocated() {
+        let mut dev = MemoryBackend::new(4 << 20);
+        let mut fs = super::super::format(&mut dev, &Default::default()).unwrap();
+        let root = fs.sb.rootino;
+        for i in 0..300 {
+            fs.add_file(
+                &mut dev,
+                root,
+                &format!("new{i}"),
+                Default::default(),
+                0,
+                &mut std::io::empty(),
+            )
+            .unwrap();
+        }
+        let blocks = fs.sb.dblocks;
+        let st = &fs.ws_mut().unwrap().ags[0];
+        // Leave room only for the replacement data blocks, not the index.
+        let limit = st.next_agblock + 2;
+        let before = coalesce_free_extents(st, limit);
+        fs.sb.dblocks = u64::from(limit);
+        assert!(fs.flush_writes(&mut dev).is_err());
+        assert!(fs.pending_child_ino(root, "new299").is_some());
+        assert_eq!(
+            before,
+            coalesce_free_extents(&fs.ws_mut().unwrap().ags[0], limit)
+        );
+        fs.sb.dblocks = blocks;
+        fs.flush_writes(&mut dev).unwrap();
+        assert_eq!(fs.list_path(&mut dev, "/").unwrap().len(), 302);
     }
 
     #[test]

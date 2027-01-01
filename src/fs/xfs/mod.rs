@@ -393,17 +393,14 @@ impl Xfs {
         part: &str,
         path: &str,
     ) -> Result<u64> {
+        // An active batch already has an index of all its children.
+        if let Some(ino) = self.pending_child_ino(dir_ino, part) {
+            return Ok(ino);
+        }
         // Fast path: the directory's hash index. Anything it cannot
         // prove (including its own errors on a damaged index) falls
         // through to the full scan, which decides the answer.
         if let Ok(Some(ino)) = self.lookup_dir_hashed(dev, buf, core, part) {
-            return Ok(ino);
-        }
-        // A child created this session but not yet serialized: answer
-        // from the staged batch's name index instead of scanning the
-        // whole on-disk directory first. (Only a duplicate name — one
-        // on disk and one staged — could tell the two orders apart.)
-        if let Some(ino) = self.pending_child_ino(dir_ino, part) {
             return Ok(ino);
         }
         let dir_entries = self.read_dir_entries(dev, buf, core)?;
