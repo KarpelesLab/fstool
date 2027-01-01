@@ -244,6 +244,13 @@ Each backend's `apply_options` validates keys; unknown keys are rejected
 with a clear error citing the FS type. The same options are available
 through the TOML spec — see "[filesystem.options]" below.
 
+APFS builds stream each file into its final extent with at most 1 MiB of
+file buffering in the writer. Directory entries and other metadata remain
+in memory until the image is finalized. Rust callers can choose
+`Apfs::format_streaming` (also used by `FilesystemFactory`) or defer all
+writes, including file contents, with `Apfs::format`. Keep using the same
+device until `flush` succeeds. A short input file aborts its creation.
+
 ## Copying from damaged media
 
 `fstool dd SRC DST` copies raw bytes. A qcow2 file stays qcow2.

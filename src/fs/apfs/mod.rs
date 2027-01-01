@@ -127,16 +127,16 @@ const ROOT_DIR_INO: u64 = 2;
 /// threads should wrap the whole `Apfs` in a `Mutex` — there is no
 /// internal locking.
 ///
-/// An [`Apfs`] can be in one of two states:
+/// An [`Apfs`] can be in one of three states:
 ///
 /// - **Read state** (the default after [`Apfs::open`] / [`Apfs::open_volume`]):
 ///   the volume has been parsed off the device and the reader caches
 ///   are live.
-/// - **Pending-write state** (after [`Apfs::format`]): the device has
-///   not yet been written. Buffered `create_*` operations are queued
-///   in memory; [`crate::fs::Filesystem::flush`] drains the queue
-///   into an [`write::ApfsWriter`] and then transitions the [`Apfs`]
-///   to read state by re-parsing the just-written image.
+/// - **Pending-write state** after [`Apfs::format`] or
+///   [`Apfs::format_streaming`]. The latter writes file data immediately.
+///   Both publish metadata on [`crate::fs::Filesystem::flush`] and
+///   transition to read state.
+/// - **Writable state** after [`Apfs::open_writable`] for in-place changes.
 pub struct Apfs {
     /// Effective block size (`nx_block_size`).
     block_size: u32,
@@ -144,8 +144,7 @@ pub struct Apfs {
     total_bytes: u64,
     /// Volume name (UTF-8, trimmed of trailing NUL).
     volume_name: String,
-    /// Internal state: either pending-write (buffered ops) or read
-    /// (parsed fs-tree, ready for queries).
+    /// Pending format, mounted reader or writable checkpoint state.
     state: ApfsState,
 }
 
@@ -259,6 +258,9 @@ struct PendingWrite {
     /// root "/" maps to 2 from the start. Walking nested paths during
     /// `create_*` requires the parent to be in this map.
     dir_oid: std::collections::HashMap<std::path::PathBuf, u64>,
+    /// First available data block in streaming mode. A buffered format
+    /// leaves this unset and does not write to the device before flush.
+    next_block: Option<u64>,
     /// Buffered create operations, replayed in order on `flush()`.
     ops: Vec<PendingOp>,
     /// Synthetic oid counter used to populate `dir_oid` for nested
@@ -266,6 +268,11 @@ struct PendingWrite {
     /// `alloc_oid` sequence so flushed oids stay consistent with
     /// what callers were told to expect.
     next_oid: u64,
+}
+
+enum PendingFile {
+    Buffered(Vec<u8>),
+    Written(write::WrittenFile),
 }
 
 /// A single buffered create operation.
@@ -278,15 +285,13 @@ enum PendingOp {
         mode: u16,
         mtime_ns: u64,
     },
-    /// `create_file` — same shape as `Dir`. The file's bytes are
-    /// captured into `data` at buffer time because [`crate::fs::FileSource`]
-    /// is consumed by the trait call.
+    /// `create_file` with either a buffer or an already written extent.
     File {
         parent_oid: u64,
         name: String,
         mode: u16,
         mtime_ns: u64,
-        data: Vec<u8>,
+        data: PendingFile,
     },
     /// `create_symlink` — same shape as `Dir`, plus the link target.
     Symlink {
@@ -514,11 +519,29 @@ impl Apfs {
             state: ApfsState::PendingWrite(PendingWrite {
                 total_blocks,
                 dir_oid,
+                next_block: None,
                 ops: Vec::new(),
                 // Mirror `ApfsWriter::new`: writer starts oid counter at 16.
                 next_oid: 16,
             }),
         })
+    }
+
+    /// Format a fresh volume with bounded file buffers. This is the
+    /// [`crate::fs::FilesystemFactory`] path used by image builds.
+    /// Each successful file creation writes its data to `dev` immediately.
+    /// Keep using that device until [`crate::fs::Filesystem::flush`]
+    /// publishes the metadata. Use [`Self::format`] to defer all writes.
+    pub fn format_streaming(
+        dev: &mut dyn BlockDevice,
+        total_blocks: u64,
+        block_size: u32,
+        volume_name: &str,
+    ) -> Result<Self> {
+        let mut fs = Self::format(dev, total_blocks, block_size, volume_name)?;
+        let pending = pending_write_mut(&mut fs.state)?;
+        pending.next_block = Some(write::data_start(total_blocks, block_size));
+        Ok(fs)
     }
 
     /// Decode the container, find the active checkpoint, locate the
@@ -2201,6 +2224,14 @@ impl crate::fs::Filesystem for Apfs {
         )?))
     }
 
+    fn streams_immediately(&self) -> bool {
+        match &self.state {
+            ApfsState::PendingWrite(p) => p.next_block.is_some(),
+            ApfsState::Write(_) => true,
+            ApfsState::Read(_) => false,
+        }
+    }
+
     fn create_file(
         &mut self,
         dev: &mut dyn BlockDevice,
@@ -2247,26 +2278,33 @@ impl crate::fs::Filesystem for Apfs {
                 )
             }
             ApfsState::PendingWrite(_) => {
-                // TODO(streaming): the PendingWrite model batches every
-                // create op in memory and replays them together through
-                // the single-pass writer at `flush` — so the body must
-                // outlive this call and can't be streamed straight to the
-                // device here. We buffer the bytes into the staged op.
-                // To stream this path too, `PendingOp::File` would need to
-                // hold a re-readable source (e.g. `FileSource::TempFile`)
-                // instead of a `Vec`, and `flush` would open+stream each
-                // at replay time via `add_file_from_reader`.
-                let mut data = Vec::with_capacity(len.min(64 * 1024 * 1024) as usize);
-                let n = std::io::Read::read_to_end(&mut std::io::Read::take(body, len), &mut data)
-                    .map_err(|e| crate::Error::Io(std::io::Error::other(e)))?;
-                if n as u64 != len {
-                    // Pad with zeros so dstream.size still matches what
-                    // the user asked for; mirrors the writer's truncation
-                    // handling.
-                    data.resize(len as usize, 0);
-                }
+                use std::io::Read;
                 let pw = pending_write_mut(&mut self.state)?;
                 let (parent_oid, name) = pw.resolve_parent(path)?;
+                let mut reader = body.take(len);
+                let data = if let Some(start) = pw.next_block {
+                    PendingFile::Written(write::WrittenFile::stream(
+                        dev,
+                        self.block_size,
+                        pw.total_blocks,
+                        start,
+                        &mut reader,
+                        len,
+                    )?)
+                } else {
+                    let mut bytes = Vec::with_capacity(len.min(64 * 1024 * 1024) as usize);
+                    reader.read_to_end(&mut bytes)?;
+                    PendingFile::Buffered(bytes)
+                };
+                if reader.limit() != 0 {
+                    return Err(crate::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "apfs: incomplete input file",
+                    )));
+                }
+                if let PendingFile::Written(file) = &data {
+                    pw.next_block = Some(file.end());
+                }
                 pw.ops.push(PendingOp::File {
                     parent_oid,
                     name,
@@ -2653,74 +2691,56 @@ impl crate::fs::Filesystem for Apfs {
     }
 
     fn flush(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
-        // Take ownership of the pending buffer so we can drop our
-        // borrow on `self.state` before re-opening below.
-        let pw = match std::mem::replace(
-            &mut self.state,
-            ApfsState::PendingWrite(PendingWrite {
-                total_blocks: 0,
-                dir_oid: std::collections::HashMap::new(),
-                ops: Vec::new(),
-                next_oid: 16,
-            }),
-        ) {
-            ApfsState::Read(r) => {
-                // Nothing to flush — restore the read view we just took
-                // out and return Ok.
-                self.state = ApfsState::Read(r);
-                return Ok(());
-            }
-            ApfsState::Write(w) => {
-                // Open-file handles have already sync'd on Drop; nothing
-                // to do here. Restore the write state we just swapped
-                // out and return Ok.
-                self.state = ApfsState::Write(w);
-                return Ok(());
-            }
-            ApfsState::PendingWrite(p) => p,
+        // Retain pending operations until the new image has reopened.
+        // A transient device error can then be retried with the same data.
+        let ApfsState::PendingWrite(pw) = &self.state else {
+            return Ok(());
         };
-        // Materialise the image via ApfsWriter, replaying our buffered
-        // operations in order.
-        let block_size = self.block_size;
-        let volume_name = self.volume_name.clone();
-        {
-            let mut w = write::ApfsWriter::new(dev, pw.total_blocks, block_size, &volume_name)?;
-            for op in pw.ops {
-                match op {
-                    PendingOp::Dir {
-                        parent_oid,
-                        name,
-                        mode,
-                        mtime_ns,
-                    } => {
-                        w.add_dir_at_time(parent_oid, &name, mode, mtime_ns)?;
-                    }
-                    PendingOp::File {
-                        parent_oid,
-                        name,
-                        mode,
-                        mtime_ns,
-                        data,
-                    } => {
-                        let len = data.len() as u64;
-                        let mut r = std::io::Cursor::new(data);
+        let mut w =
+            write::ApfsWriter::new(dev, pw.total_blocks, self.block_size, &self.volume_name)?;
+        for op in &pw.ops {
+            match op {
+                PendingOp::Dir {
+                    parent_oid,
+                    name,
+                    mode,
+                    mtime_ns,
+                } => {
+                    w.add_dir_at_time(*parent_oid, name, *mode, *mtime_ns)?;
+                }
+                PendingOp::File {
+                    parent_oid,
+                    name,
+                    mode,
+                    mtime_ns,
+                    data,
+                } => match data {
+                    PendingFile::Buffered(bytes) => {
                         w.add_file_from_reader_at_time(
-                            parent_oid, &name, mode, &mut r, len, mtime_ns,
+                            *parent_oid,
+                            name,
+                            *mode,
+                            &mut bytes.as_slice(),
+                            bytes.len() as u64,
+                            *mtime_ns,
                         )?;
                     }
-                    PendingOp::Symlink {
-                        parent_oid,
-                        name,
-                        mode,
-                        mtime_ns,
-                        target,
-                    } => {
-                        w.add_symlink_at_time(parent_oid, &name, mode, &target, mtime_ns)?;
+                    PendingFile::Written(file) => {
+                        w.add_written_file(*parent_oid, name, *mode, *file, *mtime_ns)?;
                     }
+                },
+                PendingOp::Symlink {
+                    parent_oid,
+                    name,
+                    mode,
+                    mtime_ns,
+                    target,
+                } => {
+                    w.add_symlink_at_time(*parent_oid, name, *mode, target, *mtime_ns)?;
                 }
             }
-            w.finish()?;
         }
+        w.finish()?;
         // Re-parse the just-written image into read state. We open the
         // single volume we just wrote and adopt its state.
         let fresh = Apfs::open(dev)?;
@@ -2782,7 +2802,7 @@ impl crate::fs::FilesystemFactory for Apfs {
         } else {
             opts.total_blocks
         };
-        Apfs::format(dev, blocks, opts.block_size, &opts.volume_name)
+        Apfs::format_streaming(dev, blocks, opts.block_size, &opts.volume_name)
     }
 
     fn open(dev: &mut dyn BlockDevice) -> Result<Self> {
@@ -3733,6 +3753,7 @@ pub(crate) mod counting {
     pub(crate) struct CountingDev {
         inner: MemoryBackend,
         counters: Arc<Counters>,
+        pub(super) fail_next_write: bool,
     }
 
     impl CountingDev {
@@ -3740,6 +3761,7 @@ pub(crate) mod counting {
             Self {
                 inner,
                 counters: Arc::default(),
+                fail_next_write: false,
             }
         }
 
@@ -3797,6 +3819,9 @@ pub(crate) mod counting {
 
         fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
             self.counters.writes.fetch_add(1, Ordering::Relaxed);
+            if std::mem::take(&mut self.fail_next_write) {
+                return Err(std::io::Error::other("injected device failure").into());
+            }
             self.inner.write_at(offset, buf)
         }
     }
@@ -3807,6 +3832,77 @@ mod tests {
     use super::*;
     use crate::block::MemoryBackend;
     use crate::fs::apfs::obj::OBJECT_TYPE_NX_SUPERBLOCK;
+
+    #[test]
+    fn streaming_and_buffered_formats_are_byte_identical() {
+        use crate::fs::{FileMeta, Filesystem, FilesystemFactory};
+        use std::path::Path;
+        let build = |stream: bool| {
+            let mut dev = MemoryBackend::new(1024 * 4096);
+            let mut fs = if stream {
+                <Apfs as FilesystemFactory>::format(&mut dev, &Default::default()).unwrap()
+            } else {
+                Apfs::format(&mut dev, 1024, 4096, "APFS").unwrap()
+            };
+            assert_eq!(fs.streams_immediately(), stream);
+            fs.create_dir(&mut dev, Path::new("/sub"), FileMeta::with_mode(0o755))
+                .unwrap();
+            for (i, len) in [0, 1, 4096, 4097, 1_500_003].into_iter().enumerate() {
+                let path = format!("/sub/f{i}");
+                fs.create_file_streaming(
+                    &mut dev,
+                    Path::new(&path),
+                    &mut std::io::repeat(0xab),
+                    len,
+                    FileMeta::with_mode(0o644),
+                )
+                .unwrap();
+            }
+            assert_eq!(dev.as_slice().contains(&0xab), stream);
+            fs.flush(&mut dev).unwrap();
+            dev.into_bytes()
+        };
+        assert!(build(true) == build(false));
+    }
+
+    #[test]
+    fn pending_format_retries_failed_writes_and_flush() {
+        use crate::fs::{FileMeta, Filesystem};
+        use std::io::Read;
+        use std::path::Path;
+        for stream in [true, false] {
+            let mut dev = counting::CountingDev::new(MemoryBackend::new(128 * 4096));
+            let mut fs = if stream {
+                Apfs::format_streaming(&mut dev, 128, 4096, "Retry")
+            } else {
+                Apfs::format(&mut dev, 128, 4096, "Retry")
+            }
+            .unwrap();
+            let mut write = |body: &[u8], len| {
+                fs.create_file_streaming(
+                    &mut dev,
+                    Path::new("/data"),
+                    &mut &body[..],
+                    len,
+                    FileMeta::with_mode(0o644),
+                )
+            };
+            assert!(write(b"short", 4097).is_err());
+            write(b"recovered", 9).unwrap();
+            dev.fail_next_write = true;
+            assert!(fs.flush(&mut dev).is_err());
+            fs.flush(&mut dev).unwrap();
+            let mut reopened = Apfs::open(&mut dev).unwrap();
+            let mut body = Vec::new();
+            reopened
+                .read_file(&mut dev, Path::new("/data"))
+                .unwrap()
+                .read_to_end(&mut body)
+                .unwrap();
+            assert_eq!(body, b"recovered");
+            assert_eq!(reopened.list(&mut dev, Path::new("/")).unwrap().len(), 1);
+        }
+    }
 
     #[test]
     fn factory_sizes_volume_from_complete_blocks_or_explicit_count() {

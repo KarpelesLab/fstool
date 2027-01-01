@@ -259,6 +259,53 @@ fn internal_pool_span(total_blocks: u64, block_size: u32) -> u64 {
     SPACEMAN_IP_BM_TX_MULTIPLIER as u64 + spaceman::ip_block_count(chunks)
 }
 
+/// First usable file block after all format-time reserved regions.
+pub(super) fn data_start(total_blocks: u64, block_size: u32) -> u64 {
+    SPACEMAN_PADDR
+        + u64::from(xp_data_blocks_for(total_blocks))
+        + 3
+        + internal_pool_span(total_blocks, block_size)
+}
+
+/// The file body is already on the destination. Only the final metadata
+/// pass needs its address. Zero-length files occupy no extent blocks.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct WrittenFile {
+    start: u64,
+    end: u64,
+    size: u64,
+}
+
+impl WrittenFile {
+    /// The caller advances its cursor only after a successful write.
+    pub(super) fn stream(
+        dev: &mut dyn BlockDevice,
+        block_size: u32,
+        total_blocks: u64,
+        start: u64,
+        reader: &mut dyn Read,
+        size: u64,
+    ) -> Result<Self> {
+        let blocks = size.div_ceil(u64::from(block_size));
+        let end = start
+            .checked_add(blocks)
+            .filter(|&end| end <= total_blocks)
+            .ok_or_else(|| {
+                crate::Error::InvalidArgument(format!(
+                    "apfs writer: extent of {blocks} blocks past end of image"
+                ))
+            })?;
+        if blocks > 0 {
+            stream_into_extent(dev, block_size, start, blocks, reader, size)?;
+        }
+        Ok(Self { start, end, size })
+    }
+
+    pub(super) fn end(self) -> u64 {
+        self.end
+    }
+}
+
 /// `INODE_NO_RSRC_FORK` in `j_inode_val_t.internal_flags`.
 const INODE_NO_RSRC_FORK: u64 = 0x0000_8000;
 
@@ -767,10 +814,7 @@ impl<'a> ApfsWriter<'a> {
         // container omap header, the APSB and the volume omap header,
         // then the bump area.
         let xp_data_blocks = xp_data_blocks_for(total_blocks);
-        let bump_block_start: u64 = SPACEMAN_PADDR
-            + xp_data_blocks as u64
-            + 3
-            + internal_pool_span(total_blocks, block_size);
+        let bump_block_start = data_start(total_blocks, block_size);
         let mut w = Self {
             dev,
             block_size,
@@ -968,7 +1012,7 @@ impl<'a> ApfsWriter<'a> {
     }
 
     /// Add a regular file under `parent_oid`. Bytes are streamed from
-    /// `reader` through a 64 KiB scratch buffer into a freshly
+    /// `reader` through a bounded scratch buffer into a freshly
     /// allocated single extent.
     ///
     /// `size` MUST match the byte count produced by `reader`. We trust
@@ -996,33 +1040,39 @@ impl<'a> ApfsWriter<'a> {
         size: u64,
         mtime_ns: u64,
     ) -> Result<u64> {
-        let oid = self.alloc_oid();
-        self.add_drec(parent_oid, name, oid, DT_REG)?;
-
-        if size == 0 {
-            // No extent records — empty file.
-            self.add_inode_record(oid, parent_oid, mode_reg(mode), 0, mtime_ns)?;
-            self.num_files += 1;
-            return Ok(oid);
-        }
-
-        let extent_paddr = self.allocate_extent_for_size(size)?;
-        let blocks = self.bytes_to_blocks(size);
-
-        // Stream the file into the allocated extent in multi-block
-        // chunks. A reader that ends early leaves the rest zeroed so the
-        // on-disk size still matches `size`.
-        stream_into_extent(
-            &mut *self.dev,
+        let file = WrittenFile::stream(
+            self.dev,
             self.block_size,
-            extent_paddr,
-            blocks,
+            self.total_blocks,
+            self.next_block,
             reader,
             size,
         )?;
+        self.add_written_file(parent_oid, name, mode, file, mtime_ns)
+    }
 
-        self.add_file_extent(oid, 0, size, extent_paddr)?;
-        self.add_inode_record(oid, parent_oid, mode_reg(mode), size, mtime_ns)?;
+    /// Record an extent from the same ordered allocation sequence. The
+    /// factory can stream files before finalizing the trees at flush.
+    pub(super) fn add_written_file(
+        &mut self,
+        parent_oid: u64,
+        name: &str,
+        mode: u16,
+        file: WrittenFile,
+        mtime_ns: u64,
+    ) -> Result<u64> {
+        if self.next_block != file.start || file.end > self.total_blocks {
+            return Err(crate::Error::InvalidArgument(
+                "apfs: inconsistent extent position during flush".into(),
+            ));
+        }
+        let oid = self.alloc_oid();
+        self.add_drec(parent_oid, name, oid, DT_REG)?;
+        if file.size > 0 {
+            self.add_file_extent(oid, 0, file.size, file.start)?;
+        }
+        self.add_inode_record(oid, parent_oid, mode_reg(mode), file.size, mtime_ns)?;
+        self.next_block = file.end;
         self.num_files += 1;
         Ok(oid)
     }
@@ -1374,11 +1424,6 @@ impl<'a> ApfsWriter<'a> {
         o
     }
 
-    fn bytes_to_blocks(&self, n: u64) -> u64 {
-        let bs = self.block_size as u64;
-        n.div_ceil(bs).max(1)
-    }
-
     /// Bump-allocate one block from the metadata/data area. Errors if
     /// the image would run out of room.
     fn alloc_block(&mut self) -> Result<u64> {
@@ -1391,26 +1436,6 @@ impl<'a> ApfsWriter<'a> {
         let p = self.next_block;
         self.next_block += 1;
         Ok(p)
-    }
-
-    fn allocate_extent_for_size(&mut self, size: u64) -> Result<u64> {
-        if size == 0 {
-            return Err(crate::Error::InvalidArgument(
-                "apfs writer: cannot allocate a zero-length extent".into(),
-            ));
-        }
-        let blocks = self.bytes_to_blocks(size);
-        let start = self.next_block;
-        let end = start
-            .checked_add(blocks)
-            .ok_or_else(|| crate::Error::InvalidArgument("apfs writer: extent oob".into()))?;
-        if end > self.total_blocks {
-            return Err(crate::Error::InvalidArgument(format!(
-                "apfs writer: extent of {blocks} blocks past end of image"
-            )));
-        }
-        self.next_block = end;
-        Ok(start)
     }
 
     /// Queue a metadata block for writing, merging it into the pending
