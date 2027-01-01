@@ -407,6 +407,27 @@ struct ContainerCtx {
     live_sb_block: Vec<u8>,
 }
 
+impl ContainerCtx {
+    fn first_volume(&self) -> Result<usize> {
+        self.live_sb
+            .fs_oid
+            .iter()
+            .position(|&o| o != 0)
+            .ok_or_else(|| {
+                crate::Error::InvalidImage("apfs: container has no volumes in nx_fs_oid".into())
+            })
+    }
+}
+
+/// Everything resolved while opening the volume. Keep the superblock
+/// alongside the tree so a writable open can use the same checkpoint.
+struct ResolvedVolume {
+    read: ReadState,
+    apsb: ApfsSuperblock,
+    apsb_paddr: u64,
+    apsb_block: Vec<u8>,
+}
+
 /// Public summary of one populated `nx_fs_oid[]` slot, returned by
 /// [`Apfs::list_volumes`].
 #[derive(Debug, Clone)]
@@ -503,15 +524,7 @@ impl Apfs {
     /// explicit limitations listed at module level.
     pub fn open(dev: &mut dyn BlockDevice) -> Result<Self> {
         let ctx = load_container(dev)?;
-        let vol_index = ctx
-            .live_sb
-            .fs_oid
-            .iter()
-            .position(|&o| o != 0)
-            .ok_or_else(|| {
-                crate::Error::InvalidImage("apfs: container has no volumes in nx_fs_oid".into())
-            })?;
-        Self::open_volume_with_ctx(dev, &ctx, vol_index, None)
+        Self::open_volume_with_ctx(dev, &ctx, ctx.first_volume()?, None)
     }
 
     /// Open a previously-flushed APFS container for in-place mutation.
@@ -528,18 +541,10 @@ impl Apfs {
     /// number of consecutive checkpoint commits is unbounded. The
     /// chkmap at slot 0 is preserved (we never overwrite it).
     ///
-    /// Refuses volumes formatted with
-    /// `APFS_INCOMPAT_NORMALIZATION_INSENSITIVE` (the default for
-    /// macOS-created APFS volumes): the on-disk drec key carries a
-    /// 22-bit hash of the Unicode-normalized + case-folded leaf
-    /// name, and we don't implement that hash. Writing a drec with
-    /// a wrong-sorted key would leave the B-tree in an order the
-    /// kernel can't traverse on lookup. Read-only access to such a
-    /// volume keeps working via [`Apfs::open`].
+    /// In-place writes require a single volume and the checkpoint and
+    /// space-manager layout produced by this writer. Other layouts can
+    /// still be opened read-only via [`Apfs::open`].
     pub fn open_writable(dev: &mut dyn BlockDevice) -> Result<Self> {
-        let read_only = Apfs::open(dev)?;
-        // Re-decode the container so we can pull the checkpoint
-        // metadata we need (xid, container UUID, live slot offset).
         let ctx = load_container(dev)?;
         let block_size = ctx.block_size;
         let total_blocks = ctx.live_sb.block_count;
@@ -606,11 +611,7 @@ impl Apfs {
         // follow, so the bump allocator could hand out blocks macOS
         // already uses. Refuse rather than corrupt the container.
         {
-            let live_paddr = ctx
-                .live_xp_desc_offset
-                .map_or(0, |off| ctx.live_sb.xp_desc_base + off);
-            let mut nx = vec![0u8; block_size as usize];
-            dev.read_at(live_paddr * block_size as u64, &mut nx)?;
+            let nx = &ctx.live_sb_block;
             let data_index = u32::from_le_bytes(nx[144..148].try_into().unwrap());
             let data_len = u32::from_le_bytes(nx[148..152].try_into().unwrap());
             if (data_index, data_len) != (0, 2) {
@@ -622,27 +623,20 @@ impl Apfs {
             }
         }
 
-        // Read the APSB to capture volume_uuid + counters + next_oid.
-        let (vol_index, apsb_paddr) = find_volume_paddr(dev, &ctx)?;
-        let mut apsb_block = vec![0u8; block_size as usize];
-        dev.read_at(apsb_paddr * block_size as u64, &mut apsb_block)?;
-        let apsb = ApfsSuperblock::decode(&apsb_block)?;
+        let vol_index = ctx.first_volume()?;
+        let ResolvedVolume {
+            read,
+            apsb,
+            apsb_paddr,
+            apsb_block,
+        } = Self::resolve_volume(dev, &ctx, vol_index, None)?;
 
         // Extract next_obj_id from APSB (offset 176..184) — not on the
         // pub struct, so peek directly.
         let next_oid = u64::from_le_bytes(apsb_block[176..184].try_into().unwrap());
 
-        // Resolve the drec key layout + case-fold policy from the APSB's
-        // incompatible_features. Hashed-key volumes (the macOS user-data
-        // default) need the 22-bit CRC32C hash threaded through every
-        // drec we emit — see write::apfs_drec_name_len_and_hash for the
-        // best-effort caveats around Apple's Unicode tables.
-        let drec_layout = if is_hashed_drec_layout(apsb.incompatible_features) {
-            DrecKeyLayout::Hashed
-        } else {
-            DrecKeyLayout::Plain
-        };
-        let drec_case_fold = apsb.incompatible_features & APFS_INCOMPAT_CASE_INSENSITIVE != 0;
+        let drec_layout = read.drec_layout;
+        let drec_case_fold = read.drec_case_fold;
 
         // Use the spaceman's used-block accounting as the bump-allocator
         // high-water mark. Falling back to a conservative guess if the
@@ -663,19 +657,13 @@ impl Apfs {
             None => derived_hw.max(total_blocks / 2),
         };
 
-        // Build the write state, embedding the read-mode bits we just
-        // parsed via Apfs::open above.
-        let read = match read_only.state {
-            ApfsState::Read(r) => r,
-            _ => unreachable!("Apfs::open always returns Read"),
-        };
         Ok(Self {
             block_size,
             total_bytes,
             volume_name: apsb.volname.clone(),
             state: ApfsState::Write(WriteState {
                 read,
-                volume_name: apsb.volname.clone(),
+                volume_name: apsb.volname,
                 container_uuid,
                 volume_uuid: apsb.vol_uuid,
                 total_blocks,
@@ -689,7 +677,7 @@ impl Apfs {
                 drec_case_fold,
                 bump_high_water,
                 apsb_template: apsb_block,
-                nxsb_template: ctx.live_sb_block.clone(),
+                nxsb_template: ctx.live_sb_block,
                 volume_index: vol_index,
             }),
         })
@@ -758,6 +746,21 @@ impl Apfs {
         index: usize,
         snapshot: Option<(u64, u64)>,
     ) -> Result<Self> {
+        let volume = Self::resolve_volume(dev, ctx, index, snapshot)?;
+        Ok(Self {
+            block_size: ctx.block_size,
+            total_bytes: ctx.total_bytes,
+            volume_name: volume.apsb.volname,
+            state: ApfsState::Read(volume.read),
+        })
+    }
+
+    fn resolve_volume(
+        dev: &mut dyn BlockDevice,
+        ctx: &ContainerCtx,
+        index: usize,
+        snapshot: Option<(u64, u64)>,
+    ) -> Result<ResolvedVolume> {
         if index >= ctx.live_sb.fs_oid.len() {
             return Err(crate::Error::InvalidArgument(format!(
                 "apfs: volume index {index} out of range"
@@ -861,18 +864,18 @@ impl Apfs {
 
         let fs_ctx = FsTreeCtx::new(vol_omap_root, omap_xid, block_size as usize);
 
-        Ok(Self {
-            block_size,
-            total_bytes: ctx.total_bytes,
-            volume_name: apsb.volname,
-            state: ApfsState::Read(ReadState {
+        Ok(ResolvedVolume {
+            apsb_paddr,
+            apsb_block,
+            read: ReadState {
                 snap_meta_tree_oid: apsb.snap_meta_tree_oid,
                 volume_index: index,
                 fsroot_block,
                 fs_ctx: std::cell::RefCell::new(fs_ctx),
                 drec_layout,
                 drec_case_fold,
-            }),
+            },
+            apsb,
         })
     }
 
@@ -3378,32 +3381,28 @@ fn load_container(dev: &mut dyn BlockDevice) -> Result<ContainerCtx> {
     dev.read_at(0, &mut block0)?;
     let label_sb = NxSuperblock::decode(&block0)?;
     let block_size = label_sb.block_size;
-    if block_size == 0 || block_size > 65_536 || !block_size.is_power_of_two() {
+    if !(NxSuperblock::MIN_SIZE as u32..=65_536).contains(&block_size)
+        || !block_size.is_power_of_two()
+    {
         return Err(crate::Error::InvalidImage(format!(
             "apfs: nx_block_size {block_size} is not a sensible power of two"
         )));
     }
 
-    // Re-read block 0 at the real block size in case it differs.
-    let mut block0 = vec![0u8; block_size as usize];
-    dev.read_at(0, &mut block0)?;
-    let label_sb = NxSuperblock::decode(&block0)?;
-
-    // ---- Walk the checkpoint descriptor area for the live NXSB ----
-    let (live_sb, live_xp_desc_offset) = match find_live_nxsb(dev, &label_sb, block_size)? {
-        Some((sb, off)) => (sb, Some(off)),
-        None => (label_sb.clone(), None),
+    // The initial probe already contains the decoded fields. Retain
+    // the full physical block for patching in the checkpoint writer.
+    let mut live_sb_block = if block_size > 4096 {
+        let mut full = vec![0; block_size as usize];
+        full[..4096].copy_from_slice(&block0);
+        dev.read_at(4096, &mut full[4096..])?;
+        full
+    } else {
+        block0.truncate(block_size as usize);
+        block0
     };
-    // Keep the live superblock's bytes so a checkpoint can be written
-    // as a patch of the real container rather than a fresh template.
-    let live_sb_block = match live_xp_desc_offset {
-        Some(off) => {
-            let paddr = label_sb.xp_desc_base.saturating_add(off);
-            let mut buf = vec![0u8; block_size as usize];
-            dev.read_at(paddr.saturating_mul(block_size as u64), &mut buf)?;
-            buf
-        }
-        None => block0.clone(),
+    let (live_sb, live_xp_desc_offset) = match find_live_nxsb(dev, &label_sb, &mut live_sb_block)? {
+        Some((sb, off)) => (sb, Some(off)),
+        None => (label_sb, None),
     };
 
     let total_bytes = live_sb.block_count.saturating_mul(block_size as u64);
@@ -3424,32 +3423,6 @@ fn load_container(dev: &mut dyn BlockDevice) -> Result<ContainerCtx> {
         live_xp_desc_offset,
         live_sb_block,
     })
-}
-
-/// Resolve the first populated `nx_fs_oid[]` slot in `ctx` to its APSB
-/// physical block. Returns `(slot_index, paddr)`.
-fn find_volume_paddr(dev: &mut dyn BlockDevice, ctx: &ContainerCtx) -> Result<(usize, u64)> {
-    let vol_index = ctx
-        .live_sb
-        .fs_oid
-        .iter()
-        .position(|&o| o != 0)
-        .ok_or_else(|| crate::Error::InvalidImage("apfs: container has no volumes".into()))?;
-    let vol_oid = ctx.live_sb.fs_oid[vol_index];
-    let target_xid = ctx.live_sb.obj.xid;
-    let mut dev_reader = DevReader {
-        dev,
-        block_size: ctx.block_size,
-    };
-    let val = omap_lookup(&ctx.omap_root, vol_oid, target_xid, &mut |paddr, buf| {
-        dev_reader.read(paddr, buf)
-    })?
-    .ok_or_else(|| {
-        crate::Error::InvalidImage(format!(
-            "apfs: container omap has no entry for volume oid {vol_oid:#x}"
-        ))
-    })?;
-    Ok((vol_index, val.paddr))
 }
 
 /// Walk every node of the omap B-tree rooted at `tree_paddr`, pushing
@@ -3613,60 +3586,50 @@ fn read_spaceman_high_water(dev: &mut dyn BlockDevice, ctx: &ContainerCtx) -> Op
     main_block_count.checked_sub(main_free_count)
 }
 
-/// Walk the checkpoint descriptor area looking for an NXSB whose xid is
-/// strictly larger than the label NXSB's xid. Returns the chosen super-
-/// block along with the slot offset (0-based, relative to
-/// `xp_desc_base`) it lived at — or `None` if the label is already the
-/// best. The slot offset is used by [`Apfs::open_writable`] to ring-
-/// advance to the next free slot.
+/// Find the newest checksummed NXSB, including a descriptor at the
+/// label's xid. Preserve the chosen bytes for the checkpoint writer.
 fn find_live_nxsb(
     dev: &mut dyn BlockDevice,
     label: &NxSuperblock,
-    block_size: u32,
+    live_bytes: &mut [u8],
 ) -> Result<Option<(NxSuperblock, u64)>> {
-    // `xp_desc_blocks` is an attacker-controlled u32; on a tiny image it can
-    // claim ~4e9 descriptor blocks, spinning the loop through billions of
-    // no-op iterations. Clamp to how many blocks the device can actually hold
-    // — anything past the end of the device is skipped anyway.
-    let dev_blocks = dev.total_size() / block_size as u64;
-    let n = (label.xp_desc_blocks as u64).min(dev_blocks);
+    let bs = label.block_size as u64;
     let base = label.xp_desc_base;
+    let available = (dev.total_size() / bs).saturating_sub(base);
+    let n = u64::from(label.xp_desc_blocks).min(available);
+    if n == 0 {
+        return Ok(None);
+    }
+
+    // Most containers built here have 16 contiguous descriptors.
+    // Bound scratch space independently of the advertised ring size.
+    let batch = n.min((64 << 10) / bs);
+    let mut buf = vec![0u8; (batch * bs) as usize];
     let mut best: Option<(NxSuperblock, u64)> = None;
-    let mut buf = vec![0u8; block_size as usize];
-    for i in 0..n {
-        let paddr = base.saturating_add(i);
-        let off = paddr.saturating_mul(block_size as u64);
-        if off + block_size as u64 > dev.total_size() {
-            continue;
-        }
-        dev.read_at(off, &mut buf)?;
-        // Quick check for NXSB magic before full decode.
-        if buf.len() < 36 || &buf[32..36] != b"NXSB".as_slice() {
-            // Could be a checkpoint_map_phys_t — skip.
-            // Magic comparison: NX_MAGIC LE
-            let mw = u32::from_le_bytes(buf[32..36].try_into().unwrap_or([0; 4]));
-            if mw != NX_MAGIC {
+    for first in (0..n).step_by(batch as usize) {
+        let len = (batch.min(n - first) * bs) as usize;
+        dev.read_at((base + first) * bs, &mut buf[..len])?;
+        for (index, slot) in buf[..len].chunks_exact(bs as usize).enumerate() {
+            if slot[32..36] != NX_MAGIC.to_le_bytes() {
                 continue;
             }
-        }
-        // A stale descriptor slot can still carry a syntactically
-        // valid NXSB from a torn or half-written checkpoint. Only the
-        // Fletcher-64 in `o_cksum` distinguishes it from a good one,
-        // and picking a torn superblock means mounting a checkpoint
-        // whose trees were never fully written.
-        if !checksum::verify(&buf) {
-            continue;
-        }
-        let sb = match NxSuperblock::decode(&buf) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        let better = match &best {
-            None => sb.obj.xid >= label.obj.xid,
-            Some((b, _)) => sb.obj.xid > b.obj.xid,
-        };
-        if better {
-            best = Some((sb, i));
+            // Ignore stale and torn descriptors before decoding their
+            // volume tables. Only a verified block can replace the best.
+            let xid = u64::from_le_bytes(slot[16..24].try_into().unwrap());
+            if xid < label.obj.xid
+                || best.as_ref().is_some_and(|(b, _)| xid <= b.obj.xid)
+                || !checksum::verify(slot)
+            {
+                continue;
+            }
+            let Ok(sb) = NxSuperblock::decode(slot) else {
+                continue;
+            };
+            if sb.block_size != label.block_size {
+                continue;
+            }
+            live_bytes.copy_from_slice(slot);
+            best = Some((sb, first + index as u64));
         }
     }
     Ok(best)
@@ -4271,6 +4234,44 @@ mod tests {
         let mut apfs = Apfs::format(&mut dev, total_blocks, bs, "Vol").unwrap();
         let e = apfs.list(&mut dev, std::path::Path::new("/")).unwrap_err();
         assert!(matches!(e, crate::Error::Unsupported(_)));
+    }
+
+    #[test]
+    fn descriptor_scan_keeps_the_best_complete_slot_across_batches() {
+        use crate::fs::Filesystem;
+        let bs = 16_384;
+        let mut dev = MemoryBackend::new(256 * bs);
+        let mut apfs = Apfs::format(&mut dev, 256, bs as u32, "Vol").unwrap();
+        apfs.flush(&mut dev).unwrap();
+        let mut slot = vec![0; bs as usize];
+        dev.read_at(2 * bs, &mut slot).unwrap();
+        slot[16..24].copy_from_slice(&8u64.to_le_bytes());
+        let sum = checksum::fletcher64(&slot);
+        slot[..8].copy_from_slice(&sum.to_le_bytes());
+        dev.write_at(11 * bs, &slot).unwrap();
+        let mut torn = slot.clone();
+        torn[16..24].copy_from_slice(&9u64.to_le_bytes());
+        dev.write_at(15 * bs, &torn).unwrap();
+        let ctx = load_container(&mut dev).unwrap();
+        assert_eq!(ctx.live_xp_desc_offset, Some(10));
+        assert_eq!(ctx.live_sb.obj.xid, 8);
+        assert!(ctx.live_sb_block == slot);
+    }
+
+    #[test]
+    fn open_reads_the_descriptor_ring_in_batches_once() {
+        use crate::fs::Filesystem;
+        let mut dev = MemoryBackend::new(256 * 4096);
+        let mut apfs = Apfs::format(&mut dev, 256, 4096, "Vol").unwrap();
+        apfs.flush(&mut dev).unwrap();
+        let mut dev = counting::CountingDev::new(dev);
+        let counters = dev.counters();
+        Apfs::open(&mut dev).unwrap();
+        let first = counters.reads();
+        assert!(first <= 9, "read-only open issued {first} reads");
+        Apfs::open_writable(&mut dev).unwrap();
+        let writable = counters.reads() - first;
+        assert!(writable <= 16, "writable open issued {writable} reads");
     }
 
     /// Format → flush → drop → re-`open_writable` succeeds and yields a
