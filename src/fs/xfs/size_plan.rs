@@ -95,6 +95,10 @@ impl XfsSizePlan {
 }
 
 impl FsSizePlan for XfsSizePlan {
+    fn needs_link_lengths(&self) -> bool {
+        true
+    }
+
     fn add_dir(&mut self, path: &str) {
         self.charge_parent(path);
         self.inodes += 1;

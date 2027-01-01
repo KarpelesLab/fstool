@@ -153,6 +153,10 @@ impl HfsClassicSizePlan {
 }
 
 impl FsSizePlan for HfsClassicSizePlan {
+    fn needs_link_lengths(&self) -> bool {
+        true
+    }
+
     fn add_dir(&mut self, path: &str) {
         self.add_dir_records(Self::leaf_name_of(path));
     }

@@ -141,3 +141,70 @@ fn empty_f2fs_gets_a_complete_main_area() {
     success(dir, &["create", "-t", "f2fs", "-o", "out.f2fs"]);
     success(dir, &["ls", "out.f2fs", "/"]);
 }
+
+fn linked_archive(dir: &Path, body: &[u8], replace_original: bool) {
+    use fstool::compression::{Algo, make_writer};
+    use fstool::fs::tar::TarStreamWriter;
+    let file = fs::File::create(dir.join("links.tar.gz")).unwrap();
+    let mut w = TarStreamWriter::new(make_writer(Algo::Gzip, file).unwrap());
+    w.add_file(
+        "original",
+        &mut &body[..],
+        body.len() as u64,
+        Default::default(),
+        &[],
+    )
+    .unwrap();
+    w.add_hardlink("second", "original", Default::default(), &[])
+        .unwrap();
+    if replace_original {
+        w.add_file("original", &mut &b"new"[..], 3, Default::default(), &[])
+            .unwrap();
+    }
+    w.add_hardlink("third", "second", Default::default(), &[])
+        .unwrap();
+    w.finish().unwrap();
+}
+
+#[test]
+fn shrink_charges_and_replays_each_copy_of_a_hard_link() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path();
+    let body = b"replay!".repeat(48_000);
+    linked_archive(dir, &body, false);
+    fs::create_dir(dir.join("upper")).unwrap();
+    fs::write(dir.join("upper/.wh.original"), b"").unwrap();
+    // A compressed archive has no seekable source. Several writers have
+    // no readable directory index until flush, including HFS+ and F2FS.
+    for kind in [
+        "hfs", "hfsplus", "affs", "littlefs", "xfs", "ntfs", "f2fs", "apfs", "zip",
+    ] {
+        let dest = format!("out.{kind}");
+        for layered in [false, true] {
+            let mut args = vec!["repack", "--shrink", "links.tar.gz"];
+            if layered {
+                args.push("upper");
+            }
+            args.push(&dest);
+            success(dir, &args);
+            for path in ["/second", "/third"] {
+                assert_eq!(success(dir, &["cat", &dest, path]), body, "{args:?}");
+            }
+            if layered {
+                assert!(!run(dir, &["cat", &dest, "/original"]).status.success());
+            }
+            fs::remove_file(dir.join(&dest)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn linked_copy_refers_to_the_old_entry_after_replacement() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path();
+    let body = b"first version".repeat(10_000);
+    linked_archive(dir, &body, true);
+    success(dir, &["repack", "--shrink", "links.tar.gz", "out.exfat"]);
+    assert_eq!(success(dir, &["cat", "out.exfat", "/original"]), b"new");
+    assert_eq!(success(dir, &["cat", "out.exfat", "/third"]), body);
+}

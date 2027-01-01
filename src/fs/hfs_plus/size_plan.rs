@@ -285,6 +285,10 @@ impl HfsPlusSizePlan {
 }
 
 impl crate::fs::FsSizePlan for HfsPlusSizePlan {
+    fn needs_link_lengths(&self) -> bool {
+        true
+    }
+
     fn add_dir(&mut self, path: &str) {
         let name = path.rsplit('/').next().unwrap_or("");
         self.add_catalog_entry(Self::name_units(name), FOLDER_BODY);

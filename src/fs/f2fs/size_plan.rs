@@ -97,6 +97,10 @@ impl F2fsSizePlan {
 }
 
 impl FsSizePlan for F2fsSizePlan {
+    fn needs_link_lengths(&self) -> bool {
+        true
+    }
+
     fn add_dir(&mut self, path: &str) {
         self.charge_parent(path);
         self.node_blocks += 1;

@@ -703,6 +703,10 @@ impl<R: Read> crate::repack::ArchiveStream for TarArchiveStream<R> {
     fn read_body(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.inner.read_body(buf)
     }
+
+    fn body_offset(&self) -> Option<u64> {
+        Some(self.inner.bytes_consumed())
+    }
 }
 
 // ============================ index =============================

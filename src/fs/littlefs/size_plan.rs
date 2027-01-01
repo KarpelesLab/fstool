@@ -69,6 +69,10 @@ impl LittleFsSizePlan {
 }
 
 impl FsSizePlan for LittleFsSizePlan {
+    fn needs_link_lengths(&self) -> bool {
+        true
+    }
+
     fn add_dir(&mut self, path: &str) {
         let (_, name) = split_parent_name(path);
         // The entry in the parent: a name tag and an 8-byte dir struct.

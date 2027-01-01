@@ -40,8 +40,8 @@
 //!
 //! Hard links from tar and host-dir layers are preserved: the model
 //! records the first occurrence's body and emits subsequent links via
-//! `put_hardlink`, falling back to `materialise_copy` on destinations that
-//! can't represent links (FAT/exFAT). Filesystem image layers use the
+//! `put_hardlink`, replaying the original file on destinations that
+//! can't represent links. Filesystem image layers use the
 //! repack walker for metadata, opening surviving bodies only on pass two.
 
 mod index;
@@ -102,9 +102,81 @@ pub(crate) enum BodyRef {
     },
     /// Hard link to another file in the merged tree. Emitted in pass 2
     /// after every regular file has been written so the target exists.
-    /// Falls back to `materialise_copy` when the destination FS can't
-    /// represent links.
     HardLink(PathBuf),
+}
+
+impl BodyRef {
+    fn size(&self) -> u64 {
+        match self {
+            #[cfg(feature = "tar")]
+            Self::Tar { size, .. } => *size,
+            Self::Host { size, .. } | Self::Image { size, .. } => *size,
+            _ => 0,
+        }
+    }
+
+    /// An unsupported hard link needs another copy of the surviving
+    /// source body. Some writers build their directory index only at
+    /// flush, so reading that file back from the destination can fail.
+    fn replay(
+        &self,
+        layers: &[&Source],
+        reads_bodies: bool,
+        emit: impl FnOnce(&mut dyn std::io::Read) -> Result<()>,
+    ) -> Result<()> {
+        if !reads_bodies {
+            return emit(&mut std::io::empty());
+        }
+        match self {
+            #[cfg(feature = "tar")]
+            Self::Empty => emit(&mut std::io::empty()),
+            Self::Host { path, size } => {
+                let mut file = std::fs::File::open(path)?;
+                if file.metadata()?.len() != *size {
+                    return Err(crate::Error::InvalidArgument(format!(
+                        "merge: {} changed size while repacking",
+                        path.display()
+                    )));
+                }
+                emit(&mut file)
+            }
+            Self::Image {
+                layer,
+                path,
+                ino,
+                size,
+            } => {
+                let Some(Source::Image(target)) = layers.get(*layer) else {
+                    return Err(crate::Error::InvalidArgument(
+                        "merge: missing image layer".into(),
+                    ));
+                };
+                crate::inspect::with_repack_source(target, |dev, _| {
+                    let mut fs =
+                        crate::inspect::AnyFs::open_with_password(dev, target.password.as_deref())?;
+                    crate::repack::emit_source_body(&mut fs, dev, path, *ino, *size, emit)?;
+                    Ok(())
+                })
+            }
+            #[cfg(feature = "tar")]
+            Self::Tar {
+                layer,
+                body_offset,
+                size,
+            } => {
+                let Some(Source::TarArchive { path, codec }) = layers.get(*layer) else {
+                    return Err(crate::Error::InvalidArgument(
+                        "merge: missing tar layer".into(),
+                    ));
+                };
+                let mut body = crate::repack::earlier_tar_body(path, *codec, *body_offset, *size)?;
+                emit(&mut body)
+            }
+            _ => Err(crate::Error::InvalidImage(
+                "merge: no regular file behind hard link".into(),
+            )),
+        }
+    }
 }
 
 /// Running state of the merge. Public surface is small: build, analyse,
@@ -269,20 +341,9 @@ impl MergeModel {
                     a.plan.add_dir();
                 }
                 EntryKind::Regular => {
-                    let size = match &node.body {
-                        #[cfg(feature = "tar")]
-                        BodyRef::Tar { size, .. } => *size,
-                        BodyRef::Host { size, .. } | BodyRef::Image { size, .. } => *size,
-                        #[cfg(feature = "tar")]
-                        BodyRef::Empty => 0,
-                        BodyRef::None => 0,
-                        BodyRef::HardLink(_) => 0,
-                    };
-                    // Hardlinks share the target's inode in any FS that
-                    // supports them (ext/xfs/ntfs/squashfs/iso/…), so they
-                    // count toward hardlinks rather than fresh files; lossy
-                    // sinks materialise them as copies, but the sizing path
-                    // doesn't need to charge for that twice.
+                    let size = node.body.size();
+                    // The summary counts each body once. A format-specific
+                    // size plan can request separate copies of linked files.
                     if matches!(node.body, BodyRef::HardLink(_)) {
                         a.hardlinks += 1;
                     } else {
@@ -474,25 +535,10 @@ impl MergeModel {
             }
             let p_str = path_str(path)?;
             match &node.body {
-                BodyRef::Host { path: host, size } => {
-                    if wants_bodies {
-                        let mut f = std::fs::File::open(host)?;
-                        if f.metadata()?.len() != *size {
-                            return Err(crate::Error::InvalidArgument(format!(
-                                "merge: {} changed size while repacking",
-                                host.display()
-                            )));
-                        }
-                        sink.put_file(&p_str, &mut f, *size, to_meta(node), &to_xattrs(node))?;
-                    } else {
-                        sink.put_file(
-                            &p_str,
-                            &mut std::io::empty(),
-                            *size,
-                            to_meta(node),
-                            &to_xattrs(node),
-                        )?;
-                    }
+                BodyRef::Host { size, .. } => {
+                    node.body.replay(&flat, wants_bodies, |body| {
+                        sink.put_file(&p_str, body, *size, to_meta(node), &to_xattrs(node))
+                    })?;
                     crate::repack::note(&p_str);
                     crate::repack::note_bytes(*size);
                 }
@@ -518,7 +564,7 @@ impl MergeModel {
         // (3.5) Hard links — every regular-file body has been written by
         // now, so the target exists on the destination. `put_hardlink`
         // returns false on destinations that can't represent links
-        // (FAT/exFAT); fall back to materialise_copy from the destination.
+        // (FAT/exFAT etc.). Replay the original body in that case.
         for (path, node) in &self.nodes {
             let target = match &node.body {
                 BodyRef::HardLink(t) => t,
@@ -529,11 +575,19 @@ impl MergeModel {
             let linked =
                 sink.put_hardlink(&p_str, &resolved_str, to_meta(node), &to_xattrs(node))?;
             if !linked {
-                // Destination FS has no hardlink concept — copy the body
-                // back out of it under the new path. Re-read from the dest
-                // is the only option here since the source body was
-                // already streamed past.
-                sink.materialise_copy(&p_str, &resolved_str, to_meta(node), &to_xattrs(node))?;
+                let body = &self
+                    .nodes
+                    .get(target)
+                    .ok_or_else(|| {
+                        crate::Error::InvalidImage(format!(
+                            "merge: missing link target {resolved_str}"
+                        ))
+                    })?
+                    .body;
+                body.replay(&flat, wants_bodies, |reader| {
+                    sink.put_file(&p_str, reader, body.size(), to_meta(node), &to_xattrs(node))
+                })?;
+                crate::repack::note_bytes(body.size());
             }
         }
 

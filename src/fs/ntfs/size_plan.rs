@@ -170,6 +170,10 @@ impl NtfsSizePlan {
 }
 
 impl FsSizePlan for NtfsSizePlan {
+    fn needs_link_lengths(&self) -> bool {
+        true
+    }
+
     fn add_dir(&mut self, path: &str) {
         self.charge_parent(path);
         self.mft_records += 1;

@@ -343,6 +343,9 @@ impl RepackSink for SizingSink<'_> {
         _m: RepackMeta,
         _x: &[XattrPair],
     ) -> Result<bool> {
+        if self.plan.needs_link_lengths() {
+            return Ok(false);
+        }
         self.plan.add_hardlink(path, target);
         Ok(true)
     }

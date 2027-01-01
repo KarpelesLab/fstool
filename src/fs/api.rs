@@ -223,6 +223,13 @@ pub trait FsSizePlan {
     fn add_dir(&mut self, path: &str);
     /// Record a regular file of `len` bytes at `path`.
     fn add_file(&mut self, path: &str, len: u64);
+    /// Ask the walker for each hard link as an independent file with
+    /// its original length. This avoids keeping a second path index in
+    /// plans for writers that copy file bodies. The default routes link
+    /// entries to [`Self::add_hardlink`].
+    fn needs_link_lengths(&self) -> bool {
+        false
+    }
     /// Record a hard link. The default charges only the extra name.
     /// Writers that materialize the body again can charge its full size.
     fn add_hardlink(&mut self, path: &str, target: &str) {

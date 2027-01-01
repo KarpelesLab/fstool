@@ -1481,7 +1481,9 @@ Destination write errors still fail the operation.
 Repack uses one source walker and either a streaming tar writer or a
 filesystem writer. The destination determines which metadata can be kept.
 For example, ext and tar can preserve hard links, while FAT stores
-separate copies. Some writers warn and skip unsupported symlinks, devices
+separate copies. For copies of earlier tar entries the source must be
+reopened. A compressed tar may need to decode the prefix again for each
+copy. Some writers warn and skip unsupported symlinks, devices
 or attributes. Others reject them. The ar format only accepts a flat
 file list. Streaming writers copy file bodies directly. Writers that
 defer work until the image is complete may buffer file bodies in memory.

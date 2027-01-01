@@ -63,6 +63,10 @@ impl AffsSizePlan {
 }
 
 impl FsSizePlan for AffsSizePlan {
+    fn needs_link_lengths(&self) -> bool {
+        true
+    }
+
     fn add_dir(&mut self, _path: &str) {
         // A directory is one header block (its hash table); dir-cache blocks
         // are not used by the default create variant.

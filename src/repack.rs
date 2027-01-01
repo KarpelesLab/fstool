@@ -6,10 +6,9 @@
 //! * A **host directory** (`Source::HostDir`) — the original
 //!   `fstool create` flow, walks a directory tree.
 //! * A **tar archive** on disk (`Source::TarArchive`), with optional
-//!   compression codec. Compressed archives go through a two-pass
-//!   stream-index → replay flow; plain `.tar` falls through to the
-//!   `Image` path (the regular tar reader sits on top of a
-//!   [`crate::block::BlockDevice`]).
+//!   compression codec. Both plain and compressed archives stream in
+//!   archive order. The walker remembers earlier offsets so it can
+//!   replay a hard-linked body for a writer that needs another copy.
 //! * An **existing image** (`Source::Image`) — a raw or qcow2 file,
 //!   optionally with a `:N` partition selector. Walks the source FS
 //!   through [`AnyFs`](crate::inspect::AnyFs) and copies entries
@@ -804,11 +803,9 @@ pub trait RepackSink {
         xattrs: &[XattrPair],
     ) -> Result<bool>;
     /// Materialise `path` as an independent copy of the already-written
-    /// `target`. Used by the streaming tar walker when `put_hardlink`
-    /// returns `false` (the destination can't represent a hard link)
-    /// and the source body has already streamed past — so the copy is
-    /// sourced from the destination, not the source. Default errors;
-    /// only [`FsSink`] implements it.
+    /// `target`. This is the fallback for a non-replayable stream
+    /// when the destination cannot represent a hard link. File-backed
+    /// sources replay the original body through [`Self::put_file`].
     fn materialise_copy(
         &mut self,
         _path: &str,
@@ -1192,11 +1189,8 @@ impl RepackSink for FsSink<'_> {
         meta: RepackMeta,
         xattrs: &[XattrPair],
     ) -> Result<()> {
-        // The streaming walker has no source body to replay, so copy the
-        // already-written `target` back out of the destination FS and
-        // re-create it at `path`. Buffers the body in memory — only the
-        // rare "hard link into a destination that can't link"
-        // (FAT/exFAT) path reaches here, where it's a clean fallback.
+        // The input stream cannot be reopened. Read the target back
+        // before borrowing the same device for writing the copy.
         let mut buf = Vec::new();
         {
             let mut r = self.dst.fs().read_file(self.dev, Path::new(target))?;
@@ -1349,7 +1343,7 @@ pub fn walk_source_into_sink(source: &Source, sink: &mut dyn RepackSink) -> Resu
             // this arm was unified).
             let reader = open_tar_stream(path, *codec)?;
             let mut stream = crate::fs::tar::stream::TarArchiveStream::new(reader);
-            walk_stream(&mut stream, sink)
+            walk_stream_from(&mut stream, sink, Some((path, *codec)))
         }
         #[cfg(not(feature = "tar"))]
         Source::TarArchive { .. } => Err(tar_feature_missing()),
@@ -1993,6 +1987,42 @@ pub fn open_tar_stream(path: &Path, codec: Option<Algo>) -> Result<Box<dyn Read>
     }
 }
 
+/// Read an earlier body without relying on the destination being
+/// readable before flush. Plain tar files seek directly to the data.
+pub(crate) fn earlier_tar_body(
+    path: &Path,
+    codec: Option<Algo>,
+    offset: u64,
+    size: u64,
+) -> Result<Box<dyn Read>> {
+    use std::io::{Seek, SeekFrom};
+    if size == 0 {
+        return Ok(Box::new(std::io::empty()));
+    }
+    if codec.is_none() {
+        let mut file = std::fs::File::open(path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        return Ok(Box::new(file.take(size)));
+    }
+    let mut reader = open_tar_stream(path, codec)?;
+    if std::io::copy(&mut reader.by_ref().take(offset), &mut std::io::sink())? != offset {
+        return Err(crate::Error::InvalidImage(
+            "tar: missing hard-link body".into(),
+        ));
+    }
+    Ok(Box::new(reader.take(size)))
+}
+
+/// Keep the file locator with the names the stream walker already
+/// tracks. Copying the locator onto aliases preserves chains even if a
+/// later member replaces the first name.
+#[derive(Copy, Clone)]
+enum StreamNode {
+    Dir,
+    File { size: u64, offset: Option<u64> },
+    Other,
+}
+
 /// Ensure every ancestor directory of `path` exists in `sink`, creating
 /// any that are missing with default `0755` metadata. `created` tracks
 /// what's already there (seed it with `"/"`). GNU tar emits parent dirs
@@ -2001,7 +2031,7 @@ pub fn open_tar_stream(path: &Path, codec: Option<Algo>) -> Result<Box<dyn Read>
 /// true metadata (it won't be in `created` yet).
 fn ensure_parents(
     path: &str,
-    created: &mut std::collections::HashMap<String, bool>,
+    created: &mut std::collections::HashMap<String, StreamNode>,
     sink: &mut dyn RepackSink,
 ) -> Result<()> {
     let trimmed = path.trim_matches('/');
@@ -2014,9 +2044,9 @@ fn ensure_parents(
     for seg in &parts[..parts.len() - 1] {
         cur.push('/');
         cur.push_str(seg);
-        match created.insert(cur.clone(), true) {
-            Some(true) => {}
-            Some(false) => {
+        match created.insert(cur.clone(), StreamNode::Dir) {
+            Some(StreamNode::Dir) => {}
+            Some(_) => {
                 // A file where the archive now wants a directory.
                 sink.remove_existing(&cur)?;
                 sink.put_dir(&cur, RepackMeta::dir_default(), &[])?;
@@ -2067,6 +2097,11 @@ pub struct StreamEntryMeta {
 pub trait ArchiveStream {
     fn next_entry(&mut self) -> Result<Option<StreamEntryMeta>>;
     fn read_body(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
+    /// Byte offset of the current body immediately after `next_entry`
+    /// in the decompressed archive, when the source is replayable.
+    fn body_offset(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Adapts the current entry's body of an [`ArchiveStream`] to [`Read`].
@@ -2101,71 +2136,91 @@ fn collapse_path(p: &str) -> String {
 /// [`RepackSink::materialise_copy`]. Does **not** call `sink.finish()` — the
 /// caller does that after any final bookkeeping (matching `walk_anyfs`).
 pub fn walk_stream(stream: &mut dyn ArchiveStream, sink: &mut dyn RepackSink) -> Result<()> {
-    // Every path emitted so far, with whether it is a directory. A
-    // sequential archive can name a path twice — `dir/` after `dir/file`
-    // (find -depth | cpio, bsdtar with explicit arguments), an appended
-    // member replacing an earlier one — and a destination that appends
-    // dirents blindly would otherwise carry duplicates.
-    let mut created: std::collections::HashMap<String, bool> =
-        std::collections::HashMap::from([("/".to_string(), true)]);
-    let mut entries_seen: u64 = 0;
+    walk_stream_from(stream, sink, None)
+}
+
+fn walk_stream_from(
+    stream: &mut dyn ArchiveStream,
+    sink: &mut dyn RepackSink,
+    archive: Option<(&Path, Option<Algo>)>,
+) -> Result<()> {
+    use std::collections::HashMap;
+    let mut created = HashMap::from([("/".to_string(), StreamNode::Dir)]);
+    let mut entries_seen = 0;
 
     while let Some(e) = stream.next_entry()? {
         check_entry_budget(&mut entries_seen)?;
         let path = collapse_path(&e.path);
         if path == "/" {
-            // The archive's root entry (rare) — nothing to create.
             continue;
         }
         note(&path);
         ensure_parents(&path, &mut created, sink)?;
 
-        match e.kind {
-            StreamKind::Dir => match created.insert(path.clone(), true) {
-                Some(true) => sink.update_dir(&path, e.meta, &e.xattrs)?,
-                Some(false) => {
-                    sink.remove_existing(&path)?;
-                    sink.put_dir(&path, e.meta, &e.xattrs)?;
-                }
-                None => sink.put_dir(&path, e.meta, &e.xattrs)?,
-            },
-            _ if created.insert(path.clone(), false).is_some() => {
-                // Last member wins, as extractors do.
-                sink.remove_existing(&path)?;
-                emit_stream_entry(stream, sink, &path, &e)?;
+        // A directory may be listed after a child, and an appended
+        // entry may replace an earlier file. Honour the last member.
+        if let Some(previous) = created.get(&path) {
+            if e.kind == StreamKind::Dir && matches!(previous, StreamNode::Dir) {
+                sink.update_dir(&path, e.meta, &e.xattrs)?;
+                continue;
             }
-            _ => emit_stream_entry(stream, sink, &path, &e)?,
+            sink.remove_existing(&path)?;
         }
+        let node = match e.kind {
+            StreamKind::Dir => {
+                sink.put_dir(&path, e.meta, &e.xattrs)?;
+                StreamNode::Dir
+            }
+            StreamKind::Regular => {
+                let offset = stream.body_offset();
+                let mut body = StreamBody(&mut *stream);
+                sink.put_file(&path, &mut body, e.size, e.meta, &e.xattrs)?;
+                note_bytes(e.size);
+                StreamNode::File {
+                    size: e.size,
+                    offset,
+                }
+            }
+            StreamKind::HardLink => {
+                let target = collapse_path(e.link_target.as_deref().unwrap_or(""));
+                let original = created.get(&target).copied().unwrap_or(StreamNode::Other);
+                if !sink.put_hardlink(&path, &target, e.meta, &e.xattrs)? {
+                    match (original, archive) {
+                        (StreamNode::File { size, .. }, _) if !sink.reads_bodies() => {
+                            sink.put_file(&path, &mut std::io::empty(), size, e.meta, &e.xattrs)?;
+                        }
+                        (
+                            StreamNode::File {
+                                size,
+                                offset: Some(offset),
+                            },
+                            Some((src, codec)),
+                        ) => {
+                            let mut body = earlier_tar_body(src, codec, offset, size)?;
+                            sink.put_file(&path, &mut body, size, e.meta, &e.xattrs)?;
+                            note_bytes(size);
+                        }
+                        _ => sink.materialise_copy(&path, &target, e.meta, &e.xattrs)?,
+                    }
+                }
+                original
+            }
+            _ => {
+                emit_stream_special(sink, &path, &e)?;
+                StreamNode::Other
+            }
+        };
+        created.insert(path, node);
     }
     Ok(())
 }
 
-/// Emit one non-directory stream entry into `sink`.
-fn emit_stream_entry(
-    stream: &mut dyn ArchiveStream,
-    sink: &mut dyn RepackSink,
-    path: &str,
-    e: &StreamEntryMeta,
-) -> Result<()> {
+fn emit_stream_special(sink: &mut dyn RepackSink, path: &str, e: &StreamEntryMeta) -> Result<()> {
     match e.kind {
-        StreamKind::Dir => unreachable!("directories are handled by walk_stream"),
-        StreamKind::Regular => {
-            let mut body = StreamBody(&mut *stream);
-            sink.put_file(path, &mut body, e.size, e.meta, &e.xattrs)?;
-            note_bytes(e.size);
-        }
+        StreamKind::Dir | StreamKind::Regular | StreamKind::HardLink => unreachable!(),
         StreamKind::Symlink => {
             let target = e.link_target.as_deref().unwrap_or("");
             sink.put_symlink(path, target, e.meta, &e.xattrs)?;
-        }
-        StreamKind::HardLink => {
-            // The reader resolved the target to an archive-absolute path;
-            // collapse again as defense-in-depth.
-            let raw = e.link_target.as_deref().unwrap_or("");
-            let target = collapse_path(raw);
-            if !sink.put_hardlink(path, &target, e.meta, &e.xattrs)? {
-                sink.materialise_copy(path, &target, e.meta, &e.xattrs)?;
-            }
         }
         StreamKind::Char => {
             sink.put_device(
