@@ -659,8 +659,14 @@ impl Walk<'_> {
                     );
                     continue;
                 }
+                let ea_sectors = if item.file_acl == 0 {
+                    0
+                } else {
+                    self.layout.block_size / 512
+                };
                 let mapped = matches!(kind, k::S_IFREG | k::S_IFDIR)
-                    || (kind == k::S_IFLNK && item.file_size() > 60);
+                    || (kind == k::S_IFLNK
+                        && (item.file_size() > 60 || item.blocks_512 > ea_sectors));
                 if mapped {
                     self.inode_map(ino, &item)?;
                     if !self.c.report.is_complete() {

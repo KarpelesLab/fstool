@@ -4049,3 +4049,85 @@ fn ext_types_keep_their_auto_traits() {
     unwind::<Ext>();
     send::<super::FileReader<'static>>();
 }
+
+#[test]
+fn failed_block_map_allocation_can_be_flushed_and_retried() {
+    for kind in [FsKind::Ext2, FsKind::Ext3, FsKind::Ext4] {
+        let opts = FormatOpts {
+            kind,
+            block_size: 1024,
+            blocks_count: 4096,
+            journal_blocks: if kind == FsKind::Ext2 { 0 } else { 1024 },
+            ..ext4_opts()
+        };
+        let mut dev = MemoryBackend::new(4 << 20);
+        let mut fs = Ext::format_with(&mut dev, &opts).unwrap();
+        fs.flush(&mut dev).unwrap();
+        let free = fs.sb.free_blocks_count;
+        let inodes = fs.sb.free_inodes_count;
+        // All but one free block will go to data. Enough for the first
+        // map node, but too little to finish the indirect or extent tree.
+        let n = u64::from(free - 1);
+        let bytes = if kind == FsKind::Ext4 {
+            fs.set_sparse(true);
+            striped(n * 2, 1024)
+        } else {
+            vec![42; n as usize * 1024]
+        };
+        let meta = FileMeta::with_mode(0o644);
+        assert!(
+            fs.add_file_to_streaming(
+                &mut dev,
+                2,
+                b"retry",
+                &mut bytes.as_slice(),
+                bytes.len() as u64,
+                meta
+            )
+            .is_err()
+        );
+        assert!(
+            fs.add_dir_to_with_blocks(&mut dev, 2, b"huge", meta, free + 1)
+                .is_err()
+        );
+        let mut short = std::io::Cursor::new(vec![17; 1 << 20]);
+        assert!(
+            fs.add_file_to_streaming(&mut dev, 2, b"retry", &mut short, 2 << 20, meta)
+                .is_err()
+        );
+        fs.flush(&mut dev).unwrap();
+        assert_eq!(fs.sb.free_blocks_count, free);
+        assert_eq!(fs.sb.free_inodes_count, inodes);
+        assert_volume_clean(&mut dev, "after failed allocation");
+        add_file(&mut fs, &mut dev, 2, b"retry", b"ok");
+        fs.flush(&mut dev).unwrap();
+        assert_eq!(
+            read_path(&Ext::open(&mut dev).unwrap(), &mut dev, "/retry"),
+            b"ok"
+        );
+        assert_volume_clean(&mut dev, "after retry");
+    }
+}
+
+#[test]
+fn empty_index_hints_and_symlinks_on_small_blocks() {
+    let opts = FormatOpts {
+        block_size: 1024,
+        blocks_count: 8192,
+        ..ext4_opts()
+    };
+    let mut dev = MemoryBackend::new(8 << 20);
+    let mut fs = Ext::format_with(&mut dev, &opts).unwrap();
+    let meta = FileMeta::with_mode(0o755);
+    let dir = fs.add_dir_indexed(&mut dev, 2, b"idx", meta, &[]).unwrap();
+    for bad in [&b""[..], b"a\0z", &[b'x'; 1024]] {
+        assert!(fs.add_symlink_to(&mut dev, dir, b"bad", bad, meta).is_err());
+    }
+    for n in [59, 60, 61, 1023] {
+        let name = format!("link{n}");
+        fs.add_symlink_to(&mut dev, dir, name.as_bytes(), &vec![b'z'; n], meta)
+            .unwrap();
+    }
+    fs.flush(&mut dev).unwrap();
+    assert_volume_clean(&mut dev, "small-block symlinks");
+}

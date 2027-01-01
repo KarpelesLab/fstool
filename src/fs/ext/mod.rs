@@ -1281,9 +1281,22 @@ impl Ext {
         // (depth ≥ 2 for heavily fragmented files / large directories).
         let bs = self.layout.block_size;
         let csum_tail = self.has_metadata_csum();
-        let (i_block_bytes, tree_blocks) = {
-            let mut alloc = || self.alloc_map_block();
-            extent::pack_extent_tree(&runs, bs, csum_tail, &mut alloc)?
+        // A failed pack returns no tree. Keep the block numbers until
+        // success so even a failure in the final index node can unwind.
+        let mut allocated = Vec::new();
+        let packed = extent::pack_extent_tree(&runs, bs, csum_tail, &mut || {
+            let blk = self.alloc_map_block()?;
+            allocated.push(blk);
+            Ok(blk)
+        });
+        let (i_block_bytes, tree_blocks) = match packed {
+            Ok(tree) => tree,
+            Err(err) => {
+                for blk in allocated {
+                    self.free_block(blk);
+                }
+                return Err(err);
+            }
         };
         let meta = tree_blocks.len();
         for tb in tree_blocks {
@@ -1307,28 +1320,41 @@ impl Ext {
     /// pointer stays 0, and any indirect block whose entire range is
     /// holes is not allocated at all.
     fn fill_block_pointers_indirect(&mut self, inode: &mut Inode, data: &[u32]) -> Result<u32> {
+        let mut allocated = Vec::new();
+        if let Err(err) = self.build_indirect_map(inode, data, &mut allocated) {
+            for blk in allocated {
+                self.release_map_meta_block(blk);
+            }
+            return Err(err);
+        }
+        Ok(allocated.len() as u32)
+    }
+
+    fn build_indirect_map(
+        &mut self,
+        inode: &mut Inode,
+        data: &[u32],
+        meta: &mut Vec<u32>,
+    ) -> Result<()> {
         let bs = self.layout.block_size;
         let ptrs = (bs / 4) as usize;
         let n = data.len();
         let n_direct = constants::N_DIRECT.min(n);
         inode.block[..n_direct].copy_from_slice(&data[..n_direct]);
-        let mut allocated_meta = 0u32;
         let mut consumed = n_direct;
 
         if consumed < n {
-            let ind = self.build_indirect_l1(data, &mut consumed, bs, ptrs, &mut allocated_meta)?;
+            let ind = self.build_indirect_l1(data, &mut consumed, bs, ptrs, meta)?;
             inode.block[constants::IDX_INDIRECT] = ind;
         }
 
         if consumed < n {
-            let dind =
-                self.build_indirect_l2(data, &mut consumed, bs, ptrs, &mut allocated_meta)?;
+            let dind = self.build_indirect_l2(data, &mut consumed, bs, ptrs, meta)?;
             inode.block[constants::IDX_DOUBLE_INDIRECT] = dind;
         }
 
         if consumed < n {
-            let tind =
-                self.build_indirect_l3(data, &mut consumed, bs, ptrs, &mut allocated_meta)?;
+            let tind = self.build_indirect_l3(data, &mut consumed, bs, ptrs, meta)?;
             inode.block[constants::IDX_TRIPLE_INDIRECT] = tind;
         }
 
@@ -1338,21 +1364,21 @@ impl Ext {
             ));
         }
 
-        Ok(allocated_meta)
+        Ok(())
     }
 
     /// Build a single-indirect (level-1) block: up to `ptrs` data-block
     /// pointers laid out in a freshly-allocated block. Returns the
     /// block number, or `0` when every pointer in the range is a hole
-    /// (in which case nothing is allocated). Increments `meta` by the
-    /// indirect block this call allocated.
+    /// (in which case nothing is allocated). Records allocated blocks
+    /// in `meta` for rollback.
     fn build_indirect_l1(
         &mut self,
         data: &[u32],
         consumed: &mut usize,
         bs: u32,
         ptrs: usize,
-        meta: &mut u32,
+        meta: &mut Vec<u32>,
     ) -> Result<u32> {
         let take = (data.len() - *consumed).min(ptrs);
         let range = &data[*consumed..*consumed + take];
@@ -1361,7 +1387,7 @@ impl Ext {
             return Ok(0);
         }
         let ind = self.alloc_map_block()?;
-        *meta += 1;
+        meta.push(ind);
         let mut buf = vec![0u8; bs as usize];
         for (i, &b) in range.iter().enumerate() {
             buf[i * 4..i * 4 + 4].copy_from_slice(&b.to_le_bytes());
@@ -1381,7 +1407,7 @@ impl Ext {
         consumed: &mut usize,
         bs: u32,
         ptrs: usize,
-        meta: &mut u32,
+        meta: &mut Vec<u32>,
     ) -> Result<u32> {
         let mut dind_buf = vec![0u8; bs as usize];
         let mut any_sub = false;
@@ -1399,7 +1425,7 @@ impl Ext {
             return Ok(0);
         }
         let dind = self.alloc_map_block()?;
-        *meta += 1;
+        meta.push(dind);
         self.push_data_block(dind, dind_buf);
         Ok(dind)
     }
@@ -1413,7 +1439,7 @@ impl Ext {
         consumed: &mut usize,
         bs: u32,
         ptrs: usize,
-        meta: &mut u32,
+        meta: &mut Vec<u32>,
     ) -> Result<u32> {
         let mut tind_buf = vec![0u8; bs as usize];
         let mut any_dind = false;
@@ -1431,7 +1457,7 @@ impl Ext {
             return Ok(0);
         }
         let tind = self.alloc_map_block()?;
-        *meta += 1;
+        meta.push(tind);
         self.push_data_block(tind, tind_buf);
         Ok(tind)
     }
@@ -1908,7 +1934,13 @@ impl Ext {
 
         // Wire the new block into the inode's block-pointer storage.
         let meta_blocks_added =
-            self.append_data_block_to_inode(dev, dir_inode, new_logical, new_blk)?;
+            match self.append_data_block_to_inode(dev, dir_inode, new_logical, new_blk) {
+                Ok(count) => count,
+                Err(err) => {
+                    self.free_block(new_blk);
+                    return Err(err);
+                }
+            };
 
         // Grow i_size by one block and account for the new data block plus
         // any indirection metadata that the append required.
@@ -3607,6 +3639,8 @@ impl Ext {
         if self.has_inline_data() && len <= INLINE_CAP {
             let mut payload = [0u8; INLINE_CAP as usize];
             reader.read_exact(&mut payload[..len as usize])?;
+            let (idx, suffix) = xattr::name_index_and_suffix(INLINE_DATA_XATTR);
+            let tail = self.inode_tail_with_xattr(idx, suffix, &[])?;
             let ino = self.alloc_inode()?;
             let mut inode = Inode::regular(
                 len as u32,
@@ -3622,7 +3656,13 @@ impl Ext {
                 let off = i * 4;
                 *slot = u32::from_le_bytes(payload[off..off + 4].try_into().unwrap());
             }
-            self.push_new_inode(ino, inode);
+            if let Err(e) =
+                self.add_entry_to_dir_block_for(dev, parent_ino, name, ino, constants::DENT_REG)
+            {
+                self.free_inode(ino);
+                return Err(e);
+            }
+            self.push_inode(ino, inode);
             // Stamp the marker xattr *inside* the inode's extended area
             // (`format_with` guarantees `inode_size >= 256`). The kernel's
             // inline-data probe only looks at in-inode xattrs, so an
@@ -3630,11 +3670,8 @@ impl Ext {
             // Linux. Value is empty for files that fit entirely in
             // i_block; for > 60 bytes (deferred — see the cap above) it
             // would hold bytes 60..end.
-            let (idx, suffix) = xattr::name_index_and_suffix(INLINE_DATA_XATTR);
-            let tail = self.inode_tail_with_xattr(idx, suffix, &[])?;
             self.set_inode_tail(ino, tail);
             self.sb.feature_compat |= constants::feature::COMPAT_EXT_ATTR;
-            self.add_entry_to_dir_block_for(dev, parent_ino, name, ino, constants::DENT_REG)?;
             return Ok(ino);
         }
 
@@ -3662,11 +3699,12 @@ impl Ext {
         let bsz = bs as usize;
         let chunk_cap = (n_data_blocks as usize).clamp(1, STREAM_CHUNK_BLOCKS);
         let mut buf = vec![0u8; bsz * chunk_cap];
-        let mut data_blocks = Vec::with_capacity(n_data_blocks as usize);
+        // A short source can advertise a much larger file than it supplies.
+        let mut data_blocks = Vec::with_capacity((n_data_blocks as usize).min(65536));
         let mut remaining = len;
         let mut allocated_data = 0u32;
         let mut blocks_left = n_data_blocks as usize;
-        let mut stream = || -> Result<()> {
+        let mut stream = || -> Result<u32> {
             while blocks_left > 0 {
                 let nb = blocks_left.min(chunk_cap);
                 let chunk_bytes = remaining.min((nb * bsz) as u64) as usize;
@@ -3681,12 +3719,13 @@ impl Ext {
                         0
                     } else {
                         allocated_data += 1;
-                        let blk = self.alloc_data_block()?;
-                        // The block may lie past the device's old end.
-                        self.autogrow_sync_dev(dev)?;
-                        blk
+                        self.alloc_data_block()?
                     };
                     data_blocks.push(phys);
+                    if phys != 0 {
+                        // Record the block before a fallible device grow.
+                        self.autogrow_sync_dev(dev)?;
+                    }
                     let extends = matches!(run, Some((p, from)) if phys != 0
                         && p.checked_add((k - from) as u32) == Some(phys));
                     if !extends {
@@ -3705,21 +3744,22 @@ impl Ext {
                 remaining -= chunk_bytes as u64;
                 blocks_left -= nb;
             }
-            Ok(())
+            debug_assert_eq!(remaining, 0);
+            self.fill_block_pointers(ino, &mut inode, &data_blocks)
         };
-        if let Err(e) = stream() {
-            // Out of room, or out of input: give back what the file had
-            // taken, so the failure leaves no block or inode in use that
-            // nothing owns.
-            for &blk in data_blocks.iter().filter(|&&b| b != 0) {
-                self.free_block(blk);
+        let allocated_meta_blocks = match stream() {
+            Ok(count) => count,
+            Err(e) => {
+                // Out of room, or out of input: give back what the file had
+                // taken, so the failure leaves no block or inode in use that
+                // nothing owns.
+                for &blk in data_blocks.iter().filter(|&&b| b != 0) {
+                    self.free_block(blk);
+                }
+                self.free_inode(ino);
+                return Err(e);
             }
-            self.free_inode(ino);
-            return Err(e);
-        }
-        debug_assert_eq!(remaining, 0);
-
-        let allocated_meta_blocks = self.fill_block_pointers(ino, &mut inode, &data_blocks)?;
+        };
         inode.blocks_512 = (allocated_data + allocated_meta_blocks) * (bs / 512);
 
         if let Err(e) =
@@ -3812,32 +3852,7 @@ impl Ext {
         let bs = self.layout.block_size;
         let csum_tail = self.has_metadata_csum();
         let with_filetype = self.has_filetype();
-        self.commit_before_allocating(dev, self.blocks_to_allocate_for(u64::from(n_blocks)))?;
-        let ino = self.alloc_inode()?;
-        // Allocate the dir's blocks back-to-back. With the sequential
-        // bitmap allocator this is a contiguous run within a group, so
-        // `coalesce` produces a single extent.
-        let mut blocks = Vec::with_capacity(n_blocks as usize);
-        for _ in 0..n_blocks {
-            blocks.push(self.alloc_data_block()?);
-        }
-        let mut inode = Inode::directory(
-            bs * n_blocks,
-            meta.mode & 0o7777,
-            meta.uid,
-            meta.gid,
-            meta.mtime,
-        );
-        // ext4: extent tree (depth-0 for any contiguous run that fits in
-        // 4 leaves, depth-1 otherwise via the streaming-grow promote
-        // path — but with sequential alloc we should always stay
-        // depth-0). ext2/3: direct + indirect chain.
-        let allocated_meta = if matches!(self.kind, FsKind::Ext4) {
-            self.fill_block_pointers_extent(ino, &mut inode, &blocks)?
-        } else {
-            self.fill_block_pointers_indirect(&mut inode, &blocks)?
-        };
-        inode.blocks_512 = (n_blocks + allocated_meta) * (bs / 512);
+        let (ino, inode, blocks) = self.reserve_directory(dev, parent_ino, name, meta, n_blocks)?;
 
         // First block: "." / ".."; all trailing blocks: empty placeholder
         // so the linear-scan reader sees well-formed dir blocks.
@@ -3851,9 +3866,54 @@ impl Ext {
         self.push_new_inode(ino, inode);
         self.bump_used_dirs(ino);
 
-        self.add_entry_to_dir_block_for(dev, parent_ino, name, ino, constants::DENT_DIR)?;
         self.patch_inode(dev, parent_ino, |i| i.links_count += 1)?;
         Ok(ino)
+    }
+
+    /// Reserve and link a multi-block directory before laying out the
+    /// directory records. No fallible I/O is needed to stage them after
+    /// this returns. An allocation failure leaves the parent unchanged.
+    fn reserve_directory(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        parent: u32,
+        name: &[u8],
+        meta: FileMeta,
+        count: u32,
+    ) -> Result<(u32, Inode, Vec<u32>)> {
+        let bs = self.layout.block_size;
+        let size = bs.checked_mul(count).ok_or_else(|| {
+            crate::Error::Unsupported("ext: directory size exceeds 32 bits".into())
+        })?;
+        self.commit_before_allocating(dev, self.blocks_to_allocate_for(count.into()))?;
+        let ino = self.alloc_inode()?;
+        let mut blocks = Vec::with_capacity(count.min(65536) as usize);
+        let mut inode = Inode::directory(size, meta.mode & 0o7777, meta.uid, meta.gid, meta.mtime);
+        let allocated = (|| {
+            for _ in 0..count {
+                blocks.push(self.alloc_data_block()?);
+            }
+            self.fill_block_pointers(ino, &mut inode, &blocks)
+        })();
+        let maps = match allocated {
+            Ok(n) => n,
+            Err(err) => {
+                for block in blocks {
+                    self.free_block(block);
+                }
+                self.free_inode(ino);
+                return Err(err);
+            }
+        };
+        inode.blocks_512 = (count + maps) * (bs / 512);
+        if let Err(err) =
+            self.add_entry_to_dir_block_for(dev, parent, name, ino, constants::DENT_DIR)
+        {
+            self.free_inode_blocks(dev, &inode)?;
+            self.free_inode(ino);
+            return Err(err);
+        }
+        Ok((ino, inode, blocks))
     }
 
     /// Like [`Self::add_dir_to_with_blocks`] but builds an HTree-indexed
@@ -3902,28 +3962,20 @@ impl Ext {
             .collect();
         hashes.sort_by_key(|(h, _)| *h);
 
-        let mut leaves: Vec<Vec<usize>> = vec![Vec::new()];
+        // Only the boundary hash of each leaf is used below. The first
+        // leaf always exists, even when no names were supplied as hints.
+        let mut leaf_first_hash = vec![0];
         let mut current_bytes: usize = 0;
         let cap = usable.saturating_sub(usable / 8);
-        for &(_, idx) in &hashes {
+        for (hash, idx) in hashes {
             let need = dir::min_rec_len(expected_names[idx].len());
-            if current_bytes + need > cap && !leaves.last().unwrap().is_empty() {
-                leaves.push(Vec::new());
+            if current_bytes + need > cap && current_bytes != 0 {
+                leaf_first_hash.push(hash);
                 current_bytes = 0;
             }
-            leaves.last_mut().unwrap().push(idx);
             current_bytes += need;
         }
-        let n_leaves = leaves.len();
-        // First hash of each leaf — the dx_entry boundary key for the
-        // routing layers. Leaf 0's boundary is 0 (implicit leftmost).
-        let leaf_first_hash: Vec<u32> = leaves
-            .iter()
-            .map(|leaf| {
-                let idx = leaf[0];
-                self.dir_hash(expected_names[idx])
-            })
-            .collect();
+        let n_leaves = leaf_first_hash.len();
 
         let root_limit = htree::dx_root_limit(bs, csum_tail);
         let node_limit = htree::dx_node_limit(bs, csum_tail);
@@ -3953,21 +4005,8 @@ impl Ext {
         };
 
         let total_blocks = 1 + n_nodes + n_leaves; // dx_root + dx_nodes + leaves
-        self.commit_before_allocating(dev, self.blocks_to_allocate_for(total_blocks as u64))?;
-        let ino = self.alloc_inode()?;
-        let mut blocks = Vec::with_capacity(total_blocks);
-        for _ in 0..total_blocks {
-            blocks.push(self.alloc_data_block()?);
-        }
-        let mut inode = Inode::directory(
-            bs * total_blocks as u32,
-            meta.mode & 0o7777,
-            meta.uid,
-            meta.gid,
-            meta.mtime,
-        );
-        let allocated_meta = self.fill_block_pointers_extent(ino, &mut inode, &blocks)?;
-        inode.blocks_512 = (total_blocks as u32 + allocated_meta) * (bs / 512);
+        let (ino, mut inode, blocks) =
+            self.reserve_directory(dev, parent_ino, name, meta, total_blocks as u32)?;
         inode.flags |= constants::EXT4_INDEX_FL;
 
         // Logical-block layout (for the inode's view of the dir body):
@@ -4073,7 +4112,6 @@ impl Ext {
         self.push_new_inode(ino, inode);
         self.bump_used_dirs(ino);
 
-        self.add_entry_to_dir_block_for(dev, parent_ino, name, ino, constants::DENT_DIR)?;
         self.patch_inode(dev, parent_ino, |i| i.links_count += 1)?;
         Ok(ino)
     }
@@ -4156,7 +4194,7 @@ impl Ext {
         Ok(leaf_logical)
     }
 
-    /// Create a symbolic link. Targets ≤ 60 bytes are stored inline in
+    /// Create a symbolic link. Targets shorter than 60 bytes are stored inline in
     /// `i_block[0..15]` (the "fast symlink" optimization — no data block
     /// allocated, blocks_512 stays at zero). Longer targets get a data block.
     pub fn add_symlink_to(
@@ -4168,13 +4206,14 @@ impl Ext {
         meta: FileMeta,
     ) -> Result<u32> {
         self.check_parent_dir(dev, parent_ino)?;
-        if target.len() > 4095 {
-            return Err(crate::Error::Unsupported(
-                "ext: symlink target > 4095 bytes".into(),
-            ));
+        let bs = self.layout.block_size;
+        let max = (bs as usize - 1).min(4095);
+        if target.is_empty() || target.contains(&0) || target.len() > max {
+            return Err(crate::Error::InvalidArgument(format!(
+                "ext: symlink target must contain 1 to {max} non-NUL bytes"
+            )));
         }
         self.check_dir_entry_fits(dev, parent_ino, name)?;
-        let bs = self.layout.block_size;
         self.check_not_stale_after_replay()?;
         self.commit_before_allocating(dev, self.blocks_to_allocate_for(1))?;
         let ino = self.alloc_inode()?;
@@ -4206,17 +4245,37 @@ impl Ext {
             // blocks_512 stays 0; no data block.
         } else {
             // Slow symlink: target gets a data block.
-            let blk = self.alloc_data_block()?;
-            self.autogrow_sync_dev(dev)?;
+            let blk = match self.alloc_data_block() {
+                Ok(blk) => blk,
+                Err(err) => {
+                    self.free_inode(ino);
+                    return Err(err);
+                }
+            };
             inode.block[0] = blk;
             inode.blocks_512 = bs / 512;
             let mut buf = vec![0u8; bs as usize];
             buf[..target.len()].copy_from_slice(target);
-            dev.write_at(blk as u64 * bs as u64, &buf)?;
+            if let Err(err) = self
+                .autogrow_sync_dev(dev)
+                .and_then(|()| dev.write_at(blk as u64 * bs as u64, &buf))
+            {
+                self.free_block(blk);
+                self.free_inode(ino);
+                return Err(err);
+            }
         }
 
+        if let Err(err) =
+            self.add_entry_to_dir_block_for(dev, parent_ino, name, ino, constants::DENT_LNK)
+        {
+            if inode.blocks_512 != 0 {
+                self.free_block(inode.block[0]);
+            }
+            self.free_inode(ino);
+            return Err(err);
+        }
         self.push_new_inode(ino, inode);
-        self.add_entry_to_dir_block_for(dev, parent_ino, name, ino, constants::DENT_LNK)?;
         Ok(ino)
     }
 
@@ -4258,8 +4317,11 @@ impl Ext {
             DeviceKind::Fifo => constants::DENT_FIFO,
             DeviceKind::Socket => constants::DENT_SOCK,
         };
+        if let Err(err) = self.add_entry_to_dir_block_for(dev, parent_ino, name, ino, ft) {
+            self.free_inode(ino);
+            return Err(err);
+        }
         self.push_new_inode(ino, inode);
-        self.add_entry_to_dir_block_for(dev, parent_ino, name, ino, ft)?;
         Ok(ino)
     }
 
@@ -4303,10 +4365,13 @@ impl Ext {
         };
         self.check_dir_entry_fits(dev, parent_ino, name)?;
         self.commit_before_allocating(dev, NEW_ENTRY_BLOCKS)?;
-        self.patch_inode(dev, target_ino, |i| {
-            i.links_count = i.links_count.saturating_add(1);
-        })?;
+        if target.links_count == u16::MAX {
+            return Err(crate::Error::InvalidArgument(
+                "ext: too many hard links".into(),
+            ));
+        }
         self.add_entry_to_dir_block_for(dev, parent_ino, name, target_ino, file_type)?;
+        self.patch_inode(dev, target_ino, |i| i.links_count += 1)?;
         Ok(())
     }
 
