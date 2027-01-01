@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Create ZIP, 7z, tar, compressed tar, cpio, ar, ISO 9660, UDF, SquashFS, cramfs and GRF from local files and folders in the browser.
+- Repack existing archives, filesystems and disk partitions with chunked reads, temporary local storage, progress reporting and cancellation.
+
+### Changed
+
+- Separate archive creation, repacking and disk building in the web UI. Offer Repack before loading a large file in Inspect.
+- Share growable output devices across browser conversions and batch sequential writes to local storage.
+
+### Fixed
+
+- Preserve large read lengths on wasm32 and reject entries too large for the ISO or ar writer.
+- Handle the first worker request during startup and pad small browser ISO exports for isoinfo.
+
 ## [0.6.3](https://github.com/KarpelesLab/fstool/compare/v0.6.2...v0.6.3) - 2027-01-01
 
 ### Added

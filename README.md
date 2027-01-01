@@ -30,21 +30,34 @@ fstool repack base.tar patch.tar flat.tar        # OCI-style layer merge with .w
 
 **▶ Live demo: <https://karpeleslab.github.io/fstool/>**
 
-fstool also ships as a static, client-side web app. It builds images as well
-as reads them: format a blank filesystem (ext2/3/4, FAT12/16/32, exFAT, NTFS,
-XFS, APFS, HFS+, HFS, AFFS, F2FS, littlefs, GRF, UDF), or lay out an MBR/GPT disk with a
-filesystem per partition, add files, and download the image — then keep
-editing and download again. Or upload any archive or disk
-image, browse what's inside, extract individual files, and convert the whole
-thing to another format — **entirely in the browser**, with nothing uploaded.
-It's fstool compiled to WebAssembly, driving the same readers/writers as the
-CLI over an in-memory block device.
+The web app runs fstool locally in WebAssembly. Your files stay on your device.
+
+- **Create** builds ZIP, 7z, tar, compressed tar, cpio, ar, ISO 9660, UDF,
+  SquashFS, cramfs and GRF from files or folders. Select a format, add
+  files, then choose **Create & download**. Keep editing or switch formats
+  to export the same selection again.
+- **Repack** converts an existing archive, filesystem or selected disk
+  partition to any of those formats. It reads the source in chunks and
+  can decompress a tar stream while writing the new archive.
+- **Inspect** opens an image in memory to browse, extract files or convert
+  to additional formats such as ext4.
+- **Disk builder** creates and edits filesystems and MBR/GPT disks in memory.
+
+For large files, use **Create** or **Repack**. A worker reads slices of local
+files and writes to temporary browser storage. Allow space for both the
+temporary output and the download. Browsers without private file storage
+use a 256 MiB in-memory output limit. Each file in an ISO must be smaller
+than 4 GiB. For larger entries, choose UDF, ZIP or tar.
+
+### Web implementation
 
 - Site: `web/` — a Vue 3 + Vite app (deployed to GitHub Pages by
   `.github/workflows/pages.yml`).
 - Bindings: [`src/wasm.rs`](src/wasm.rs), built as a `cdylib`
   behind the `wasm` feature (`--features wasm --target wasm32-unknown-unknown`).
-- Library surface: [`fstool::memconv`](src/memconv.rs) — a byte-in / byte-out
+- File-backed workers use [`src/wasm/files.rs`](src/wasm/files.rs) and the
+  [streaming writers](src/memconv/streaming.rs) shared with in-memory conversion.
+- In-memory library surface: [`fstool::memconv`](src/memconv.rs) — a byte-in / byte-out
   API (`probe(&[u8])`, `MemImage::open(Vec<u8>)`, `.list()`, `.read_file()`,
   `.convert(target) -> Vec<u8>`) built on the first-class in-memory
   [`MemoryBackend`](src/block/memory.rs). For uncompressed input, `probe`
