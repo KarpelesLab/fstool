@@ -35,9 +35,7 @@
 //! # Ok::<(), fstool::Error>(())
 //! ```
 
-#[cfg(any(feature = "ext", feature = "fat"))]
-use crate::block::BlockDevice;
-use crate::block::MemoryBackend;
+use crate::block::{BlockDevice, MemoryBackend};
 #[cfg(any(
     feature = "ext",
     feature = "fat",
@@ -582,6 +580,76 @@ struct OpenFs {
     len: u64,
     dev: MemoryBackend,
     fs: AnyFs,
+    state: SyncState,
+}
+
+#[derive(PartialEq, Eq)]
+enum SyncState {
+    /// The disk already contains the checked-out bytes.
+    Clean,
+    /// A writer may still have staged metadata.
+    Edited,
+    /// The device is current but the disk needs updating before export.
+    Flushed,
+}
+
+impl OpenFs {
+    fn flush(&mut self) -> Result<()> {
+        if self.state == SyncState::Edited {
+            self.fs.flush(&mut self.dev)?;
+            self.state = SyncState::Flushed;
+        }
+        Ok(())
+    }
+
+    /// Check for a replacement through the active writer where on-disk
+    /// getattr cannot see unflushed entries. Avoid a flush per upload.
+    fn target_is_dir(&mut self, path: &str) -> Result<Option<bool>> {
+        let dest = std::path::Path::new(path);
+        #[cfg(feature = "exfat")]
+        if let AnyFs::Exfat(fs) = &mut self.fs {
+            return fs.upload_target_is_dir(&mut self.dev, path);
+        }
+        #[cfg(feature = "f2fs")]
+        if let AnyFs::F2fs(fs) = &self.fs
+            && let Some(writer) = &fs.writer
+        {
+            return writer.upload_target_is_dir(dest);
+        }
+        #[cfg(feature = "hfs-plus")]
+        if let AnyFs::HfsPlus(fs) = &mut self.fs {
+            fs.load_writer_state(&mut self.dev)?;
+            return Ok(fs
+                .entry_info(path)
+                .ok()
+                .map(|e| e.kind == crate::fs::EntryKind::Dir));
+        }
+        Ok(self
+            .fs
+            .getattr(&mut self.dev, dest)
+            .ok()
+            .map(|e| e.kind == crate::fs::EntryKind::Dir))
+    }
+
+    /// Prepare an independent writer on the current, flushed bytes.
+    /// The original handle remains usable if the replacement fails.
+    fn replacement_writer(&mut self) -> Result<AnyFs> {
+        // F2FS cannot reconstruct its writer from a checkpoint yet.
+        #[cfg(feature = "f2fs")]
+        if let AnyFs::F2fs(fs) = &self.fs {
+            return Ok(AnyFs::F2fs(fs.clone()));
+        }
+        let fs = AnyFs::open_writable(&mut self.dev)?;
+        #[cfg(feature = "ext")]
+        let fs = match (&self.fs, fs) {
+            (AnyFs::Ext(old), AnyFs::Ext(mut new)) => {
+                new.set_sparse(old.sparse);
+                AnyFs::Ext(new)
+            }
+            (_, fs) => fs,
+        };
+        Ok(fs)
+    }
 }
 
 /// Description of a workspace, for a UI to render. Serializable.
@@ -671,6 +739,7 @@ impl Workspace {
             table: None,
             part_fs: Vec::new(),
             open: Some(OpenFs {
+                state: SyncState::Edited,
                 partition: None,
                 start: 0,
                 len: size,
@@ -741,6 +810,7 @@ impl Workspace {
             table: None,
             part_fs: Vec::new(),
             open: Some(OpenFs {
+                state: SyncState::Clean,
                 partition: None,
                 start: 0,
                 len,
@@ -872,6 +942,7 @@ impl Workspace {
         let fs = format_blank(fs_type, &mut dev, fs_options)?;
         let kind = fs.kind_string().to_string();
         self.open = Some(OpenFs {
+            state: SyncState::Edited,
             partition: Some(index),
             start,
             len,
@@ -946,6 +1017,7 @@ impl Workspace {
         crate::inspect::require_settled_ext(&mut fs, &mut dev, true)?;
         self.part_fs[index - 1] = Some(fs.kind_string().to_string());
         self.open = Some(OpenFs {
+            state: SyncState::Clean,
             partition: Some(index),
             start,
             len,
@@ -960,7 +1032,10 @@ impl Workspace {
         let Some(open) = self.open.as_mut() else {
             return Ok(());
         };
-        open.fs.flush(&mut open.dev)?;
+        if open.state == SyncState::Clean {
+            return Ok(());
+        }
+        open.flush()?;
         let bytes = open.dev.as_slice();
         let start = open.start as usize;
         // A growable device (the archive writers) can end up longer than
@@ -980,6 +1055,7 @@ impl Workspace {
             ));
         }
         self.disk[start..start + want].copy_from_slice(&bytes[..want]);
+        open.state = SyncState::Clean;
         Ok(())
     }
 
@@ -996,6 +1072,7 @@ impl Workspace {
     /// List a directory of the open filesystem.
     pub fn list(&mut self, path: &str) -> Result<Vec<crate::memconv::EntryInfo>> {
         let open = self.open_mut()?;
+        open.flush()?;
         let entries = open.fs.list(&mut open.dev, path)?;
         Ok(entries
             .into_iter()
@@ -1015,7 +1092,7 @@ impl Workspace {
     /// a moment ago reads back as "no such entry".
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
         let open = self.open_mut()?;
-        open.fs.flush(&mut open.dev)?;
+        open.flush()?;
         let mut out = Vec::new();
         open.fs.copy_file_to(&mut open.dev, path, &mut out)?;
         Ok(out)
@@ -1023,29 +1100,17 @@ impl Workspace {
 
     /// Create (or replace) a regular file holding `bytes`.
     ///
-    /// Replacing goes through remove-then-create so it works on every
-    /// backend, including the ones with no partial-write path.
+    /// Replacements commit only after the new content and metadata have
+    /// been flushed. A failed replacement leaves the previous file intact.
     pub fn add_file(&mut self, path: &str, bytes: Vec<u8>) -> Result<()> {
         self.write_file(path, bytes, 0o644)
     }
 
     /// Like [`add_file`](Self::add_file) with an explicit Unix mode.
     pub fn write_file(&mut self, path: &str, bytes: Vec<u8>, mode: u16) -> Result<()> {
+        let dest = std::path::Path::new(path);
         let open = self.open_mut()?;
-        // Replace an existing entry rather than erroring; the UI's "upload"
-        // and "save edits" are the same operation.
-        let existed = open
-            .fs
-            .getattr(&mut open.dev, std::path::Path::new(path))
-            .is_ok();
-        if existed {
-            open.fs.remove(&mut open.dev, path)?;
-            // Commit the removal before writing the replacement: a
-            // journalled filesystem holds the blocks it just freed back
-            // until then, and on a nearly full image the new contents
-            // need them.
-            open.fs.flush(&mut open.dev)?;
-        }
+        let existing = open.target_is_dir(path)?;
         let len = bytes.len() as u64;
         let src = FileSource::Reader {
             reader: Box::new(std::io::Cursor::new(bytes)),
@@ -1055,21 +1120,60 @@ impl Workspace {
             mode,
             ..FileMeta::default()
         };
-        let dest = std::path::Path::new(path);
-        let dev = &mut open.dev;
-        open.fs
-            .as_filesystem_dyn(move |fs| fs.create_file(dev, dest, src, meta))
+        let create = |fs: &mut AnyFs, dev: &mut MemoryBackend| {
+            fs.as_filesystem_dyn(move |fs| fs.create_file(dev, dest, src, meta))
+        };
+        let Some(is_dir) = existing else {
+            // Keep bulk uploads on the normal batched writer path.
+            open.state = SyncState::Edited;
+            return create(&mut open.fs, &mut open.dev);
+        };
+        if is_dir {
+            return Err(Error::InvalidArgument(format!(
+                "cannot replace directory {path:?} with a file"
+            )));
+        }
+
+        // The workspace already has two buffers. Use the committed disk
+        // as the rollback copy, including any edits to unrelated files.
+        self.sync_open()?;
+        let open = self.open.as_mut().expect("checked above");
+        let replace = || {
+            let mut writer = open.replacement_writer()?;
+            writer.remove(&mut open.dev, path)?;
+            // Commit the removal in the scratch device so the new file
+            // can reuse the old one's blocks even on a journalled volume.
+            writer.flush(&mut open.dev)?;
+            create(&mut writer, &mut open.dev)?;
+            writer.flush(&mut open.dev)?;
+            Ok(writer)
+        };
+        match replace() {
+            Ok(writer) => {
+                open.fs = writer;
+                open.state = SyncState::Flushed;
+                Ok(())
+            }
+            Err(err) => {
+                let start = open.start as usize;
+                open.dev
+                    .write_at(0, &self.disk[start..start + open.len as usize])?;
+                Err(err)
+            }
+        }
     }
 
     /// Create a directory. Parent directories must already exist.
     pub fn mkdir(&mut self, path: &str) -> Result<()> {
         let open = self.open_mut()?;
+        open.state = SyncState::Edited;
         open.fs.mkdir(&mut open.dev, path)
     }
 
     /// Remove a file, symlink, device node, or empty directory.
     pub fn remove(&mut self, path: &str) -> Result<()> {
         let open = self.open_mut()?;
+        open.state = SyncState::Edited;
         open.fs.remove(&mut open.dev, path)
     }
 
@@ -1089,12 +1193,11 @@ impl Workspace {
         Ok(self.disk.clone())
     }
 
-    /// A description of the workspace for a UI to render.
-    pub fn info(&mut self) -> Result<WorkspaceInfo> {
-        self.sync_open()?;
+    /// Describe the workspace without flushing or copying filesystem data.
+    pub fn info(&self) -> Result<WorkspaceInfo> {
         let (label, parts) = match &self.table {
-            Some((l, p)) => (Some(l.clone()), p.clone()),
-            None => (None, Vec::new()),
+            Some((l, p)) => (Some(l.clone()), p.as_slice()),
+            None => (None, &[][..]),
         };
         let partitions = parts
             .iter()
@@ -1381,5 +1484,65 @@ mod tests {
         ws.add_file("/f.txt", b"second-and-longer".to_vec())
             .unwrap();
         assert_eq!(ws.read_file("/f.txt").unwrap(), b"second-and-longer");
+    }
+
+    #[test]
+    fn editable_filesystems_replace_unflushed_uploads() {
+        for info in creatable_filesystems().into_iter().filter(|fs| fs.editable) {
+            let mut ws = Workspace::new_filesystem(info.id, info.default_size, "").unwrap();
+            ws.add_file("/a", b"first".to_vec()).unwrap();
+            ws.add_file("/a", b"second".to_vec())
+                .unwrap_or_else(|err| panic!("{}: {err}", info.id));
+            assert_eq!(ws.read_file("/a").unwrap(), b"second", "{}", info.id);
+            let mut reopened = Workspace::from_bytes(ws.export().unwrap()).unwrap();
+            assert_eq!(reopened.read_file("/a").unwrap(), b"second", "{}", info.id);
+        }
+    }
+
+    #[test]
+    #[cfg(all(feature = "ext", feature = "fat", feature = "exfat"))]
+    fn failed_replacement_keeps_old_file_and_pending_edits() {
+        for (id, size) in [
+            ("fat12", 1440 * 1024),
+            ("exfat", 16 << 20),
+            ("ext4", 8 << 20),
+        ] {
+            let mut ws = Workspace::new_filesystem(id, size, "").unwrap();
+            ws.add_file("/data", b"old".to_vec()).unwrap();
+            let before = ws.export().unwrap();
+            assert!(
+                ws.add_file("/data", vec![42; size as usize + 1]).is_err(),
+                "{id}"
+            );
+            assert_eq!(ws.read_file("/data").unwrap(), b"old");
+            assert!(ws.export().unwrap() == before, "{id}: bytes changed");
+            ws.add_file("/other", b"pending".to_vec()).unwrap();
+            assert!(
+                ws.add_file("/data", vec![42; size as usize]).is_err(),
+                "{id}"
+            );
+            let mut reopened = Workspace::from_bytes(ws.export().unwrap()).unwrap();
+            assert_eq!(reopened.read_file("/data").unwrap(), b"old");
+            assert_eq!(reopened.read_file("/other").unwrap(), b"pending");
+            ws.add_file("/data", b"new".to_vec()).unwrap();
+            assert_eq!(ws.read_file("/data").unwrap(), b"new");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "ext")]
+    fn metadata_queries_leave_staged_files_alone() {
+        let mut ws = Workspace::new_filesystem("ext4", 8 << 20, "").unwrap();
+        ws.mkdir("/dir").unwrap();
+        ws.add_file("/dir/f", b"ok".to_vec()).unwrap();
+        assert!(ws.add_file("/dir", b"bad".to_vec()).is_err());
+        let info = ws.info().unwrap();
+        assert_eq!(info.open_fs.as_deref(), Some("ext4"));
+        assert!(ws.open.as_ref().unwrap().state == SyncState::Edited);
+        assert_eq!(ws.read_file("/dir/f").unwrap(), b"ok");
+        assert!(ws.open.as_ref().unwrap().state == SyncState::Flushed);
+        let bytes = ws.export().unwrap();
+        assert!(ws.open.as_ref().unwrap().state == SyncState::Clean);
+        assert!(bytes == ws.export().unwrap());
     }
 }

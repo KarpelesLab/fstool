@@ -92,6 +92,7 @@ pub fn probe(dev: &mut dyn BlockDevice) -> Result<bool> {
 /// 4 KiB reads against the block device with no further metadata-pack
 /// re-scanning. Opening through [`F2fs::format`] additionally arms a
 /// [`Writer`] for in-place create / remove / flush operations.
+#[derive(Clone)]
 pub struct F2fs {
     sb: Superblock,
     cp: Checkpoint,

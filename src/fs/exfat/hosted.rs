@@ -622,6 +622,23 @@ impl Exfat {
             .copied())
     }
 
+    /// Check a workspace upload destination through the writer index.
+    /// Includes unflushed entries, without decoding the whole directory.
+    pub(crate) fn upload_target_is_dir(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &str,
+    ) -> Result<Option<bool>> {
+        let parts = split_path(path);
+        let Some((last, prefix)) = parts.split_last() else {
+            return Ok(Some(true));
+        };
+        let cluster = self.walk_dirs_indexed(dev, prefix, path)?;
+        Ok(self
+            .lookup_child(dev, cluster, last)?
+            .map(|(_, is_dir)| is_dir))
+    }
+
     /// Walk the directories `parts` down from the root through the name
     /// indexes, recording each one's parent. Same matching and errors as
     /// the on-disk walk it replaces.

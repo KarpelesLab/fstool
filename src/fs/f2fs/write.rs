@@ -209,7 +209,7 @@ type DirChildren = BTreeMap<u32, Vec<Dentry>>;
 
 /// The mutable bookkeeping shared by every `add_*` call. Held inside
 /// [`super::F2fs`] when the FS was opened for writing.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Writer {
     pub(crate) geom: Geometry,
     #[allow(dead_code)]
@@ -416,6 +416,12 @@ impl Writer {
             .get(&cur)
             .and_then(|idx| idx.get(leaf.as_slice()).copied());
         Ok((cur, leaf, existing))
+    }
+
+    /// Consult the live writer, including entries not yet checkpointed.
+    pub(crate) fn upload_target_is_dir(&self, path: &std::path::Path) -> Result<Option<bool>> {
+        let (_, _, child) = self.resolve_for_create(path)?;
+        Ok(child.map(|nid| self.children.contains_key(&nid)))
     }
 
     /// Append `data` to a fresh inode `nid`'s body, allocating blocks /
