@@ -677,6 +677,31 @@ pub trait BlockDevice: Read + Write + Seek + Send {
     /// Total capacity of the device in bytes.
     fn total_size(&self) -> u64;
 
+    /// Next byte range which may contain nonzero data at or after `offset`.
+    /// Every byte from `offset` up to the start of the returned range reads
+    /// as zero. `None` means all remaining bytes read as zero, including when
+    /// `offset` has reached or passed the end. A returned range must be
+    /// nonempty and end at or before [`Self::total_size`]. A backend may
+    /// report zeros as data. The default treats the whole device as dense.
+    ///
+    /// This describes logical contents. An overlay must include inherited
+    /// data, and a sparse file may report allocated zero-filled extents.
+    ///
+    /// ```
+    /// use fstool::block::{BlockDevice, MemoryBackend};
+    /// let mut disk = MemoryBackend::new(4096);
+    /// let mut pos = 0;
+    /// while let Some(data) = disk.next_data_range(pos)? {
+    ///     assert!(data.start >= pos && data.end > data.start);
+    ///     pos = data.end;
+    /// }
+    /// # Ok::<(), fstool::Error>(())
+    /// ```
+    fn next_data_range(&mut self, offset: u64) -> Result<Option<core::ops::Range<u64>>> {
+        let size = self.total_size();
+        Ok((offset < size).then_some(offset..size))
+    }
+
     /// Hint that the range `[offset, offset+len)` should read as zero. The
     /// default implementation actually writes zero bytes; backends with sparse
     /// support (file with `set_len`, memory) may override to do nothing when
@@ -824,6 +849,10 @@ impl<B: BlockDevice + ?Sized> BlockDevice for Box<B> {
 
     fn total_size(&self) -> u64 {
         (**self).total_size()
+    }
+
+    fn next_data_range(&mut self, offset: u64) -> Result<Option<core::ops::Range<u64>>> {
+        (**self).next_data_range(offset)
     }
 
     fn zero_range(&mut self, offset: u64, len: u64) -> Result<()> {

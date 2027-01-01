@@ -139,7 +139,9 @@ impl L1L2 {
     /// the byte offset within the cluster.
     pub fn split_addr(&self, vaddr: u64) -> (usize, usize, u64) {
         let cluster_idx = vaddr >> self.cluster_bits;
-        let l1_idx = (cluster_idx as usize) / self.l2_entries;
+        // Divide before narrowing so high guest addresses on a 32-bit host
+        // cannot alias the first few L1 entries.
+        let l1_idx = (cluster_idx / self.l2_entries as u64) as usize;
         let l2_idx = (cluster_idx as usize) % self.l2_entries;
         let in_cluster = vaddr & (self.cluster_size - 1);
         (l1_idx, l2_idx, in_cluster)

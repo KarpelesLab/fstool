@@ -299,6 +299,14 @@ impl BlockDevice for AndroidSparse {
     fn block_size(&self) -> u32 {
         512
     }
+    fn next_data_range(&mut self, offset: u64) -> Result<Option<std::ops::Range<u64>>> {
+        let index = self.runs.partition_point(|run| run.end <= offset);
+        Ok(self.runs[index..]
+            .iter()
+            .find(|run| !matches!(run.data, Data::Fill([0, 0, 0, 0])))
+            .map(|run| run.start.max(offset)..run.end))
+    }
+
     fn zero_range(&mut self, _offset: u64, _len: u64) -> Result<()> {
         Err(read_only().into())
     }

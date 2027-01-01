@@ -186,6 +186,17 @@ impl<'a, B: BlockDevice + ?Sized> BlockDevice for SlicedBackend<'a, B> {
         self.len
     }
 
+    fn next_data_range(&mut self, offset: u64) -> Result<Option<core::ops::Range<u64>>> {
+        if offset >= self.len {
+            return Ok(None);
+        }
+        let end = self.start + self.len;
+        let range = self.parent.next_data_range(self.start + offset)?;
+        Ok(range
+            .filter(|r| r.start < end)
+            .map(|r| r.start - self.start..r.end.min(end) - self.start))
+    }
+
     fn zero_range(&mut self, offset: u64, len: u64) -> Result<()> {
         let parent_off = self.translate(offset, len)?;
         self.parent.zero_range(parent_off, len)

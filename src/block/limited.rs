@@ -46,6 +46,10 @@ impl BlockDevice for Limited {
     fn segments(&self) -> Option<&[u64]> {
         self.dev.segments()
     }
+    fn next_data_range(&mut self, offset: u64) -> Result<Option<core::ops::Range<u64>>> {
+        self.dev.next_data_range(offset)
+    }
+
     fn zero_range(&mut self, offset: u64, len: u64) -> Result<()> {
         self.dev.zero_range(offset, len)
     }

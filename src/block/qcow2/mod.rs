@@ -1495,6 +1495,49 @@ impl BlockDevice for Qcow2Backend {
         512
     }
 
+    fn next_data_range(&mut self, mut offset: u64) -> Result<Option<std::ops::Range<u64>>> {
+        let size = self.header.size;
+        // An absent overlay mapping can still read data from an ancestor.
+        // Walk standalone disks only. Overlays retain normal read-through.
+        if self.backing.is_some() {
+            return Ok((offset < size).then_some(offset..size));
+        }
+        let cs = self.cluster_size;
+        let table_span = cs * self.l1l2.l2_entries as u64;
+        while offset < size {
+            let (index, _, _) = self.l1l2.split_addr(offset);
+            if self
+                .l1l2
+                .l1
+                .get(index)
+                .is_none_or(|v| v & l1l2::OFFSET_MASK == 0)
+            {
+                // Jump over an entire absent L2 table without probing clusters.
+                offset = (offset | (table_span - 1)).saturating_add(1);
+                continue;
+            }
+            let mut start = None;
+            let table_end = (offset | (table_span - 1)).saturating_add(1).min(size);
+            while offset < table_end {
+                match self.l1l2.map(&mut self.file, offset)? {
+                    Mapping::Zero { .. } | Mapping::Unallocated => {
+                        if let Some(begin) = start {
+                            return Ok(Some(begin..offset));
+                        }
+                    }
+                    Mapping::Normal(_) | Mapping::Compressed { .. } => {
+                        start.get_or_insert(offset);
+                    }
+                }
+                offset = (offset | (cs - 1)).saturating_add(1).min(table_end);
+            }
+            if let Some(begin) = start {
+                return Ok(Some(begin..table_end));
+            }
+        }
+        Ok(None)
+    }
+
     fn total_size(&self) -> u64 {
         self.header.size
     }

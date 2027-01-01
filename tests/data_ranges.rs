@@ -1,0 +1,86 @@
+#![cfg(feature = "std")]
+
+use fstool::Result;
+use fstool::block::{BlockDevice, FileBackend, MemoryBackend, SlicedBackend};
+use std::io::{Seek, SeekFrom};
+
+#[test]
+fn raw_and_partition_ranges_cover_data_and_leave_the_cursor_alone() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("sparse");
+    let mut disk = FileBackend::create(&path, (8 << 20) + 7)?;
+    let last = disk.total_size() - 1;
+    for at in [1, 985_321, 2 << 20, last] {
+        disk.write_at(at, &[1])?;
+    }
+    disk.sync()?;
+    disk.seek(SeekFrom::Start(29))?;
+    for start in [0, 1, 2, 100_000, 985_321, 2 << 20, last, last + 1, u64::MAX] {
+        let mut pos = start;
+        while let Some(range) = disk.next_data_range(pos)? {
+            assert!(pos <= range.start && range.start < range.end && range.end <= last + 1);
+            assert!(
+                ![1, 985_321, 2 << 20, last]
+                    .iter()
+                    .any(|off| (pos..range.start).contains(off))
+            );
+            pos = range.end;
+        }
+        assert!(pos > last);
+        assert_eq!(disk.stream_position()?, 29);
+    }
+    let mut slice = SlicedBackend::new(&mut disk, 985_320, 3)?;
+    let r = slice.next_data_range(1)?.unwrap();
+    assert_eq!(r.start, 1);
+    assert!(r.end <= 3);
+    assert!(slice.next_data_range(3)?.is_none());
+    assert_eq!(MemoryBackend::new(10).next_data_range(3)?, Some(3..10));
+    Ok(())
+}
+
+#[test]
+fn android_sparse_holes_and_nonzero_fills() -> Result<()> {
+    use fstool::block::{AndroidSparse, android};
+    let dir = tempfile::tempdir()?;
+    let mut disk = MemoryBackend::new(4096 * 5);
+    disk.write_at(4096, &[1; 4096])?;
+    disk.write_at(4096 * 3 + 100, b"raw")?;
+    let path = dir.path().join("disk.img");
+    android::encode_seekable(&mut disk, &mut std::fs::File::create(&path)?, 4096)?;
+    let mut boxed: Box<dyn BlockDevice> = Box::new(AndroidSparse::open(&path)?);
+    assert_eq!(boxed.next_data_range(0)?, Some(4096..8192));
+    assert_eq!(boxed.next_data_range(4099)?, Some(4099..8192));
+    assert_eq!(boxed.next_data_range(8192)?, Some(12288..16384));
+    assert_eq!(boxed.next_data_range(16384)?, None);
+    Ok(())
+}
+
+#[cfg(feature = "qcow2")]
+#[test]
+fn qcow2_skips_absent_tables_but_never_skips_backing_data() -> Result<()> {
+    use fstool::block::Qcow2Backend;
+    let dir = tempfile::tempdir()?;
+    let parent = dir.path().join("disk.qcow2");
+    let child = dir.path().join("overlay.qcow2");
+    let cs = 4096;
+    let end = 8u64 << 30;
+    let mut disk = Qcow2Backend::create(&parent, end, cs)?;
+    disk.write_at(8234, &[2; 4096])?;
+    disk.write_at(end - 1, &[1])?;
+    assert_eq!(disk.next_data_range(0)?, Some(8192..16384));
+    assert_eq!(disk.next_data_range(8200)?, Some(8200..16384));
+    assert_eq!(disk.next_data_range(16384)?, Some(end - 4096..end));
+    assert!(disk.next_data_range(end)?.is_none());
+    disk.discard(8192, 4096)?;
+    assert_eq!(disk.next_data_range(0)?, Some(12288..16384));
+    disk.sync()?;
+    drop(disk);
+    let mut overlay = Qcow2Backend::create_snapshot(&parent, &child)?;
+    assert!(
+        overlay
+            .next_data_range(end - 1)?
+            .unwrap()
+            .contains(&(end - 1))
+    );
+    Ok(())
+}

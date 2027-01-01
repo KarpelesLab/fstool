@@ -530,6 +530,41 @@ impl Seek for FileBackend {
     }
 }
 
+/// For regular files only. This can move the host file descriptor's
+/// cursor. Callers must use positional I/O or seek explicitly afterwards.
+pub(crate) fn file_data_range(
+    file: &File,
+    offset: u64,
+    size: u64,
+) -> io::Result<Option<std::ops::Range<u64>>> {
+    if offset >= size {
+        return Ok(None);
+    }
+    #[cfg(all(feature = "unix-host", any(target_os = "linux", target_os = "macos")))]
+    {
+        use oscall::io::unix::{seek_data, seek_hole};
+        use std::os::fd::AsFd;
+        let handle = oscall::BorrowedHandle::from(file.as_fd());
+        match seek_data(handle, offset) {
+            Ok(Some(start)) if (offset..size).contains(&start) => {
+                if let Ok(Some(end)) = seek_hole(handle, start)
+                    && end > start
+                {
+                    return Ok(Some(start..end.min(size)));
+                }
+            }
+            // SEEK_DATA signals both a hole to EOF and offset past EOF.
+            // A truncated input must still fail, even if it lost just zeros.
+            Ok(None) if file.metadata()?.len() == size => return Ok(None),
+            _ => {}
+        }
+    }
+    #[cfg(not(all(feature = "unix-host", any(target_os = "linux", target_os = "macos"))))]
+    let _ = file;
+    // Filesystems that lack extent seeking are still readable.
+    Ok(Some(offset..size))
+}
+
 impl BlockDevice for FileBackend {
     fn block_size(&self) -> u32 {
         self.block_size
@@ -537,6 +572,13 @@ impl BlockDevice for FileBackend {
 
     fn total_size(&self) -> u64 {
         self.size
+    }
+
+    fn next_data_range(&mut self, offset: u64) -> Result<Option<std::ops::Range<u64>>> {
+        if self.regular {
+            return Ok(file_data_range(&self.file, offset, self.size)?);
+        }
+        Ok((offset < self.size).then_some(offset..self.size))
     }
 
     fn zero_range(&mut self, offset: u64, len: u64) -> Result<()> {
