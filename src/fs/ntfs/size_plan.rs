@@ -31,7 +31,7 @@
 
 use std::collections::HashMap;
 
-use super::format::FormatOpts;
+use super::format::{FormatOpts, MIN_VOLUME_BYTES};
 use crate::fs::{FsSizePlan, split_parent_name};
 
 /// 1024-byte MFT record (`DEFAULT_MFT_RECORD_SIZE`).
@@ -226,7 +226,7 @@ impl FsSizePlan for NtfsSizePlan {
             total = next;
         }
         // + the transient build headroom + one trailing cluster (backup boot).
-        (total + BUILD_HEADROOM_CLUSTERS + 1) * self.cluster_size
+        ((total + BUILD_HEADROOM_CLUSTERS + 1) * self.cluster_size).max(MIN_VOLUME_BYTES)
     }
 }
 
@@ -235,11 +235,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_volume_is_small() {
-        let p = NtfsSizePlan::new(&FormatOpts::default());
-        // $UpCase(32) + $LogFile(16) + MFT(16) + a few → well under 4 MiB.
-        let mib = p.total_size() / (1024 * 1024);
-        assert!(mib < 4, "empty NTFS plan should be < 4 MiB, got {mib}");
+    fn empty_plan_formats_at_minimum_size() {
+        let opts = FormatOpts::default();
+        let bytes = NtfsSizePlan::new(&opts).total_size();
+        assert_eq!(bytes, 4 << 20);
+        let mut dev = crate::block::MemoryBackend::new(bytes);
+        super::super::format::format_volume(&mut dev, &opts).unwrap();
     }
 
     #[test]

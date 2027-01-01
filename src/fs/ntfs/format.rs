@@ -2190,11 +2190,14 @@ fn ceil_div(num: u64, den: u64) -> u64 {
     num.div_ceil(den)
 }
 
-/// Lay out a fresh volume. The device's `total_size()` must be ≥ a few MiB.
+/// Smallest device supported by both the formatter and its size plan.
+pub(super) const MIN_VOLUME_BYTES: u64 = 4 << 20;
+
+/// Lay out a fresh volume of at least 4 MiB.
 #[allow(clippy::too_many_lines)]
 pub fn format_volume(dev: &mut dyn BlockDevice, opts: &FormatOpts) -> Result<LayoutResult> {
     let total_size = dev.total_size();
-    if total_size < 4 * 1024 * 1024 {
+    if total_size < MIN_VOLUME_BYTES {
         return Err(crate::Error::InvalidArgument(
             "ntfs: minimum supported volume size is 4 MiB".into(),
         ));
