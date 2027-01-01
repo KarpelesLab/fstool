@@ -62,10 +62,6 @@ impl Input<'_> {
         );
         Ok(analysis)
     }
-
-    fn plan(&mut self, plan: &mut dyn fstool::fs::FsSizePlan) -> Result<u64> {
-        fstool::analyze::plan_size_with(plan, |sink| self.walk(sink))
-    }
 }
 
 pub(super) struct RepackArgs<'a> {
@@ -260,7 +256,7 @@ impl Output<'_> {
             || (opts.kind != FatKind::Fat32 && opts.root_entries.is_none())
         {
             let mut plan = FatSizePlan::for_options(&opts);
-            let bytes = input.plan(&mut plan)?;
+            let bytes = fstool::analyze::plan_size_with(&mut plan, |sink| input.walk(sink))?;
             opts.root_entries = plan.root_entries();
             bytes
         } else {
@@ -586,11 +582,11 @@ impl Output<'_> {
             // Filesystems with a size plan count exact directory slots,
             // allocation units and any format-specific metadata.
             let min = if let Some(mut plan) = F::size_plan(&opts) {
-                let exact = input.plan(plan.as_mut())?;
+                fstool::analyze::feed_size_plan(plan.as_mut(), |sink| input.walk(sink))?;
                 if self.shrink == Some(true) {
-                    exact
+                    plan.total_size()
                 } else {
-                    exact.max(floor)
+                    plan.default_size().max(floor)
                 }
             } else {
                 // Compressed and streaming formats only know their final
@@ -634,7 +630,7 @@ impl Output<'_> {
         } else {
             // Even an empty filesystem needs its metadata and reserved
             // space. F2FS, for example, needs more than its 16 MiB floor.
-            F::size_plan(&opts).map_or(floor, |plan| plan.total_size().max(floor))
+            F::size_plan(&opts).map_or(floor, |plan| plan.default_size().max(floor))
         };
 
         let mut dev = self.create_device(label, bytes)?;

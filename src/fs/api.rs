@@ -256,6 +256,13 @@ pub trait FsSizePlan {
     }
     /// Minimal image size in bytes that holds everything added so far.
     fn total_size(&self) -> u64;
+
+    /// Suggested capacity for a new volume when the caller did not
+    /// request a tight fit. A copy-on-write backend can include space
+    /// for a subsequent checkpoint. Explicit geometry still wins.
+    fn default_size(&self) -> u64 {
+        self.total_size()
+    }
 }
 
 /// Split an absolute (`/`-rooted) path into `(parent, name)`. The parent of a

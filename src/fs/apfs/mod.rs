@@ -86,8 +86,10 @@ pub mod jrec;
 pub mod obj;
 pub mod omap;
 pub(crate) mod rw;
+mod size_plan;
 pub mod snap;
 mod space;
+pub use size_plan::ApfsSizePlan;
 pub(crate) mod spaceman;
 pub mod superblock;
 pub mod write;
@@ -2802,6 +2804,10 @@ impl crate::fs::FilesystemFactory for Apfs {
             opts.total_blocks
         };
         Apfs::format_streaming(dev, blocks, opts.block_size, &opts.volume_name)
+    }
+
+    fn size_plan(opts: &Self::FormatOpts) -> Option<Box<dyn crate::fs::FsSizePlan>> {
+        Some(Box::new(ApfsSizePlan::new(opts).ok()?))
     }
 
     fn open(dev: &mut dyn BlockDevice) -> Result<Self> {

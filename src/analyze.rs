@@ -383,6 +383,10 @@ fn size_plan_for(fs_type: &str) -> Option<Box<dyn FsSizePlan>> {
         ))),
         #[cfg(feature = "fat")]
         "fat32" | "vfat" => Some(Box::new(crate::fs::fat::FatSizePlan::new())),
+        #[cfg(feature = "apfs")]
+        "apfs" => <crate::fs::apfs::Apfs as crate::fs::FilesystemFactory>::size_plan(
+            &crate::fs::apfs::ApfsFormatOpts::default(),
+        ),
         #[cfg(feature = "exfat")]
         "exfat" => <crate::fs::exfat::Exfat as crate::fs::FilesystemFactory>::size_plan(
             &crate::fs::exfat::FormatOpts::default(),
@@ -418,8 +422,18 @@ pub fn plan_size_with(
     plan: &mut dyn FsSizePlan,
     walk: impl FnOnce(&mut dyn RepackSink) -> Result<()>,
 ) -> Result<u64> {
-    walk(&mut SizingSink { plan })?;
+    feed_size_plan(plan, walk)?;
     Ok(plan.total_size())
+}
+
+/// Feed one metadata walk into a plan. The caller can then choose
+/// [minimum](FsSizePlan::total_size) or [default](FsSizePlan::default_size)
+/// capacity without computing both layouts.
+pub fn feed_size_plan(
+    plan: &mut dyn FsSizePlan,
+    walk: impl FnOnce(&mut dyn RepackSink) -> Result<()>,
+) -> Result<()> {
+    walk(&mut SizingSink { plan })
 }
 
 #[cfg(all(test, feature = "ext", feature = "fat"))]

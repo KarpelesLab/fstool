@@ -208,3 +208,30 @@ fn linked_copy_refers_to_the_old_entry_after_replacement() {
     assert_eq!(success(dir, &["cat", "out.exfat", "/original"]), b"new");
     assert_eq!(success(dir, &["cat", "out.exfat", "/third"]), body);
 }
+
+#[test]
+fn apfs_reserves_checkpoint_space_unless_shrinking() {
+    use fstool::memconv::MemImage;
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path();
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::write(dir.join("src/data"), vec![1u8; 2 << 20]).unwrap();
+    fs::write(dir.join("more"), b"extra").unwrap();
+    success(dir, &["repack", "src", "min.apfs", "--shrink"]);
+    let min = fs::metadata(dir.join("min.apfs")).unwrap().len();
+    assert!((2 << 20..3 << 20).contains(&min));
+    success(dir, &["create", "-t", "apfs", "src", "-o", "new.apfs"]);
+    success(dir, &["repack", "min.apfs", "copy.apfs"]);
+    let mut input = MemImage::open(fs::read(dir.join("min.apfs")).unwrap()).unwrap();
+    fs::write(dir.join("memory.apfs"), input.convert("apfs").unwrap()).unwrap();
+    for name in ["new.apfs", "copy.apfs", "memory.apfs"] {
+        let len = fs::metadata(dir.join(name)).unwrap().len();
+        assert!(
+            (min + (1 << 20)..min + (2 << 20)).contains(&len),
+            "{name}: {len}"
+        );
+        success(dir, &["add", name, "more", "/more"]);
+        assert_eq!(success(dir, &["cat", name, "/more"]), b"extra");
+        assert_eq!(success(dir, &["cat", name, "/data"]), vec![1u8; 2 << 20]);
+    }
+}

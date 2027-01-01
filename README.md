@@ -244,6 +244,13 @@ Each backend's `apply_options` validates keys; unknown keys are rejected
 with a clear error citing the FS type. The same options are available
 through the TOML spec — see "[filesystem.options]" below.
 
+APFS sizing counts rounded file extents, directory records, every level
+of the file tree and object map, and the container's reserved blocks.
+`repack --shrink` can leave **zero free blocks**. For ordinary builds
+without an explicit size or block count, fstool budgets another copy
+of the trees plus 1 MiB for small edits. For repeated edits or a large
+replacement, specify `--size` to leave more free space.
+
 APFS builds stream each file into its final extent with at most 1 MiB of
 file buffering in the writer. Directory entries and other metadata remain
 in memory until the image is finalized. Rust callers can choose
@@ -717,8 +724,8 @@ XFS, HFS+, APFS, NTFS, F2FS, littlefs, SquashFS, cramfs, ISO 9660, tar, or GRF �
 partition size always takes precedence over a nested filesystem size.
 For bare builds, ext and FAT can size from the source. exFAT starts at
 16 MiB and grows to fit. Other factory-based formats default to 256 MiB
-and can grow beyond it if the backend supplies a size estimate. Set
-`size` explicitly for a larger APFS volume.
+and can grow beyond it if the backend supplies a size estimate. For example,
+APFS uses the larger of 256 MiB and its default planned size.
 
 ### `[filesystem.options]` — FS-specific tunables
 

@@ -253,6 +253,17 @@ fn internal_pool_span(total_blocks: u64, block_size: u32) -> u64 {
     SPACEMAN_IP_BM_TX_MULTIPLIER as u64 + spaceman::ip_block_count(chunks)
 }
 
+pub(super) const MIN_BLOCKS: u64 = 64;
+
+pub(super) fn check_block_size(block_size: u32) -> Result<()> {
+    if !(4096..=65_536).contains(&block_size) || !block_size.is_power_of_two() {
+        return Err(crate::Error::InvalidArgument(format!(
+            "apfs writer: block_size {block_size} must be a power of two from 4096 to 65536"
+        )));
+    }
+    Ok(())
+}
+
 /// First usable file block after all format-time reserved regions.
 pub(super) fn data_start(total_blocks: u64, block_size: u32) -> u64 {
     SPACEMAN_PADDR
@@ -778,11 +789,7 @@ impl<'a> ApfsWriter<'a> {
         block_size: u32,
         volume_name: &str,
     ) -> Result<Self> {
-        if !(4096..=65_536).contains(&block_size) || !block_size.is_power_of_two() {
-            return Err(crate::Error::InvalidArgument(format!(
-                "apfs writer: block_size {block_size} must be a power of two from 4096 to 65536"
-            )));
-        }
+        check_block_size(block_size)?;
         let needed = total_blocks.checked_mul(block_size as u64).ok_or_else(|| {
             crate::Error::InvalidArgument("apfs writer: total_blocks * block_size overflows".into())
         })?;
@@ -793,10 +800,7 @@ impl<'a> ApfsWriter<'a> {
                 dev.total_size()
             )));
         }
-        // The minimum (~32 blocks) accommodates the expanded
-        // xp_desc area plus the fixed-prefix metadata blocks plus
-        // enough bump room for a one-record fs-tree.
-        if total_blocks < 64 {
+        if total_blocks < MIN_BLOCKS {
             return Err(crate::Error::InvalidArgument(
                 "apfs writer: need at least 64 blocks".into(),
             ));
@@ -2049,7 +2053,7 @@ fn write_btree_info(
 
 /// Number of records that fit in either a root or a regular node.
 /// Include the fixed-width table's eight-byte rounding in the budget.
-fn omap_capacity(bs: usize, leaf: bool) -> usize {
+pub(super) fn omap_capacity(bs: usize, leaf: bool) -> usize {
     let value = if leaf { 16 } else { 8 };
     let available = bs - 56 - BTREE_INFO_SIZE - toc_space_fixed(bs, true, 16, value);
     available / (16 + value)
@@ -2151,8 +2155,37 @@ fn build_omap_node(
 /// Effective payload capacity for an fs-tree leaf (root and non-root use
 /// the same conservative figure that includes the trailing
 /// `btree_info_t`). Each record consumes 8 ToC bytes + key + val.
-fn leaf_payload_capacity(bs: usize) -> usize {
+pub(super) fn leaf_payload_capacity(bs: usize) -> usize {
     bs - 56 - BTREE_INFO_SIZE
+}
+
+/// Shared variable-length node packing rule for planning and writing.
+pub(super) struct NodeSpace {
+    capacity: usize,
+    entries: usize,
+    used: usize,
+}
+
+impl NodeSpace {
+    pub(super) fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: 0,
+            used: 0,
+        }
+    }
+
+    /// Charge the key and value bytes, accounting for a table of
+    /// contents that grows in groups of eight. True at every node start.
+    pub(super) fn starts_node(&mut self, bytes: usize) -> bool {
+        if toc_space_var(self.entries + 1) + self.used + bytes > self.capacity {
+            self.entries = 0;
+            self.used = 0;
+        }
+        self.entries += 1;
+        self.used += bytes;
+        self.entries == 1
+    }
 }
 
 /// Pack consecutive records without copying their keys or values.
@@ -2161,7 +2194,7 @@ fn leaf_payload_capacity(bs: usize) -> usize {
 fn pack_records_into_leaves(records: &[FsRecord], cap: usize) -> Result<Vec<&[FsRecord]>> {
     let mut leaves = Vec::new();
     let mut start = 0;
-    let mut used = 0;
+    let mut space = NodeSpace::new(cap);
     for (i, r) in records.iter().enumerate() {
         let needed = r.key.len() + r.val.len();
         if toc_space_var(1) + needed > cap {
@@ -2169,12 +2202,10 @@ fn pack_records_into_leaves(records: &[FsRecord], cap: usize) -> Result<Vec<&[Fs
                 "apfs writer: single fs-tree record ({needed} bytes) does not fit in a leaf (cap {cap})"
             )));
         }
-        if toc_space_var(i - start + 1) + used + needed > cap {
+        if space.starts_node(needed) && i != 0 {
             leaves.push(&records[start..i]);
             start = i;
-            used = 0;
         }
-        used += needed;
     }
     leaves.push(&records[start..]);
     Ok(leaves)

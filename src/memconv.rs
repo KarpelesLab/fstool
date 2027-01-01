@@ -82,7 +82,6 @@ use crate::{
     feature = "xfs",
     feature = "affs",
     feature = "littlefs",
-    feature = "apfs",
     feature = "cramfs",
     feature = "squashfs",
     feature = "iso9660",
@@ -454,11 +453,14 @@ impl MemImage {
             }
             #[cfg(feature = "apfs")]
             "apfs" => {
-                let sz = self.geometry_size()?;
-                self.build_generic::<crate::fs::apfs::Apfs>(
-                    &crate::fs::apfs::ApfsFormatOpts::default(),
-                    sz,
-                )
+                use crate::fs::FsSizePlan;
+                use crate::fs::apfs::{Apfs, ApfsFormatOpts, ApfsSizePlan};
+                let opts = ApfsFormatOpts::default();
+                let mut plan = ApfsSizePlan::new(&opts)?;
+                crate::analyze::feed_size_plan(&mut plan, |sink| {
+                    walk_anyfs(&mut self.fs, &mut self.dev, sink)
+                })?;
+                self.build_generic::<Apfs>(&opts, plan.default_size())
             }
             #[cfg(feature = "squashfs")]
             "squashfs" => {
@@ -665,7 +667,7 @@ impl MemImage {
     }
 
     /// Destination size for a fixed-geometry filesystem whose writer takes
-    /// its layout from the device size (xfs / hfs+ / ntfs / f2fs / apfs /
+    /// its layout from the device size (xfs / hfs+ / ntfs / f2fs /
     /// affs). Generous: at least the source image size, and always enough
     /// for the smallest of these formats.
     #[cfg(any(
@@ -676,7 +678,6 @@ impl MemImage {
         feature = "xfs",
         feature = "affs",
         feature = "littlefs",
-        feature = "apfs",
         feature = "cramfs",
         feature = "squashfs"
     ))]
@@ -707,7 +708,6 @@ impl MemImage {
         feature = "xfs",
         feature = "affs",
         feature = "littlefs",
-        feature = "apfs",
         feature = "cramfs",
         feature = "squashfs",
         feature = "iso9660",
@@ -1039,7 +1039,6 @@ fn tar_codec(name: &str) -> Option<Algo> {
     feature = "xfs",
     feature = "affs",
     feature = "littlefs",
-    feature = "apfs",
     feature = "cramfs",
     feature = "squashfs",
     feature = "iso9660",

@@ -596,10 +596,15 @@ fn build_bare_via_trait<F: crate::fs::FilesystemFactory>(
     let bytes = match (fs.size.as_deref(), &source) {
         (Some(s), _) => parse_size(s)?,
         (None, Some(src)) => match F::size_plan(&opts) {
-            Some(mut plan) => crate::analyze::plan_size(src, plan.as_mut())?.max(minimum),
+            Some(mut plan) => {
+                crate::analyze::feed_size_plan(plan.as_mut(), |sink| {
+                    crate::repack::walk_source_into_sink(src, sink)
+                })?;
+                plan.default_size().max(minimum)
+            }
             None => minimum,
         },
-        (None, None) => minimum,
+        (None, None) => F::size_plan(&opts).map_or(minimum, |p| p.default_size().max(minimum)),
     };
     let mut dev = output.create(bytes)?;
     let mut fs_obj = F::format(dev.as_mut(), &opts)?;
