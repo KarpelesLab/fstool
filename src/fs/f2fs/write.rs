@@ -16,17 +16,13 @@
 //!
 //! ## Inline-data fast path
 //!
-//! Files whose total size fits in the literal area (≤ `3712 - 8 - 27 = 3677`
-//! bytes — we conservatively cap at `MAX_INLINE_DATA = 3672`) are encoded
-//! with `F2FS_INLINE_DATA`. They consume zero data blocks.
+//! The writer stores small files in the inode up to [`MAX_INLINE_DATA`].
 //!
 //! ## Inline dentry
 //!
-//! Directories that own ≤ [`super::dir::INLINE_DENTRY_NR`] entries with
-//! ≤ 8-byte names *and* whose entries fit the literal area continue to
-//! live in the inode's inline region. Once that budget is exceeded the
-//! writer "spills" the directory to a regular 4 KiB dentry block (no
-//! mixed-mode: one or the other).
+//! Each name occupies one slot per eight bytes, rounded up. Two slots
+//! belong to "." and "..". When the inode fills, hashed directory blocks
+//! replace its inline entries.
 //!
 //! ## Limitations (returned as [`crate::Error::Unsupported`] when hit)
 //!
@@ -53,12 +49,12 @@ use crate::fs::{DeviceKind, FileMeta, FileSource};
 
 use super::checkpoint::Checkpoint;
 use super::constants::{
-    ADDRS_PER_BLOCK, ADDRS_PER_INODE, F2FS_BLK_CSUM_OFFSET, F2FS_BLKSIZE, F2FS_DATA_EXIST,
-    F2FS_FT_BLKDEV, F2FS_FT_CHRDEV, F2FS_FT_DIR, F2FS_FT_FIFO, F2FS_FT_REG_FILE, F2FS_FT_SOCK,
-    F2FS_FT_SYMLINK, F2FS_INLINE_DATA, F2FS_INLINE_DENTRY, F2FS_SLOT_LEN, NID_DIRECT_1,
-    NID_DIRECT_2, NID_INDIRECT_1, NID_INDIRECT_2, NID_TRIPLE_INDIRECT, NIDS_PER_BLOCK,
-    NIDS_PER_INODE, NR_DENTRY_IN_BLOCK, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG,
-    S_IFSOCK, SIZE_OF_DENTRY_BITMAP, SIZE_OF_DIR_ENTRY, SIZE_OF_RESERVED,
+    ADDRS_PER_BLOCK, ADDRS_PER_INODE, F2FS_BLKSIZE, F2FS_DATA_EXIST, F2FS_FT_BLKDEV,
+    F2FS_FT_CHRDEV, F2FS_FT_DIR, F2FS_FT_FIFO, F2FS_FT_REG_FILE, F2FS_FT_SOCK, F2FS_FT_SYMLINK,
+    F2FS_INLINE_DATA, F2FS_INLINE_DENTRY, F2FS_SLOT_LEN, NID_DIRECT_1, NID_DIRECT_2,
+    NID_INDIRECT_1, NID_INDIRECT_2, NID_TRIPLE_INDIRECT, NIDS_PER_BLOCK, NIDS_PER_INODE,
+    NR_DENTRY_IN_BLOCK, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG, S_IFSOCK,
+    SIZE_OF_DIR_ENTRY,
 };
 use super::dir::INLINE_DENTRY_NR;
 use super::format::Geometry;
@@ -113,9 +109,7 @@ impl RunWriter {
     }
 }
 
-/// Inline-data byte budget. The inode literal area runs `0xD0..F2FS_BLK_CSUM_OFFSET`
-/// = 3884 bytes; we reserve the trailing 8 bytes for the node-footer
-/// nid/ino and leave a 6-byte head guard.
+/// Conservative inline-data budget for the writer's inode layout.
 pub const MAX_INLINE_DATA: usize = ADDRS_PER_INODE * 4 + NIDS_PER_INODE * 4 - 64;
 
 /// One on-disk inode tracked by the writer.
@@ -193,9 +187,7 @@ pub(crate) struct IndirectNode {
     pub nids: [u32; NIDS_PER_BLOCK],
 }
 
-/// One emitted dentry (block-format or inline). The hash is the F2FS
-/// "dot hash" mirror of the name — we keep it 0 for v1; the reader
-/// doesn't enforce it and `fsck.f2fs` only warns on mismatches.
+/// One directory entry, including its hash for both inline and block layouts.
 #[derive(Debug, Clone)]
 pub(crate) struct Dentry {
     pub hash: u32,
@@ -410,11 +402,17 @@ impl Writer {
                 crate::Error::InvalidArgument(format!("f2fs: no such dir {comp:?} in {s:?}"))
             })?;
         }
-        let leaf = parts[parts.len() - 1].as_bytes().to_vec();
-        let existing = self
-            .child_index
-            .get(&cur)
-            .and_then(|idx| idx.get(leaf.as_slice()).copied());
+        let leaf = parts[parts.len() - 1].as_bytes();
+        if leaf.len() > 255 || leaf.contains(&0) || matches!(leaf, b"." | b"..") {
+            return Err(crate::Error::InvalidArgument(format!(
+                "f2fs: invalid file name in {s:?}"
+            )));
+        }
+        let parent = self.child_index.get(&cur).ok_or_else(|| {
+            crate::Error::InvalidArgument(format!("f2fs: parent of {s:?} is not a directory"))
+        })?;
+        let existing = parent.get(leaf).copied();
+        let leaf = leaf.to_vec();
         Ok((cur, leaf, existing))
     }
 
@@ -435,7 +433,7 @@ impl Writer {
         total: u64,
     ) -> Result<(u64, u64)> {
         // Inline fast path.
-        if (total as usize) <= MAX_INLINE_DATA {
+        if total <= MAX_INLINE_DATA as u64 {
             let mut buf = vec![0u8; total as usize];
             if !buf.is_empty() {
                 src.read_exact(&mut buf)?;
@@ -1156,7 +1154,7 @@ impl Writer {
         file_type: u8,
     ) -> Result<()> {
         let dentry = Dentry {
-            hash: 0,
+            hash: super::dir::f2fs_dentry_hash(name),
             ino: child_nid,
             file_type,
             name: name.to_vec(),
@@ -1238,6 +1236,7 @@ impl Writer {
             self.inodes.remove(&child);
             self.children.remove(&child);
             self.child_index.remove(&child);
+            self.spilled_dirs.remove(&child);
         }
         // Only a removed *directory* takes a link off the parent (its
         // ".." entry). Unlinking a file or symlink leaves the parent's
@@ -1284,31 +1283,9 @@ impl Writer {
         let mut runs = RunWriter::new();
         for &dir_nid in self.spilled_dirs.clone().keys() {
             let parent_nid = *parent_of.get(&dir_nid).unwrap_or(&dir_nid);
-            let kids = self.children.get(&dir_nid).cloned().unwrap_or_default();
-
-            // Full entry set: synthetic "." / ".." (hash 0 → block 0)
-            // first, then the children with their real f2fs hashes.
-            let mut entries: Vec<Dentry> = Vec::with_capacity(kids.len() + 2);
-            entries.push(Dentry {
-                hash: 0,
-                ino: dir_nid,
-                file_type: F2FS_FT_DIR,
-                name: b".".to_vec(),
-            });
-            entries.push(Dentry {
-                hash: 0,
-                ino: parent_nid,
-                file_type: F2FS_FT_DIR,
-                name: b"..".to_vec(),
-            });
-            for k in &kids {
-                entries.push(Dentry {
-                    hash: super::dir::f2fs_dentry_hash(&k.name),
-                    ino: k.ino,
-                    file_type: k.file_type,
-                    name: k.name.clone(),
-                });
-            }
+            let kids = self.children.get(&dir_nid).map_or(&[][..], Vec::as_slice);
+            let dots = dot_entries(dir_nid, parent_nid);
+            let entries = dots.iter().chain(kids);
 
             // Replicate the kernel's hashed insertion (fs/f2fs/dir.c
             // f2fs_add_regular_entry): for each entry, scan levels from 0,
@@ -1316,10 +1293,9 @@ impl Writer {
             // place into the hash bucket's blocks, spilling to the next
             // level when the bucket is full.
             let dir_level: u8 = 0; // DEF_DIR_LEVEL
-            let mut blocks: std::collections::BTreeMap<u64, (Vec<Dentry>, usize)> =
-                std::collections::BTreeMap::new();
+            let mut blocks: BTreeMap<u64, (Vec<usize>, usize)> = BTreeMap::new();
             let mut current_depth: u32 = 0;
-            for e in entries {
+            for (index, e) in entries.enumerate() {
                 let slots = e.name.len().div_ceil(F2FS_SLOT_LEN).max(1);
                 let mut level: u32 = 0;
                 loop {
@@ -1339,7 +1315,7 @@ impl Writer {
                         let used = blocks.get(&b).map(|(_, u)| *u).unwrap_or(0);
                         if used + slots <= NR_DENTRY_IN_BLOCK {
                             let slot = blocks.entry(b).or_insert_with(|| (Vec::new(), 0));
-                            slot.0.push(e.clone());
+                            slot.0.push(index);
                             slot.1 += slots;
                             placed = true;
                             break;
@@ -1352,31 +1328,25 @@ impl Writer {
                 }
             }
 
-            // Allocate + stamp each non-empty logical dentry block. Logical
-            // block 0 reuses the pre-allocated `i_addr[0]`; the rest route
-            // through `place_data_block`. Gaps (empty buckets) stay holes.
+            // Reuse every mapped block on subsequent flushes. Index
+            // entries instead of cloning the names for each bucket.
             let mut max_logical: u64 = 0;
-            for (&logical, (blk_entries, _)) in blocks.iter() {
+            for (logical, (indices, _)) in blocks {
                 max_logical = max_logical.max(logical);
-                let phys = if logical == 0 {
-                    let cur = self
-                        .inodes
-                        .get(&dir_nid)
-                        .map(|i| i.iaddr_get(0))
-                        .unwrap_or(0);
-                    if cur != 0 {
-                        cur
+                let mut phys = self.current_data_block(dir_nid, logical)?;
+                if phys == 0 {
+                    phys = self.alloc_data_block()?;
+                    self.place_data_block(dir_nid, logical, phys)?;
+                }
+                let entries = indices.iter().map(|&i| {
+                    if i < 2 {
+                        &dots[i]
                     } else {
-                        let p = self.alloc_data_block()?;
-                        self.inodes.get_mut(&dir_nid).unwrap().iaddr_set(0, p);
-                        p
+                        &self.children[&dir_nid][i - 2]
                     }
-                } else {
-                    let p = self.alloc_data_block()?;
-                    self.place_data_block(dir_nid, logical, p)?;
-                    p
-                };
-                let blk = encode_block_dentry(blk_entries);
+                });
+                let mut blk = [0; F2FS_BLKSIZE];
+                encode_dentries(&mut blk, NR_DENTRY_IN_BLOCK, entries)?;
                 runs.push(dev, phys as u64, &blk)?;
             }
 
@@ -1472,7 +1442,7 @@ impl Writer {
                     let parent_nid = *parent_of.get(&ino.nid).unwrap_or(&ino.nid);
                     let blocks_count = *blocks_for.get(&ino.nid).unwrap_or(&1);
                     let depth = dir_depths.get(&ino.nid).copied().unwrap_or(0);
-                    encode_inode_block(ino, kids, parent_nid, blocks_count, depth)
+                    encode_inode_block(ino, kids, parent_nid, blocks_count, depth)?
                 }
             };
             runs.push(dev, u64::from(*blk_addr), &blk)?;
@@ -1817,7 +1787,7 @@ impl Writer {
 
 /// True if a list of dentries still fits in the inline-dentry layout.
 fn fits_in_inline(entries: &[Dentry]) -> bool {
-    let mut slot = 0usize;
+    let mut slot = 2usize; // "." and ".."
     for e in entries {
         let need = e.name.len().div_ceil(F2FS_SLOT_LEN).max(1);
         if slot + need > INLINE_DENTRY_NR {
@@ -1828,46 +1798,8 @@ fn fits_in_inline(entries: &[Dentry]) -> bool {
     true
 }
 
-/// Encode a 4 KiB dentry block from a child list.
-fn encode_block_dentry(entries: &[Dentry]) -> Vec<u8> {
-    let mut buf = vec![0u8; F2FS_BLKSIZE];
-    let bitmap_off = 0usize;
-    let dentries_off = SIZE_OF_DENTRY_BITMAP + SIZE_OF_RESERVED;
-    let names_off = dentries_off + NR_DENTRY_IN_BLOCK * SIZE_OF_DIR_ENTRY;
-    let mut slot = 0;
-    for e in entries {
-        let need = e.name.len().div_ceil(F2FS_SLOT_LEN).max(1);
-        if slot + need > NR_DENTRY_IN_BLOCK {
-            break;
-        }
-        // Mark every slot the dentry occupies (head + name slots), as the
-        // kernel does — fsck.f2fs walks the bitmap and expects all of them.
-        for s in slot..slot + need {
-            set_bit(&mut buf[bitmap_off..bitmap_off + SIZE_OF_DENTRY_BITMAP], s);
-        }
-        let de_off = dentries_off + slot * SIZE_OF_DIR_ENTRY;
-        buf[de_off..de_off + 4].copy_from_slice(&e.hash.to_le_bytes());
-        buf[de_off + 4..de_off + 8].copy_from_slice(&e.ino.to_le_bytes());
-        buf[de_off + 8..de_off + 10].copy_from_slice(&(e.name.len() as u16).to_le_bytes());
-        buf[de_off + 10] = e.file_type;
-        let name_start = names_off + slot * F2FS_SLOT_LEN;
-        let name_end = name_start + e.name.len();
-        buf[name_start..name_end].copy_from_slice(&e.name);
-        slot += need;
-    }
-    // Footer CRC — covers everything but the trailing 4 bytes.
-    let crc = super::constants::f2fs_crc32(&buf[..F2FS_BLK_CSUM_OFFSET]);
-    buf[F2FS_BLK_CSUM_OFFSET..F2FS_BLK_CSUM_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
-    buf
-}
-
-/// Encode the inline-dentry payload region used inside an inode block.
-fn encode_inline_dentry_payload(dir_nid: u32, parent_nid: u32, entries: &[Dentry]) -> Vec<u8> {
-    // F2FS requires the first two dentries of every directory to be
-    // "." (pointing at self) and ".." (pointing at parent). Root's
-    // parent is itself. fsck.f2fs (`fsck_chk_inline_dentries`) prints
-    // `dots: 0` and refuses to proceed if either is missing.
-    let dot_entries = [
+fn dot_entries(dir_nid: u32, parent_nid: u32) -> [Dentry; 2] {
+    [
         Dentry {
             hash: 0,
             ino: dir_nid,
@@ -1880,26 +1812,29 @@ fn encode_inline_dentry_payload(dir_nid: u32, parent_nid: u32, entries: &[Dentry
             file_type: F2FS_FT_DIR,
             name: b"..".to_vec(),
         },
-    ];
-    let all: Vec<&Dentry> = dot_entries.iter().chain(entries.iter()).collect();
-    let bitmap_bytes = INLINE_DENTRY_NR.div_ceil(8);
-    // INLINE_RESERVED_SIZE (per fsck.f2fs's
-    // `INLINE_RESERVED_SIZE` macro) = MAX_INLINE_DATA - (NR * (DE +
-    // SLOT) + bitmap_size) = 3488 - (182 * 19 + 23) = 7. Off-by-six
-    // here means fsck reads bitmap byte 0 and dentry byte 6 from the
-    // same address, scrambling the layout.
-    let reserved = 7usize;
-    let dentries_off = bitmap_bytes + reserved;
-    let names_off = dentries_off + INLINE_DENTRY_NR * SIZE_OF_DIR_ENTRY;
-    let total = names_off + INLINE_DENTRY_NR * F2FS_SLOT_LEN;
-    let mut buf = vec![0u8; total];
-    let mut slot = 0usize;
-    for e in all {
+    ]
+}
+
+/// Both directory layouts end with a full array of eight-byte filename
+/// slots. Even the last four bytes are part of the name, with no CRC.
+fn encode_dentries<'a>(
+    buf: &mut [u8],
+    capacity: usize,
+    entries: impl Iterator<Item = &'a Dentry>,
+) -> Result<()> {
+    let names_off = buf.len() - capacity * F2FS_SLOT_LEN;
+    let dentries_off = names_off - capacity * SIZE_OF_DIR_ENTRY;
+    let mut slot = 0;
+    for e in entries {
         let need = e.name.len().div_ceil(F2FS_SLOT_LEN).max(1);
-        if slot + need > INLINE_DENTRY_NR {
-            break;
+        if slot + need > capacity {
+            return Err(crate::Error::InvalidImage(
+                "f2fs: directory layout overflow".into(),
+            ));
         }
-        set_bit(&mut buf[..bitmap_bytes], slot);
+        for i in slot..slot + need {
+            set_bit(&mut buf[..capacity.div_ceil(8)], i);
+        }
         let de_off = dentries_off + slot * SIZE_OF_DIR_ENTRY;
         buf[de_off..de_off + 4].copy_from_slice(&e.hash.to_le_bytes());
         buf[de_off + 4..de_off + 8].copy_from_slice(&e.ino.to_le_bytes());
@@ -1910,7 +1845,7 @@ fn encode_inline_dentry_payload(dir_nid: u32, parent_nid: u32, entries: &[Dentry
         buf[name_start..name_end].copy_from_slice(&e.name);
         slot += need;
     }
-    buf
+    Ok(())
 }
 
 #[inline]
@@ -1944,7 +1879,7 @@ fn encode_inode_block(
     parent_nid: u32,
     blocks: u64,
     current_depth: u32,
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; F2FS_BLKSIZE];
     buf[0x00..0x02].copy_from_slice(&ino.mode.to_le_bytes());
     buf[0x03] = ino.inline_flags;
@@ -1975,9 +1910,11 @@ fn encode_inode_block(
     const INLINE_PAYLOAD_OFFSET: usize = I_ADDR_OFFSET + 4;
     if ino.inline_flags & F2FS_INLINE_DENTRY != 0 {
         let kids = inline_children.unwrap_or(&[]);
-        let payload = encode_inline_dentry_payload(ino.nid, parent_nid, kids);
-        let n = payload.len().min(buf.len() - INLINE_PAYLOAD_OFFSET - 8);
-        buf[INLINE_PAYLOAD_OFFSET..INLINE_PAYLOAD_OFFSET + n].copy_from_slice(&payload[..n]);
+        let dots = dot_entries(ino.nid, parent_nid);
+        // Inline directories reserve 50 xattr words and i_addr[0].
+        let payload_len = (ADDRS_PER_INODE - 50 - 1) * 4;
+        let out = &mut buf[INLINE_PAYLOAD_OFFSET..INLINE_PAYLOAD_OFFSET + payload_len];
+        encode_dentries(out, INLINE_DENTRY_NR, dots.iter().chain(kids))?;
     } else if ino.inline_flags & F2FS_INLINE_DATA != 0 {
         let payload = &ino.inline_payload;
         let n = payload.len().min(buf.len() - INLINE_PAYLOAD_OFFSET - 8);
@@ -1999,7 +1936,7 @@ fn encode_inode_block(
     // footer.ino to validate the block, and writing a u32 at offset
     // 4092 would clobber next_blkaddr.
     write_node_footer(&mut buf, ino.nid, ino.nid);
-    buf
+    Ok(buf)
 }
 
 /// 4 KiB direct-node block: 1018 le u32 data-block pointers + node_footer.

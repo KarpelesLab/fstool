@@ -1958,6 +1958,56 @@ mod tests {
         assert!(matches!(err, crate::Error::InvalidArgument(_)));
     }
 
+    #[test]
+    fn names_survive_inline_spill_and_the_last_slot_of_each_block() {
+        use crate::fs::{FileMeta, Filesystem};
+        use std::path::Path;
+        // 16-byte names use two slots. The first two slots in the
+        // directory belong to the two dot entries.
+        for n in [90, 91, 106, 107, 213, 214] {
+            let mut dev = MemoryBackend::new(8 << 20);
+            let opts = super::FormatOpts {
+                log_blocks_per_seg: 2,
+                ..Default::default()
+            };
+            let mut fs = F2fs::format(&mut dev, &opts).unwrap();
+            let mut expected = Vec::new();
+            for i in 0..n {
+                let name = format!("abcdefghijk{i:05}");
+                fs.create_file_streaming(
+                    &mut dev,
+                    Path::new(&format!("/{name}")),
+                    &mut &b"x"[..],
+                    1,
+                    FileMeta::default(),
+                )
+                .unwrap();
+                expected.push(name);
+            }
+            assert!(
+                fs.create_dir(
+                    &mut dev,
+                    Path::new("/abcdefghijk00000/child"),
+                    FileMeta::default()
+                )
+                .is_err()
+            );
+            fs.flush(&mut dev).unwrap();
+            let before = dev.as_slice().to_vec();
+            fs.flush(&mut dev).unwrap();
+            assert!(dev.as_slice() == before, "flush changed {n} files");
+            let mut fs = F2fs::open(&mut dev).unwrap();
+            let mut names: Vec<_> = fs
+                .list_path(&mut dev, "/")
+                .unwrap()
+                .into_iter()
+                .map(|e| e.name)
+                .collect();
+            names.sort();
+            assert_eq!(names, expected);
+        }
+    }
+
     /// Multi-block spill: enough children with long names to overflow a
     /// single 4 KiB dentry block. The reader must walk both blocks.
     #[test]
