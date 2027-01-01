@@ -75,6 +75,8 @@ jobs:
         working-directory: web
         run: |
           npm ci
+          npm test
+          npm run test:wasm
           npm run build
 
       - name: Upload Pages artifact

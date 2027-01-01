@@ -67,11 +67,18 @@ self.onmessage = (e) => {
     let transfer = []
 
     switch (cmd) {
-      case 'load':
-        rawBytes = new Uint8Array(args.buffer)
+      case 'unload':
         dropImage()
-        result = JSON.parse(probe(rawBytes))
+        rawBytes = null
         break
+      case 'load': {
+        dropImage()
+        rawBytes = null
+        const bytes = new Uint8Array(args.buffer)
+        result = JSON.parse(probe(bytes))
+        rawBytes = bytes
+        break
+      }
       case 'targets':
         result = JSON.parse(supported_targets())
         break

@@ -6,6 +6,8 @@
   "description": "Browser UI for fstool — inspect & convert disk images entirely client-side.",
   "scripts": {
     "dev": "vite",
+    "test": "node --test",
+    "test:wasm": "node --experimental-wasm-modules scripts/check-wasm.mjs",
     "build": "vite build",
     "preview": "vite preview"
   },

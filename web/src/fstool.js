@@ -2,12 +2,19 @@
 // protocol wrapping postMessage in promises.
 
 export class Fstool {
+  #failure = null
+
   constructor() {
-    this.worker = new Worker(new URL('./fstool.worker.js', import.meta.url), {
-      type: 'module',
-    })
     this.seq = 0
     this.pending = new Map()
+    try {
+      this.worker = new Worker(new URL('./fstool.worker.js', import.meta.url), {
+        type: 'module',
+      })
+    } catch (error) {
+      this.#failure = error
+      return
+    }
     this.worker.onmessage = (e) => {
       const { id, ok, result, error } = e.data
       const p = this.pending.get(id)
@@ -19,9 +26,11 @@ export class Fstool {
     // wasm — leaves every request pending forever and the UI sits on a
     // spinner with no error.
     const failAll = (msg) => {
-      const waiting = [...this.pending.values()]
+      if (this.#failure) return
+      this.#failure = new Error(msg)
+      for (const p of this.pending.values()) p.reject(this.#failure)
       this.pending.clear()
-      for (const p of waiting) p.reject(new Error(msg))
+      this.worker.terminate()
     }
     this.worker.onerror = (ev) => {
       ev.preventDefault?.()
@@ -32,16 +41,26 @@ export class Fstool {
   }
 
   #call(cmd, args, transfer = []) {
+    if (this.#failure) return Promise.reject(this.#failure)
     const id = ++this.seq
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject })
-      this.worker.postMessage({ id, cmd, args }, transfer)
+      try {
+        this.worker.postMessage({ id, cmd, args }, transfer)
+      } catch (error) {
+        // A failed transfer affects only this call. No reply will follow.
+        this.pending.delete(id)
+        reject(error)
+      }
     })
   }
 
   // Hand the uploaded file to the worker (transferring the buffer) and probe.
   load(buffer) {
     return this.#call('load', { buffer }, [buffer])
+  }
+  unload() {
+    return this.#call('unload')
   }
   targets() {
     return this.#call('targets')
@@ -123,9 +142,10 @@ export function humanSize(n) {
   return (i === 0 ? v : v.toFixed(v < 10 ? 2 : 1)) + ' ' + u[i]
 }
 
-// Directories first, then alphabetical.
+// Navigation supplies its own parent control. Never present dot entries
+// as removable directories or let the tree recurse into itself.
 export function sortEntries(entries) {
-  return [...entries].sort(
+  return entries.filter((e) => e.name !== '.' && e.name !== '..').sort(
     (a, b) =>
       (a.kind === 'dir' ? 0 : 1) - (b.kind === 'dir' ? 0 : 1) ||
       a.name.localeCompare(b.name),
@@ -142,19 +162,15 @@ export function baseName(name) {
     .replace(/\.[^.]+$/, '')
 }
 
-// Parse a size the user typed: a bare byte count, or a number with a
-// KiB/MiB/GiB suffix (`M`, `MB` and `MiB` all mean the same here — binary
-// units, matching the CLI's `--size`). Returns null when unparseable.
+// Use the CLI's units: M and MiB are binary, MB is decimal. The UI also
+// accepts fractional quantities rounded to the nearest byte.
 export function parseSize(text) {
-  const m = String(text)
-    .trim()
-    .match(/^(\d+(?:\.\d+)?)\s*([kmgt]?)(?:i?b)?$/i)
+  const m = String(text).trim().match(/^(\d+(?:\.\d+)?)\s*(b|[kmgt](?:i?b)?)?$/i)
   if (!m) return null
-  const mult = { '': 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3, t: 1024 ** 4 }[
-    m[2].toLowerCase()
-  ]
-  const n = Math.round(parseFloat(m[1]) * mult)
-  return Number.isFinite(n) && n > 0 ? n : null
+  const unit = (m[2] || 'b').toLowerCase()
+  const base = unit.length === 2 ? 1000 : 1024
+  const n = Math.round(Number(m[1]) * base ** 'bkmgt'.indexOf(unit[0]))
+  return Number.isSafeInteger(n) && n > 0 ? n : null
 }
 
 export function download(bytes, filename) {

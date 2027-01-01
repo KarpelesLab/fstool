@@ -53,10 +53,10 @@ Requires the `wasm32-unknown-unknown` target, a matching `wasm-bindgen-cli`
 
 ```sh
 rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli --version 0.2.121   # match the crate
+cargo install wasm-bindgen-cli --locked --version 0.2.130   # match the crate
 
 # from the repo root — build the wasm and generate bindings into web/src/wasm:
-cargo build --release --lib --target wasm32-unknown-unknown \
+cargo rustc --release --lib --crate-type cdylib --target wasm32-unknown-unknown \
   --no-default-features \
   --features wasm,filesystems,qcow2,dmg,diskcopy,gzip,xz,lzma,lz4,zstd,lzo,cab,amiga-lzx,lha,arc,sit,sevenz,rar,dmg-bzip2,dmg-lzfse,dmg-encrypted
 wasm-bindgen --target bundler --no-typescript \
@@ -65,13 +65,20 @@ wasm-bindgen --target bundler --no-typescript \
 
 # then the site:
 cd web
-npm install
+npm ci
+npm test           # client protocol and input parsing
+npm run test:wasm  # exercise the generated bindings through the worker
 npm run dev        # dev server with HMR
 # or: npm run build && npm run preview
 ```
 
 `npm run dev`/`preview` serve under the `/fstool/` base (matching GitHub
 Pages). To serve at the root instead, set `BASE_PATH=/`.
+
+The size fields accept binary units such as `64M` or `64MiB` and decimal
+units such as `64MB`. A blank field uses its displayed default. Clear drops
+the open image and its input buffer. If the worker fails to start, requests
+report the same failure immediately. Reload the page to start a new worker.
 
 ## Deployment
 

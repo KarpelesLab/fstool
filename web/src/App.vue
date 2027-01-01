@@ -53,7 +53,7 @@ const partitions = computed(() => report.value?.partition_table?.partitions ?? [
 async function handleFile(f) {
   // A second file dropped mid-probe would race the first: the earlier
   // open would run against the later file's bytes.
-  if (status.value) return
+  if (mode.value !== 'inspect' || status.value) return
   error.value = ''
   convertNote.msg = ''
   file.name = f.name || 'image'
@@ -63,6 +63,7 @@ async function handleFile(f) {
   report.value = null
   try {
     status.value = 'Reading file…'
+    await fstool.unload()
     const buf = await f.arrayBuffer()
     status.value = 'Probing…'
     report.value = await fstool.load(buf)
@@ -123,10 +124,18 @@ async function runConvert() {
   }
 }
 
-function reset() {
+async function reset() {
   phase.value = 'empty'
   error.value = ''
   report.value = null
+  rootEntries.value = []
+  partitionIndex.value = null
+  fsKind.value = ''
+  try {
+    await fstool.unload()
+  } catch (e) {
+    error.value = String(e.message || e)
+  }
 }
 
 function startBuilder() {
@@ -149,6 +158,7 @@ function leaveBuilder() {
     phase.value = 'loaded'
     rootEntries.value = []
     fsKind.value = ''
+    if (!report.value?.partition_table) openImage(null)
   }
 }
 
@@ -244,8 +254,8 @@ function onDrop(e) {
         <div class="file-line">
           <span class="file-name">{{ file.name }}</span>
           <span class="file-size">{{ humanSize(file.size) }}</span>
-          <button class="ghost-btn" type="button" @click="editLoaded">Edit</button>
-          <button class="ghost-btn" type="button" @click="reset">Clear</button>
+          <button class="ghost-btn" type="button" :disabled="!!status || !report" @click="editLoaded">Edit</button>
+          <button class="ghost-btn" type="button" :disabled="!!status" @click="reset">Clear</button>
         </div>
         <div v-if="badges.length" class="badges">
           <span v-for="(b, i) in badges" :key="i" class="badge" :class="{ accent: b.accent }">
@@ -269,7 +279,7 @@ function onDrop(e) {
           <button
             class="ghost-btn"
             type="button"
-            :disabled="partitionIndex == null"
+            :disabled="!!status || partitionIndex == null"
             @click="openImage(partitionIndex)"
           >
             Open
@@ -306,7 +316,7 @@ function onDrop(e) {
             <button
               class="primary-btn"
               type="button"
-              :disabled="converting"
+              :disabled="!!status || converting"
               @click="runConvert"
             >
               Convert &amp; download

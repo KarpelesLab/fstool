@@ -112,13 +112,16 @@ async function refreshListing() {
 }
 
 function sizeOr(text, fallback) {
+  if (!text.trim()) return fallback
   const n = parseSize(text)
-  return n == null ? fallback : n
+  if (n == null) error.value = `Invalid size "${text}". Try 64MiB or 64MB.`
+  return n
 }
 
 async function createFilesystem() {
   const min = selected.value?.min_size ?? 0
   const size = sizeOr(form.size, selected.value?.default_size ?? 64 << 20)
+  if (size == null) return
   if (size < min) {
     error.value = `${selected.value?.label ?? form.fsType} needs at least ${humanSize(min)}`
     return
@@ -131,6 +134,7 @@ async function createFilesystem() {
 
 async function createDisk() {
   const size = sizeOr(form.size, 256 << 20)
+  if (size == null) return
   cwd.value = '/'
   await run('Creating disk…', () => props.fstool.newDisk(size, form.table))
 }
