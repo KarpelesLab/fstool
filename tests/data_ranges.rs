@@ -191,3 +191,27 @@ fn cancelling_conversion_even_on_the_final_chunk_does_not_publish() -> Result<()
     );
     Ok(())
 }
+
+#[cfg(all(feature = "qcow2", feature = "gzip"))]
+#[test]
+fn cancel_compression_before_publication() -> Result<()> {
+    use fstool::block::imageops::{ConvertOptions, ImageKind, convert_image_with_progress};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("disk.raw");
+    let out = dir.path().join("disk.qcow2");
+    std::fs::write(&path, vec![42; 1 << 20])?;
+    std::fs::write(&out, b"original")?;
+    let mut opts = ConvertOptions::default();
+    opts.target = Some(ImageKind::Qcow2);
+    opts.qcow2_compression = Some((0, 1));
+    let result = convert_image_with_progress(&path, &out, &opts, |done, total| done < total);
+    assert!(matches!(
+        result,
+        Err(fstool::Error::Cancelled {
+            operation: "convert"
+        })
+    ));
+    assert_eq!(std::fs::read(&out)?, b"original");
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+    Ok(())
+}

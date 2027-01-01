@@ -1676,11 +1676,22 @@ fn run(cli: Cli, status: &mut ExitCode) -> fstool::Result<()> {
             compress,
         } => {
             use fstool::block::imageops::ImageKind;
-            let virtual_target = matches!(
-                to.unwrap_or_else(|| ImageKind::from_extension(&dst)),
-                ImageKind::Vmdk | ImageKind::Vhdx
-            );
-            if virtual_target || to.is_some() {
+            let target = to.unwrap_or_else(|| ImageKind::from_extension(&dst));
+            #[cfg(feature = "qcow2")]
+            let direct_compression = if size.is_none() {
+                compress
+                    .as_deref()
+                    .map(parse_compression_spec)
+                    .transpose()?
+            } else {
+                None
+            };
+            #[cfg(not(feature = "qcow2"))]
+            let direct_compression: Option<(u8, u8)> = None;
+            let standalone = matches!(target, ImageKind::Vmdk | ImageKind::Vhdx)
+                || to.is_some()
+                || direct_compression.is_some();
+            if standalone {
                 #[cfg(feature = "qcow2")]
                 let opts = container.create_opts(&cluster_size)?;
                 #[cfg(not(feature = "qcow2"))]
@@ -1695,12 +1706,10 @@ fn run(cli: Cli, status: &mut ExitCode) -> fstool::Result<()> {
                     ));
                 }
                 #[cfg(feature = "qcow2")]
-                if compress.is_some()
-                    || (to != Some(ImageKind::Qcow2) && opts.cluster_size != 65536)
+                if target != ImageKind::Qcow2 && (compress.is_some() || opts.cluster_size != 65536)
                 {
                     return Err(fstool::Error::InvalidArgument(
-                        "standalone conversion cannot use --compress and only qcow2 takes a cluster size"
-                            .into(),
+                        "convert: --compress and --cluster-size require qcow2 output".into(),
                     ));
                 }
                 #[cfg(feature = "dmg-write")]
@@ -1722,6 +1731,7 @@ fn run(cli: Cli, status: &mut ExitCode) -> fstool::Result<()> {
                     options.target = to;
                     options.max_size = opts.max_size;
                     options.cluster_size = opts.cluster_size;
+                    options.qcow2_compression = direct_compression;
                     let report = convert_image_with_progress(
                         &src,
                         &dst,
@@ -1756,17 +1766,11 @@ fn run(cli: Cli, status: &mut ExitCode) -> fstool::Result<()> {
                 let from_dmg = src.is_file()
                     && (fstool::block::dmg::probe(&src).unwrap_or(false)
                         || fstool::block::dmg::probe_encrypted(&src).unwrap_or(false));
-                // The library converter covers every .dmg source or target;
-                // a .dmg source into a block device, a compressed qcow2 or a
-                // grown raw image keeps the byte-copy path below.
-                let lib_path = virtual_target
-                    || to.is_some()
+                // Apply the UDIF resource and signature policy even when
+                // a qcow2 destination is inferred from its extension.
+                let lib_path = standalone
                     || to_dmg
-                    || (from_dmg
-                        && size.is_none()
-                        && !compressing
-                        && !fstool::block::file::is_block_device(&dst)
-                        && !fstool::block::is_qcow2_path(&dst));
+                    || (from_dmg && size.is_none() && !fstool::block::file::is_block_device(&dst));
                 if lib_path {
                     if to_dmg && compressing {
                         return Err(fstool::Error::InvalidArgument(
@@ -1801,6 +1805,7 @@ fn run(cli: Cli, status: &mut ExitCode) -> fstool::Result<()> {
                         target: if to_dmg { Some(ImageKind::Udif) } else { to },
                         max_size: create_opts.max_size,
                         cluster_size: create_opts.cluster_size,
+                        compression: direct_compression,
                         src: &src,
                         dst: &dst,
                         password: password.as_deref(),
@@ -2305,6 +2310,11 @@ fn parse_compress(
             "--compress cannot preserve --backing or --encrypt".into(),
         ));
     }
+    parse_compression_spec(s).map(Some)
+}
+
+#[cfg(feature = "qcow2")]
+fn parse_compression_spec(s: &str) -> fstool::Result<(u8, u8)> {
     let s = s.trim();
     let (codec, level_str) = match s.split_once(':') {
         Some((c, l)) => (c, Some(l)),
@@ -2327,7 +2337,7 @@ fn parse_compress(
             .clamp(1, 9),
         None => 6,
     };
-    Ok(Some((ctype, level)))
+    Ok((ctype, level))
 }
 
 #[cfg(feature = "fat")]

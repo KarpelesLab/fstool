@@ -108,17 +108,16 @@ fn streaming_tar_rejects_image_capacity_limit() {
 #[test]
 fn unavailable_containers_are_never_copied_as_raw_sectors() {
     let dir = tempfile::tempdir().unwrap();
-    for magic in [
-        #[cfg(not(feature = "sparse-image"))]
-        b"sprs",
-        #[cfg(not(feature = "qcow2"))]
-        b"QFI\xfb",
-    ] {
+    let check = |magic: &[u8]| {
         std::fs::write(dir.path().join("disk.bin"), magic).unwrap();
         let message = run(dir.path(), &["convert", "disk.bin", "disk.raw"], false);
         assert!(message.contains("feature"), "{message}");
         assert!(!dir.path().join("disk.raw").exists());
-    }
+    };
+    #[cfg(not(feature = "sparse-image"))]
+    check(b"sprs");
+    #[cfg(not(feature = "qcow2"))]
+    check(b"QFI\xfb");
 }
 
 #[test]
@@ -147,4 +146,47 @@ fn progress_includes_zero_extension_and_explicit_formats() {
             "{stderr}"
         );
     }
+}
+
+#[cfg(all(feature = "qcow2", feature = "gzip"))]
+#[test]
+fn compress_explicit_and_inferred_qcow2_directly() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path();
+    let mut disk = vec![0; 4 << 20];
+    disk[1 << 20..2 << 20].fill(65);
+    disk[3 << 20..].fill(90);
+    std::fs::write(dir.join("disk.raw"), &disk).unwrap();
+    for name in ["a.qcow2", "b.bin"] {
+        let mut args = vec![
+            "convert",
+            "disk.raw",
+            name,
+            "--compress=zlib:1",
+            "--cluster-size",
+            "32KiB",
+            "--progress",
+        ];
+        if name.ends_with(".bin") {
+            args.extend(["--to", "qcow2"]);
+        }
+        let out = run(dir, &args, true);
+        assert!(out.contains("convert 4194304/4194304"), "{out}");
+        assert!(dir.join(name).metadata().unwrap().len() < 512 << 10);
+        run(dir, &["convert", name, "recovered.raw"], true);
+        assert!(std::fs::read(dir.join("recovered.raw")).unwrap() == disk);
+    }
+    run(
+        dir,
+        &[
+            "convert",
+            "disk.raw",
+            "bad.qcow2",
+            "--compress=zlib",
+            "--to",
+            "raw",
+        ],
+        false,
+    );
+    assert!(!dir.join("bad.qcow2").exists());
 }

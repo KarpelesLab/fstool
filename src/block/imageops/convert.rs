@@ -162,6 +162,10 @@ pub struct ConvertOptions {
     pub max_size: Option<u64>,
     /// Cluster size in bytes for qcow2 output. Zero selects 64 KiB.
     pub cluster_size: u32,
+    /// Compress qcow2 output while reading the source. The pair is
+    /// (codec, level), where 0 selects deflate and 1 selects zstd.
+    /// Deflate levels range from 1 through 9. Zstd uses the codec default.
+    pub qcow2_compression: Option<(u8, u8)>,
     /// UDIF writer options for a UDIF target. Default: the writer's
     /// defaults (UDZO, CRC-32) with [`UdifLayout::Auto`].
     ///
@@ -191,6 +195,7 @@ impl Default for ConvertOptions {
             target: None,
             max_size: None,
             cluster_size: 0,
+            qcow2_compression: None,
             #[cfg(feature = "dmg-write")]
             udif: crate::block::dmg::UdifWriteOptions {
                 layout: crate::block::dmg::UdifLayout::Auto,
@@ -311,6 +316,11 @@ pub fn convert_image_with_progress(
     let target = opts
         .target
         .unwrap_or_else(|| ImageKind::from_extension(dst));
+    if opts.qcow2_compression.is_some() && target != ImageKind::Qcow2 {
+        return Err(crate::Error::InvalidArgument(
+            "convert: qcow2 compression requires a qcow2 destination".into(),
+        ));
+    }
     let source = ImageKind::detect(src)?;
     #[cfg_attr(not(feature = "dmg"), allow(unused_mut))]
     let mut dropped: Vec<String> = Vec::new();
@@ -450,6 +460,23 @@ pub fn convert_image_with_progress(
                 ..Default::default()
             };
             write_beside(dst, target, |tmp| {
+                #[cfg(feature = "qcow2")]
+                if let Some((codec, level)) = opts.qcow2_compression {
+                    let cs = if opts.cluster_size == 0 {
+                        65536
+                    } else {
+                        opts.cluster_size
+                    };
+                    crate::block::qcow2::compress::write_reserved(
+                        dev.as_mut(),
+                        tmp,
+                        cs,
+                        codec,
+                        level,
+                        &mut tick,
+                    )?;
+                    return Ok(());
+                }
                 let mut out = crate::block::host::create_image_as(tmp, total, &co, target)?;
                 copy_device(dev.as_mut(), out.as_mut(), total, true, |done, _| {
                     done == 0 || tick(done).is_ok()

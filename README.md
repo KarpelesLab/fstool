@@ -305,7 +305,13 @@ unprocessed tail. `--no-progress` hides the live display only.
   RAM); a write to a compressed cluster copies it out to a plain cluster. To
   *produce* a compressed image, pass `--compress` to `create` / `build` /
   `repack` / `convert` (e.g. `--compress`, `--compress=9`, `--compress=zstd`,
-  `--compress=zstd:9`); the result passes `qemu-img check`. Path-based
+  `--compress=zstd:9`). For a same-size conversion, omit `--size` to
+  compress directly from the source without an uncompressed temporary
+  disk. This also works with `--to qcow2` and an arbitrary output suffix.
+  In Rust, set `ConvertOptions::qcow2_compression` to `Some((0, 6))` for
+  deflate or `Some((1, 0))` for zstd. The writer streams payloads, keeping
+  one L2 table, the L1 table and two bytes per host cluster for refcounts.
+  It can write refcount tables spanning multiple clusters. Path-based
   factories (`block::open_image`, `block::create_image`) auto-dispatch by qcow2
   magic or file extension, so `fstool create -t ext4 src -o out.qcow2` Just
   Works.
