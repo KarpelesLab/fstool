@@ -100,8 +100,10 @@ See the [API example](examples/image.rs), [image lifecycle tests](tests/image_ap
   Design coordinated live snapshots separately from the offline workflow.
 - [ ] Extend ext writes beyond the 32-bit block count and support more
   shrink layouts, including relocating inode tables.
+- [x] [Delete extra regular files and directories during sync](docs/tree.md#remove-extra-files)
+  on explicit request, with preview and verification before publication.
 - [ ] Preserve permissions, timestamps, xattrs and link identity in tree
-  transfers. Evaluate an explicit deletion mode for sync.
+  transfers.
 - [ ] Test reproducible builds and expand cross-tool round trips in CI.
 
 ## Filesystem coverage
@@ -115,11 +117,12 @@ See the [API example](examples/image.rs), [image lifecycle tests](tests/image_ap
 - [x] [Check exFAT](tests/exfat_verify.rs) entry sets, chains, cross-links,
   allocation bitmap mismatches, lost clusters and metadata checksums.
 - [ ] Plan and preview repairs for lost FAT and exFAT allocations.
-- [ ] APFS — decode decmpfs, walk multilevel snapshot trees, support
-  partial-extent copy-on-write and validate checkpoints with `fsck_apfs`.
-- [ ] NTFS — handle compressed streams and `$ATTRIBUTE_LIST`, then
+- [x] Decode LZVN and LZFSE decmpfs files on APFS and HFS+.
+- [x] Build multilevel APFS filesystem trees and object maps.
+- [ ] APFS — walk multilevel snapshot trees, support partial-extent
+  copy-on-write and validate checkpoints with `fsck_apfs`.
+- [ ] NTFS — expand compressed stream and `$ATTRIBUTE_LIST` coverage and
   validate generated volumes with Windows and ntfs-3g.
-- [ ] HFS+ — add LZVN and LZFSE decmpfs support.
 - [ ] XFS — support deeper directory trees and writing node-form xattrs.
 - [ ] F2FS — expand in-place editing and recovery coverage.
 - [ ] littlefs — evaluate metadata relocation and wear leveling.

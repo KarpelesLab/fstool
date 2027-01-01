@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `convert --to FORMAT` overrides the output suffix. All standalone
+  targets accept `--size` for zero extension and `--progress` for logical
+  byte counts. The library exposes cancellation through
+  `convert_image_with_progress`.
+- `repack` accepts directory and image layers alongside tar archives.
+  TOML builds support APFS and exFAT, including partitions. The web
+  editor can create APFS volumes and partitions.
+- `sync --delete` removes extra regular files and directories in the
+  staged image. Preview with `--dry-run`. The default keeps extra entries.
+- `BlockDevice::next_data_range`, `imageops::copy_device` and
+  `android::encode_seekable` support sparse and streaming workflows.
+- [Cross-format repack checks](tools/repack_matrix.py) compare regular
+  file paths and contents across selected formats.
+
+### Changed
+
+- Incomplete conversions fail by default. Use `repack --salvage` to
+  accept skipped files and review the reported paths.
+- `dd` exits with status 3 after a partial copy with unreadable bytes.
+  Use `--force --preserve-unreadable` to retain those regions of an
+  existing same-size file during recovery.
+- Stream compressed qcow2 output directly from the source, pack across
+  lookup tables and support multi-cluster refcount tables.
+- Reuse solid 7z decode windows and tree copy buffers, retain sparse
+  space during sync and accelerate logical CRC-32 over holes.
+- Size FAT, exFAT, HFS, NTFS, F2FS, APFS, littlefs and XFS images from
+  file and metadata requirements. Scale APFS trees and classic HFS
+  allocation maps beyond a single level or node.
+
+### Fixed
+
+- Reject duplicate ext names and invalid parents before allocating.
+  Release partial allocations and avoid attaching a journal for invalid
+  one-shot edits.
+- Keep failed web edits reversible, preserve unrelated partition metadata
+  when appending a partition and report worker startup failures.
+- Apply whiteouts only to lower layers and retain surviving hard-link
+  contents. Preserve host hard links when building ext on Unix.
+- Preserve empty GRF members and handle split ZIP volumes in TOML,
+  mixed-case paths and replacement sets.
+- Honor explicit container formats and growth limits, retain DMG resource
+  checks on conversion and report stdout failures without panicking.
+- Correct exFAT boot sectors, F2FS directories and checkpoints, XFS
+  allocation geometry, littlefs failed replacements and HFS allocation
+  rollback. Compare symlink targets without lossy text conversion.
+
 ## [0.6.2](https://github.com/KarpelesLab/fstool/compare/v0.6.1...v0.6.2) - 2026-12-23
 
 ### Added
