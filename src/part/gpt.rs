@@ -90,6 +90,12 @@ impl Gpt {
             if p.kind == PartitionKind::Empty {
                 continue;
             }
+            if p.kind.as_gpt_uuid().is_nil() {
+                return Err(crate::Error::InvalidArgument(format!(
+                    "partition type {:?} has no GPT encoding",
+                    p.kind
+                )));
+            }
             if p.size_lba == 0 {
                 return Err(crate::Error::InvalidArgument(
                     "GPT partition has zero size".into(),

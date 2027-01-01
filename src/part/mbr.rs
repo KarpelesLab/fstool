@@ -121,6 +121,17 @@ fn check_fits(p: &Partition) -> Result<()> {
     if p.kind == PartitionKind::Empty {
         return Ok(());
     }
+    if p.kind.as_mbr_byte() == 0 {
+        return Err(crate::Error::InvalidArgument(format!(
+            "partition type {:?} has no MBR encoding",
+            p.kind
+        )));
+    }
+    if p.size_lba == 0 {
+        return Err(crate::Error::InvalidArgument(
+            "MBR partition has zero size".into(),
+        ));
+    }
     if p.start_lba > u32::MAX as u64 {
         return Err(crate::Error::Unsupported(format!(
             "MBR cannot address start_lba {} (> 2^32 sectors)",

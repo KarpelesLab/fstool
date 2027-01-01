@@ -1166,47 +1166,26 @@ fn build_partitioned(
             )));
         }
         let kind = parse_partition_kind(&p.kind)?;
+        if kind == crate::part::PartitionKind::Empty && p.filesystem.is_some() {
+            return Err(crate::Error::InvalidArgument(
+                "spec: an empty partition slot cannot contain a filesystem".into(),
+            ));
+        }
         let mut part = Partition::new(start, size_lba, kind);
         part.name = p.name.clone();
         placed.push(part);
         cursor = start + size_lba;
     }
 
-    // Create the backing file and write the partition table.
-    let mut dev = output.create(total_bytes)?;
-    match table.as_str() {
-        "gpt" => {
-            let gpt = Gpt::build(placed.clone())?;
-            gpt.write(dev.as_mut())?;
-        }
-        "mbr" => {
-            let mbr = Mbr::new(placed.clone())?;
-            mbr.write(dev.as_mut())?;
-        }
-        _ => unreachable!(),
-    }
-
-    // Rebuild a PartitionTable trait object once so slice_partition can
-    // compute each partition's byte range. (The Gpt/Mbr built above were
-    // consumed by write(); rebuilding from `placed` is cheap.)
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "hfs-plus",
-        feature = "hfs",
-        feature = "affs",
-        feature = "littlefs",
-        feature = "ntfs",
-        feature = "f2fs",
-        feature = "cramfs",
-        feature = "squashfs",
-        feature = "xfs"
-    ))]
+    // Validate the table before touching the output. Keep the same slots
+    // and GUIDs when slicing the partitions for their formatters.
     let table_obj: Box<dyn PartitionTable> = match table.as_str() {
-        "gpt" => Box::new(Gpt::build(placed.clone())?),
-        "mbr" => Box::new(Mbr::new(placed.clone())?),
+        "gpt" => Box::new(Gpt::build(placed)?),
+        "mbr" => Box::new(Mbr::new(placed)?),
         _ => unreachable!(),
     };
+    let mut dev = output.create(total_bytes)?;
+    table_obj.write(dev.as_mut())?;
 
     // Format + populate each partition that carries a filesystem.
     #[cfg(any(
@@ -1227,7 +1206,7 @@ fn build_partitioned(
             continue;
         };
         #[cfg(any(feature = "ext", feature = "fat"))]
-        let part_bytes = placed[i].size_lba * SECTOR;
+        let part_bytes = table_obj.partitions()[i].size_lba * SECTOR;
         let mut slice = slice_partition(table_obj.as_ref(), dev.as_mut(), i)?;
         match fs.fs_type.to_ascii_lowercase().as_str() {
             #[cfg(feature = "ext")]
