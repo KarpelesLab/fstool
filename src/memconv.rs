@@ -915,7 +915,6 @@ mod tests {
         let mut sink = crate::repack::TarStreamSink::with_writer(&mut bytes);
         crate::repack::walk_anyfs(&mut ram, &mut dev, &mut sink).unwrap();
         sink.finish().unwrap();
-        drop(sink);
         bytes
     }
 
