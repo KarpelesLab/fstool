@@ -1,53 +1,74 @@
-//! Content-fit size plan for XFS (v5).
+//! Content-fit size plan for the v5 XFS batch writer.
 //!
-//! Phase 1 accumulates, per the static file list, the block allocation the XFS
-//! batch writer makes: one inode per entry (allocated in 64-inode chunks of 8
-//! blocks), file data extents (files larger than the inode's 336-byte literal
-//! area), and per-directory blocks (a directory is *shortform* — free, packed
-//! in the inode — until its entries overflow the literal area, then it needs
-//! directory + leaf blocks). Phase 2 ([`total_size`]) folds in the fixed
-//! overhead (the 2 MiB internal log, root inode chunk + root dir) and the
-//! size-dependent per-AG static metadata (allocation groups scale with the
-//! volume), resolving the AG-count chicken-and-egg by a short fixed point.
-//!
-//! The model is a **safe upper bound**: where XFS's exact B+tree growth is
-//! impractical to predict, it reserves headroom so the computed size always
-//! fits (validated with `xfs_repair`), staying far tighter than a 2× guess.
-//!
-//! [`total_size`]: XfsSizePlan::total_size
+//! File data and directories use extents, even for one-byte files and
+//! empty directories. Only symlink contents can live in a local fork.
+//! Track directory packing in insertion order and reserve alignment
+//! space for each new inode chunk.
 
 use std::collections::HashMap;
 
+use super::dir::V5_DATA_HDR_SIZE;
+use super::dir_build::{bests_per_free, entries_per_leaf, entry_record_len, fits_leaf};
 use super::format::{
-    AG0_METADATA_BLOCKS, DEFAULT_AGBLOCKS_PER_AG, MULTI_AG_THRESHOLD_BYTES, XFS_BLOCKSIZE,
-    choose_agcount,
+    AG0_METADATA_BLOCKS, INODE_CHUNK_ALIGN, XFS_BLOCKSIZE, XFS_INODES_PER_CHUNK, XFS_INODESIZE,
+    XFS_INOPBLOCK, choose_agcount,
 };
+use super::inode::V3_CORE_SIZE;
+use super::journal::DEFAULT_LOG_BLOCKS;
 use crate::fs::{FsSizePlan, split_parent_name};
 
 const BS: u64 = XFS_BLOCKSIZE as u64;
-/// v3 (512-byte) inode literal area — the inline budget for shortform dirs,
-/// data forks, and symlink targets.
-const LITERAL: u64 = 336;
-/// Inodes per chunk and blocks per chunk (64 × 512 B = 32 KiB = 8 blocks).
-const INODES_PER_CHUNK: u64 = 64;
-const BLOCKS_PER_CHUNK: u64 = 8;
-/// Internal log size in blocks (`DEFAULT_LOG_BLOCKS`, 2 MiB at 4 KiB).
-const LOG_BLOCKS: u64 = 512;
-/// Per-AG headroom (blocks) over the 8 static-metadata blocks, covering AGFL +
-/// modest BNO/CNT/INOBT B+tree growth on a freshly built AG.
+const LITERAL: usize = XFS_INODESIZE as usize - V3_CORE_SIZE;
+const BLOCKS_PER_CHUNK: u64 = (XFS_INODES_PER_CHUNK / XFS_INOPBLOCK as u32) as u64;
+const LOG_BLOCKS: u64 = DEFAULT_LOG_BLOCKS as u64;
+/// Per-AG headroom for the AGFL and B+tree growth.
 const AG_HEADROOM: u64 = 16;
 
-/// Per-directory accumulator: entry count and summed encoded-record bytes.
-#[derive(Default, Clone, Copy)]
 struct Dir {
-    entries: u64,
-    /// Sum of `name_len + 16` over children — an upper bound on each entry's
-    /// shortform/block record size.
-    rec_bytes: u64,
+    entries: usize,
+    blocks: usize,
+    used: usize,
 }
 
-/// Exact-ish (safe upper bound) XFS size accumulator.
-#[derive(Default)]
+impl Default for Dir {
+    fn default() -> Self {
+        Self {
+            entries: 2,
+            blocks: 1,
+            used: V5_DATA_HDR_SIZE + entry_record_len(1) + entry_record_len(2),
+        }
+    }
+}
+
+impl Dir {
+    fn add(&mut self, name_len: usize) {
+        let size = entry_record_len(name_len);
+        if self.used + size > BS as usize {
+            self.blocks += 1;
+            self.used = V5_DATA_HDR_SIZE;
+        }
+        self.used += size;
+        self.entries += 1;
+    }
+
+    fn allocation(&self) -> u64 {
+        let bs = BS as usize;
+        if self.blocks == 1 && self.used + self.entries * 8 + 8 <= bs {
+            return 1;
+        }
+        // A promotion allocates a contiguous replacement. The initial
+        // block may not be reusable in any of the new runs.
+        let index = if fits_leaf(self.entries, self.blocks, bs) {
+            1
+        } else {
+            1 + self.entries.div_ceil(entries_per_leaf(bs))
+                + self.blocks.div_ceil(bests_per_free(bs))
+        };
+        (1 + self.blocks + index) as u64
+    }
+}
+
+/// Size accumulator for a freshly formatted XFS image.
 pub struct XfsSizePlan {
     /// inode count (entries); the root inode is added in `total_size`.
     inodes: u64,
@@ -55,6 +76,12 @@ pub struct XfsSizePlan {
     data_blocks: u64,
     /// Per-directory child accounting, keyed by directory path.
     dirs: HashMap<String, Dir>,
+}
+
+impl Default for XfsSizePlan {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl XfsSizePlan {
@@ -73,24 +100,7 @@ impl XfsSizePlan {
     fn charge_parent(&mut self, path: &str) {
         let (parent, name) = split_parent_name(path);
         let d = self.dirs.entry(parent.to_string()).or_default();
-        d.entries += 1;
-        d.rec_bytes += name.len() as u64 + 16;
-    }
-
-    /// Blocks one directory needs: 0 when shortform (fits in the literal
-    /// area), else its data blocks, the leaf hash blocks (8 bytes per entry),
-    /// and a freespace/node allowance. The leaf term is what makes a large
-    /// directory's size scale with its entry count.
-    fn dir_blocks(d: &Dir) -> u64 {
-        // Shortform header (~10 bytes) + records must fit the literal area.
-        if 10 + d.rec_bytes <= LITERAL {
-            return 0;
-        }
-        let data = (d.rec_bytes + 64).div_ceil(BS);
-        // Leaf/node hash array: 8 bytes per entry, plus the leaf headers; a
-        // node-format directory adds an index level — covered by the +2.
-        let leaf = (d.entries * 8 + 256).div_ceil(BS) + 1;
-        data + leaf + 2 // + freespace + node/headroom
+        d.add(name.len());
     }
 }
 
@@ -108,15 +118,13 @@ impl FsSizePlan for XfsSizePlan {
     fn add_file(&mut self, path: &str, len: u64) {
         self.charge_parent(path);
         self.inodes += 1;
-        if len > LITERAL {
-            self.data_blocks += len.div_ceil(BS);
-        }
+        self.data_blocks += len.div_ceil(BS);
     }
 
     fn add_symlink(&mut self, path: &str, target: &str) {
         self.charge_parent(path);
         self.inodes += 1;
-        if target.len() as u64 > LITERAL {
+        if target.len() > LITERAL {
             self.data_blocks += (target.len() as u64).div_ceil(BS);
         }
     }
@@ -127,16 +135,12 @@ impl FsSizePlan for XfsSizePlan {
     }
 
     fn total_size(&self) -> u64 {
-        let dir_blocks: u64 = self.dirs.values().map(Self::dir_blocks).sum();
-        // +1 inode for the root directory.
-        let inode_chunks = (self.inodes + 1).div_ceil(INODES_PER_CHUNK);
-        let inode_blocks = inode_chunks * BLOCKS_PER_CHUNK;
-
-        // Size-independent content: log + inodes + dir blocks + file data,
-        // plus a small flat safety margin for fixed metadata the model rounds
-        // (AGFL fill, the odd alignment block) — negligible bytes, guarantees
-        // the writer's allocator never runs one block short.
-        let content = LOG_BLOCKS + inode_blocks + dir_blocks + self.data_blocks + 16;
+        let dir_blocks: u64 = self.dirs.values().map(Dir::allocation).sum();
+        // Root plus the two realtime metadata inodes occupy the first chunk.
+        let chunks = (self.inodes + 3).div_ceil(XFS_INODES_PER_CHUNK as u64);
+        let inode_blocks =
+            chunks * BLOCKS_PER_CHUNK + (chunks - 1) * u64::from(INODE_CHUNK_ALIGN - 1);
+        let content = LOG_BLOCKS + inode_blocks + dir_blocks + self.data_blocks;
 
         // Resolve the AG-count fixed point: per-AG static metadata scales with
         // the volume size, which depends on the AG count.
@@ -150,9 +154,6 @@ impl FsSizePlan for XfsSizePlan {
             }
             total_blocks = next;
         }
-        // Guard the writer's own minimum and the per-AG block quantum.
-        let _ = DEFAULT_AGBLOCKS_PER_AG;
-        let _ = MULTI_AG_THRESHOLD_BYTES;
         total_blocks * BS
     }
 }
@@ -171,12 +172,13 @@ mod tests {
     }
 
     #[test]
-    fn small_files_are_inline_no_data_blocks() {
+    fn small_files_allocate_one_block_each() {
         let mut p = XfsSizePlan::new();
         for i in 0..10 {
-            p.add_file(&format!("/f{i}"), 100); // < 336 → inline
+            p.add_file(&format!("/f{i}"), 100);
         }
-        assert_eq!(p.data_blocks, 0);
+        p.add_file("/empty", 0);
+        assert_eq!(p.data_blocks, 10);
     }
 
     #[test]
@@ -189,11 +191,38 @@ mod tests {
     #[test]
     fn many_children_force_block_dir() {
         let mut p = XfsSizePlan::new();
-        for i in 0..50 {
+        for i in 0..500 {
             p.add_file(&format!("/longish_name_{i:03}"), 10);
         }
-        // The root dir overflows shortform and needs block(s).
-        let root = XfsSizePlan::dir_blocks(p.dirs.get("/").unwrap());
-        assert!(root > 0);
+        assert!(p.dirs["/"].allocation() > 1);
+    }
+
+    #[test]
+    fn planned_image_fits_tiny_files_and_empty_directories() {
+        use crate::block::MemoryBackend;
+        use crate::fs::xfs::{FormatOpts, format};
+        let mut plan = XfsSizePlan::default();
+        for i in 0..768 {
+            plan.add_file(&format!("/f{i}"), 1);
+            plan.add_dir(&format!("/d{i}"));
+        }
+        let mut dev = MemoryBackend::new(plan.total_size());
+        let mut xfs = format(&mut dev, &FormatOpts::default()).unwrap();
+        let root = xfs.superblock().rootino;
+        for i in 0..768 {
+            xfs.add_file(
+                &mut dev,
+                root,
+                &format!("f{i}"),
+                Default::default(),
+                1,
+                &mut &b"a"[..],
+            )
+            .unwrap();
+            xfs.add_dir(&mut dev, root, &format!("d{i}"), Default::default())
+                .unwrap();
+        }
+        xfs.flush_writes(&mut dev).unwrap();
+        assert_eq!(xfs.list_path(&mut dev, "/").unwrap().len(), 1538);
     }
 }

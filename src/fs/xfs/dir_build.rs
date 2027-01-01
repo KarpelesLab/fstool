@@ -83,20 +83,39 @@ impl DirLayout {
             DirFormat::Block => 0,
         }
     }
-    /// Number of free-space blocks (node format only).
+    /// Number of free-space blocks for the writer's default geometry.
     pub fn n_free(&self) -> usize {
+        self.free_blocks_for(super::format::XFS_BLOCKSIZE as usize)
+    }
+
+    /// Number of free-space blocks (node format only).
+    pub(super) fn free_blocks_for(&self, block_size: usize) -> usize {
         match self.format {
-            DirFormat::Node => 1,
+            DirFormat::Node => self.n_data().div_ceil(bests_per_free(block_size)),
             _ => 0,
         }
     }
 }
 
 /// Size of one packed data-entry record (8-byte aligned).
-fn entry_record_len(namelen: usize) -> usize {
+pub(super) fn entry_record_len(namelen: usize) -> usize {
     // inumber(8) + namelen(1) + name + ftype(1) + tag(2), padded to 8.
     let raw = 8 + 1 + namelen + 1 + 2;
     (raw + 7) & !7
+}
+
+/// The leaf1 tail carries one free-space value per data block. Large
+/// directories can have more values than would fit in an entire leaf.
+pub(super) fn fits_leaf(count: usize, n_data: usize, block_size: usize) -> bool {
+    count * 8 + LEAF_HDR_SIZE + LEAF_TAIL_SIZE + n_data * 2 <= block_size
+}
+
+pub(super) fn entries_per_leaf(block_size: usize) -> usize {
+    (block_size - LEAF_HDR_SIZE) / 8
+}
+
+pub(super) fn bests_per_free(block_size: usize) -> usize {
+    (block_size - FREE_HDR_SIZE) / 2
 }
 
 /// Plan the on-disk layout for `entries` (which must already include the
@@ -108,6 +127,11 @@ pub fn plan_layout(entries: &[(String, u64, u8)], dir_block_size: usize) -> Resu
     // header, the packed records, the inline leaf array (`count * 8`) and
     // the 8-byte block tail. If so the caller keeps using the cheaper
     // `encode_v5_block_dir` path.
+    if dir_block_size < V5_DATA_HDR_SIZE + entry_record_len(255) {
+        return Err(crate::Error::InvalidArgument(
+            "xfs: directory block too small".into(),
+        ));
+    }
     let count = entries.len();
     let records: usize = entries.iter().map(|e| entry_record_len(e.0.len())).sum();
     if V5_DATA_HDR_SIZE + records + count * 8 + 8 <= dir_block_size {
@@ -161,14 +185,18 @@ pub fn plan_layout(entries: &[(String, u64, u8)], dir_block_size: usize) -> Resu
     // Leaf format if every hash entry plus the bests array + tail fit one
     // leaf1 block; otherwise node format.
     let n_data = data_blocks.len();
-    let leaf1_capacity = dir_block_size - LEAF_HDR_SIZE - LEAF_TAIL_SIZE - n_data * 2;
     let format;
     let mut leafn_counts = Vec::new();
-    if leaf_ents.len() * 8 <= leaf1_capacity {
+    if fits_leaf(leaf_ents.len(), n_data, dir_block_size) {
         format = DirFormat::Leaf;
     } else {
         format = DirFormat::Node;
-        let per_leaf = (dir_block_size - LEAF_HDR_SIZE) / 8;
+        let per_leaf = entries_per_leaf(dir_block_size);
+        if leaf_ents.len().div_ceil(per_leaf) > per_leaf {
+            return Err(crate::Error::Unsupported(
+                "xfs: directory needs multiple levels of index nodes".into(),
+            ));
+        }
         let mut remaining = leaf_ents.len();
         while remaining > 0 {
             let take = remaining.min(per_leaf);
@@ -291,7 +319,7 @@ pub fn build_leaf1_block(
     block[56..58].copy_from_slice(&(ents.len() as u16).to_be_bytes()); // count
     // stale [58..60] = 0, pad [60..64] = 0
     let ents_end = LEAF_HDR_SIZE + ents.len() * 8;
-    let bests_start = dir_block_size - LEAF_TAIL_SIZE - bests.len() * 2;
+    let bests_start = dir_block_size.saturating_sub(LEAF_TAIL_SIZE + bests.len() * 2);
     if ents_end > bests_start {
         return Err(crate::Error::InvalidArgument(
             "xfs: build_leaf1_block: index does not fit one leaf block".into(),

@@ -214,7 +214,9 @@ pub fn format(dev: &mut dyn BlockDevice, opts: &FormatOpts) -> Result<Xfs> {
             "xfs: device of {dev_bytes} bytes is too small to format a fresh XFS image",
         )));
     }
-    let total_blocks = (dev_bytes / blocksize) as u32;
+    let total_blocks = u32::try_from(dev_bytes / blocksize).map_err(|_| {
+        crate::Error::Unsupported("xfs: formatter supports at most 2^32 - 1 blocks".into())
+    })?;
     let agcount = choose_agcount(dev_bytes);
     // `agblocks` is the per-AG block count quoted in the superblock.
     // Every AG is exactly this big except possibly the last, which the
@@ -548,7 +550,8 @@ pub fn format(dev: &mut dyn BlockDevice, opts: &FormatOpts) -> Result<Xfs> {
     let _ = stamp_v5_dir_block_crc;
 
     // -- Re-open the image through the read path to validate.
-    let xfs = Xfs::open(dev)?;
+    let mut xfs = Xfs::open(dev)?;
+    xfs.begin_writes(opts.uuid);
     Ok(xfs)
 }
 
@@ -625,12 +628,10 @@ fn build_v5_superblock(
     // flag a mismatch otherwise.
     buf[128..136].copy_from_slice(&64u64.to_be_bytes());
     buf[136..144].copy_from_slice(&61u64.to_be_bytes());
-    // Total free data blocks: AG 0 has (agblocks - LOG_END) free
-    // (everything past the log is free); the remaining AGs have
-    // (agblocks - AG0_METADATA_BLOCKS) each.
-    let ag0_free = agblocks.saturating_sub(LOG_AGBLOCK + logblocks) as u64;
-    let other_free = agblocks.saturating_sub(AG0_METADATA_BLOCKS) as u64;
-    let total_free = ag0_free + other_free * ((agcount as u64).saturating_sub(1));
+    // The last AG can be shorter than agblocks.
+    let metadata = u64::from(LOG_AGBLOCK + logblocks)
+        + u64::from(AG0_METADATA_BLOCKS) * u64::from(agcount.saturating_sub(1));
+    let total_free = dblocks.saturating_sub(metadata);
     buf[144..152].copy_from_slice(&total_free.to_be_bytes());
     // sb_uquotino / sb_gquotino — zero when quotas are disabled, as
     // mkfs.xfs writes. (Older docs say -1, but the verifier wants 0.)
@@ -1008,10 +1009,7 @@ mod tests {
 
     #[test]
     fn empty_create_format_then_flush_without_mutations() {
-        // Regression: an empty `create` goes straight from `format()` to
-        // `flush()` with no intervening mutator, so `flush_writes` must
-        // reconstruct the write state itself instead of erroring with
-        // "flush_writes called before begin_writes()".
+        // An empty create goes straight from format to flush.
         use crate::fs::Filesystem;
         let mut dev = MemoryBackend::new(256 * 1024 * 1024);
         let opts = FormatOpts::default();

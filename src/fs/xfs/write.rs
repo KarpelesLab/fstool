@@ -565,7 +565,6 @@ impl Xfs {
     /// what the writer emits, so that's what we decode.
     pub fn resume_writes(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
         let agblocks = self.sb.agblocks;
-        let total_blocks = self.sb.dblocks as u32;
         let bs = self.sb.blocksize as u64;
         let sect = super::format::XFS_SECTSIZE as u64;
         let agcount = self.sb.agcount.max(1);
@@ -577,11 +576,7 @@ impl Xfs {
 
         for ag in 0..agcount {
             let ag_byte = (ag as u64) * (agblocks as u64) * bs;
-            let this_ag_blocks = if ag == agcount - 1 {
-                total_blocks.saturating_sub(ag * agblocks).max(1)
-            } else {
-                agblocks
-            };
+            let this_ag_blocks = self.ag_block_count(ag);
 
             // -- AGI (sector 2): pull the INOBT root pointer + sanity-check magic.
             let mut agi = vec![0u8; sect as usize];
@@ -765,7 +760,8 @@ impl Xfs {
     /// to the AG's freed-extent list so it stays accounted as free (and
     /// reusable). Used for inode chunks, which must satisfy `sb_inoalignmt`.
     fn alloc_blocks_in_any_ag_aligned(&mut self, n: u32, align: u32) -> Result<(u32, u32)> {
-        let agblocks = self.sb.agblocks;
+        let agblocks = u64::from(self.sb.agblocks);
+        let dblocks = self.sb.dblocks;
         let ws = self.ws_mut()?;
         let agcount = ws.ags.len() as u32;
         // Try each AG starting at `next_block_ag`, round-robin.
@@ -780,8 +776,13 @@ impl Xfs {
             }
             // Otherwise bump-allocate, rounding the start up to `align`.
             let next = ag_state.next_agblock;
-            let aligned = next.next_multiple_of(align);
-            if aligned.checked_add(n).is_some_and(|end| end <= agblocks) {
+            let Some(aligned) = next.checked_next_multiple_of(align) else {
+                continue;
+            };
+            let limit = dblocks
+                .saturating_sub(u64::from(ag) * agblocks)
+                .min(agblocks);
+            if u64::from(aligned) + u64::from(n) <= limit {
                 if aligned > next {
                     // Reclaim the alignment gap as free space.
                     ag_state.freed_extents.push((next, aligned - next));
@@ -1366,7 +1367,7 @@ impl Xfs {
 
         let n_data = plan.n_data();
         let n_leaf = plan.n_leafspace();
-        let n_free = plan.n_free();
+        let n_free = plan.free_blocks_for(dir_block_size);
         let data_fsb = self.alloc_blocks_fsb(n_data as u32)?;
         let leaf_fsb = self.alloc_blocks_fsb(n_leaf as u32)?;
         let free_fsb = if n_free > 0 {
@@ -1441,17 +1442,20 @@ impl Xfs {
                     nbyte / 512,
                 )?;
                 dev.write_at(nbyte, &node)?;
-                // Free block carrying the bests array.
-                let fbyte = self.fsb_to_byte(free_fsb);
-                let freeb = super::dir_build::build_free_block(
-                    &plan.bests,
-                    0,
-                    dir_block_size,
-                    parent_ino,
-                    &uuid,
-                    fbyte / 512,
-                )?;
-                dev.write_at(fbyte, &freeb)?;
+                // Each free block describes the next range of data blocks.
+                let per_free = super::dir_build::bests_per_free(dir_block_size);
+                for (idx, bests) in plan.bests.chunks(per_free).enumerate() {
+                    let fbyte = self.fsb_to_byte(free_fsb + idx as u64);
+                    let freeb = super::dir_build::build_free_block(
+                        bests,
+                        (idx * per_free) as u32,
+                        dir_block_size,
+                        parent_ino,
+                        &uuid,
+                        fbyte / 512,
+                    )?;
+                    dev.write_at(fbyte, &freeb)?;
+                }
             }
             super::dir_build::DirFormat::Block => unreachable!("handled above"),
         }
@@ -2532,14 +2536,7 @@ impl Xfs {
     /// called once after all `add_*` / `remove` calls so the image is
     /// `xfs_repair -n` clean.
     pub fn flush_writes(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
-        // A just-formatted (or just-opened) image hasn't begun writes yet:
-        // `format()` re-opens through the read path, leaving `write_state`
-        // None. Reconstruct it from the on-disk AG headers so an *empty*
-        // `create` — which goes straight from `format()` to `flush()` with no
-        // intervening mutator — flushes cleanly instead of erroring. This is
-        // the same `resume_writes` path the populated-create flow already
-        // relies on (the first `create_file` triggers it); a no-op when writes
-        // have already begun.
+        // A read-only open may not have initialized the allocator yet.
         self.ensure_write_state(dev)?;
         // Serialize any pending directory batches first, so the AG
         // free-space / inode accounting below reflects the final state.
@@ -3312,6 +3309,18 @@ mod tests {
         // 61 inodes free in the root chunk.
         assert_eq!(ws.inodes_used, 3);
         assert_eq!(ws.inodes_free, 61);
+    }
+
+    #[test]
+    fn alignment_must_not_allocate_beyond_short_last_group() {
+        let mut dev = MemoryBackend::new(4 << 20);
+        let mut fs = super::super::format(&mut dev, &Default::default()).unwrap();
+        // Emulate a short last AG with one block left after alignment.
+        fs.sb.dblocks = 601;
+        fs.ws_mut().unwrap().ags[0].next_agblock = 599;
+        assert!(fs.alloc_blocks_in_any_ag_aligned(2, 4).is_err());
+        assert_eq!(fs.alloc_blocks_in_any_ag_aligned(1, 4).unwrap(), (0, 600));
+        assert!(fs.alloc_blocks_in_any_ag_aligned(1, 4).is_err());
     }
 
     #[test]
