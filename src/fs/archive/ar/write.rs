@@ -112,6 +112,11 @@ impl ArchiveBuilder for ArWriter {
             (name.clone(), len)
         };
 
+        if member_len > 9_999_999_999 {
+            return Err(Error::Unsupported(
+                "ar: member exceeds the 10-digit size field".into(),
+            ));
+        }
         self.ensure_magic(dev)?;
         let hdr = member_header(
             &name_field,

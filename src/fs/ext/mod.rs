@@ -6681,7 +6681,7 @@ impl<'a> Read for FileReader<'a> {
         let n = out
             .len()
             .min(remaining_in_block)
-            .min(remaining_in_file as usize);
+            .min(usize::try_from(remaining_in_file).unwrap_or(usize::MAX));
         out[..n].copy_from_slice(&self.block_buf[block_off..block_off + n]);
         self.pos += n as u64;
         Ok(n)

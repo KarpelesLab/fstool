@@ -1217,13 +1217,21 @@ impl RepackSink for FsSink<'_> {
 /// Sink that streams a tar archive (optionally codec-wrapped) to a
 /// `Write`. Hard links become link members naming the first path.
 #[cfg(feature = "tar")]
-pub struct TarStreamSink {
-    writer: TarStreamWriter<Box<dyn Write>>,
+pub struct TarStreamSink<W: Write = Box<dyn Write>> {
+    writer: TarStreamWriter<W>,
 }
 
 #[cfg(feature = "tar")]
 impl TarStreamSink {
     pub fn new(inner: Box<dyn Write>) -> Self {
+        Self::with_writer(inner)
+    }
+}
+
+#[cfg(feature = "tar")]
+impl<W: Write> TarStreamSink<W> {
+    /// Also accepts borrowed writers, e.g. a device owned by a caller.
+    pub fn with_writer(inner: W) -> Self {
         Self {
             writer: TarStreamWriter::new(inner),
         }
@@ -1243,7 +1251,7 @@ fn tar_name(path: &str) -> &str {
 }
 
 #[cfg(feature = "tar")]
-impl RepackSink for TarStreamSink {
+impl<W: Write> RepackSink for TarStreamSink<W> {
     fn put_dir(&mut self, path: &str, meta: RepackMeta, xattrs: &[XattrPair]) -> Result<()> {
         self.writer
             .add_dir(tar_name(path), meta.to_tar_meta(), &xattrs_to_tar(xattrs))

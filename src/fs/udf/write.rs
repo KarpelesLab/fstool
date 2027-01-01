@@ -516,7 +516,10 @@ impl UdfWriter {
             let plen = (data_end - start + need.metadata_blocks).max(1);
             (start + plen + 1, plen)
         };
-        if !self.opts.fill_device && volume_blocks > dev_blocks {
+        if !self.opts.fill_device && volume_blocks > dev_blocks && dev.can_grow() {
+            dev.grow_to(volume_blocks * bs)?;
+        }
+        if !self.opts.fill_device && volume_blocks > dev.total_size() / bs {
             return Err(crate::Error::InvalidArgument(format!(
                 "udf: the volume needs {} bytes but the device holds {}",
                 volume_blocks * bs,

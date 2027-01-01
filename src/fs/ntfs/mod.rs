@@ -1916,7 +1916,7 @@ impl<'a> Read for NonResidentReader<'a> {
         let remaining_file = self.real_size - self.pos;
         let n = ((cs - off as u64) as usize)
             .min(out.len())
-            .min(remaining_file as usize);
+            .min(usize::try_from(remaining_file).unwrap_or(usize::MAX));
         // Zero-fill the tail past initialized_size.
         if self.pos + n as u64 <= self.initialized_size {
             out[..n].copy_from_slice(&self.cluster_buf[off..off + n]);
@@ -2135,7 +2135,7 @@ impl<'a> Read for CompressedReader<'a> {
         let remaining_file = self.real_size - self.pos;
         let n = ((self.cu_size - off as u64) as usize)
             .min(out.len())
-            .min(remaining_file as usize);
+            .min(usize::try_from(remaining_file).unwrap_or(usize::MAX));
         if self.pos + n as u64 <= self.initialized_size {
             out[..n].copy_from_slice(&self.out_buf[off..off + n]);
         } else if self.pos >= self.initialized_size {

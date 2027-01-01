@@ -1911,6 +1911,9 @@ impl BlockPipeline {
 /// sufficient.
 fn ensure_size(dev: &mut dyn BlockDevice, len: u64) -> Result<()> {
     if dev.total_size() < len {
+        if dev.can_grow() {
+            return dev.grow_to(len);
+        }
         return Err(crate::Error::OutOfBounds {
             offset: 0,
             len,

@@ -370,7 +370,7 @@ impl<R: Read> TarStreamReader<R> {
         if self.body_remaining == 0 {
             return Ok(0);
         }
-        let want = (self.body_remaining as usize).min(buf.len());
+        let want = self.body_remaining.min(buf.len() as u64) as usize;
         let n = self.inner.read(&mut buf[..want])?;
         self.body_remaining -= n as u64;
         self.bytes_consumed += n as u64;
@@ -576,7 +576,7 @@ impl<R: Read> TarStreamReader<R> {
     fn skip_current_body(&mut self) -> Result<()> {
         let mut sink = [0u8; PUMP_BUF];
         while self.body_remaining > 0 {
-            let want = (self.body_remaining as usize).min(sink.len());
+            let want = self.body_remaining.min(sink.len() as u64) as usize;
             self.inner.read_exact(&mut sink[..want])?;
             self.body_remaining -= want as u64;
             self.bytes_consumed += want as u64;
@@ -628,7 +628,7 @@ impl<'a, R: Read> Read for StreamEntry<'a, R> {
         if self.parent.body_remaining == 0 {
             return Ok(0);
         }
-        let want = (self.parent.body_remaining as usize).min(buf.len());
+        let want = self.parent.body_remaining.min(buf.len() as u64) as usize;
         let n = self.parent.inner.read(&mut buf[..want])?;
         self.parent.body_remaining -= n as u64;
         self.parent.bytes_consumed += n as u64;
@@ -874,7 +874,7 @@ impl<R: Read> Read for BoundedReader<R> {
         if self.remaining == 0 {
             return Ok(0);
         }
-        let want = (self.remaining as usize).min(buf.len());
+        let want = self.remaining.min(buf.len() as u64) as usize;
         let n = self.inner.read(&mut buf[..want])?;
         self.remaining -= n as u64;
         Ok(n)
@@ -891,7 +891,7 @@ fn skip_n<R: Read>(r: &mut R, n: u64) -> Result<()> {
     let mut buf = [0u8; PUMP_BUF];
     let mut remaining = n;
     while remaining > 0 {
-        let want = (remaining as usize).min(buf.len());
+        let want = remaining.min(buf.len() as u64) as usize;
         r.read_exact(&mut buf[..want])?;
         remaining -= want as u64;
     }

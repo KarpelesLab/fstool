@@ -36,17 +36,9 @@ use crate::fs::EntryKind;
     feature = "affs",
     feature = "littlefs",
     feature = "apfs",
-    feature = "cramfs",
-    feature = "squashfs",
-    feature = "iso9660",
-    feature = "udf",
-    feature = "grf",
-    feature = "archive"
 ))]
 use crate::fs::{Filesystem, FilesystemFactory};
 use crate::inspect::{self, AnyFs};
-#[cfg(feature = "tar")]
-use crate::repack::TarStreamSink;
 #[cfg(any(
     feature = "ext",
     feature = "fat",
@@ -59,12 +51,6 @@ use crate::repack::TarStreamSink;
     feature = "affs",
     feature = "littlefs",
     feature = "apfs",
-    feature = "cramfs",
-    feature = "squashfs",
-    feature = "iso9660",
-    feature = "udf",
-    feature = "grf",
-    feature = "archive"
 ))]
 use crate::repack::{FsSink, walk_anyfs};
 use crate::{Error, Result};
@@ -80,12 +66,6 @@ use crate::{Error, Result};
     feature = "xfs",
     feature = "affs",
     feature = "littlefs",
-    feature = "cramfs",
-    feature = "squashfs",
-    feature = "iso9660",
-    feature = "udf",
-    feature = "grf",
-    feature = "archive"
 ))]
 const PLAN_BLOCK_SIZE: u32 = 4096;
 
@@ -353,20 +333,6 @@ impl MemImage {
     fn convert_inner(&mut self, target: &str) -> Result<Vec<u8>> {
         let t = target.trim().to_ascii_lowercase();
 
-        // tar / tar.<codec> — streaming archive, no pre-sized device.
-        #[cfg(feature = "tar")]
-        {
-            if t == "tar" {
-                return self.convert_tar(None);
-            }
-            if let Some(codec_name) = t.strip_prefix("tar.") {
-                let algo = tar_codec(codec_name).ok_or_else(|| {
-                    Error::InvalidArgument(format!("unknown tar codec {codec_name:?}"))
-                })?;
-                return self.convert_tar(Some(algo));
-            }
-        }
-
         match t.as_str() {
             #[cfg(feature = "ext")]
             "ext2" | "ext3" | "ext4" => self.convert_ext(&t),
@@ -455,114 +421,19 @@ impl MemImage {
                 })?;
                 self.build_generic::<Apfs>(&opts, plan.default_size())
             }
-            #[cfg(feature = "squashfs")]
-            "squashfs" => {
-                let sz = self.geometry_size()?;
-                self.build_generic::<crate::fs::squashfs::Squashfs>(
-                    &crate::fs::squashfs::FormatOpts::default(),
-                    sz,
-                )
+            _ => {
+                let mut dst = MemoryBackend::growable();
+                let size = write_streaming(&t, &mut dst, &StreamOptions::default(), |sink| {
+                    crate::repack::walk_anyfs(&mut self.fs, &mut self.dev, sink)
+                })?;
+                let mut bytes = dst.into_bytes();
+                bytes.truncate(size as usize);
+                Ok(bytes)
             }
-            #[cfg(feature = "cramfs")]
-            "cramfs" => {
-                let sz = self.geometry_size()?;
-                self.build_generic::<crate::fs::cramfs::Cramfs>(
-                    &crate::fs::cramfs::FormatOpts::default(),
-                    sz,
-                )
-            }
-            #[cfg(feature = "iso9660")]
-            "iso" | "iso9660" => {
-                let opts = crate::fs::iso9660::FormatOpts {
-                    volume_id: "FSTOOL".into(),
-                    application_id: "fstool".into(),
-                    ..crate::fs::iso9660::FormatOpts::default()
-                };
-                let sz = self.archive_size(32 << 20)?;
-                self.build_generic::<crate::fs::iso9660::Iso9660>(&opts, sz)
-            }
-            #[cfg(feature = "udf")]
-            "udf" => {
-                let opts = crate::fs::udf::FormatOpts {
-                    volume_id: "FSTOOL".into(),
-                    application_id: "fstool".into(),
-                    ..crate::fs::udf::FormatOpts::default()
-                };
-                // Payload plus a File Entry per file; the buffer is
-                // truncated to the volume afterwards.
-                let a = crate::analyze::analyze_fs(&mut self.fs, &mut self.dev, PLAN_BLOCK_SIZE)?;
-                let entries = a.files + a.dirs + a.symlinks + a.devices + a.hardlinks;
-                let sz = round_up(
-                    a.total_file_bytes
-                        .saturating_add(entries.saturating_mul(4096))
-                        .saturating_add(32 << 20),
-                    512,
-                );
-                self.build_generic::<crate::fs::udf::Udf>(&opts, sz)
-            }
-            #[cfg(feature = "grf")]
-            "grf" => {
-                let sz = self.archive_size(64 << 10)?;
-                self.build_generic::<crate::fs::grf::Grf>(
-                    &crate::fs::grf::FormatOpts::default(),
-                    sz,
-                )
-            }
-            #[cfg(feature = "archive")]
-            "zip" => {
-                let sz = self.archive_size(16 << 20)?;
-                self.build_generic::<crate::fs::archive::zip::ZipFs>(
-                    &crate::fs::archive::zip::ZipFormatOpts::default(),
-                    sz,
-                )
-            }
-            #[cfg(feature = "sevenz-write")]
-            "7z" | "sevenz" => {
-                let sz = self.archive_size(16 << 20)?;
-                self.build_generic::<crate::fs::archive::sevenz_write::SevenZWriterFs>(
-                    &crate::fs::archive::sevenz_write::SevenZWriteOpts::default(),
-                    sz,
-                )
-            }
-            #[cfg(feature = "archive")]
-            "cpio" => {
-                let sz = self.archive_size(16 << 20)?;
-                self.build_generic::<crate::fs::archive::cpio::CpioFs>(
-                    &crate::fs::archive::cpio::CpioFormatOpts,
-                    sz,
-                )
-            }
-            #[cfg(feature = "archive")]
-            "ar" => {
-                let sz = self.archive_size(16 << 20)?;
-                self.build_generic::<crate::fs::archive::ar::ArFs>(
-                    &crate::fs::archive::ar::ArFormatOpts,
-                    sz,
-                )
-            }
-            other => Err(unknown_target(other)),
         }
     }
 
     // -- convert helpers ------------------------------------------------
-
-    #[cfg(feature = "tar")]
-    fn convert_tar(&mut self, codec: Option<Algo>) -> Result<Vec<u8>> {
-        use crate::repack::RepackSink;
-        let out = MemWriter::default();
-        let handle = out.clone();
-        let inner: Box<dyn std::io::Write> = match codec {
-            Some(algo) => compression::make_writer(algo, Box::new(out))?,
-            None => Box::new(out),
-        };
-        let mut sink = TarStreamSink::new(inner);
-        // Path-qualified: the `walk_anyfs` import above belongs to the
-        // block-filesystem targets, which may all be compiled out.
-        crate::repack::walk_anyfs(&mut self.fs, &mut self.dev, &mut sink)?;
-        sink.finish()?;
-        drop(sink);
-        Ok(handle.into_bytes())
-    }
 
     #[cfg(feature = "ext")]
     fn convert_ext(&mut self, flavour: &str) -> Result<Vec<u8>> {
@@ -630,12 +501,6 @@ impl MemImage {
         feature = "affs",
         feature = "littlefs",
         feature = "apfs",
-        feature = "cramfs",
-        feature = "squashfs",
-        feature = "iso9660",
-        feature = "udf",
-        feature = "grf",
-        feature = "archive"
     ))]
     fn build_generic<F: FilesystemFactory>(
         &mut self,
@@ -671,49 +536,20 @@ impl MemImage {
         feature = "xfs",
         feature = "affs",
         feature = "littlefs",
-        feature = "cramfs",
-        feature = "squashfs"
     ))]
     fn geometry_size(&mut self) -> Result<u64> {
         let src_total = self.dev.total_size();
-        let tfb = self.total_file_bytes()?;
+        let tfb = crate::analyze::analyze_fs(&mut self.fs, &mut self.dev, PLAN_BLOCK_SIZE)?
+            .total_file_bytes;
         let want = src_total
             .max(tfb.saturating_mul(2).saturating_add(16 << 20))
             .max(16 << 20);
         Ok(round_up(want, 512))
     }
-
-    /// Destination size for a streaming archive writer: file bytes plus a
-    /// fixed `headroom` for headers / descriptors. The buffer is truncated
-    /// to the real length afterwards, so over-provisioning only costs
-    /// transient RAM.
-    #[cfg(any(feature = "iso9660", feature = "grf", feature = "archive"))]
-    fn archive_size(&mut self, headroom: u64) -> Result<u64> {
-        let tfb = self.total_file_bytes()?;
-        Ok(round_up(tfb.saturating_add(headroom), 512))
-    }
-
-    #[cfg(any(
-        feature = "hfs-plus",
-        feature = "hfs",
-        feature = "ntfs",
-        feature = "f2fs",
-        feature = "xfs",
-        feature = "affs",
-        feature = "littlefs",
-        feature = "cramfs",
-        feature = "squashfs",
-        feature = "iso9660",
-        feature = "grf",
-        feature = "archive"
-    ))]
-    fn total_file_bytes(&mut self) -> Result<u64> {
-        Ok(
-            crate::analyze::analyze_fs(&mut self.fs, &mut self.dev, PLAN_BLOCK_SIZE)?
-                .total_file_bytes,
-        )
-    }
 }
+
+mod streaming;
+pub(crate) use streaming::{StreamOptions, write_streaming};
 
 /// One entry in a directory listing.
 #[derive(Debug, Clone)]
@@ -1032,46 +868,9 @@ fn tar_codec(name: &str) -> Option<Algo> {
     feature = "xfs",
     feature = "affs",
     feature = "littlefs",
-    feature = "cramfs",
-    feature = "squashfs",
-    feature = "iso9660",
-    feature = "udf",
-    feature = "grf",
-    feature = "archive"
 ))]
 fn round_up(v: u64, to: u64) -> u64 {
     v.div_ceil(to).saturating_mul(to)
-}
-
-/// A `Write` sink that accumulates into a shared `Vec<u8>`, cloneable so a
-/// codec wrapper can own the writer while we keep a handle to recover the
-/// bytes. Single-threaded (wasm/CLI); the `Rc`/`RefCell` never crosses a
-/// thread boundary.
-#[cfg(feature = "tar")]
-#[derive(Clone, Default)]
-struct MemWriter(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
-
-#[cfg(feature = "tar")]
-impl MemWriter {
-    fn into_bytes(self) -> Vec<u8> {
-        // The tar sink + any codec writer have been dropped by now, so this
-        // is the sole strong reference; unwrap back to the owned Vec.
-        match std::rc::Rc::try_unwrap(self.0) {
-            Ok(cell) => cell.into_inner(),
-            Err(rc) => rc.borrow().clone(),
-        }
-    }
-}
-
-#[cfg(feature = "tar")]
-impl std::io::Write for MemWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.borrow_mut().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 // Every test here writes tar; the fixtures are built through ramfs, and
@@ -1112,12 +911,12 @@ mod tests {
         let mut dev = MemoryBackend::growable();
         let mut ram = AnyFs::new_ramfs_from(&mut dev, &src).unwrap();
 
-        let handle = MemWriter::default();
-        let mut sink = TarStreamSink::new(Box::new(handle.clone()));
+        let mut bytes = Vec::new();
+        let mut sink = crate::repack::TarStreamSink::with_writer(&mut bytes);
         crate::repack::walk_anyfs(&mut ram, &mut dev, &mut sink).unwrap();
         sink.finish().unwrap();
         drop(sink);
-        handle.into_bytes()
+        bytes
     }
 
     #[test]

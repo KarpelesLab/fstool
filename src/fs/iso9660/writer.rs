@@ -224,8 +224,8 @@ impl Iso9660Writer {
         src: FileSource,
         meta: FileMeta,
     ) -> Result<()> {
-        let (mut reader, _total) = src.open()?;
-        self.stream_file(dev, path, &mut reader, meta)
+        let (mut reader, len) = src.open()?;
+        self.add_file_streaming(dev, path, &mut reader, len, meta)
     }
 
     /// Streaming entry point used by `create_file_streaming`: pull at most
@@ -238,6 +238,13 @@ impl Iso9660Writer {
         len: u64,
         meta: FileMeta,
     ) -> Result<()> {
+        // Directory records currently describe a single 32-bit extent.
+        if len > u64::from(u32::MAX) {
+            return Err(crate::Error::Unsupported(format!(
+                "iso9660: {} is 4 GiB or larger. Use UDF for large files.",
+                path.display()
+            )));
+        }
         let mut take = body.take(len);
         self.stream_file(dev, path, &mut take, meta)
     }

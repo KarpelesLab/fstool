@@ -458,6 +458,9 @@ impl WriteState {
                 "cramfs: image would exceed 4 GiB".into(),
             ));
         }
+        if image_end > dev.total_size() && dev.can_grow() {
+            dev.grow_to(image_end)?;
+        }
         if image_end > dev.total_size() {
             return Err(crate::Error::OutOfBounds {
                 offset: 0,
