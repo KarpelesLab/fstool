@@ -22,6 +22,7 @@ fn explicit_format_round_trips_without_a_matching_suffix() {
     let bytes = vec![17; 2 << 20];
     std::fs::write(dir.join("disk.raw"), &bytes).unwrap();
     for kind in [
+        ImageKind::Raw,
         ImageKind::AndroidSparse,
         #[cfg(feature = "qcow2")]
         ImageKind::Qcow2,

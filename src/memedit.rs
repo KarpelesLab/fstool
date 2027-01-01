@@ -611,29 +611,28 @@ impl OpenFs {
     /// getattr cannot see unflushed entries. Avoid a flush per upload.
     fn target_is_dir(&mut self, path: &str) -> Result<Option<bool>> {
         let dest = std::path::Path::new(path);
-        #[cfg(feature = "exfat")]
-        if let AnyFs::Exfat(fs) = &mut self.fs {
-            return fs.upload_target_is_dir(&mut self.dev, path);
-        }
-        #[cfg(feature = "f2fs")]
-        if let AnyFs::F2fs(fs) = &self.fs
-            && let Some(writer) = &fs.writer
-        {
-            return writer.upload_target_is_dir(dest);
-        }
-        #[cfg(feature = "hfs-plus")]
-        if let AnyFs::HfsPlus(fs) = &mut self.fs {
-            fs.load_writer_state(&mut self.dev)?;
-            return Ok(fs
-                .entry_info(path)
+        // A single-backend build can exhaust the enum before the fallback.
+        #[allow(unreachable_patterns)]
+        match &mut self.fs {
+            #[cfg(feature = "exfat")]
+            AnyFs::Exfat(fs) => fs.upload_target_is_dir(&mut self.dev, path),
+            #[cfg(feature = "f2fs")]
+            AnyFs::F2fs(fs) if fs.writer.is_some() => {
+                fs.writer.as_ref().unwrap().upload_target_is_dir(dest)
+            }
+            #[cfg(feature = "hfs-plus")]
+            AnyFs::HfsPlus(fs) => {
+                fs.load_writer_state(&mut self.dev)?;
+                Ok(fs
+                    .entry_info(path)
+                    .ok()
+                    .map(|e| e.kind == crate::fs::EntryKind::Dir))
+            }
+            fs => Ok(fs
+                .getattr(&mut self.dev, dest)
                 .ok()
-                .map(|e| e.kind == crate::fs::EntryKind::Dir));
+                .map(|e| e.kind == crate::fs::EntryKind::Dir)),
         }
-        Ok(self
-            .fs
-            .getattr(&mut self.dev, dest)
-            .ok()
-            .map(|e| e.kind == crate::fs::EntryKind::Dir))
     }
 
     /// Prepare an independent writer on the current, flushed bytes.
@@ -641,11 +640,13 @@ impl OpenFs {
     fn replacement_writer(&mut self) -> Result<AnyFs> {
         // F2FS cannot reconstruct its writer from a checkpoint yet.
         #[cfg(feature = "f2fs")]
+        #[allow(irrefutable_let_patterns)]
         if let AnyFs::F2fs(fs) = &self.fs {
             return Ok(AnyFs::F2fs(fs.clone()));
         }
         let fs = AnyFs::open_writable(&mut self.dev)?;
         #[cfg(feature = "ext")]
+        #[allow(unreachable_patterns)] // ext may be the only backend
         let fs = match (&self.fs, fs) {
             (AnyFs::Ext(old), AnyFs::Ext(mut new)) => {
                 new.set_sparse(old.sparse);

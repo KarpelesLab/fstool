@@ -322,6 +322,21 @@ fn sevenz_metadata_survives_repack_to_tar() {
         String::from_utf8_lossy(&out.stderr)
     );
 
+    // p7zip 17.05 accepts -snl but stores a regular file containing the
+    // target. Ask the independent extractor which fixture it produced
+    // and require the tar to preserve that exact type and content.
+    let extracted = work.path().join("extracted");
+    std::fs::create_dir(&extracted).unwrap();
+    let result = Command::new(tool)
+        .arg("x")
+        .arg(&arc)
+        .current_dir(&extracted)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "fixture extraction: {result:?}");
+    let fixture = extracted.join("link");
+    let symlink = std::fs::symlink_metadata(&fixture).unwrap().is_symlink();
+
     let tar = work.path().join("out.tar");
     let out = Command::new(FSTOOL)
         .arg("repack")
@@ -364,10 +379,22 @@ fn sevenz_metadata_survives_repack_to_tar() {
     };
     const T: &str = "2001-02-03 04:05:06";
     let l = line("link");
-    assert!(
-        l.starts_with('l') && l.contains("link -> dir/file.txt"),
-        "{l}"
-    );
+    if symlink {
+        assert!(
+            l.starts_with('l') && l.contains("link -> dir/file.txt"),
+            "{l}"
+        );
+    } else {
+        assert!(l.starts_with('-'), "{l}");
+        let data = Command::new("tar")
+            .arg("xOf")
+            .arg(&tar)
+            .arg("link")
+            .output()
+            .unwrap();
+        assert!(data.status.success());
+        assert_eq!(data.stdout, std::fs::read(fixture).unwrap());
+    }
     assert!(l.contains(T), "{l}");
     let l = line("dir/file.txt");
     assert!(l.starts_with("-rw-r-----") && l.contains(T), "{l}");

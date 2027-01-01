@@ -2736,6 +2736,7 @@ fn repack_cmd(args: RepackArgs<'_>) -> fstool::Result<()> {
         // Tar output, optionally with a codec extension chain
         // (`.tar.gz` / `.tar.zst` / `.tgz` etc.). The chain is parsed
         // here so the writer below can pick a streaming compressor.
+        #[cfg(feature = "tar")]
         let dst_tar_codec = tar_output_codec(dst);
         let target_fs_str = fs_type_override
             .map(|s| s.to_string())
@@ -3368,6 +3369,7 @@ fn repack_layered_to_dst(
     // Resolve destination fs-type. With a layered source there's no source
     // "kind" to preserve — default to ext4 unless the dst extension says
     // tar.
+    #[cfg(feature = "tar")]
     let dst_tar_codec = tar_output_codec(dst);
     let target_fs = fs_type_override
         .map(|s| s.to_string())
