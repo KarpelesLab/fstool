@@ -44,7 +44,7 @@ use crate::fs::FileHandle;
 
 use super::Apfs;
 use super::ApfsState;
-use super::fstree::FsTreeCtx;
+use super::fstree::RangeScan;
 use super::jrec::{
     APFS_TYPE_DSTREAM_ID, APFS_TYPE_FILE_EXTENT, APFS_TYPE_INODE, INO_EXT_TYPE_DSTREAM,
     J_INODE_VAL_FIXED_SIZE, OBJ_ID_MASK, OBJ_TYPE_SHIFT,
@@ -538,143 +538,18 @@ where
     Ok(())
 }
 
-/// Walk every record in the fs-tree and return them as `(key, val)`
-/// byte pairs. Sorted by `(oid, kind, tail)` per APFS canonical order
-/// because `RangeScan` yields entries in that order anyway, but we
-/// re-sort defensively.
-fn dump_all_records(fs: &mut Apfs, dev: &mut dyn BlockDevice) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    // Use the read state's caches.
+/// Preserve every record when rebuilding a checkpoint. RangeScan reads
+/// each leaf once in tree order, resolving virtual children at all levels.
+/// The writer sorts after applying the mutation.
+fn dump_all_records(fs: &Apfs, dev: &mut dyn BlockDevice) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let rs = fs.read_state()?;
-    let block_size = fs.block_size;
     let mut ctx = rs.fs_ctx.borrow_mut();
-    let mut out = Vec::new();
-    // We scan once per (oid, kind) pair we expect, but that's expensive.
-    // The simpler tactic: walk every distinct oid we see by starting
-    // each scan at (0, INODE) and following the natural tree order.
-    // But RangeScan stops at the prefix boundary, so we'd need to
-    // restart per (oid, kind).
-    //
-    // Instead, walk by repeated range-scans across each known record
-    // kind. To know which oids exist, first walk every drec record
-    // under root to enumerate dirs+files, then recurse into subdirs.
-    // That's complex. The fast workaround: walk the tree via the leaf
-    // iterator directly by re-using RangeScan with a sentinel start
-    // (oid=0, kind=0) that matches the empty prefix.
-    //
-    // RangeScan's `stop_oid/stop_kind` are derived from the start
-    // target, so scanning with oid=0,kind=0 stops immediately on the
-    // first non-matching key. To dump the *whole* tree we instead walk
-    // each leaf physically. The fs-tree has at most one internal level
-    // — so the omap tells us where the leaves live.
-
-    // Pull every fs-tree leaf paddr out of the omap.
-    let leaf_paddrs = collect_fs_leaf_paddrs(&rs.fsroot_block, &mut ctx, &mut |paddr, buf| {
-        read_at_paddr(dev, paddr, block_size, buf)
+    let mut read = |paddr, buf: &mut [u8]| read_at_paddr(dev, paddr, fs.block_size, buf);
+    let mut records = Vec::new();
+    RangeScan::visit_all(&rs.fsroot_block, &mut ctx, &mut read, |key, value| {
+        records.push((key.to_vec(), value.to_vec()));
     })?;
-    drop(ctx);
-
-    if leaf_paddrs.is_empty() {
-        // Single root-leaf tree: walk records directly out of the
-        // cached fsroot_block.
-        let node = super::btree::BTreeNode::decode(&rs.fsroot_block)?;
-        if node.is_leaf() {
-            for i in 0..node.nkeys {
-                let (kb, vb) = node.entry_at(i, 0, 0)?;
-                out.push((kb.to_vec(), vb.to_vec()));
-            }
-        }
-    } else {
-        for paddr in leaf_paddrs {
-            let mut blk = vec![0u8; block_size as usize];
-            read_at_paddr(dev, paddr, block_size, &mut blk)?;
-            let node = super::btree::BTreeNode::decode(&blk)?;
-            if !node.is_leaf() {
-                continue;
-            }
-            for i in 0..node.nkeys {
-                let (kb, vb) = node.entry_at(i, 0, 0)?;
-                out.push((kb.to_vec(), vb.to_vec()));
-            }
-        }
-    }
-
-    // Defensive sort by (oid, kind, tail).
-    out.sort_by(|a, b| {
-        let ka = sort_key_for(&a.0);
-        let kb = sort_key_for(&b.0);
-        ka.cmp(&kb)
-    });
-    Ok(out)
-}
-
-fn sort_key_for(key: &[u8]) -> (u64, u8, Vec<u8>) {
-    if key.len() < 8 {
-        return (0, 0, key.to_vec());
-    }
-    let hdr = u64::from_le_bytes(key[0..8].try_into().unwrap());
-    let oid = hdr & OBJ_ID_MASK;
-    let kind = (hdr >> OBJ_TYPE_SHIFT) as u8;
-    let tail = key[8..].to_vec();
-    (oid, kind, tail)
-}
-
-/// Walk the fs-tree from `fsroot_block` and return the physical block
-/// addresses of every leaf node. Internal-node children are resolved
-/// through the volume omap inside `ctx`.
-fn collect_fs_leaf_paddrs<F>(
-    fsroot_block: &[u8],
-    ctx: &mut FsTreeCtx,
-    read_block: &mut F,
-) -> Result<Vec<u64>>
-where
-    F: FnMut(u64, &mut [u8]) -> Result<()>,
-{
-    let root_node = super::btree::BTreeNode::decode(fsroot_block)?;
-    if root_node.is_leaf() {
-        // The root is itself a leaf — we don't know its own paddr,
-        // but we can return an empty list and have the caller walk
-        // the root's records directly. To keep the API uniform,
-        // synthesize a single leaf by writing the root bytes to a
-        // scratch buffer at "phantom paddr" 0 ... actually we just
-        // expose the records here.
-        //
-        // The cleaner path: collect_fs_leaf_paddrs returns physical
-        // paddrs of leaves; if the tree is a single root-leaf we
-        // return an empty Vec and have the caller fall back to
-        // reading the root directly. Marker: 0 paddr.
-        return Ok(vec![]);
-    }
-    // Internal root: each child is a virtual oid (kvloc, 8-byte child
-    // vid value). Resolve through the omap.
-    //
-    // `nkeys` is an unbounded on-disk u32; a malformed node could claim
-    // ~4e9 keys and make this reservation balloon to tens of GB. Cap the
-    // capacity hint to what a single block could plausibly hold (each entry
-    // is at least an 8-byte value); the loop below error-checks every entry
-    // regardless, so under-reserving only costs a few reallocations.
-    let cap_hint = (root_node.nkeys as usize).min(ctx.block_size / 8);
-    let mut out = Vec::with_capacity(cap_hint);
-    for i in 0..root_node.nkeys {
-        let (_, vb) = root_node.entry_at(i, 0, 8)?;
-        if vb.len() < 8 {
-            continue;
-        }
-        let child_vid = u64::from_le_bytes(vb[0..8].try_into().unwrap());
-        let paddr = ctx.resolve_vid(child_vid, read_block)?;
-        let mut child_blk = vec![0u8; ctx.block_size];
-        read_block(paddr, &mut child_blk)?;
-        let child_node = super::btree::BTreeNode::decode(&child_blk)?;
-        if child_node.is_leaf() {
-            out.push(paddr);
-        } else {
-            // We don't support deeper trees here — fall back to
-            // surfacing what we found.
-            return Err(crate::Error::Unsupported(
-                "apfs: fs-tree depth > 2 isn't supported by the rw path".into(),
-            ));
-        }
-    }
-    Ok(out)
+    Ok(records)
 }
 
 /// Patch an inode value's DSTREAM xfield to advertise `new_size` and

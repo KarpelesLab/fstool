@@ -416,6 +416,40 @@ impl RangeScan {
         })
     }
 
+    /// Visit every record in key order when rebuilding a checkpoint.
+    /// Reuse the scan's checked descents but decode a leaf only once
+    /// for the entire batch of records, with no prefix filtering.
+    pub(super) fn visit_all<F>(
+        fsroot_block: &[u8],
+        ctx: &mut FsTreeCtx,
+        read_block: &mut F,
+        mut visit: impl FnMut(&[u8], &[u8]),
+    ) -> crate::Result<()>
+    where
+        F: FnMut(u64, &mut [u8]) -> crate::Result<()>,
+    {
+        let first = FsKeyTarget {
+            oid: 0,
+            kind: 0,
+            tail: &[],
+            drec_layout: DrecKeyLayout::Plain,
+        };
+        let mut scan = Self::start(fsroot_block, &first, ctx, read_block)?;
+        while let Some((bytes, cursor)) = scan.stack.pop() {
+            let leaf = BTreeNode::decode(&bytes)?;
+            for i in cursor..leaf.nkeys {
+                let (key, value) = leaf.entry_at(i, scan.fixed_klen, 0)?;
+                FsKey::decode(key)?;
+                visit(key, value);
+            }
+            if scan.stack.is_empty() {
+                break;
+            }
+            scan.descend_next(ctx, read_block)?;
+        }
+        Ok(())
+    }
+
     /// Yield the next matching `(key_bytes, value_bytes)` pair, or
     /// `None` when the prefix stops matching or the tree is exhausted.
     pub fn next<F>(

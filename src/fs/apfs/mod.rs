@@ -69,10 +69,9 @@
 //!   real images often disagree with the spec in subtle ways and we'd
 //!   rather return data than refuse it. The checksum helper is still
 //!   exposed for callers that want to enforce it.
-//! - **Writer** supports multi-leaf fs-trees and multi-leaf omaps with
-//!   one internal level above the leaves. Trees too large for that
-//!   single internal level return `Unsupported`. See [`mod@write`] for
-//!   the per-feature limits.
+//! - **Writer** builds multi-level fs-trees, extent-reference trees
+//!   and object maps. Each individual record must fit in a leaf. See
+//!   [`mod@write`] for the remaining limits.
 //!
 //! ## References
 //!

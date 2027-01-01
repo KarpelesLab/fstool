@@ -62,14 +62,10 @@
 //!
 //! ## Multi-leaf fs-tree
 //!
-//! When the staged fs-tree records overflow a single leaf, the writer
-//! emits multiple leaf blocks (each ≤ `block_size - btree_info_t`) and
-//! builds a single internal-node *root* above them. The internal root's
-//! keys are the first record key of each leaf and its values are 8-byte
-//! virtual oids; each leaf's vid is added to the volume omap so the
-//! reader can resolve `(vid → paddr)` during descent. With ~4 KiB blocks
-//! the internal root can address hundreds of leaves before it itself
-//! overflows; if that ever happens, `finish` returns `Unsupported`.
+//! The writer packs sorted records into leaves, then repeats that
+//! process with each node's first key and eight-byte child pointer
+//! until one root remains. All virtual nodes have entries in the
+//! volume object map, including non-root internal nodes.
 //!
 //! ## Multi-leaf omaps
 //!
@@ -98,8 +94,6 @@
 //!
 //! - No checkpoint replay is performed (we don't pretend to be journal-
 //!   recoverable).
-//! - Multi-leaf trees can only have one internal level (root + leaves);
-//!   if the internal root overflows, `finish` returns `Unsupported`.
 //! - Xattr values larger than [`APFS_XATTR_MAX_EMBEDDED_SIZE`] (3804
 //!   bytes) require a `j_xattr_dstream_t` referencing a separate
 //!   dstream object. That layout is deferred — [`ApfsWriter::add_xattr`]
@@ -361,9 +355,9 @@ const OMAP_MANUALLY_MANAGED: u32 = 0x0000_0001;
 /// `OBJECT_TYPE_NX_REAPER` from the Apple File System Reference.
 const OBJECT_TYPE_NX_REAPER: u32 = 0x0000_0011;
 
-/// First virtual oid we assign to fs-tree leaves. We start well past the
+/// First virtual oid we assign to non-root fs-tree nodes. We start well past the
 /// reserved-range used by other writer constants.
-const FS_LEAF_VID_BASE: u64 = 0x1_0000;
+const FS_NODE_VID_BASE: u64 = 0x1_0000;
 
 /// `ROOT_DIR_PARENT`: the parent inode number of the root directory.
 /// It has no inode record of its own.
@@ -396,7 +390,6 @@ fn fs_record_cmp(a: &FsRecord, b: &FsRecord, hashed_drecs: bool) -> std::cmp::Or
         return head;
     }
     let (ta, tb) = (&a.key[8..], &b.key[8..]);
-    let u16_name = |t: &[u8]| t.get(2..).unwrap_or(&[]).to_vec();
     match kind {
         APFS_TYPE_DIR_REC if hashed_drecs => {
             let hash = |t: &[u8]| {
@@ -404,10 +397,11 @@ fn fs_record_cmp(a: &FsRecord, b: &FsRecord, hashed_drecs: bool) -> std::cmp::Or
                     .map(|b| u32::from_le_bytes(b.try_into().unwrap()) & !0x3ff)
                     .unwrap_or(0)
             };
-            let name = |t: &[u8]| t.get(4..).unwrap_or(&[]).to_vec();
-            (hash(ta), name(ta)).cmp(&(hash(tb), name(tb)))
+            hash(ta)
+                .cmp(&hash(tb))
+                .then_with(|| ta.get(4..).cmp(&tb.get(4..)))
         }
-        APFS_TYPE_DIR_REC | APFS_TYPE_XATTR => u16_name(ta).cmp(&u16_name(tb)),
+        APFS_TYPE_DIR_REC | APFS_TYPE_XATTR => ta.get(2..).cmp(&tb.get(2..)),
         APFS_TYPE_FILE_EXTENT if ta.len() >= 8 && tb.len() >= 8 => {
             let off = |t: &[u8]| u64::from_le_bytes(t[0..8].try_into().unwrap());
             off(ta).cmp(&off(tb))
@@ -1312,7 +1306,14 @@ impl<'a> ApfsWriter<'a> {
         // Everything else reaches the device first, and the superblock
         // goes out in a write of its own: it is what makes the checkpoint
         // live, so it is never merged with the blocks it points at.
-        let nxsb = self.build_nxsb(bs, cont_omap_paddr, spaceman_vid, reaper_vid, volume_vid)?;
+        let nxsb = self.build_nxsb(
+            bs,
+            cont_omap_paddr,
+            spaceman_vid,
+            reaper_vid,
+            volume_vid,
+            fs_tree.node_count,
+        )?;
         self.flush_meta_run()?;
         self.write_block_now(nxsb_live_paddr, &nxsb)?;
         if format {
@@ -1322,12 +1323,12 @@ impl<'a> ApfsWriter<'a> {
     }
 
     /// Emit a variable-size-record B-tree (the fs-tree, the
-    /// extent-reference tree or the snapshot-metadata tree) as one leaf
-    /// or as leaves under a single internal root.
+    /// extent-reference tree or the snapshot-metadata tree) from the
+    /// leaves up to the root.
     ///
     /// With `virtual_root = Some(vid)` the tree is virtual: the root is
-    /// object `vid`, non-root leaves get oids from
-    /// [`FS_LEAF_VID_BASE`], internal-node values are those oids, and
+    /// object `vid`, non-root nodes get oids from
+    /// [`FS_NODE_VID_BASE`], internal-node values are those oids, and
     /// the returned `omap` lists the `(oid, xid, paddr)` mappings the
     /// volume omap must carry. Otherwise the tree is physical: every
     /// node's oid is its block address and so is every child pointer.
@@ -1339,75 +1340,67 @@ impl<'a> ApfsWriter<'a> {
     ) -> Result<TreeOut> {
         let bs = self.block_size as usize;
         let xid = self.xid;
-        let leaves = pack_records_into_leaves(records, leaf_payload_capacity(bs))?;
-        let paddrs: Vec<u64> = (0..leaves.len())
-            .map(|_| self.alloc_block())
-            .collect::<Result<Vec<_>>>()?;
-        let multi = leaves.len() > 1;
-        let node_count = leaves.len() as u64 + u64::from(multi);
-        let key_count = records.len() as u64;
-        let mut omap = Vec::new();
-        let leaf_oid = |i: usize| match virtual_root {
-            Some(vid) if !multi => vid,
-            Some(_) => FS_LEAF_VID_BASE + i as u64,
-            None => paddrs[i],
+        let mut stats = TreeStats {
+            keys: records.len() as u64,
+            nodes: 0,
+            longest_key: records.iter().map(|r| r.key.len()).max().unwrap_or(0) as u32,
+            longest_val: records.iter().map(|r| r.val.len()).max().unwrap_or(0) as u32,
         };
-        let longest_key = records.iter().map(|r| r.key.len()).max().unwrap_or(0) as u32;
-        let longest_val = records.iter().map(|r| r.val.len()).max().unwrap_or(0) as u32;
-        for (i, leaf) in leaves.iter().enumerate() {
-            let oid = leaf_oid(i);
-            if virtual_root.is_some() {
-                omap.push((oid, xid, paddrs[i]));
+        let mut omap = Vec::new();
+        // Borrow the leaves. Only separators for the next level need
+        // their own storage, even for a tree with many large values.
+        let mut current = std::borrow::Cow::Borrowed(records);
+        let mut level = 0u16;
+        loop {
+            let groups = pack_records_into_leaves(&current, leaf_payload_capacity(bs))?;
+            let root = groups.len() == 1;
+            if !root && level > 0 && groups.len() >= current.len() {
+                return Err(crate::Error::Unsupported(
+                    "apfs writer: separator keys too large to combine nodes".into(),
+                ));
             }
-            let block = build_fs_leaf(
-                leaf,
-                bs,
-                oid,
-                !multi,
-                xid,
-                key_count,
-                node_count,
-                kind,
-                virtual_root.is_none(),
-            )?;
-            self.write_block(paddrs[i], &block)?;
+            let mut parents = Vec::with_capacity(groups.len());
+            for group in groups {
+                let paddr = self.alloc_block()?;
+                let oid = match virtual_root {
+                    Some(vid) if root => vid,
+                    Some(_) => FS_NODE_VID_BASE + stats.nodes,
+                    None => paddr,
+                };
+                stats.nodes += 1;
+                if virtual_root.is_some() {
+                    omap.push((oid, xid, paddr));
+                }
+                let block = build_var_node(
+                    group,
+                    bs,
+                    oid,
+                    root,
+                    level,
+                    xid,
+                    &stats,
+                    kind,
+                    virtual_root.is_none(),
+                )?;
+                self.write_block(paddr, &block)?;
+                if root {
+                    // All non-root oids ascend. Only the root belongs
+                    // before them in the volume's object map.
+                    omap.sort_by_key(|e| e.0);
+                    return Ok(TreeOut {
+                        root: paddr,
+                        node_count: stats.nodes,
+                        omap,
+                    });
+                }
+                parents.push(FsRecord {
+                    key: group[0].key.clone(),
+                    val: oid.to_le_bytes().to_vec(),
+                });
+            }
+            current = std::borrow::Cow::Owned(parents);
+            level += 1;
         }
-        if !multi {
-            return Ok(TreeOut {
-                root: paddrs[0],
-                node_count,
-                omap,
-            });
-        }
-        let root_paddr = self.alloc_block()?;
-        let root_oid = virtual_root.unwrap_or(root_paddr);
-        if virtual_root.is_some() {
-            omap.push((root_oid, xid, root_paddr));
-            omap.sort_by_key(|e| e.0);
-        }
-        let sep_entries: Vec<(Vec<u8>, u64)> = leaves
-            .iter()
-            .enumerate()
-            .map(|(i, leaf)| (leaf[0].key.clone(), leaf_oid(i)))
-            .collect();
-        let block = build_fs_internal_root(
-            &sep_entries,
-            bs,
-            root_oid,
-            xid,
-            longest_key,
-            longest_val,
-            key_count,
-            node_count,
-            kind,
-            virtual_root.is_none(),
-        )?;
-        self.write_block(root_paddr, &block)?;
-        Ok(TreeOut {
-            root: root_paddr,
-            node_count,
-            omap,
-        })
     }
 
     // ---- internal helpers ----
@@ -1535,45 +1528,43 @@ impl<'a> ApfsWriter<'a> {
         Ok(())
     }
 
-    /// Emit an omap as one or more leaf blocks plus, if necessary, a
-    /// single internal-root block. Returns the paddr of the tree's
-    /// root (leaf for a single-leaf tree, internal node otherwise) and
-    /// the number of nodes written.
+    /// Emit the physical object map bottom-up. All levels store
+    /// (oid, xid) keys. Leaves hold mappings and branches hold child
+    /// block addresses. Return the root block and total node count.
     fn write_omap_tree(&mut self, entries: &[(u64, u64, u64)]) -> Result<(u64, u64)> {
         let bs = self.block_size as usize;
-        let xid = self.xid;
-        let leaves = pack_omap_into_leaves(entries, omap_leaf_capacity(bs))?;
-        if leaves.len() == 1 {
-            // Single leaf: it's the root and carries the trailing
-            // btree_info_t.
-            let paddr = self.alloc_block()?;
-            let block =
-                build_omap_leaf_node(bs, paddr, &leaves[0], true, xid, entries.len() as u64, 1)?;
-            self.write_block(paddr, &block)?;
-            return Ok((paddr, 1));
+        let mut current = std::borrow::Cow::Borrowed(entries);
+        let mut level = 0;
+        let mut count = 0;
+        loop {
+            let per_node = omap_capacity(bs, level == 0);
+            let root = current.len() <= per_node;
+            let mut parents = Vec::with_capacity(current.len().div_ceil(per_node));
+            // An empty object map still has a root leaf.
+            for i in 0..current.len().div_ceil(per_node).max(1) {
+                let start = i * per_node;
+                let chunk = &current[start..(start + per_node).min(current.len())];
+                let paddr = self.alloc_block()?;
+                count += 1;
+                let block = build_omap_node(
+                    bs,
+                    paddr,
+                    chunk,
+                    root,
+                    level,
+                    self.xid,
+                    entries.len() as u64,
+                    count,
+                )?;
+                self.write_block(paddr, &block)?;
+                if root {
+                    return Ok((paddr, count));
+                }
+                parents.push((chunk[0].0, chunk[0].1, paddr));
+            }
+            current = std::borrow::Cow::Owned(parents);
+            level += 1;
         }
-        // Multi-leaf: emit each leaf at its own paddr, then a single
-        // internal root with 16-byte keys and 8-byte child paddrs.
-        let mut leaf_paddrs: Vec<u64> = Vec::with_capacity(leaves.len());
-        let mut sep_entries: Vec<((u64, u64), u64)> = Vec::with_capacity(leaves.len());
-        for chunk in &leaves {
-            let paddr = self.alloc_block()?;
-            let block = build_omap_leaf_node(bs, paddr, chunk, false, xid, 0, 0)?;
-            self.write_block(paddr, &block)?;
-            leaf_paddrs.push(paddr);
-            sep_entries.push(((chunk[0].0, chunk[0].1), paddr));
-        }
-        let root_paddr = self.alloc_block()?;
-        let root_block = build_omap_internal_root(
-            bs,
-            root_paddr,
-            &sep_entries,
-            xid,
-            entries.len() as u64,
-            leaves.len() as u64 + 1,
-        )?;
-        self.write_block(root_paddr, &root_block)?;
-        Ok((root_paddr, leaves.len() as u64 + 1))
     }
 
     /// Build the volume superblock.
@@ -1678,6 +1669,7 @@ impl<'a> ApfsWriter<'a> {
         spaceman_vid: u64,
         reaper_vid: u64,
         volume_vid: u64,
+        fs_nodes: u64,
     ) -> Result<Vec<u8>> {
         let mut buf = match &self.nxsb_template {
             Some(t) if t.len() == bs => t.clone(),
@@ -1708,10 +1700,10 @@ impl<'a> ApfsWriter<'a> {
         let incompat = u64::from_le_bytes(buf[64..72].try_into().unwrap()) | NX_INCOMPAT_VERSION2;
         buf[64..72].copy_from_slice(&incompat.to_le_bytes());
         buf[72..88].copy_from_slice(&self.container_uuid);
-        // nx_next_oid must be past every virtual/ephemeral oid we
-        // hand out, and fs-tree leaves are numbered from
-        // FS_LEAF_VID_BASE upwards.
-        buf[88..96].copy_from_slice(&(FS_LEAF_VID_BASE + 0x1_0000).to_le_bytes()); // next_oid
+        // Preserve a larger existing high-water mark when checkpointing.
+        let next_oid = u64::from_le_bytes(buf[88..96].try_into().unwrap())
+            .max(FS_NODE_VID_BASE + fs_nodes.max(0x1_0000));
+        buf[88..96].copy_from_slice(&next_oid.to_le_bytes());
         buf[96..104].copy_from_slice(&(self.xid + 1).to_le_bytes()); // next_xid
         // xp_desc area: XP_DESC_BLOCKS blocks (chkmap stub at block 1 +
         // the live NXSB at block 2 + XP_DESC_BLOCKS-2 spare slots for
@@ -2055,56 +2047,29 @@ fn write_btree_info(
     block[o + 32..o + 40].copy_from_slice(&node_count.to_le_bytes());
 }
 
-/// Effective payload capacity for an omap leaf node (root or otherwise).
-/// `key_size + val_size = 32`; ToC entries cost 4 bytes each. We
-/// conservatively use the root layout (subtract `btree_info_t`) for both
-/// root and non-root leaves so the per-leaf record count stays
-/// consistent.
-fn omap_leaf_capacity(bs: usize) -> usize {
-    // The packing math: each entry adds 4 (ToC) + 16 (key) + 16 (val) = 36
-    // bytes. Available = bs - obj_header(56) - btree_info_t(40) for the
-    // root case. For non-root leaves we'd have 40 more bytes, but we use
-    // the conservative figure so the splitter doesn't need to know which
-    // leaf is the root.
-    bs - 56 - BTREE_INFO_SIZE
+/// Number of records that fit in either a root or a regular node.
+/// Include the fixed-width table's eight-byte rounding in the budget.
+fn omap_capacity(bs: usize, leaf: bool) -> usize {
+    let value = if leaf { 16 } else { 8 };
+    let available = bs - 56 - BTREE_INFO_SIZE - toc_space_fixed(bs, true, 16, value);
+    available / (16 + value)
 }
 
-/// Pack an omap entry list (already sorted by `(oid, xid)`) into one or
-/// more leaf groups. Each group fits inside `cap` bytes when accounting
-/// for the 4-byte ToC entry + 16+16 byte fixed-KV payload.
-fn pack_omap_into_leaves(
-    entries: &[(u64, u64, u64)],
-    cap: usize,
-) -> Result<Vec<Vec<(u64, u64, u64)>>> {
-    let per = 4 + 16 + 16;
-    let max_per_leaf = cap / per;
-    if max_per_leaf == 0 {
-        return Err(crate::Error::Unsupported(
-            "apfs writer: block too small to fit any omap entry".into(),
-        ));
-    }
-    if entries.is_empty() {
-        return Ok(vec![Vec::new()]);
-    }
-    // Verify ascending order so the split is meaningful.
-    let mut out: Vec<Vec<(u64, u64, u64)>> = Vec::new();
-    for chunk in entries.chunks(max_per_leaf) {
-        out.push(chunk.to_vec());
-    }
-    Ok(out)
-}
-
-/// Build an omap leaf node (fixed-KV 16/16). When `is_root` is true the
-/// node carries `BTNODE_ROOT` and a trailing `btree_info_t`.
-fn build_omap_leaf_node(
+/// Encode one level of a physical object map. Only the root carries
+/// tree statistics and the fixed key/value widths for leaf nodes.
+#[allow(clippy::too_many_arguments)]
+fn build_omap_node(
     bs: usize,
     paddr: u64,
     entries: &[(u64, u64, u64)],
     is_root: bool,
+    level: u16,
     xid: u64,
     tree_key_count: u64,
     tree_node_count: u64,
 ) -> Result<Vec<u8>> {
+    let leaf = level == 0;
+    let value_size = if leaf { 16 } else { 8 };
     let mut block = vec![0u8; bs];
     let obj_type = if is_root {
         OBJECT_TYPE_BTREE | OBJ_PHYSICAL
@@ -2119,15 +2084,15 @@ fn build_omap_leaf_node(
     block[24..28].copy_from_slice(&obj_type.to_le_bytes());
     block[28..32].copy_from_slice(&OBJECT_TYPE_OMAP.to_le_bytes());
 
-    let mut flags = BTNODE_LEAF | BTNODE_FIXED_KV_SIZE;
+    let mut flags = BTNODE_FIXED_KV_SIZE | if leaf { BTNODE_LEAF } else { 0 };
     if is_root {
         flags |= BTNODE_ROOT;
     }
     block[32..34].copy_from_slice(&flags.to_le_bytes());
-    block[34..36].copy_from_slice(&0u16.to_le_bytes()); // level
+    block[34..36].copy_from_slice(&level.to_le_bytes());
     block[36..40].copy_from_slice(&(entries.len() as u32).to_le_bytes());
 
-    let toc_len = toc_space_fixed(bs, is_root, 16, 16);
+    let toc_len = toc_space_fixed(bs, is_root, 16, value_size);
     block[40..42].copy_from_slice(&0u16.to_le_bytes());
     block[42..44].copy_from_slice(&(toc_len as u16).to_le_bytes());
 
@@ -2139,16 +2104,16 @@ fn build_omap_leaf_node(
         keys_start,
         vals_end,
         entries.len() * 16,
-        entries.len() * 16,
+        entries.len() * value_size,
     );
-    if entries.len() * 32 + toc_len + 56 > vals_end {
+    if entries.len() * (16 + value_size) + toc_len + 56 > vals_end {
         return Err(crate::Error::Unsupported(
-            "apfs writer: omap leaf overflowed single block".into(),
+            "apfs writer: omap node overflowed single block".into(),
         ));
     }
     for (i, &(oid, xid, paddr)) in entries.iter().enumerate() {
         let k_off = (i * 16) as u16;
-        let v_off = ((i + 1) * 16) as u16;
+        let v_off = ((i + 1) * value_size) as u16;
         block[toc_base + i * 4..toc_base + i * 4 + 2].copy_from_slice(&k_off.to_le_bytes());
         block[toc_base + i * 4 + 2..toc_base + i * 4 + 4].copy_from_slice(&v_off.to_le_bytes());
 
@@ -2161,8 +2126,10 @@ fn build_omap_leaf_node(
         // the mapped object's byte size — one block for everything we
         // emit. Leaving it zero makes fsck_apfs reject the object
         // ("apfs: invalid object size (0x0)").
-        block[vs + 4..vs + 8].copy_from_slice(&(bs as u32).to_le_bytes());
-        block[vs + 8..vs + 16].copy_from_slice(&paddr.to_le_bytes());
+        if leaf {
+            block[vs + 4..vs + 8].copy_from_slice(&(bs as u32).to_le_bytes());
+        }
+        block[vs + value_size - 8..vs + value_size].copy_from_slice(&paddr.to_le_bytes());
     }
     if is_root {
         write_btree_info(
@@ -2181,83 +2148,6 @@ fn build_omap_leaf_node(
     Ok(block)
 }
 
-/// Build a fixed-KV internal omap root whose keys are 16-byte
-/// `(oid, xid)` pairs and whose value slots hold 8-byte physical block
-/// addresses of child leaves. The root carries the trailing
-/// `btree_info_t`.
-fn build_omap_internal_root(
-    bs: usize,
-    paddr: u64,
-    entries: &[((u64, u64), u64)],
-    xid: u64,
-    tree_key_count: u64,
-    tree_node_count: u64,
-) -> Result<Vec<u8>> {
-    let mut block = vec![0u8; bs];
-    block[8..16].copy_from_slice(&paddr.to_le_bytes());
-    block[16..24].copy_from_slice(&xid.to_le_bytes());
-    block[24..28].copy_from_slice(&(OBJECT_TYPE_BTREE | OBJ_PHYSICAL).to_le_bytes());
-    block[28..32].copy_from_slice(&OBJECT_TYPE_OMAP.to_le_bytes());
-
-    let flags = BTNODE_ROOT | BTNODE_FIXED_KV_SIZE;
-    block[32..34].copy_from_slice(&flags.to_le_bytes());
-    block[34..36].copy_from_slice(&1u16.to_le_bytes()); // level = 1
-    block[36..40].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-
-    // An internal fixed-KV node's values are 8-byte child pointers.
-    let toc_len = toc_space_fixed(bs, true, 16, 8);
-    block[40..42].copy_from_slice(&0u16.to_le_bytes());
-    block[42..44].copy_from_slice(&(toc_len as u16).to_le_bytes());
-
-    let toc_base = 56;
-    let keys_start = toc_base + toc_len;
-    let vals_end = bs - BTREE_INFO_SIZE;
-    write_node_free_space(
-        &mut block,
-        keys_start,
-        vals_end,
-        entries.len() * 16,
-        entries.len() * 8,
-    );
-    // Each entry uses 4 (ToC) + 16 (key) + 8 (child paddr) = 28 bytes.
-    if entries.len() * 28 + 56 + BTREE_INFO_SIZE > bs {
-        return Err(crate::Error::Unsupported(format!(
-            "apfs writer: {} omap internal entries overflow one block",
-            entries.len()
-        )));
-    }
-
-    for (i, &((oid, xid), child_paddr)) in entries.iter().enumerate() {
-        let k_off = (i * 16) as u16;
-        // Internal values are 8 bytes per slot.
-        let v_off = ((i + 1) * 8) as u16;
-        block[toc_base + i * 4..toc_base + i * 4 + 2].copy_from_slice(&k_off.to_le_bytes());
-        block[toc_base + i * 4 + 2..toc_base + i * 4 + 4].copy_from_slice(&v_off.to_le_bytes());
-
-        let ks = keys_start + k_off as usize;
-        block[ks..ks + 8].copy_from_slice(&oid.to_le_bytes());
-        block[ks + 8..ks + 16].copy_from_slice(&xid.to_le_bytes());
-
-        let vs = vals_end - v_off as usize;
-        block[vs..vs + 8].copy_from_slice(&child_paddr.to_le_bytes());
-    }
-    // Root info: bt_key_size=16, bt_val_size=16 (leaf payload size; the
-    // reader needs this to know how big leaf entries are).
-    write_btree_info(
-        &mut block,
-        bs,
-        BTREE_FLAGS_OMAP,
-        16,
-        16,
-        16,
-        16,
-        tree_key_count,
-        tree_node_count,
-    );
-    sign_block(&mut block);
-    Ok(block)
-}
-
 /// Effective payload capacity for an fs-tree leaf (root and non-root use
 /// the same conservative figure that includes the trailing
 /// `btree_info_t`). Each record consumes 8 ToC bytes + key + val.
@@ -2265,53 +2155,49 @@ fn leaf_payload_capacity(bs: usize) -> usize {
     bs - 56 - BTREE_INFO_SIZE
 }
 
-/// Pack a sorted record list into one or more leaf groups, each of
-/// which fits inside `cap` bytes when accounting for ToC overhead.
-fn pack_records_into_leaves(records: &[FsRecord], cap: usize) -> Result<Vec<Vec<FsRecord>>> {
-    if records.is_empty() {
-        return Ok(vec![Vec::new()]);
-    }
-    // A leaf of `n` records costs its ToC (rounded up to whole
-    // `BTREE_TOC_ENTRY_INCREMENT`s, see `toc_space_var`) plus the key
-    // and value bytes.
-    let mut leaves: Vec<Vec<FsRecord>> = Vec::new();
-    let mut cur: Vec<FsRecord> = Vec::new();
-    let mut cur_bytes: usize = 0;
-    for r in records {
+/// Pack consecutive records without copying their keys or values.
+/// Each group reserves enough space for a root trailer so the same
+/// algorithm works at every level, including a single empty root.
+fn pack_records_into_leaves(records: &[FsRecord], cap: usize) -> Result<Vec<&[FsRecord]>> {
+    let mut leaves = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    for (i, r) in records.iter().enumerate() {
         let needed = r.key.len() + r.val.len();
         if toc_space_var(1) + needed > cap {
             return Err(crate::Error::Unsupported(format!(
-                "apfs writer: single fs-tree record ({} bytes) does not fit in a leaf (cap {})",
-                needed, cap
+                "apfs writer: single fs-tree record ({needed} bytes) does not fit in a leaf (cap {cap})"
             )));
         }
-        if toc_space_var(cur.len() + 1) + cur_bytes + needed > cap && !cur.is_empty() {
-            leaves.push(std::mem::take(&mut cur));
-            cur_bytes = 0;
+        if toc_space_var(i - start + 1) + used + needed > cap {
+            leaves.push(&records[start..i]);
+            start = i;
+            used = 0;
         }
-        cur.push(r.clone());
-        cur_bytes += needed;
+        used += needed;
     }
-    if !cur.is_empty() {
-        leaves.push(cur);
-    }
+    leaves.push(&records[start..]);
     Ok(leaves)
 }
 
-/// Build a variable-KV fs-tree leaf node holding the given (already-
-/// sorted) `records`. When `is_root` is true the node carries
-/// `BTNODE_ROOT` and a trailing `btree_info_t`. Both root-leaf (depth 1)
-/// and non-root leaf (depth 2) callers use this builder; the root flag
-/// is set accordingly.
+struct TreeStats {
+    keys: u64,
+    nodes: u64,
+    longest_key: u32,
+    longest_val: u32,
+}
+
+/// A variable-KV node. Leaves and branches use the same layout.
+/// Branch values are child object IDs, eight bytes each.
 #[allow(clippy::too_many_arguments)]
-fn build_fs_leaf(
+fn build_var_node(
     records: &[FsRecord],
     bs: usize,
     vid: u64,
     is_root: bool,
+    level: u16,
     xid: u64,
-    tree_key_count: u64,
-    tree_node_count: u64,
+    stats: &TreeStats,
     kind: TreeKind,
     physical: bool,
 ) -> Result<Vec<u8>> {
@@ -2330,12 +2216,12 @@ fn build_fs_leaf(
     block[24..28].copy_from_slice(&(obj_type | storage).to_le_bytes());
     block[28..32].copy_from_slice(&kind.subtype.to_le_bytes());
 
-    let mut flags = BTNODE_LEAF;
+    let mut flags = if level == 0 { BTNODE_LEAF } else { 0 };
     if is_root {
         flags |= BTNODE_ROOT;
     }
     block[32..34].copy_from_slice(&flags.to_le_bytes());
-    block[34..36].copy_from_slice(&0u16.to_le_bytes()); // level
+    block[34..36].copy_from_slice(&level.to_le_bytes());
     block[36..40].copy_from_slice(&(records.len() as u32).to_le_bytes());
 
     let toc_len = toc_space_var(records.len());
@@ -2356,7 +2242,7 @@ fn build_fs_leaf(
     write_node_free_space(&mut block, keys_start, vals_end, total_keys, total_vals);
     if keys_start + total_keys + total_vals > vals_end {
         return Err(crate::Error::Unsupported(format!(
-            "apfs writer: {} fs-tree records don't fit in one leaf (need {} key bytes + {} val bytes)",
+            "apfs writer: {} fs-tree records don't fit in one node (need {} key bytes + {} val bytes)",
             records.len(),
             total_keys,
             total_vals,
@@ -2385,111 +2271,19 @@ fn build_fs_leaf(
     if is_root {
         // Variable-KV tree: bt_key_size / bt_val_size stay 0 and the
         // longest-key / longest-val fields carry the real maxima.
-        let longest_key = records.iter().map(|r| r.key.len()).max().unwrap_or(0) as u32;
-        let longest_val = records.iter().map(|r| r.val.len()).max().unwrap_or(0) as u32;
         write_btree_info(
             &mut block,
             bs,
             kind.info_flags,
             0,
             0,
-            longest_key,
-            longest_val,
-            tree_key_count,
-            tree_node_count,
+            stats.longest_key,
+            stats.longest_val,
+            stats.keys,
+            stats.nodes,
         );
     }
 
-    sign_block(&mut block);
-    Ok(block)
-}
-
-/// Build a variable-KV fs-tree *internal* root pointing at child leaves
-/// via virtual oids. Each `(key_bytes, child_vid)` entry is laid out
-/// using the same kvloc_t-style ToC as a leaf, but the value bytes are
-/// always 8 (the child vid in little-endian).
-#[allow(clippy::too_many_arguments)]
-fn build_fs_internal_root(
-    entries: &[(Vec<u8>, u64)],
-    bs: usize,
-    root_vid: u64,
-    xid: u64,
-    longest_key: u32,
-    longest_val: u32,
-    tree_key_count: u64,
-    tree_node_count: u64,
-    kind: TreeKind,
-    physical: bool,
-) -> Result<Vec<u8>> {
-    let mut block = vec![0u8; bs];
-    block[8..16].copy_from_slice(&root_vid.to_le_bytes());
-    block[16..24].copy_from_slice(&xid.to_le_bytes());
-    let storage = if physical { OBJ_PHYSICAL } else { 0 };
-    block[24..28].copy_from_slice(&(OBJECT_TYPE_BTREE | storage).to_le_bytes());
-    block[28..32].copy_from_slice(&kind.subtype.to_le_bytes());
-
-    let flags = BTNODE_ROOT; // not leaf, var-KV
-    block[32..34].copy_from_slice(&flags.to_le_bytes());
-    block[34..36].copy_from_slice(&1u16.to_le_bytes()); // level = 1
-    block[36..40].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-
-    let toc_len = toc_space_var(entries.len());
-    block[40..42].copy_from_slice(&0u16.to_le_bytes());
-    block[42..44].copy_from_slice(&(toc_len as u16).to_le_bytes());
-
-    let toc_base = 56;
-    let keys_start = toc_base + toc_len;
-    let vals_end = bs - BTREE_INFO_SIZE;
-
-    let mut total_keys = 0usize;
-    for (kb, _) in entries {
-        total_keys += kb.len();
-    }
-    let total_vals = entries.len() * 8;
-    write_node_free_space(&mut block, keys_start, vals_end, total_keys, total_vals);
-    if keys_start + total_keys + total_vals > vals_end {
-        return Err(crate::Error::Unsupported(format!(
-            "apfs writer: {} fs-tree internal entries don't fit in one root \
-             (need {} key bytes + {} val bytes)",
-            entries.len(),
-            total_keys,
-            total_vals,
-        )));
-    }
-
-    let mut k_cursor: usize = 0;
-    let mut v_cursor_back: usize = 0;
-    for (i, (kb, child_vid)) in entries.iter().enumerate() {
-        let k_off = k_cursor as u16;
-        let k_len = kb.len() as u16;
-        v_cursor_back += 8;
-        let v_off = v_cursor_back as u16;
-        let v_len = 8u16;
-        block[toc_base + i * 8..toc_base + i * 8 + 2].copy_from_slice(&k_off.to_le_bytes());
-        block[toc_base + i * 8 + 2..toc_base + i * 8 + 4].copy_from_slice(&k_len.to_le_bytes());
-        block[toc_base + i * 8 + 4..toc_base + i * 8 + 6].copy_from_slice(&v_off.to_le_bytes());
-        block[toc_base + i * 8 + 6..toc_base + i * 8 + 8].copy_from_slice(&v_len.to_le_bytes());
-
-        let ks = keys_start + k_off as usize;
-        block[ks..ks + kb.len()].copy_from_slice(kb);
-        let vs = vals_end - v_off as usize;
-        block[vs..vs + 8].copy_from_slice(&child_vid.to_le_bytes());
-
-        k_cursor += kb.len();
-    }
-    // Trailing btree_info_t — the counts are for the whole tree, not
-    // just this node.
-    write_btree_info(
-        &mut block,
-        bs,
-        kind.info_flags,
-        0,
-        0,
-        longest_key,
-        longest_val,
-        tree_key_count,
-        tree_node_count,
-    );
     sign_block(&mut block);
     Ok(block)
 }
@@ -2951,6 +2745,78 @@ mod tests {
             let mut out = Vec::new();
             r.read_to_end(&mut out).unwrap();
             assert_eq!(out, payloads[i], "mismatch for {name}");
+        }
+    }
+
+    #[test]
+    fn three_level_file_tree_survives_a_writable_checkpoint() {
+        use crate::fs::apfs::btree::BTreeNode;
+        let blocks = 8192;
+        let mut dev = MemoryBackend::new(blocks * 4096);
+        let files = 4000u32;
+        let mut w = ApfsWriter::new(&mut dev, blocks, 4096, "DeepTree").unwrap();
+        for i in 0..files {
+            let payload = i.to_le_bytes();
+            w.add_file_from_reader(
+                2,
+                &format!("member-{i:05}"),
+                0o644,
+                &mut payload.as_slice(),
+                4,
+            )
+            .unwrap();
+        }
+        w.finish().unwrap();
+        for pass in 0..2 {
+            let apfs = Apfs::open(&mut dev).unwrap();
+            let root = BTreeNode::decode(&apfs.read_state().unwrap().fsroot_block).unwrap();
+            assert!(root.level >= 2);
+            assert_eq!(
+                apfs.list_path(&mut dev, "/").unwrap().len(),
+                files as usize + pass
+            );
+            for i in [0, files / 2, files - 1] {
+                let mut data = [0; 4];
+                apfs.open_file_reader(&mut dev, &format!("/member-{i:05}"))
+                    .unwrap()
+                    .read_exact(&mut data)
+                    .unwrap();
+                assert_eq!(data, i.to_le_bytes());
+            }
+            if pass == 0 {
+                let mut writer = Apfs::open_writable(&mut dev).unwrap();
+                writer
+                    .create_file_at(&mut dev, "/extra", b"checkpoint", 0o644, 0)
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn deep_object_map_uses_physical_child_pointers_and_whole_tree_counts() {
+        use crate::fs::apfs::{btree::BTreeNode, omap};
+        let mut dev = MemoryBackend::new(512 * 4096);
+        let entries: Vec<_> = (0..20000u64).map(|i| (i + 1024, 2, i + 300)).collect();
+        let mut w = ApfsWriter::new(&mut dev, 512, 4096, "ObjectMap").unwrap();
+        let (root_addr, count) = w.write_omap_tree(&entries).unwrap();
+        w.flush_meta_run().unwrap();
+        drop(w);
+        let bytes = read_block(&mut dev, root_addr, 4096);
+        let root = BTreeNode::decode(&bytes).unwrap();
+        assert_eq!(root.level, 2);
+        assert_eq!(
+            u64::from_le_bytes(bytes[4080..4088].try_into().unwrap()),
+            entries.len() as u64
+        );
+        assert_eq!(
+            u64::from_le_bytes(bytes[4088..4096].try_into().unwrap()),
+            count
+        );
+        let mut read = |paddr: u64, buf: &mut [u8]| dev.read_at(paddr * 4096, buf);
+        for i in [0, 110, 111, 10000, 15761, 15762, 19999] {
+            let (oid, xid, paddr) = entries[i];
+            let val = omap::lookup(&bytes, oid, xid, &mut read).unwrap().unwrap();
+            assert_eq!(val.paddr, paddr);
         }
     }
 
