@@ -81,6 +81,7 @@ pub fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 /// Strip a trailing `:N` partition selector from an image spec, but only
 /// when `N` is purely numeric so a Windows drive letter (`C:\foo.img`)
 /// survives.
+#[cfg(any(feature = "tar", feature = "hfs", feature = "hfs-plus"))]
 pub fn strip_partition_selector(spec: &str) -> &str {
     match spec.rsplit_once(':') {
         Some((head, tail)) if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) => head,

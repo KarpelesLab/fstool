@@ -769,8 +769,6 @@ fn cli_fat32_build_ls_cat_info_roundtrip() {
     assert_eq!(out.stdout, b"long-name body\n");
 }
 
-/// `fstool convert` does a byte-for-byte raw ↔ qcow2 round-trip.
-#[cfg(all(feature = "ext", feature = "qcow2"))]
 #[cfg(feature = "ext")]
 #[test]
 fn cli_convert_and_repack_refuse_same_file() {
@@ -820,6 +818,8 @@ fn cli_convert_and_repack_refuse_same_file() {
     assert_eq!(std::fs::read(&img).unwrap(), before);
 }
 
+/// `fstool convert` does a byte-for-byte raw ↔ qcow2 round-trip.
+#[cfg(all(feature = "ext", feature = "qcow2"))]
 #[test]
 fn cli_convert_raw_qcow2_roundtrip() {
     if !which("qemu-img") {

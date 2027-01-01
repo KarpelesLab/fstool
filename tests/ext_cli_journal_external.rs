@@ -616,7 +616,7 @@ fn repack_autogrow_and_ext_options() {
     e2fsck_clean(&dst, None);
     assert_eq!(cat(&dst, "/orig"), orig);
 
-    // Non-ext destinations take no -O. Builds without tar reject the
+    // Streaming tar takes no -O. Builds without tar reject the
     // destination before reaching filesystem-specific option checks.
     #[cfg(feature = "tar")]
     {
@@ -630,7 +630,7 @@ fn repack_autogrow_and_ext_options() {
         ]);
         assert!(!o.status.success(), "{}", show(&o));
         assert!(
-            String::from_utf8_lossy(&o.stderr).contains("ext destinations only"),
+            String::from_utf8_lossy(&o.stderr).contains("streaming tar output does not accept -O"),
             "{}",
             show(&o)
         );

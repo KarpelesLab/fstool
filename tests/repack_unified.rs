@@ -272,14 +272,15 @@ fn create_deferred_write_backends_from_dir() {
     let work = tempfile::tempdir().unwrap();
     let src = work.path().join("src");
     stage(&src);
-    for fs in [
+    let formats: &[&str] = &[
         #[cfg(feature = "squashfs")]
         "squashfs",
         #[cfg(feature = "iso9660")]
         "iso",
         #[cfg(feature = "grf")]
         "grf",
-    ] {
+    ];
+    for &fs in formats {
         let out = work.path().join(format!("o.{fs}"));
         let (ok, err) = run(&[
             "create",

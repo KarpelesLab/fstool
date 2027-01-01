@@ -363,8 +363,7 @@ pub fn size_for_source(source: &Source, fs_type: &str) -> Result<Option<u64>> {
     let Some(mut plan) = size_plan_for(fs_type) else {
         return Ok(None);
     };
-    plan_size(source, plan.as_mut())?;
-    Ok(Some(plan.total_size()))
+    plan_size(source, plan.as_mut()).map(Some)
 }
 
 /// The empty content-fit [`FsSizePlan`] for `fs_type`, or `None` when that
@@ -395,9 +394,7 @@ fn size_plan_for(fs_type: &str) -> Option<Box<dyn FsSizePlan>> {
 /// and return the exact image size it computes. One metadata-only pass; file
 /// bodies are never read.
 pub fn plan_size(source: &Source, plan: &mut dyn FsSizePlan) -> Result<u64> {
-    let mut sink = SizingSink { plan };
-    walk_source_into_sink(source, &mut sink)?;
-    Ok(plan.total_size())
+    plan_size_with(plan, |sink| walk_source_into_sink(source, sink))
 }
 
 /// Content-fit sizing for an already-open filesystem — the [`plan_size`]
@@ -408,8 +405,17 @@ pub fn plan_size_fs(
     dev: &mut dyn BlockDevice,
     plan: &mut dyn FsSizePlan,
 ) -> Result<u64> {
-    let mut sink = SizingSink { plan };
-    walk_anyfs(fs, dev, &mut sink)?;
+    plan_size_with(plan, |sink| walk_anyfs(fs, dev, sink))
+}
+
+/// Feed an existing metadata walk into a size plan. In particular,
+/// [`crate::merge::MergeModel::walk_into_sink`] can reuse an already
+/// resolved set of layers without rebuilding the index or reading bodies.
+pub fn plan_size_with(
+    plan: &mut dyn FsSizePlan,
+    walk: impl FnOnce(&mut dyn RepackSink) -> Result<()>,
+) -> Result<u64> {
+    walk(&mut SizingSink { plan })?;
     Ok(plan.total_size())
 }
 

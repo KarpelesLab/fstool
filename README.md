@@ -114,16 +114,9 @@ CLI.
 | 7z         | ✅    | ✅     | —              | 7-Zip: parses the container (incl. packed headers + solid folders sliced per substream) and runs each folder's coder graph (bind pairs, multiple packed streams), streaming. Decodes **LZMA2** (the default), **LZMA**, **PPMd**, **BZip2**, **Deflate** and **Copy**, through the **BCJ** (x86), **PPC**, **IA64**, **ARM**, **ARMT**, **SPARC**, **ARM64**, **RISC-V** and **Delta** filters and the 4-stream **BCJ2** (cross-checked against archives written by `7zz`). PPMd models up to 256 MiB. **Encrypted** (7zAES) archives read with `--password` / `--password-file` (`sevenz-aes`), including encrypted headers (`-mhe=on`); a wrong password is reported as such (CRC / decode check after decryption). File and header CRCs are verified. Metadata is read: Unix modes (or read-only DOS attributes), mtime / atime / ctime and symlinks (targets decoded from their data stream), so `repack in.7z out.tar` keeps them. **Write** (`sevenz-write`): `create -t 7z` / `build` / `repack … out.7z` stream **LZMA2** solid folders (or one per file with `-O solid=false`; `solid_size=` caps a folder) or **Copy** (`compression=copy` / `level=0`), with an LZMA-packed header as 7-Zip writes it (`header_compression=false` for a plain one); `level=0..9` (LZMA2 effort and default dictionary, xz presets: 8 MiB at 6, 64 MiB at 9), `dict_size=` up to 1.5 GiB; `filter=bcj|arm|armt|arm64|ppc|sparc|ia64|riscv|delta:N` puts a branch / Delta filter in front; `--password` (with `sevenz-aes`) encrypts with 7zAES, file names included unless `-O encrypt_header=false`; Unix modes, mtime / atime / ctime and symlinks kept, device nodes dropped on repack |
 
 `🚧` marks writers / mutation paths with known gaps (see Limitations).
-All writable filesystems — ext2/3/4, FAT12/16/32, exFAT, XFS, HFS+, NTFS,
-APFS, F2FS, littlefs, SquashFS, cramfs, ISO 9660, GRF — implement a single
-`Filesystem` trait, so the CLI (`build`, `repack`, `add`, `rm`) and
-the TOML `[filesystem] type = "…"` spec dispatch through one
-codepath; pick a target FS by setting `--fs-type` on `repack` or
-`type = "hfsplus"` (etc.) in the TOML spec. "In-place edits"
-means an already-flushed image can be re-opened for `add` / `rm` /
-`open_file_rw` — for filesystems with a journal, that path commits
-through a real transaction so a crash mid-write leaves an image the
-host's `fsck` can replay.
+See [Cross-FS repack](#cross-fs-repack) for command and TOML support.
+An in-place edit changes an existing image. Read each backend's notes for
+the supported operations and journaling limits.
 
 `qcow2`, `LUKS`, `dmg` and Apple's sparse images are **not** in the table above: they aren't
 filesystems but *disk-image containers*. They live one layer down, as
@@ -1445,7 +1438,38 @@ fresh image. `--fs-type` overrides the output suffix. Recognized suffixes
 include `.iso`, `.udf`, `.zip`, `.7z`, `.tar`, `.tar.gz`, `.ext4` and
 `.squashfs`. Generic names such as `.img` retain the source filesystem,
 with ext4 as the default for directories, tar inputs and layered builds.
-`--shrink` sizes the output to fit its content.
+For a read-only source format, select a writable destination explicitly.
+
+`--shrink` plans a fresh layout for the content. Fixed-size destinations
+normally retain at least the source filesystem's capacity. Archive inputs
+have no free space to preserve. Use `--size` for a specific capacity.
+Streaming tar accepts neither `--size` nor `--max-size`. A compressed or
+sequential writer may only know the final length after the last file.
+
+Destination options use the same `-O key=value` syntax as `create`.
+`--password` on `repack` opens the **source**. Set output archive options
+separately. For split ZIP output, choose a plain `.zip` destination.
+
+```sh
+fstool repack root.tar.gz boot.exfat --shrink -O volume_label=BOOT
+fstool repack ./src data.apfs --size 128MiB -O block_size=4096,volume_label=Data
+fstool repack base.img:1 patch.tar result.zip -O compression=stored,split=64MiB
+fstool repack ./files disk.adf -t ofs --size 880KiB
+```
+
+The default build accepts these output types. In the TOML columns, “bare”
+means a top-level `[filesystem]` and “partition” means a filesystem inside
+an MBR or GPT disk. See the [format table](#filesystem-support) for individual limits.
+
+| Output type | Repack | Create | Bare TOML | Partition TOML | In-place edits |
+| --- | --- | --- | --- | --- | --- |
+| `ext2`, `ext3`, `ext4`, `fat12`, `fat16`, `fat32`, `exfat` | Yes | Yes | Yes | Yes | Yes |
+| `xfs`, `hfs`, `hfsplus`, `ntfs`, `littlefs`, `affs`, `ffs`, `ofs` | Yes | Yes | Yes | Yes | Yes |
+| `apfs` | Yes | Yes | Yes | Yes | Limited |
+| `f2fs`, `squashfs`, `cramfs` | Yes | Yes | Yes | Yes | No |
+| `grf` | Yes | Yes | Yes | No | Yes |
+| `iso`, `udf`, `zip`, `7z`, `cpio`, `ar` | Yes | Yes | Yes | No | No |
+| `tar` and compressed tar | Yes | No | No | No | No |
 
 By default, `repack`, TOML builds and `MemImage::convert` fail if the
 source walker skips an unreadable entry or has to zero-fill a file after a
@@ -1454,19 +1478,13 @@ read error. For partial recovery, run `fstool repack damaged.img recovered.tar
 `MemImage::convert_salvage` to receive the bytes and the list of paths.
 Destination write errors still fail the operation.
 
-The pipeline is **one generic walker feeding one of two sinks** — a
-streaming-tar sink (tar / `.tar.<codec>`) or a block-device `Filesystem`
-sink — with no per-`(source,dest)`-type special cases. So **any readable
-source repacks into any writable destination** through a single path
-(`fstool repack app.zip out.tar`, `fstool repack disk.xfs out.iso`, …).
-The walker reads each entry's metadata through the source's trait
-`getattr` / `list_xattrs` / `read_symlink`, so mode, uid/gid, mtime,
-symlinks, device numbers, xattrs, and hard links round-trip wherever both
-ends can represent them. File bodies stream straight from source to
-destination (`create_file_streaming`, no per-file tempfile). Hard links
-are de-duplicated when the destination supports them (ext) and
-materialised as copies otherwise (tar, FAT, …); a destination that can't
-hold a symlink/device/xattr (FAT) drops it with a warning.
+Repack uses one source walker and either a streaming tar writer or a
+filesystem writer. The destination determines which metadata can be kept.
+For example, ext and tar can preserve hard links, while FAT stores
+separate copies. Some writers warn and skip unsupported symlinks, devices
+or attributes. Others reject them. The ar format only accepts a flat
+file list. Streaming writers copy file bodies directly. Writers that
+defer work until the image is complete may buffer file bodies in memory.
 
 Every reader surfaces the metadata its format actually stores:
 ext, tar, the archive formats, F2FS, XFS, SquashFS, APFS, and HFS+ carry
@@ -1481,17 +1499,6 @@ NTFS — which has no POSIX ownership — surfaces real timestamps + a mode
 synthesised from its DOS attributes, and carries its native metadata
 (DOS attrs, ADS, security descriptor, reparse data, …) through repack as
 `user.ntfs.*` / `system.ntfs_security` xattrs.
-
-`fstool repack` writes any destination implementing the `Filesystem`
-trait — `ext2/3/4`, FAT12/16/32, exFAT, tar, XFS, HFS+, APFS, NTFS, F2FS,
-littlefs, SquashFS, cramfs, ISO 9660, GRF. `add` / `rm` go through the same trait,
-which means they work on any FS whose writer can re-open an existing
-image; today that's all of the mutable backends — ext, FAT12/16/32, exFAT,
-XFS, HFS+, NTFS, APFS, littlefs, and GRF (F2FS is build-once: a re-opened
-image is read-only). SquashFS, cramfs, ISO 9660, and tar
-are repack-only (their `MutationCapability` is `Immutable` or
-`Streaming`, so `add` / `rm` fail fast with an actionable error and
-the user is steered to `repack`).
 
 GRF stores directory paths in member names, so empty directories do
 not survive a GRF round trip. fstool preserves zero-length regular files
@@ -1676,9 +1683,9 @@ encrypted, stored-in-solid, and filtered-but-unsupported RAR5 streams stay
 
 zip's Deflate support rides the existing `gzip` Cargo feature (raw DEFLATE via
 `compcol`); a build without it falls back to Stored. `cpio` and `ar` need no
-codec. Archive-to-`ext`/`fat`/`tar` repack uses the specialised FS-to-FS
-copiers and isn't wired yet (same limitation as XFS/HFS+ sources) — convert
-between archives, or to `iso`/`grf`, via the generic trait path.
+codec. Archive sources use the same repack path as other inputs, so
+`fstool repack app.zip root.ext4 --shrink` and `fstool repack app.zip files.tar`
+both work for decodable members.
 
 ## Using fstool as a library
 
