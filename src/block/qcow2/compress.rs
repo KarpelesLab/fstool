@@ -222,45 +222,47 @@ pub fn write_compressed_image(
     })
 }
 
-/// One L2 page and its payloads. Compressed bytes go straight to the
-/// output. When a plain cluster would interrupt a packed run, defer up
-/// to 1 MiB of plain data to avoid wasting a cluster per transition.
+/// Keep one partially filled host cluster across plain runs and L2 pages.
+/// Reserve its offset before writing anything after it, so already emitted
+/// L2 entries never need patching. A dense compressed stream stays sequential.
 struct Packer<W> {
     output: W,
     cs: u64,
+    /// Aligned write cursor, including space reserved for a displaced tail.
     pos: u64,
     refs: Vec<u16>,
     l2: Vec<u8>,
-    deferred: Vec<(usize, Vec<u8>)>,
+    tail: Vec<u8>,
+    tail_start: u64,
 }
 
-impl<W: std::io::Write> Packer<W> {
-    fn align(&mut self) -> Result<()> {
-        let end = self.pos.next_multiple_of(self.cs);
-        if end != self.pos {
-            let zeros = [0; 4096];
-            while self.pos < end {
-                let n = (end - self.pos).min(zeros.len() as u64) as usize;
-                self.output.write_all(&zeros[..n])?;
-                self.pos += n as u64;
-            }
+impl<W: std::io::Write + std::io::Seek> Packer<W> {
+    /// Make room to write an aligned plain cluster or table. Leave any
+    /// remaining space in the tail available for later compressed payloads.
+    fn reserve_tail(&mut self) -> Result<()> {
+        if !self.tail.is_empty() && self.tail_start == self.pos {
+            self.pos += self.cs;
+            self.output.seek(std::io::SeekFrom::Start(self.pos))?;
         }
         Ok(())
     }
 
-    fn plain(&mut self, slot: usize, buf: &[u8]) -> Result<()> {
-        debug_assert!(self.pos.is_multiple_of(self.cs));
-        self.l2[slot..slot + 8].copy_from_slice(&(self.pos | super::l1l2::COPIED).to_be_bytes());
-        self.output.write_all(buf)?;
-        self.refs.push(1);
-        self.pos += self.cs;
-        Ok(())
-    }
-
-    fn flush_plain(&mut self) -> Result<()> {
-        self.align()?;
-        while let Some((slot, buf)) = self.deferred.pop() {
-            self.plain(slot, &buf)?;
+    fn flush_tail(&mut self) -> Result<()> {
+        if self.tail.is_empty() {
+            return Ok(());
+        }
+        let displaced = self.tail_start != self.pos;
+        if displaced {
+            self.output
+                .seek(std::io::SeekFrom::Start(self.tail_start))?;
+        }
+        self.tail.resize(self.cs as usize, 0);
+        self.output.write_all(&self.tail)?;
+        self.tail.clear();
+        if displaced {
+            self.output.seek(std::io::SeekFrom::Start(self.pos))?;
+        } else {
+            self.pos += self.cs;
         }
         Ok(())
     }
@@ -274,43 +276,52 @@ impl<W: std::io::Write> Packer<W> {
         }
         let shift = 62 - (self.cs.trailing_zeros() - 8);
         if len >= self.cs || self.pos >= (1 << shift) {
-            if self.pos.is_multiple_of(self.cs) || self.cs >= 1 << 20 {
-                self.align()?;
-                return self.plain(slot, raw);
-            }
-            self.deferred.push((slot, raw.to_vec()));
-            if self.deferred.len() * raw.len() >= 1 << 20 {
-                self.flush_plain()?;
-            }
+            self.reserve_tail()?;
+            let entry = self.pos | super::l1l2::COPIED;
+            self.l2[slot..slot + 8].copy_from_slice(&entry.to_be_bytes());
+            self.output.write_all(raw)?;
+            self.refs.push(1);
+            self.pos += self.cs;
             return Ok(());
         }
-        let last = self.pos + len - 1;
-        // A payload shorter than a cluster spans at most cs/512 + 1
-        // sectors, which fits in the compressed L2 length field.
-        let sectors_minus_one = last / 512 - self.pos / 512;
-        let entry = super::l1l2::COMPRESSED | self.pos | (sectors_minus_one << shift);
+        // A compressed stream can straddle two *adjacent* host clusters.
+        // After a plain run or a table, only a complete stream can still
+        // fit in the old cluster. Never overflow a 16-bit reference count.
+        if !self.tail.is_empty()
+            && ((self.tail_start != self.pos && self.tail.len() as u64 + len > self.cs)
+                || self.refs[(self.tail_start / self.cs) as usize] == u16::MAX)
+        {
+            self.flush_tail()?;
+        }
+        let start = if self.tail.is_empty() {
+            self.pos
+        } else {
+            self.tail_start + self.tail.len() as u64
+        };
+        let sectors_minus_one = (start + len - 1) / 512 - start / 512;
+        let entry = super::l1l2::COMPRESSED | start | (sectors_minus_one << shift);
         self.l2[slot..slot + 8].copy_from_slice(&entry.to_be_bytes());
-        self.output.write_all(compressed)?;
-        // The first cluster can already hold the preceding payload.
-        // A payload crosses at most one cluster boundary.
-        for host in self.pos / self.cs..=last / self.cs {
-            if host == self.refs.len() as u64 {
+
+        let mut rest = compressed;
+        while !rest.is_empty() {
+            if self.tail.is_empty() {
+                self.tail_start = self.pos;
                 self.refs.push(1);
             } else {
-                let count = self.refs.last_mut().unwrap();
-                *count = count.checked_add(1).ok_or_else(|| {
-                    Error::Unsupported(
-                        "qcow2: too many compressed payloads in one host cluster".into(),
-                    )
-                })?;
+                self.refs[(self.tail_start / self.cs) as usize] += 1;
+            }
+            let n = rest.len().min(self.cs as usize - self.tail.len());
+            self.tail.extend_from_slice(&rest[..n]);
+            rest = &rest[n..];
+            if self.tail.len() == self.cs as usize {
+                self.flush_tail()?;
             }
         }
-        self.pos = last + 1;
         Ok(())
     }
 
     fn finish_table(&mut self, l1: &mut [u8], index: usize) -> Result<()> {
-        self.flush_plain()?;
+        self.reserve_tail()?;
         let entry = self.pos | super::l1l2::COPIED;
         l1[index * 8..][..8].copy_from_slice(&entry.to_be_bytes());
         self.output.write_all(&self.l2)?;
@@ -362,7 +373,8 @@ pub(crate) fn write_reserved(
         pos: cs,
         refs: vec![1],
         l2: vec![0; cs as usize],
-        deferred: Vec::new(),
+        tail: Vec::with_capacity(cs as usize),
+        tail_start: 0,
     };
     let mut page = None;
     let mut raw = vec![0; cs as usize];
@@ -405,6 +417,7 @@ pub(crate) fn write_reserved(
         off += len as u64;
         progress(off)?;
     }
+    pack.flush_tail()?;
     if let Some(last) = page {
         pack.finish_table(&mut l1, last)?;
     }

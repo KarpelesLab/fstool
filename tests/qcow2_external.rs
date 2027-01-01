@@ -1460,3 +1460,38 @@ fn compressed_output_grows_refcount_table_and_preserves_mixed_clusters() {
         assert!(check.status.success(), "{check:?}");
     }
 }
+
+/// Small compressed payloads from different L2 pages can share a host
+/// cluster even if aligned plain data occurs between them.
+#[cfg(feature = "gzip")]
+#[test]
+fn pack_compressed_bytes_across_l2_tables_and_plain_runs() {
+    use fstool::block::{MemoryBackend, qcow2::compress};
+    let mut bytes = vec![0; 4 * 64 * 512];
+    let mut x = 7u32;
+    for page in bytes.as_chunks_mut::<{ 64 * 512 }>().0 {
+        page[..512].fill(42);
+        for byte in &mut page[512..1024] {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            *byte = (x >> 24) as u8;
+        }
+    }
+    let mut src = MemoryBackend::from_bytes(bytes.clone());
+    let out = NamedTempFile::new().unwrap();
+    let len = compress::write_compressed_image(&mut src, out.path(), 512, 0, 1).unwrap();
+    // Header, one compressed cluster, four plain, four L2, L1, two refcount pages.
+    assert_eq!(len, 13 * 512);
+    let mut ours = Qcow2Backend::open_read_only(out.path()).unwrap();
+    let mut read = vec![0; bytes.len()];
+    ours.read_at(0, &mut read).unwrap();
+    assert!(bytes == read);
+    drop(ours);
+    if which("qemu-img") {
+        let check = Command::new("qemu-img")
+            .arg("check")
+            .arg(out.path())
+            .output()
+            .unwrap();
+        assert!(check.status.success(), "{check:?}");
+    }
+}
