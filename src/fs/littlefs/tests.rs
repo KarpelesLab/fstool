@@ -1046,3 +1046,85 @@ fn ordered_directory_walk_does_not_rescan_earlier_pairs() {
     }
     assert_eq!(names(&mut fs, &mut dev, "/").len(), 768);
 }
+
+#[test]
+fn failed_streams_preserve_the_old_file_and_recover_allocations() {
+    let (mut dev, mut fs) = fresh(8 * 4096);
+    let data = pattern(7000);
+    write_file(&mut fs, &mut dev, "/original", &data);
+    let used = fs.used_blocks(&mut dev).unwrap();
+    for len in [12_000, 64_000] {
+        let body = vec![0xa5; if len == 12_000 { 6_000 } else { len }];
+        assert!(
+            fs.create_file_streaming(
+                &mut dev,
+                Path::new("/original"),
+                &mut &body[..],
+                len as u64,
+                Default::default()
+            )
+            .is_err()
+        );
+        assert_eq!(fs.used_blocks(&mut dev).unwrap(), used);
+        assert_eq!(read_file(&mut fs, &mut dev, "/original"), data);
+    }
+    assert!(
+        fs.truncate(&mut dev, Path::new("/original"), 100_000)
+            .is_err()
+    );
+    assert_eq!(fs.used_blocks(&mut dev).unwrap(), used);
+    write_file(&mut fs, &mut dev, "/retry", &[7; 9000]);
+    let mut fs = LittleFs::open(&mut dev).unwrap();
+    assert_eq!(read_file(&mut fs, &mut dev, "/original"), data);
+    assert_eq!(read_file(&mut fs, &mut dev, "/retry"), vec![7; 9000]);
+}
+
+#[test]
+fn rename_does_not_lose_the_source_when_a_split_cannot_fit() {
+    let (mut dev, mut fs) = fresh(4 * 4096);
+    fs.create_dir(&mut dev, Path::new("/d"), Default::default())
+        .unwrap();
+    for i in 0..3 {
+        write_file(&mut fs, &mut dev, &format!("/d/f{i}"), &[0; 512]);
+    }
+    write_file(&mut fs, &mut dev, "/old", &[9; 512]);
+    assert!(
+        fs.rename(&mut dev, Path::new("/old"), Path::new("/d/new"))
+            .is_err()
+    );
+    assert!(
+        fs.rename(&mut dev, Path::new("/d"), Path::new("/d/./child"))
+            .is_err()
+    );
+    fs.rename(&mut dev, Path::new("/old"), Path::new("/./old"))
+        .unwrap();
+    let mut fs = LittleFs::open(&mut dev).unwrap();
+    assert_eq!(read_file(&mut fs, &mut dev, "/old"), vec![9; 512]);
+    assert_eq!(names(&mut fs, &mut dev, "/d"), ["f0", "f1", "f2"]);
+}
+
+#[test]
+fn appending_a_byte_only_traverses_the_replaced_suffix() {
+    let (mut dev, mut fs) = small_blocks();
+    let mut data = pattern(300 * 1024);
+    write_file(&mut fs, &mut dev, "/big", &data);
+    dev.reset();
+    {
+        let mut h = fs
+            .open_file_rw(
+                &mut dev,
+                Path::new("/big"),
+                OpenFlags {
+                    append: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        h.write_all(b"!").unwrap();
+        h.sync().unwrap();
+    }
+    assert!(dev.reads < 40, "small append took {} reads", dev.reads);
+    data.push(b'!');
+    assert_eq!(read_file(&mut fs, &mut dev, "/big"), data);
+}

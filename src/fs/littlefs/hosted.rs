@@ -478,6 +478,15 @@ impl LittleFs {
     /// Write `mdir` back as a fresh compaction, splitting it across further
     /// pairs first if its contents no longer fit one metadata block.
     fn commit(&mut self, dev: &mut dyn BlockDevice, mdir: &mut Mdir) -> Result<()> {
+        self.commit_inner(dev, mdir).inspect_err(|_| {
+            // Splits may have allocated unreachable pairs. Rebuild from
+            // the last valid revisions before doing any further allocation.
+            self.alloc = None;
+            self.cache = MdirCache::new(self.cache.cap);
+        })
+    }
+
+    fn commit_inner(&mut self, dev: &mut dyn BlockDevice, mdir: &mut Mdir) -> Result<()> {
         while let Some(at) = mdir::split_point(&self.geom, mdir) {
             if at == 0 {
                 return Err(Error::InvalidArgument(
@@ -488,7 +497,7 @@ impl LittleFs {
             tail.entries = mdir.entries.split_off(at);
             tail.tail = mdir.tail;
             tail.hard = mdir.hard;
-            self.commit(dev, &mut tail)?;
+            self.commit_inner(dev, &mut tail)?;
             // The overflow pair becomes the continuation of this directory,
             // which also keeps it threaded on the filesystem-wide list.
             mdir.tail = Some(tail.pair);
@@ -555,19 +564,21 @@ impl LittleFs {
         Ok(a)
     }
 
-    /// Release every block a file's data occupies.
-    fn free_data(&mut self, dev: &mut dyn BlockDevice, data: &Struct) -> Result<()> {
-        let Struct::Ctz { head, size } = data else {
+    /// Called only after publishing the replacement or deletion. A
+    /// future allocation scan automatically skips the old blocks if the
+    /// bitmap has not been populated yet.
+    fn release_suffix(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        head: u32,
+        size: u32,
+        from: u32,
+    ) -> Result<()> {
+        let Some(alloc) = self.alloc.as_mut() else {
             return Ok(());
         };
-        let geom = self.geom;
-        let mut blocks = Vec::new();
-        ctz::traverse(dev, &geom, *head, *size, &mut |b| blocks.push(b))?;
-        let a = self.allocator(dev)?;
-        for b in blocks {
-            a.free(b);
-        }
-        Ok(())
+        ctz::traverse_from(dev, &self.geom, head, size, from, &mut |b| alloc.free(b))
+            .inspect_err(|_| self.alloc = None)
     }
 
     // ---- path resolution ------------------------------------------------
@@ -742,25 +753,6 @@ impl LittleFs {
 
     // ---- mutation -------------------------------------------------------
 
-    /// Insert an entry into a directory, keeping the chain in name order
-    /// (littlefs sorts directory entries by their raw bytes).
-    fn insert_entry(
-        &mut self,
-        dev: &mut dyn BlockDevice,
-        head: [u32; 2],
-        entry: Entry,
-    ) -> Result<()> {
-        let (pair, pos, found) = self.seek_name(dev, head, &entry.name)?;
-        if found {
-            return Err(Error::InvalidArgument(
-                "littlefs: entry already exists".into(),
-            ));
-        }
-        let mut m = self.fetch(dev, pair)?;
-        m.entries.insert(pos, entry);
-        self.commit(dev, &mut m)
-    }
-
     /// Shared body of `create_file` / `create_file_streaming`.
     fn write_file(
         &mut self,
@@ -801,8 +793,8 @@ impl LittleFs {
             None
         };
         self.commit(dev, &mut m)?;
-        if let Some(old) = old {
-            self.free_data(dev, &old)?;
+        if let Some(Struct::Ctz { head, size }) = old {
+            self.release_suffix(dev, head, size, 0)?;
         }
         Ok(())
     }
@@ -823,8 +815,9 @@ impl LittleFs {
         let geom = self.geom;
         let mut src = ctz::ReaderSource { body };
         let alloc = self.allocator(dev)?;
-        let head =
-            ctz::write_blocks(dev, &geom, alloc, 0, None, 0, &mut src, len)?.ok_or_else(|| {
+        let head = ctz::write_blocks(dev, &geom, alloc, 0, None, 0, &mut src, len)
+            .inspect_err(|_| self.alloc = None)?
+            .ok_or_else(|| {
                 Error::InvalidArgument("littlefs: empty skip-list for a non-empty file".into())
             })?;
         Ok(Struct::Ctz {
@@ -839,8 +832,10 @@ impl LittleFs {
     fn make_dir(&mut self, dev: &mut dyn BlockDevice, path: &Path) -> Result<()> {
         let (head, name) = self.parent_head(dev, path)?;
         self.check_name(&name)?;
-        if let Some((m, id)) = self.find_in_dir(dev, head, name.as_bytes())? {
-            return if m.entries[id].kind == tag::TYPE_DIR as u8 {
+        let (pair, id, found) = self.seek_name(dev, head, name.as_bytes())?;
+        let mut parent = self.fetch(dev, pair)?;
+        if found {
+            return if parent.entries[id].kind == tag::TYPE_DIR as u8 {
                 Ok(())
             } else {
                 Err(Error::InvalidArgument(format!(
@@ -849,32 +844,54 @@ impl LittleFs {
             };
         }
 
+        // Start at the insertion point. In a sorted build this is already
+        // the last pair, and the new directory can be linked in one commit.
+        let mut last = pair;
+        for _ in 0..self.geom.block_count {
+            let m = self.fetch_ref(dev, last)?;
+            if !m.hard {
+                break;
+            }
+            last = m
+                .tail
+                .ok_or_else(|| Error::InvalidImage("littlefs: missing hard tail".into()))?;
+        }
+        let mut pred = if MdirCache::key(last) == MdirCache::key(pair) {
+            None
+        } else {
+            Some(self.fetch(dev, last)?)
+        };
+        let end = pred.as_mut().unwrap_or(&mut parent);
+        if end.hard {
+            return Err(Error::InvalidImage(
+                "littlefs: cycle in directory chain".into(),
+            ));
+        }
+        let previous = end.tail;
         let mut dir = self.new_pair(dev)?;
-        // Splice the new pair into the threaded list behind the parent's
-        // last pair, so a traversal still reaches every metadata block.
-        let pred_pair = self
-            .chain(dev, head)?
-            .last()
-            .expect("a directory always has at least one pair")
-            .pair;
-        let mut pred = self.fetch(dev, pred_pair)?;
-        dir.tail = pred.tail;
-        dir.hard = false;
+        dir.tail = previous;
         self.commit(dev, &mut dir)?;
-        pred.tail = Some(dir.pair);
-        pred.hard = false;
-        self.commit(dev, &mut pred)?;
-
-        self.insert_entry(
-            dev,
-            head,
+        end.tail = Some(dir.pair);
+        if let Some(pred) = &mut pred {
+            self.commit(dev, pred)?;
+        }
+        parent.entries.insert(
+            id,
             Entry {
                 kind: tag::TYPE_DIR as u8,
                 name: name.into_bytes(),
                 data: Some(Struct::Dir(dir.pair)),
                 attrs: Vec::new(),
             },
-        )
+        );
+        if let Err(err) = self.commit(dev, &mut parent) {
+            if let Some(mut pred) = pred {
+                pred.tail = previous;
+                self.commit(dev, &mut pred)?;
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Remove a file or an empty directory.
@@ -936,12 +953,13 @@ impl LittleFs {
             return Ok(());
         }
 
-        if let Some(data) = &entry.data {
-            self.free_data(dev, data)?;
-        }
         let mut parent = mdir;
         parent.entries.remove(id);
-        self.commit(dev, &mut parent)
+        self.commit(dev, &mut parent)?;
+        if let Some(Struct::Ctz { head, size }) = entry.data {
+            self.release_suffix(dev, head, size, 0)?;
+        }
+        Ok(())
     }
 
     /// Reject names littlefs can't store.
@@ -1205,31 +1223,50 @@ impl Filesystem for LittleFs {
                 "littlefs: cannot rename the root directory".into(),
             ));
         };
-        let entry = mdir.entries[id].clone();
+        let old = components(old_path)?;
+        let new = components(new_path)?;
+        if new == old {
+            return Ok(());
+        }
+        if mdir.entries[id].kind == tag::TYPE_DIR as u8 && new.starts_with(&old) {
+            return Err(Error::InvalidArgument(
+                "littlefs: cannot move a directory inside itself".into(),
+            ));
+        }
         let (dst_head, name) = self.parent_head(dev, new_path)?;
         self.check_name(&name)?;
-        if self.find_in_dir(dev, dst_head, name.as_bytes())?.is_some() {
+        let (pair, slot, found) = self.seek_name(dev, dst_head, name.as_bytes())?;
+        if found {
             return Err(Error::InvalidArgument(format!(
                 "littlefs: {:?} already exists",
                 new_path.display()
             )));
         }
 
-        // Drop the old entry first so a name moving within one directory
-        // doesn't briefly exist twice — the pair is rewritten either way.
         let mut src = mdir;
-        src.entries.remove(id);
-        self.commit(dev, &mut src)?;
-        self.insert_entry(
-            dev,
-            dst_head,
-            Entry {
-                kind: entry.kind,
-                name: name.into_bytes(),
-                data: entry.data,
-                attrs: entry.attrs,
-            },
-        )
+        let mut entry = src.entries.remove(id);
+        entry.name = name.into_bytes();
+        if MdirCache::key(pair) == MdirCache::key(src.pair) {
+            // A single compaction publishes the name change atomically.
+            let pos = src.lower_bound(&entry.name);
+            src.entries.insert(pos, entry);
+            return self.commit(dev, &mut src);
+        }
+
+        // A split at the destination can run out of blocks. Keep the old
+        // name intact until we know the destination is representable.
+        let mut dst = self.fetch(dev, pair)?;
+        dst.entries.insert(slot, entry);
+        self.commit(dev, &mut dst)?;
+        if let Err(err) = self.commit(dev, &mut src) {
+            // Undo only the new name. Both names refer to the same data.
+            if let Resolved::Entry { mut mdir, id } = self.resolve(dev, new_path)? {
+                mdir.entries.remove(id);
+                self.commit(dev, &mut mdir)?;
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn getattr(&mut self, dev: &mut dyn BlockDevice, path: &Path) -> Result<FileAttrs> {

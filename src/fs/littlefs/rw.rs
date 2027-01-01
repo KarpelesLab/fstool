@@ -178,7 +178,12 @@ fn resolve_seek(cur: u64, len: u64, pos: SeekFrom) -> io::Result<u64> {
             "littlefs: seek before start of file",
         ));
     }
-    Ok(new as u64)
+    u64::try_from(new).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "littlefs: seek offset overflow",
+        )
+    })
 }
 
 /// Pending contiguous write.
@@ -225,7 +230,10 @@ impl FileWriter<'_> {
             return Ok(());
         };
         self.src = None;
-        let end = d.start + d.buf.len() as u64;
+        let end = d
+            .start
+            .checked_add(d.buf.len() as u64)
+            .ok_or_else(|| Error::InvalidArgument("littlefs: file offset overflow".into()))?;
         let old = self.fs.file_source(self.dev, &self.path)?;
         let old_size = old.len();
         let new_size = old_size.max(end);
@@ -236,20 +244,25 @@ impl FileWriter<'_> {
             )));
         }
 
-        let data = if new_size <= self.fs.inline_max as u64 && matches!(old, Source::Inline(_)) {
-            // Still small enough to live in the metadata block.
-            let Source::Inline(mut v) = old else {
-                unreachable!("checked above")
+        let (data, from) =
+            if new_size <= self.fs.inline_max as u64 && matches!(old, Source::Inline(_)) {
+                // Still small enough to live in the metadata block.
+                let Source::Inline(mut v) = old.clone() else {
+                    unreachable!("checked above")
+                };
+                v.resize(new_size as usize, 0);
+                let s = d.start as usize;
+                v[s..s + d.buf.len()].copy_from_slice(&d.buf);
+                (Struct::Inline(v), 0)
+            } else {
+                self.rebuild(&old, old_size, new_size, d.start, &d.buf)
+                    .inspect_err(|_| self.fs.alloc = None)?
             };
-            v.resize(new_size as usize, 0);
-            let s = d.start as usize;
-            v[s..s + d.buf.len()].copy_from_slice(&d.buf);
-            Struct::Inline(v)
-        } else {
-            self.rebuild(&old, old_size, new_size, d.start, &d.buf)?
-        };
 
-        self.store(data)?;
+        self.store(data).inspect_err(|_| self.fs.alloc = None)?;
+        if let Source::Ctz { head, size } = old {
+            self.fs.release_suffix(self.dev, head, size, from)?;
+        }
         self.size = new_size;
         Ok(())
     }
@@ -262,7 +275,7 @@ impl FileWriter<'_> {
         new_size: u64,
         dirty_start: u64,
         dirty: &[u8],
-    ) -> Result<Struct> {
+    ) -> Result<(Struct, u32)> {
         let geom = self.fs.geom;
         let old_ctz = match old {
             Source::Ctz { head, size } => Some((*head, *size)),
@@ -310,36 +323,13 @@ impl FileWriter<'_> {
         }
         .ok_or_else(|| Error::InvalidArgument("littlefs: nothing written to the file".into()))?;
 
-        // Release the blocks the rewrite replaced (everything from
-        // `from_index` on); earlier blocks are still part of the file.
-        if let Some((old_head, size)) = old_ctz {
-            self.free_from(old_head, size, from_index)?;
-        }
-
-        Ok(Struct::Ctz {
-            head,
-            size: new_size as u32,
-        })
-    }
-
-    /// Free the blocks of `head`/`size` whose index is at least `from`.
-    fn free_from(&mut self, head: u32, size: u32, from: u32) -> Result<()> {
-        let geom = self.fs.geom;
-        let (mut index, _) = ctz::index_of(&geom, size - 1);
-        let mut doomed = Vec::new();
-        // `traverse` walks the list head-first, i.e. from the highest index
-        // down, one index per callback.
-        ctz::traverse(self.dev, &geom, head, size, &mut |b| {
-            if index >= from {
-                doomed.push(b);
-            }
-            index = index.saturating_sub(1);
-        })?;
-        let alloc = self.fs.allocator(self.dev)?;
-        for b in doomed {
-            alloc.free(b);
-        }
-        Ok(())
+        Ok((
+            Struct::Ctz {
+                head,
+                size: new_size as u32,
+            },
+            from_index,
+        ))
     }
 
     /// Point the file's entry at `data` and commit its metadata pair.
@@ -434,6 +424,19 @@ impl Write for FileWriter<'_> {
             Some(d) => self.pos >= d.start && self.pos <= d.start + d.buf.len() as u64,
             None => false,
         };
+        let threshold = DIRTY_APPLY_BYTES.max(self.fs.geom.block_size as usize);
+        let offset = self
+            .dirty
+            .as_ref()
+            .filter(|_| absorbs)
+            .map_or(0, |d| (self.pos - d.start) as usize);
+        let data = &data[..data.len().min(threshold - offset)];
+        if self.pos.saturating_add(data.len() as u64) > u64::from(self.fs.file_max) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "littlefs: write exceeds the file size limit",
+            ));
+        }
         if !absorbs {
             // The write doesn't touch the pending region — land that one
             // first so the two don't have to be tracked separately.
@@ -451,8 +454,7 @@ impl Write for FileWriter<'_> {
         }
         self.pos += data.len() as u64;
         self.size = self.size.max(self.pos);
-        // Bound the buffer: land a region that has grown large.
-        let threshold = DIRTY_APPLY_BYTES.max(self.fs.geom.block_size as usize);
+        // Land a full region before accepting the next chunk.
         if self
             .dirty
             .as_ref()
@@ -499,6 +501,7 @@ impl FileHandle for FileWriter<'_> {
 
         let old = self.source()?;
         self.src = None;
+        let mut release_from = 0;
         let data = match &old {
             Source::Inline(v) => Struct::Inline(v[..new_len as usize].to_vec()),
             Source::Ctz { head, size } => {
@@ -515,7 +518,6 @@ impl FileHandle for FileWriter<'_> {
                         }
                         done += n;
                     }
-                    self.free_from(*head, *size, 0)?;
                     Struct::Inline(v)
                 } else {
                     let geom = self.fs.geom;
@@ -524,7 +526,7 @@ impl FileHandle for FileWriter<'_> {
                     let (new_head, _) =
                         ctz::find(self.dev, &geom, *head, *size, new_len as u32 - 1)?;
                     let (keep, _) = ctz::index_of(&geom, new_len as u32 - 1);
-                    self.free_from(*head, *size, keep + 1)?;
+                    release_from = keep + 1;
                     Struct::Ctz {
                         head: new_head,
                         size: new_len as u32,
@@ -533,6 +535,9 @@ impl FileHandle for FileWriter<'_> {
             }
         };
         self.store(data)?;
+        if let Source::Ctz { head, size } = old {
+            self.fs.release_suffix(self.dev, head, size, release_from)?;
+        }
         self.size = new_len;
         self.pos = self.pos.min(new_len);
         Ok(())

@@ -142,28 +142,38 @@ pub fn traverse(
     size: u32,
     cb: &mut dyn FnMut(u32),
 ) -> Result<()> {
+    traverse_from(dev, geom, head, size, 0, cb)
+}
+
+/// Visit only the rewritten suffix, newest block first. Appending a
+/// partial block should not rescan every preceding block of the file.
+pub(super) fn traverse_from(
+    dev: &mut dyn BlockDevice,
+    geom: &Geom,
+    head: u32,
+    size: u32,
+    from: u32,
+    cb: &mut dyn FnMut(u32),
+) -> Result<()> {
     if size == 0 {
         return Ok(());
     }
     let (mut index, _) = index_of(geom, size - 1);
     let mut head = head;
-    loop {
+    while index >= from {
         cb(head);
-        if index == 0 {
-            return Ok(());
+        if index == from {
+            break;
         }
-        // An odd index has its predecessor as its only "new" pointer; an
-        // even one lets us pick up two blocks per read.
-        let count = 2 - (index & 1);
+        let count = (2 - (index & 1)).min(index - from);
         let heads = read_pointers(dev, geom, head, count)?;
-        for h in heads.iter().take(count as usize - 1) {
-            cb(*h);
+        if count == 2 {
+            cb(heads[0]);
         }
         head = heads[count as usize - 1];
-        // `count` is 1 for an odd index and 2 for an even one, so it never
-        // exceeds `index` here and the walk always terminates at block 0.
         index -= count;
     }
+    Ok(())
 }
 
 /// File offset the data in block `index` starts at — see
