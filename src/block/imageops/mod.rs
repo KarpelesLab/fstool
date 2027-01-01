@@ -41,7 +41,8 @@ pub use checksum::{
     image_checksum, image_checksum_with_progress,
 };
 pub use convert::{
-    ConvertOptions, ConvertReport, ImageKind, ResourcePolicy, check_conversion_paths, convert_image,
+    ConvertOptions, ConvertReport, ImageKind, ResourcePolicy, check_conversion_paths,
+    convert_image, copy_device,
 };
 pub(crate) use output::write_new;
 pub(crate) use output::write_regular;

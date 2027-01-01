@@ -2545,21 +2545,13 @@ fn convert_cmd(
     // Holes on an overlay inherit bytes from its parent. Raw LUKS and
     // block devices also need explicit zero writes.
     let prezeroed = create_opts.is_prezeroed(dst);
-    let mut buf = vec![0u8; 1024 * 1024];
-    let mut copied = 0u64;
-    while copied < src_size {
-        let n = (src_size - copied).min(buf.len() as u64) as usize;
-        src_dev.read_at(copied, &mut buf[..n])?;
-        if !buf[..n].iter().all(|&b| b == 0) {
-            dst_dev.write_at(copied, &buf[..n])?;
-        } else if !prezeroed {
-            dst_dev.zero_range(copied, n as u64)?;
-        }
-        copied += n as u64;
-    }
-    if !prezeroed && dst_size > src_size {
-        dst_dev.zero_range(src_size, dst_size - src_size)?;
-    }
+    fstool::block::imageops::copy_device(
+        src_dev.as_mut(),
+        dst_dev.as_mut(),
+        dst_size,
+        prezeroed,
+        |_, _| true,
+    )?;
     dst_dev.sync()?;
     eprintln!(
         "converted {} ({} → {} bytes)",

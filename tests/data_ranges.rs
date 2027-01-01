@@ -84,3 +84,41 @@ fn qcow2_skips_absent_tables_but_never_skips_backing_data() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn copy_skips_only_known_holes_and_zeroes_a_nonempty_destination() -> Result<()> {
+    use fstool::block::imageops::copy_device;
+    let dir = tempfile::tempdir()?;
+    let len = 3 * (1 << 20) + 13;
+    let mut src = FileBackend::create(dir.path().join("source.raw"), len)?;
+    let mut bytes = vec![0u8; len as usize + 10];
+    for at in [500, 1 << 20, len - 5] {
+        src.write_at(at, b"bytes")?;
+        bytes[at as usize..][..5].copy_from_slice(b"bytes");
+    }
+    bytes[len as usize + 5..].fill(89);
+    for prezeroed in [true, false] {
+        let mut dst = MemoryBackend::from_bytes(vec![89; len as usize + 10]);
+        if prezeroed {
+            dst.zero_range(0, len + 5)?;
+        }
+        let mut points = Vec::new();
+        copy_device(&mut src, &mut dst, len + 5, prezeroed, |done, total| {
+            assert_eq!(total, len + 5);
+            points.push(done);
+            true
+        })?;
+        assert!(dst.as_slice() == bytes);
+        assert_eq!(points[0], 0);
+        assert_eq!(points.last(), Some(&(len + 5)));
+        assert!(points.windows(2).all(|pair| pair[0] < pair[1]));
+        for invalid in [len - 1, len + 11] {
+            assert!(copy_device(&mut src, &mut dst, invalid, false, |_, _| panic!()).is_err());
+        }
+        assert!(matches!(
+            copy_device(&mut src, &mut dst, len, prezeroed, |done, _| done == 0),
+            Err(fstool::Error::Cancelled { .. })
+        ));
+    }
+    Ok(())
+}

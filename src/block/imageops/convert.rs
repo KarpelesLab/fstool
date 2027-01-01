@@ -417,7 +417,7 @@ pub fn convert_image(src: &Path, dst: &Path, opts: &ConvertOptions) -> Result<Co
             };
             write_beside(dst, target, |tmp| {
                 let mut out = crate::block::host::create_image_as(tmp, total, &co, target)?;
-                copy_sectors(dev.as_mut(), out.as_mut(), total)?;
+                copy_device(dev.as_mut(), out.as_mut(), total, true, |_, _| true)?;
                 out.sync()?;
                 Ok(())
             })?;
@@ -452,43 +452,121 @@ pub fn convert_image(src: &Path, dst: &Path, opts: &ConvertOptions) -> Result<Co
     Ok(report)
 }
 
-/// Granularity at which [`copy_sectors`] skips all-zero data: a common
-/// host filesystem block, so a raw target stays as sparse as the source's
-/// content allows.
-const ZERO_GRAIN: usize = 4096;
-
-/// Copy `total` bytes from `src` to the fresh, all-zero `dst`, skipping
-/// all-zero pieces so sparse targets stay sparse.
+/// Copy all source sectors and zero-extend to `size` bytes on an already
+/// open device. The destination must have room for `size` bytes. Bytes
+/// beyond that point are left alone. Only set `prezeroed` when the entire
+/// destination range already reads as zeros. In particular, an overlay
+/// may inherit nonzero sectors from its backing image.
 ///
-/// Each chunk read is scanned in [`ZERO_GRAIN`] pieces; runs of non-zero
-/// pieces are written with one call each, and zero pieces are not
-/// written at all.
-pub(crate) fn copy_sectors(
+/// The callback receives (bytes processed, size), including holes and
+/// zero-extension. Return false to stop with [`crate::Error::Cancelled`].
+/// This low-level operation leaves a partial copy on error. The caller
+/// owns the device and must sync it. For file publication use
+/// [`convert_image`] or [`super::write_image`].
+///
+/// ```
+/// use fstool::block::{BlockDevice, MemoryBackend, imageops::copy_device};
+/// let mut source = MemoryBackend::from_bytes(vec![1, 2, 3]);
+/// let mut output = MemoryBackend::from_bytes(vec![42; 6]);
+/// copy_device(&mut source, &mut output, 5, false, |_, _| true)?;
+/// assert_eq!(output.as_slice(), &[1, 2, 3, 0, 0, 42]);
+/// # Ok::<(), fstool::Error>(())
+/// ```
+pub fn copy_device(
     src: &mut dyn BlockDevice,
     dst: &mut dyn BlockDevice,
-    total: u64,
+    size: u64,
+    prezeroed: bool,
+    mut progress: impl FnMut(u64, u64) -> bool,
 ) -> Result<()> {
-    let mut buf = vec![0u8; COPY_CHUNK];
-    let mut off = 0u64;
-    while off < total {
-        let n = (total - off).min(buf.len() as u64) as usize;
-        let chunk = &mut buf[..n];
-        src.read_at(off, chunk)?;
-        let mut pos = 0usize;
-        while pos < n {
-            // Skip zero grains, then take the run of non-zero ones.
-            let grain = |p: usize| &chunk[p..(p + ZERO_GRAIN).min(n)];
-            if grain(pos).iter().all(|&b| b == 0) {
-                pos += grain(pos).len();
-                continue;
-            }
-            let start = pos;
-            while pos < n && grain(pos).iter().any(|&b| b != 0) {
-                pos += grain(pos).len();
-            }
-            dst.write_at(off + start as u64, &chunk[start..pos])?;
+    let total = src.total_size();
+    if size < total || size > dst.total_size() {
+        return Err(crate::Error::InvalidArgument(format!(
+            "convert: {total} bytes of input cannot be copied to {size} bytes on a {}-byte device",
+            dst.total_size()
+        )));
+    }
+    let mut tick = |n| {
+        if progress(n, size) {
+            Ok(())
+        } else {
+            Err(crate::Error::Cancelled {
+                operation: "convert",
+            })
         }
-        off += n as u64;
+    };
+    tick(0)?;
+    let mut buf = vec![0u8; COPY_CHUNK];
+    let mut off = 0;
+    while off < size {
+        let range = if off < total {
+            src.next_data_range(off)?
+        } else {
+            None
+        };
+        if let Some(r) = &range
+            && (r.start < off || r.is_empty() || r.end > total)
+        {
+            return Err(crate::Error::InvalidImage(
+                "convert: invalid source data range".into(),
+            ));
+        }
+        // Gaps read as zeros. On existing media and overlays overwrite
+        // those bytes explicitly. Bound each call for cancellation.
+        let start = range.as_ref().map_or(size, |r| r.start);
+        if off < start && prezeroed {
+            off = start;
+            tick(off)?;
+        }
+        while off < start {
+            let n = (start - off).min(COPY_CHUNK as u64);
+            dst.zero_range(off, n)?;
+            off += n;
+            tick(off)?;
+        }
+        let Some(range) = range else { break };
+        while off < range.end {
+            let n = (range.end - off).min(buf.len() as u64) as usize;
+            let chunk = &mut buf[..n];
+            src.read_at(off, chunk)?;
+            if prezeroed {
+                write_nonzero(chunk, |pos, data| dst.write_at(off + pos as u64, data))?;
+            } else if chunk.chunks(ZERO_GRAIN).all(is_zero) {
+                dst.zero_range(off, n as u64)?;
+            } else {
+                dst.write_at(off, chunk)?;
+            }
+            off += n as u64;
+            tick(off)?;
+        }
+    }
+    Ok(())
+}
+
+const ZERO_GRAIN: usize = 4096;
+
+fn is_zero(bytes: &[u8]) -> bool {
+    static ZERO: [u8; ZERO_GRAIN] = [0; ZERO_GRAIN];
+    bytes == &ZERO[..bytes.len()]
+}
+
+/// Write each contiguous run of nonzero grains once. The destination
+/// must be fresh and zero-filled, including any short trailing grain.
+pub(crate) fn write_nonzero(
+    chunk: &[u8],
+    mut write: impl FnMut(usize, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut start = None;
+    for (i, grain) in chunk.chunks(ZERO_GRAIN).enumerate() {
+        let pos = i * ZERO_GRAIN;
+        if !is_zero(grain) {
+            start.get_or_insert(pos);
+        } else if let Some(from) = start.take() {
+            write(from, &chunk[from..pos])?;
+        }
+    }
+    if let Some(from) = start {
+        write(from, &chunk[from..])?;
     }
     Ok(())
 }
@@ -512,7 +590,7 @@ mod tests {
         src.write_at(COPY_CHUNK as u64 - 1, &[3u8; 2]).unwrap();
         src.write_at(total - 1, &[4u8]).unwrap();
         let mut dst = Counting::new(MemoryBackend::new(total));
-        copy_sectors(&mut src, &mut dst, total).unwrap();
+        copy_device(&mut src, &mut dst, total, true, |_, _| true).unwrap();
         assert_eq!(dst.inner.as_slice(), src.as_slice());
         // Runs: [0, 2 grains), grain 10, last grain of chunk 0, first
         // grain of chunk 1, last (partial) grain of the device.
