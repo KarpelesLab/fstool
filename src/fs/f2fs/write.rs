@@ -199,6 +199,60 @@ pub(crate) struct Dentry {
 /// Per-directory child list, indexed by directory nid.
 type DirChildren = BTreeMap<u32, Vec<Dentry>>;
 
+/// SIT state and reverse mappings for one segment. Offsets in a segment
+/// and offsets in an inode or direct node are independent.
+struct Segment {
+    kind: u16,
+    count: u16,
+    valid: [u8; 64],
+    summary: [u8; F2FS_BLKSIZE],
+}
+
+impl Segment {
+    fn new(kind: u16) -> Self {
+        let mut summary = [0; F2FS_BLKSIZE];
+        // A summary footer is one type byte followed by four reserved
+        // checksum bytes. 0 = data, 1 = node.
+        summary[F2FS_BLKSIZE - 5] = u8::from(kind >= 3);
+        Self {
+            kind,
+            count: 0,
+            valid: [0; 64],
+            summary,
+        }
+    }
+
+    fn record(
+        segments: &mut [Self],
+        geom: &Geometry,
+        block: u32,
+        nid: u32,
+        slot: Option<usize>,
+    ) -> Result<()> {
+        let invalid = || {
+            crate::Error::InvalidImage(format!(
+                "f2fs: invalid or overlapping mapping for block {block}, nid {nid}"
+            ))
+        };
+        let relative = block.checked_sub(geom.main_blkaddr).ok_or_else(invalid)?;
+        let seg = segments
+            .get_mut((relative / geom.blocks_per_seg) as usize)
+            .ok_or_else(invalid)?;
+        let off = (relative % geom.blocks_per_seg) as usize;
+        let mask = 0x80 >> (off % 8);
+        if (seg.kind < 3) != slot.is_some() || seg.valid[off / 8] & mask != 0 {
+            return Err(invalid());
+        }
+        seg.valid[off / 8] |= mask;
+        seg.count += 1;
+        let entry = &mut seg.summary[off * 7..][..7];
+        entry[..4].copy_from_slice(&nid.to_le_bytes());
+        // NAT versions start at zero on a new image. Nodes use no offset.
+        entry[5..].copy_from_slice(&(slot.unwrap_or(0) as u16).to_le_bytes());
+        Ok(())
+    }
+}
+
 /// The mutable bookkeeping shared by every `add_*` call. Held inside
 /// [`super::F2fs`] when the FS was opened for writing.
 #[derive(Debug, Clone)]
@@ -1234,6 +1288,8 @@ impl Writer {
             // "abandoned" but that's fine for a fresh-image writer; the
             // checkpoint will simply omit the nid from NAT.
             self.inodes.remove(&child);
+            self.direct_nodes.retain(|_, node| node.owner != child);
+            self.indirect_nodes.retain(|_, node| node.owner != child);
             self.children.remove(&child);
             self.child_index.remove(&child);
             self.spilled_dirs.remove(&child);
@@ -1256,6 +1312,10 @@ impl Writer {
     /// and stamp a fresh CP head. After this returns the on-disk image
     /// is internally consistent.
     pub fn flush(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
+        self.write_checkpoint(dev).map(|_| ())
+    }
+
+    pub(super) fn write_checkpoint(&mut self, dev: &mut dyn BlockDevice) -> Result<Checkpoint> {
         let bs = F2FS_BLKSIZE as u64;
 
         // Parent of every inode (root self-parents) — needed up front for
@@ -1287,45 +1347,11 @@ impl Writer {
             let dots = dot_entries(dir_nid, parent_nid);
             let entries = dots.iter().chain(kids);
 
-            // Replicate the kernel's hashed insertion (fs/f2fs/dir.c
-            // f2fs_add_regular_entry): for each entry, scan levels from 0,
-            // growing the depth as a level is first reached; within a level
-            // place into the hash bucket's blocks, spilling to the next
-            // level when the bucket is full.
-            let dir_level: u8 = 0; // DEF_DIR_LEVEL
-            let mut blocks: BTreeMap<u64, (Vec<usize>, usize)> = BTreeMap::new();
-            let mut current_depth: u32 = 0;
+            let mut blocks = BTreeMap::new();
+            let mut current_depth = 0;
             for (index, e) in entries.enumerate() {
-                let slots = e.name.len().div_ceil(F2FS_SLOT_LEN).max(1);
-                let mut level: u32 = 0;
-                loop {
-                    if level >= super::dir::MAX_DIR_HASH_DEPTH {
-                        return Err(crate::Error::Unsupported(
-                            "f2fs: directory exceeds maximum hash depth".into(),
-                        ));
-                    }
-                    if level == current_depth {
-                        current_depth += 1;
-                    }
-                    let nbucket = super::dir::dir_buckets(level, dir_level);
-                    let nblock = super::dir::bucket_blocks(level);
-                    let bidx = super::dir::dir_block_index(level, dir_level, e.hash % nbucket);
-                    let mut placed = false;
-                    for b in bidx..bidx + nblock as u64 {
-                        let used = blocks.get(&b).map(|(_, u)| *u).unwrap_or(0);
-                        if used + slots <= NR_DENTRY_IN_BLOCK {
-                            let slot = blocks.entry(b).or_insert_with(|| (Vec::new(), 0));
-                            slot.0.push(index);
-                            slot.1 += slots;
-                            placed = true;
-                            break;
-                        }
-                    }
-                    if placed {
-                        break;
-                    }
-                    level += 1;
-                }
+                let depth = insert_dentry(&mut blocks, e.hash, e.name.len(), index)?;
+                current_depth = current_depth.max(depth);
             }
 
             // Reuse every mapped block on subsequent flushes. Index
@@ -1362,36 +1388,68 @@ impl Writer {
 
         // `parent_of` was built at the top of flush.
 
-        // Recompute every inode's `i_blocks`. fsck.f2fs counts:
-        //   inode block (1) + direct-node blocks owned + indirect-node
-        //   blocks owned + non-zero i_addr / dnode addr entries.
-        // Earlier writer paths set this to "data blocks streamed" which
-        // missed the inode block itself plus any node-tree overhead.
-        let mut blocks_for: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
-        for (&nid, ino) in self.inodes.iter() {
-            // Iterate `i_addr` directly (no padding needed — zero slots
-            // past `i_addr.len()` would not increment the count anyway).
-            let mut count: u64 = 1; // the inode block
-            for a in ino.i_addr.iter() {
-                if *a != 0 {
-                    count += 1;
+        // An exactly full current segment needs a new home: the next
+        // allocation offset in the checkpoint must be strictly below bps.
+        let bps = self.geom.blocks_per_seg;
+        if self.next_node_blk == self.seg_to_blk(*self.node_segments.last().unwrap()) + bps {
+            let seg = self.alloc_fresh_segment()?;
+            self.node_segments.push(seg);
+            self.next_node_blk = self.seg_to_blk(seg);
+        }
+        if self.next_data_blk == self.seg_to_blk(*self.data_segments.last().unwrap()) + bps {
+            let seg = self.alloc_fresh_segment()?;
+            self.data_segments.push(seg);
+            self.next_data_blk = self.seg_to_blk(seg);
+        }
+
+        // Build the validity maps, segment summaries and i_blocks from
+        // reachable mappings. Deleted files and holes are not live blocks.
+        let mut segments: Vec<_> = (0..self.next_free_seg)
+            .map(|s| {
+                Segment::new(match s {
+                    1 => 4,
+                    2 => 5,
+                    4 => 1,
+                    5 => 2,
+                    _ => 0,
+                })
+            })
+            .collect();
+        for &s in &self.node_segments {
+            segments[s as usize] = Segment::new(3);
+        }
+        let mut blocks_for = std::collections::HashMap::with_capacity(self.inodes.len());
+        for (&nid, ino) in &self.inodes {
+            Segment::record(&mut segments, &self.geom, ino.on_disk_block, nid, None)?;
+            let mut count = 1u64;
+            // Device inodes encode major and minor numbers in i_addr.
+            if matches!(
+                ino.mode & super::constants::S_IFMT,
+                S_IFREG | S_IFDIR | S_IFLNK
+            ) {
+                for (slot, &addr) in ino.i_addr.iter().enumerate() {
+                    if addr != 0 {
+                        Segment::record(&mut segments, &self.geom, addr, nid, Some(slot))?;
+                        count += 1;
+                    }
                 }
             }
             blocks_for.insert(nid, count);
         }
         for d in self.direct_nodes.values() {
-            let owner = d.owner;
-            // The direct-node block itself.
-            *blocks_for.entry(owner).or_insert(1) += 1;
-            for a in d.addrs.iter() {
-                if *a != 0 {
-                    *blocks_for.entry(owner).or_insert(1) += 1;
+            Segment::record(&mut segments, &self.geom, d.on_disk_block, d.nid, None)?;
+            let count = blocks_for.entry(d.owner).or_insert(1);
+            *count += 1;
+            for (slot, &addr) in d.addrs.iter().enumerate() {
+                if addr != 0 {
+                    Segment::record(&mut segments, &self.geom, addr, d.nid, Some(slot))?;
+                    *count += 1;
                 }
             }
         }
         for ind in self.indirect_nodes.values() {
-            let owner = ind.owner;
-            *blocks_for.entry(owner).or_insert(1) += 1;
+            Segment::record(&mut segments, &self.geom, ind.on_disk_block, ind.nid, None)?;
+            *blocks_for.entry(ind.owner).or_insert(1) += 1;
         }
 
         // 2) Write every node block: direct nodes, indirect nodes and
@@ -1453,20 +1511,15 @@ impl Writer {
         //    the NAT version bitmap all-zero, so the reader always takes
         //    the first of each pair; the shadow just has to be valid
         //    too). Each page maps nid → (version, ino, block).
-        let nat_pages_per_pack =
-            (self.geom.segment_count_nat * self.geom.blocks_per_seg) as usize / 2;
-        let mut pages: Vec<Vec<(u8, u32, u32)>> = vec![Vec::new(); nat_pages_per_pack];
-        // Walk the union of all node records and assign each to its page.
-        let mut all_nodes: Vec<(u32, u32, u32)> = Vec::new(); // (nid, ino_owner, block)
-        for ino in self.inodes.values() {
-            all_nodes.push((ino.nid, ino.nid, ino.on_disk_block));
+        // Wipe unused slots through the highest issued nid, including
+        // deleted nodes. Higher pages were cleared once at format time.
+        if self.next_nid > self.geom.max_nat_entries() {
+            return Err(crate::Error::InvalidArgument(
+                "f2fs: NAT capacity exhausted".into(),
+            ));
         }
-        for d in self.direct_nodes.values() {
-            all_nodes.push((d.nid, d.owner, d.on_disk_block));
-        }
-        for ind in self.indirect_nodes.values() {
-            all_nodes.push((ind.nid, ind.owner, ind.on_disk_block));
-        }
+        let page_count = (self.next_nid as usize).div_ceil(super::constants::NAT_ENTRY_PER_BLOCK);
+        let mut pages: Vec<Vec<(u8, u32, u32)>> = vec![Vec::new(); page_count];
         // Special inodes nid=1 (node_ino) and nid=2 (meta_ino) must have
         // valid block_addr entries in the NAT — fsck.f2fs (Android fork)
         // rejects any slot whose `ne.ino != 0` but `block_addr == 0`,
@@ -1474,8 +1527,23 @@ impl Writer {
         // 0`. mkfs.f2fs writes `block_addr = 1` for both (a placeholder
         // in the SB region — not in the main area). Match that exactly.
         // Tuple is (nid, ino, block_addr); version is hard-coded below.
-        all_nodes.push((1, 1, 1)); // node_ino → ino=1, blk_addr=1
-        all_nodes.push((2, 2, 1)); // meta_ino → ino=2, blk_addr=1
+        let all_nodes = [(1, 1, 1), (2, 2, 1)]
+            .into_iter()
+            .chain(
+                self.inodes
+                    .values()
+                    .map(|n| (n.nid, n.nid, n.on_disk_block)),
+            )
+            .chain(
+                self.direct_nodes
+                    .values()
+                    .map(|n| (n.nid, n.owner, n.on_disk_block)),
+            )
+            .chain(
+                self.indirect_nodes
+                    .values()
+                    .map(|n| (n.nid, n.owner, n.on_disk_block)),
+            );
 
         for (nid, owner, blk) in all_nodes {
             let page_idx = (nid as usize) / super::constants::NAT_ENTRY_PER_BLOCK;
@@ -1515,164 +1583,36 @@ impl Writer {
             }
         }
 
-        // 6) SIT — one entry per main-area segment. Each entry is
-        //    `vblocks u16 | valid_map[64] | mtime u64` (74 bytes packed).
-        //    `vblocks = (curseg_type << 10) | valid_count`. fsck.f2fs's
-        //    `fsck_chk_curseg_info` rejects the image if the curseg's
-        //    segment SIT entry doesn't carry the matching high bits.
-        //
-        //    For each segment in `node_segments` we set
-        //    `(CURSEG_HOT_NODE << 10) | n` where n is the count of
-        //    blocks actually placed there; same for `data_segments`
-        //    with `CURSEG_HOT_DATA`. Segments 1, 2, 4, 5 stay at zero
-        //    valid_count but carry the WARM/COLD type bits so the
-        //    unused-but-named cursegs validate.
-        let main_segs = self.geom.segment_count_main as usize;
-        let bps = self.geom.blocks_per_seg as usize;
-        let sit_segments_per_half = self.geom.segment_count_sit / 2;
-        let sit_pages_per_half = (sit_segments_per_half * self.geom.blocks_per_seg) as usize;
-        let sit_entries_per_block = F2FS_BLKSIZE / 74;
-        let mut sit_pages: Vec<Vec<u8>> = vec![vec![0u8; F2FS_BLKSIZE]; sit_pages_per_half];
-
-        // Per-segment derived state: (curseg_type bits, valid_block_count).
-        // None entries stay zero (unused segments).
-        let mut seg_state: Vec<(u16, usize)> = vec![(0, 0); main_segs];
-        // Reserved/unused curseg "homes" carry their type bits but zero count.
-        seg_state[1] = (4, 0); // CURSEG_WARM_NODE
-        seg_state[2] = (5, 0); // CURSEG_COLD_NODE
-        seg_state[4] = (1, 0); // CURSEG_WARM_DATA
-        seg_state[5] = (2, 0); // CURSEG_COLD_DATA
-        // Walk node_segments: full earlier ones, partial-current last.
-        let node_active_blk = self.next_node_blk;
-        for (i, &seg) in self.node_segments.iter().enumerate() {
-            let count = if i + 1 < self.node_segments.len() {
-                bps
-            } else {
-                (node_active_blk - self.seg_to_blk(seg)) as usize
-            };
-            seg_state[seg as usize] = (3, count); // CURSEG_HOT_NODE
-        }
-        let data_active_blk = self.next_data_blk;
-        for (i, &seg) in self.data_segments.iter().enumerate() {
-            let count = if i + 1 < self.data_segments.len() {
-                bps
-            } else {
-                (data_active_blk - self.seg_to_blk(seg)) as usize
-            };
-            seg_state[seg as usize] = (0, count); // CURSEG_HOT_DATA
-        }
-
-        for (segno, (curseg_type, valid_bits)) in seg_state.iter().enumerate() {
-            let page_idx = segno / sit_entries_per_block;
-            if page_idx >= sit_pages.len() {
-                break;
+        // Both SIT copies have identical records on a fresh volume.
+        // Only write the pages covering segments this writer has touched.
+        let sit_stride = self.geom.segment_count_sit / 2 * bps;
+        let mut valid_blocks = 0u64;
+        for (idx, entries) in segments.chunks(F2FS_BLKSIZE / 74).enumerate() {
+            let mut page = [0u8; F2FS_BLKSIZE];
+            for (record, seg) in page.chunks_exact_mut(74).zip(entries) {
+                record[..2].copy_from_slice(&((seg.kind << 10) | seg.count).to_le_bytes());
+                record[2..66].copy_from_slice(&seg.valid);
+                valid_blocks += u64::from(seg.count);
             }
-            let entry_idx = segno % sit_entries_per_block;
-            let off = entry_idx * 74;
-            let page = &mut sit_pages[page_idx];
-            let vblocks = (curseg_type << 10) | ((*valid_bits as u16) & 0x03FF);
-            page[off..off + 2].copy_from_slice(&vblocks.to_le_bytes());
-            // SIT valid_map uses MSB-first bit ordering: `f2fs_test_bit`
-            // computes `mask = 1 << (7 - (nr & 7))`, so bit 0 of the
-            // segment is 0x80 of byte 0, not 0x01 (`test_bit_le`).
-            for bit in 0..*valid_bits {
-                let byte_idx = off + 2 + (bit / 8);
-                let mask = 1u8 << (7 - (bit % 8));
-                page[byte_idx] |= mask;
+            let blk = self.geom.sit_blkaddr + idx as u32;
+            for copy in [blk, blk + sit_stride] {
+                dev.write_at(u64::from(copy) * bs, &page)?;
             }
         }
-        // Write both halves of the SIT (shadow paging — content is
-        // identical on a fresh image with an empty SIT version bitmap).
-        // Each half is contiguous, so it goes out a run at a time.
-        for half in 0..2u32 {
-            for (pidx, page) in sit_pages.iter().enumerate() {
-                let phys = self.geom.sit_blkaddr + half * (sit_pages_per_half as u32) + pidx as u32;
-                runs.push(dev, u64::from(phys), page)?;
-            }
+        for (idx, seg) in segments.iter().enumerate() {
+            runs.push(
+                dev,
+                u64::from(self.geom.ssa_blkaddr) + idx as u64,
+                &seg.summary,
+            )?;
         }
         runs.finish(dev)?;
 
-        // 7) SSA — blank, with CRC footers.
-        let ssa_blocks = self.geom.segment_count_ssa * self.geom.blocks_per_seg;
-        let ssa_blk = super::format::encode_ssa_page();
-        if ssa_blk.iter().all(|&b| b == 0) {
-            // Blank pages: one zeroing call over the whole area.
-            dev.zero_range(
-                u64::from(self.geom.ssa_blkaddr) * bs,
-                u64::from(ssa_blocks) * bs,
-            )?;
-        } else {
-            for i in 0..ssa_blocks {
-                runs.push(dev, u64::from(self.geom.ssa_blkaddr + i), &ssa_blk)?;
-            }
-            runs.finish(dev)?;
-        }
-
-        // 8) Checkpoint pack: write a fresh CP0 as an 8-block pack —
-        //    matching what Android f2fs-tools' mkfs.f2fs produces for a
-        //    fresh image. CP1 is deliberately zeroed so the reader picks
-        //    CP0.
-        //
-        //    F2FS layout per the kernel docs §"Checkpoint" and
-        //    `__write_checkpoint` (NR_CURSEG_DATA_TYPE + NR_CURSEG_NODE_TYPE = 6):
-        //      block cp_blkaddr+0                     head CP
-        //      blocks cp_blkaddr+1 .. cp_blkaddr+3    hot/warm/cold data summaries
-        //      blocks cp_blkaddr+4 .. cp_blkaddr+6    hot/warm/cold node summaries
-        //      block cp_blkaddr+7                     footer CP (= head copy)
-        //    fsck.f2fs reads `cp_page_2 = cp_addr + total - 1` as a
-        //    second CP head, AND walks the NAT journal at
-        //    `cp_pack_start_sum` (which lives in the hot_data summary
-        //    at cp_blkaddr+1). With that block all-zeros, n_nats=0
-        //    and n_sits=0 in the journal slot, so the journal walk
-        //    produces zero phantom entries.
-        // Total allocated main-area blocks: sum across every segment
-        // that node/data spillover claimed.
-        let bps_u32 = self.geom.blocks_per_seg;
-        let node_used_total: u32 = self
-            .node_segments
-            .iter()
-            .enumerate()
-            .map(|(i, &seg)| {
-                if i + 1 < self.node_segments.len() {
-                    bps_u32
-                } else {
-                    self.next_node_blk - self.seg_to_blk(seg)
-                }
-            })
-            .sum();
-        let data_used_total: u32 = self
-            .data_segments
-            .iter()
-            .enumerate()
-            .map(|(i, &seg)| {
-                if i + 1 < self.data_segments.len() {
-                    bps_u32
-                } else {
-                    self.next_data_blk - self.seg_to_blk(seg)
-                }
-            })
-            .sum();
-        let valid_blocks = (node_used_total as u64) + (data_used_total as u64);
-        // fsck.f2fs (Android fork + Ubuntu 24.04 build) refuses a CP
-        // that has any of `rsvd_segment_count == 0`,
-        // `overprov_segment_count == 0`, or `fsmeta < F2FS_MIN_SEGMENT`
-        // (typically 9). Our fsmeta is
-        // `segment_count_ckpt + sit + nat + ssa + rsvd_segment_count` =
-        // 2 + 1 + 2 + 1 + rsvd. So `rsvd >= 3` lifts fsmeta to 9.
-        // Picking 5 for both leaves comfortable headroom on any image
-        // big enough to format at all (we require ≥ 64 blocks).
+        // Reserved segments are a subset of the overprovisioned area.
         let main_segs = self.geom.segment_count_main;
-        let rsvd_segment_count = 5u32.min(main_segs.saturating_sub(2));
-        let overprov_segment_count = 5u32.min(main_segs.saturating_sub(2));
-        // `user_block_count` is the user-visible block count after
-        // reserving the GC + over-provisioned segments. fsck rejects
-        // `user_block_count == 0` and `user_block_count >=
-        // segment_count_main * blocks_per_seg`.
-        let bps_u64 = self.geom.blocks_per_seg as u64;
-        let usable_segs = main_segs
-            .saturating_sub(rsvd_segment_count)
-            .saturating_sub(overprov_segment_count);
-        let user_block_count = (usable_segs as u64) * bps_u64;
+        let overprov_segment_count = 5.min(main_segs.saturating_sub(2));
+        let rsvd_segment_count = overprov_segment_count;
+        let user_block_count = u64::from(main_segs - overprov_segment_count) * u64::from(bps);
         // SIT and NAT each occupy `segment_count_X` segments, split into
         // two halves for shadow paging. The versioning bitmap covers
         // one half — one bit per data block in that half:
@@ -1715,24 +1655,12 @@ impl Writer {
             cur_node_segno[1],
             cur_node_segno[2],
         ];
-        let used: std::collections::HashSet<u32> = self
-            .node_segments
+        let occupied = segments
             .iter()
-            .chain(self.data_segments.iter())
-            .copied()
-            .collect();
-        let mut free_segment_count = 0u32;
-        for seg in 0..self.geom.segment_count_main {
-            // A "free" segment in fsck's terms: vblocks=0 (i.e. not in
-            // node_segments / data_segments) AND not a curseg slot.
-            if cursegs.contains(&seg) {
-                continue;
-            }
-            if used.contains(&seg) {
-                continue;
-            }
-            free_segment_count += 1;
-        }
+            .enumerate()
+            .filter(|(idx, seg)| seg.count != 0 || cursegs.contains(&(*idx as u32)))
+            .count() as u32;
+        let free_segment_count = main_segs - occupied;
         let next_free_nid = self.next_nid;
         let cp = Checkpoint {
             version: 1,
@@ -1760,29 +1688,62 @@ impl Writer {
             valid_inode_count,
             next_free_nid,
         };
-        let cp_bytes = super::checkpoint::encode_cp_head_writer(&cp);
-        let total = cp.cp_pack_total_block_count as u64;
-        // The whole pack goes out in one call, after everything it
-        // describes: head at cp_blkaddr+0; summary blocks 1 .. total-2
-        // all zeros (the journal slots in the hot_data summary at +1
-        // thus have n_nats=0 / n_sits=0, so fsck's NAT/SIT journal walks
-        // produce no entries); footer at cp_blkaddr + total - 1 (must
-        // duplicate head). A torn pack fails the head/footer match.
-        let mut pack = vec![0u8; total as usize * F2FS_BLKSIZE];
-        pack[..cp_bytes.len()].copy_from_slice(&cp_bytes);
-        let footer = (total as usize - 1) * F2FS_BLKSIZE;
-        pack[footer..footer + cp_bytes.len()].copy_from_slice(&cp_bytes);
-        dev.write_at(self.geom.cp_blkaddr as u64 * bs, &pack)?;
-        // Mark CP1 invalid by zeroing every block it would occupy.
-        // Zero magic and zero checksum_offset both fail
-        // validate_checkpoint, so any of the 8 blocks landing on
-        // cp_page_1 / cp_page_2 will reject CP1.
-        let cp1_base = (self.geom.cp_blkaddr + self.geom.blocks_per_seg) as u64;
-        pack.fill(0);
-        dev.write_at(cp1_base * bs, &pack)?;
+        // Each checkpoint contains current data and node summaries. The
+        // journal fields past the 512 entries stay zero (no pending edits).
+        let mut pack = vec![0u8; cp.cp_pack_total_block_count as usize * F2FS_BLKSIZE];
+        for (idx, &seg) in cursegs.iter().enumerate() {
+            let off = (idx + 1) * F2FS_BLKSIZE;
+            pack[off..off + F2FS_BLKSIZE].copy_from_slice(&segments[seg as usize].summary);
+        }
+        let footer = pack.len() - F2FS_BLKSIZE;
+        let mut write_pack = |addr: u32, checkpoint: &Checkpoint| -> Result<()> {
+            let head = super::checkpoint::encode_cp_head_writer(checkpoint);
+            pack[..F2FS_BLKSIZE].copy_from_slice(&head);
+            pack[footer..].copy_from_slice(&head);
+            dev.write_at(u64::from(addr) * bs, &pack)
+        };
+        // Tiny synthetic geometries cannot hold a second 8-block pack.
+        if bps >= cp.cp_pack_total_block_count {
+            let mut backup = cp.clone();
+            backup.version = 0;
+            write_pack(self.geom.cp_blkaddr + bps, &backup)?;
+        }
+        write_pack(self.geom.cp_blkaddr, &cp)?;
         dev.sync()?;
-        Ok(())
+        Ok(cp)
     }
+}
+
+/// Place one hash in the first bucket with enough contiguous slots.
+/// The writer records entry indices. The planner uses zero-sized items
+/// so it only needs one occupancy counter per populated block.
+pub(super) fn insert_dentry<T>(
+    blocks: &mut BTreeMap<u64, (Vec<T>, usize)>,
+    hash: u32,
+    name_len: usize,
+    entry: T,
+) -> Result<u32> {
+    if name_len > 255 {
+        return Err(crate::Error::InvalidArgument(
+            "f2fs: name exceeds 255 bytes".into(),
+        ));
+    }
+    let slots = name_len.div_ceil(F2FS_SLOT_LEN).max(1);
+    for level in 0..super::dir::MAX_DIR_HASH_DEPTH {
+        let bucket = hash % super::dir::dir_buckets(level, 0);
+        let first = super::dir::dir_block_index(level, 0, bucket);
+        for block in first..first + u64::from(super::dir::bucket_blocks(level)) {
+            let (entries, used) = blocks.entry(block).or_default();
+            if *used + slots <= NR_DENTRY_IN_BLOCK {
+                entries.push(entry);
+                *used += slots;
+                return Ok(level + 1);
+            }
+        }
+    }
+    Err(crate::Error::Unsupported(
+        "f2fs: directory exceeds maximum hash depth".into(),
+    ))
 }
 
 /// True if a list of dentries still fits in the inline-dentry layout.

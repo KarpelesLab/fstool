@@ -9,7 +9,7 @@ use std::process::Command;
 
 use fstool::block::{BlockDevice, FileBackend};
 use fstool::fs::f2fs::{F2fs, FormatOpts};
-use fstool::fs::{FileMeta, FileSource};
+use fstool::fs::{FileMeta, FileSource, Filesystem};
 use tempfile::NamedTempFile;
 
 fn which(tool: &str) -> Option<std::path::PathBuf> {
@@ -47,6 +47,29 @@ fn tool_available(tool: &str) -> bool {
 /// 64 MiB — comfortably above `mkfs.f2fs`'s ~30 MiB minimum and well
 /// above the in-tree formatter's 64-block floor.
 const IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Some fsck.f2fs versions return zero after proposing corrections.
+fn check_clean(path: &std::path::Path) {
+    let out = Command::new("fsck.f2fs")
+        .env("LC_ALL", "C")
+        .args(["--dry-run", "-f"])
+        .arg(path)
+        .output()
+        .unwrap();
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success()
+            && !["[FIX]", "[Fail", "[ASSERT]", "Invalid CP CRC"]
+                .iter()
+                .any(|marker| log.contains(marker)),
+        "fsck.f2fs found errors (exit {:?}):\n{log}",
+        out.status.code()
+    );
+}
 
 /// Writer -> fsck.f2fs round-trip. Format a fresh image via the library
 /// API, populate it with a directory, a couple of files (one inline,
@@ -123,19 +146,7 @@ fn writer_image_passes_fsck_f2fs() {
     dev.sync().unwrap();
     drop(dev);
 
-    // `-f` forces the check even on a "clean" image. We additionally
-    // pass `--readonly` (alias `-r` on some builds) when supported, to
-    // make absolutely sure fsck won't try to mutate our image.
-    let mut cmd = Command::new("fsck.f2fs");
-    cmd.arg("-f").arg(tmp.path());
-    let out = cmd.output().unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success(),
-        "fsck.f2fs failed (exit {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
-        out.status.code(),
-    );
+    check_clean(tmp.path());
 }
 
 /// mkfs.f2fs -> fstool open. Have the native formatter build a volume,
@@ -308,16 +319,30 @@ fn writer_large_directory_passes_fsck_f2fs() {
         eprintln!("skipping fsck.f2fs cross-check: not installed");
         return;
     }
-    let out = Command::new("fsck.f2fs")
-        .arg("-f")
-        .arg(tmp.path())
-        .output()
+    check_clean(tmp.path());
+}
+
+#[test]
+fn summaries_cover_full_segments_direct_nodes_and_deletions() {
+    if !tool_available("fsck.f2fs") {
+        return;
+    }
+    let tmp = NamedTempFile::new().unwrap();
+    let mut dev = FileBackend::create(tmp.path(), IMAGE_BYTES).unwrap();
+    let mut fs = F2fs::format(&mut dev, &Default::default()).unwrap();
+    for name in ["/first", "/second"] {
+        fs.create_file_streaming(
+            &mut dev,
+            std::path::Path::new(name),
+            &mut std::io::repeat(0xa5),
+            4 << 20,
+            FileMeta::with_mode(0o644),
+        )
         .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success(),
-        "fsck.f2fs failed on {N}-file dir (exit {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
-        out.status.code(),
-    );
+    }
+    fs.flush(&mut dev).unwrap();
+    check_clean(tmp.path());
+    fs.remove(&mut dev, std::path::Path::new("/first")).unwrap();
+    fs.flush(&mut dev).unwrap();
+    check_clean(tmp.path());
 }

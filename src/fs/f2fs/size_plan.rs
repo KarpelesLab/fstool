@@ -1,98 +1,90 @@
-//! Content-fit size plan for F2FS.
-//!
-//! F2FS's metadata region is **fixed** (2 superblocks + checkpoint/SIT/NAT/SSA
-//! segments, ~14 MiB), independent of volume size. The size therefore comes
-//! from the *main area*: one node (inode) block per entry — plus indirect node
-//! blocks for large files — and data blocks for files past the 3672-byte inline
-//! limit and directories past 182 inline dentries. The main area is measured in
-//! 2 MiB segments and needs at least the 6 active-log segments (hot/warm/cold ×
-//! node/data) plus one free segment, which is the writer's floor (~28 MiB).
-//!
-//! Phase 1 accumulates node/data blocks; phase 2 ([`total_size`]) rounds the
-//! main area up to whole segments (with headroom for the 6 logs' partial
-//! segments) and adds the fixed metadata.
-//!
-//! [`total_size`]: F2fsSizePlan::total_size
+//! F2FS sizing uses the writer's hash buckets, indirect addressing and
+//! metadata geometry. Node and data logs each need space for their own
+//! partial segment in addition to the four idle current segments.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use super::constants::{ADDRS_PER_BLOCK, ADDRS_PER_INODE, NR_DENTRY_IN_BLOCK};
-use super::dir::INLINE_DENTRY_NR;
+use super::constants::{ADDRS_PER_BLOCK, ADDRS_PER_INODE, F2FS_BLKSIZE, NIDS_PER_BLOCK};
+use super::dir::{INLINE_DENTRY_NR, f2fs_dentry_hash};
+use super::format::{FormatOpts, main_floor, metadata_segments};
+use super::write::{MAX_INLINE_DATA, insert_dentry};
 use crate::fs::{FsSizePlan, split_parent_name};
 
-/// 4 KiB F2FS block.
-const BLOCK: u64 = 4096;
-/// Blocks per 2 MiB segment (`1 << log_blocks_per_seg`, default 9).
-const BLOCKS_PER_SEG: u64 = 512;
-/// Fixed metadata blocks: 2 superblocks + (ckpt 2 + sit 2 + nat 2 + ssa 1)
-/// segments — matches `format::plan_geometry`.
-const META_BLOCKS: u64 = 2 + (2 + 2 + 2 + 1) * BLOCKS_PER_SEG;
-/// Files larger than this are *not* inline (kept in sync with the writer's
-/// `MAX_INLINE_DATA`).
-const MAX_INLINE_DATA: u64 = 3672;
-/// The six active logs (hot/warm/cold × node/data) each hold a current
-/// segment, plus one free segment for the first spill-over allocation —
-/// the floor `format::plan_geometry` enforces.
-const MIN_MAIN_SEGS: u64 = super::format::MIN_MAIN_SEGMENTS as u64;
+const BLOCK: u64 = F2FS_BLKSIZE as u64;
 
-/// Per-directory accumulator.
-#[derive(Default, Clone, Copy)]
 struct Dir {
-    entries: u64,
-    /// Sum of `ceil(name_len / 8)` dentry slots over children.
-    slots: u64,
+    blocks: BTreeMap<u64, (Vec<()>, usize)>,
 }
 
-/// Exact-ish (safe upper bound) F2FS size accumulator.
-#[derive(Default)]
+impl Default for Dir {
+    fn default() -> Self {
+        // The first two slots of data block zero hold "." and "..".
+        Self {
+            blocks: BTreeMap::from([(0, (Vec::new(), 2))]),
+        }
+    }
+}
+
+/// Size accumulator for a fresh F2FS image.
 pub struct F2fsSizePlan {
-    /// Node blocks: one per entry plus indirect nodes for big files.
+    bps: u32,
+    section: u32,
     node_blocks: u64,
-    /// Data blocks: non-inline file data + directory dentry blocks.
     data_blocks: u64,
     dirs: HashMap<String, Dir>,
+}
+
+impl Default for F2fsSizePlan {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl F2fsSizePlan {
     #[must_use]
     pub fn new() -> Self {
-        let mut dirs = HashMap::new();
-        dirs.insert("/".to_string(), Dir::default());
+        Self::with_options(&FormatOpts::default())
+    }
+
+    #[must_use]
+    pub fn with_options(opts: &FormatOpts) -> Self {
         Self {
-            node_blocks: 1, // the root inode
+            bps: 1 << opts.log_blocks_per_seg.clamp(1, 9),
+            section: opts.segs_per_sec.max(1),
+            node_blocks: 1,
             data_blocks: 0,
-            dirs,
+            dirs: HashMap::from([("/".to_string(), Dir::default())]),
         }
     }
 
     fn charge_parent(&mut self, path: &str) {
         let (parent, name) = split_parent_name(path);
         let d = self.dirs.entry(parent.to_string()).or_default();
-        d.entries += 1;
-        d.slots += (name.len() as u64).max(1).div_ceil(8);
+        // Invalid names or an impossible hash depth are reported by the writer.
+        let _ = insert_dentry(
+            &mut d.blocks,
+            f2fs_dentry_hash(name.as_bytes()),
+            name.len(),
+            (),
+        );
     }
 
-    /// Indirect/double-indirect node blocks for a file of `d` data blocks
-    /// (the inode itself inlines the first `ADDRS_PER_INODE` pointers).
-    fn indirect_nodes(d: u64) -> u64 {
-        let inline = ADDRS_PER_INODE as u64;
-        if d <= inline {
-            return 0;
-        }
-        let per = ADDRS_PER_BLOCK as u64;
-        let direct = (d - inline).div_ceil(per); // direct node blocks
-        // Indirect nodes to point at the direct nodes, plus a double-indirect
-        // allowance — a safe over-estimate.
-        direct + direct.div_ceil(per) + 1
+    /// Count the direct nodes, then the indirect nodes above the two
+    /// direct pointers and the double-indirect node above those.
+    fn indirect_nodes(data: u64) -> u64 {
+        let direct = data
+            .saturating_sub(ADDRS_PER_INODE as u64)
+            .div_ceil(ADDRS_PER_BLOCK as u64);
+        let indirect = direct.saturating_sub(2).div_ceil(NIDS_PER_BLOCK as u64);
+        direct + indirect + u64::from(indirect > 2)
     }
 
-    /// Data (dentry) blocks a directory needs: 0 while inline (≤ 182 entries),
-    /// else `ceil(total_slots / 214)`.
     fn dir_data_blocks(d: &Dir) -> u64 {
-        if d.entries <= INLINE_DENTRY_NR as u64 {
-            return 0;
+        if d.blocks.len() == 1 && d.blocks[&0].1 <= INLINE_DENTRY_NR {
+            0
+        } else {
+            d.blocks.len() as u64
         }
-        d.slots.div_ceil(NR_DENTRY_IN_BLOCK as u64).max(1)
     }
 }
 
@@ -110,20 +102,17 @@ impl FsSizePlan for F2fsSizePlan {
     fn add_file(&mut self, path: &str, len: u64) {
         self.charge_parent(path);
         self.node_blocks += 1;
-        if len > MAX_INLINE_DATA {
+        if len > MAX_INLINE_DATA as u64 {
             let d = len.div_ceil(BLOCK);
             self.data_blocks += d;
             self.node_blocks += Self::indirect_nodes(d);
         }
     }
 
-    fn add_symlink(&mut self, path: &str, target: &str) {
+    fn add_symlink(&mut self, path: &str, _target: &str) {
+        // The writer accepts only inline symlink targets.
         self.charge_parent(path);
         self.node_blocks += 1;
-        // Symlink target stored in one data block when it doesn't fit inline.
-        if target.len() as u64 > MAX_INLINE_DATA {
-            self.data_blocks += 1;
-        }
     }
 
     fn add_device(&mut self, path: &str) {
@@ -132,13 +121,35 @@ impl FsSizePlan for F2fsSizePlan {
     }
 
     fn total_size(&self) -> u64 {
-        let dir_data: u64 = self.dirs.values().map(Self::dir_data_blocks).sum();
-        let node_segs = self.node_blocks.div_ceil(BLOCKS_PER_SEG);
-        let data_segs = (self.data_blocks + dir_data).div_ceil(BLOCKS_PER_SEG);
-        // Node and data live in separate logs; +5 covers the idle logs' current
-        // segments, and the floor adds the one free segment the writer needs.
-        let main_segs = (node_segs + data_segs + 5).max(MIN_MAIN_SEGS);
-        (META_BLOCKS + main_segs * BLOCKS_PER_SEG) * BLOCK
+        let mut data = self.data_blocks;
+        let mut nodes = self.node_blocks;
+        for dir in self.dirs.values() {
+            let blocks = Self::dir_data_blocks(dir);
+            data += blocks;
+            if blocks > 0 {
+                // Charge index nodes through the highest occupied hash
+                // bucket, even when earlier buckets have holes.
+                nodes += Self::indirect_nodes(dir.blocks.last_key_value().unwrap().0 + 1);
+            }
+        }
+        let bps = u64::from(self.bps);
+        let section = u64::from(self.section);
+        let main = (6 + nodes / bps + data / bps)
+            .max(5 + (nodes + data).div_ceil(bps))
+            .max(u64::from(main_floor(self.bps)));
+        let main = main.div_ceil(section) * section;
+        let mut segments = main;
+        loop {
+            let Ok(count) = u32::try_from(segments) else {
+                return u64::MAX;
+            };
+            let meta: u32 = metadata_segments(count, self.bps).iter().sum();
+            let required = main + u64::from(meta);
+            if required <= segments {
+                return (2 + segments * bps).max(64) * BLOCK;
+            }
+            segments = required;
+        }
     }
 }
 
@@ -149,16 +160,14 @@ mod tests {
     #[test]
     fn empty_is_meta_plus_floor() {
         let p = F2fsSizePlan::new();
-        // ~14 MiB meta + 7 main segments → ~28 MiB.
-        let mib = p.total_size() / (1024 * 1024);
-        assert!((26..=30).contains(&mib), "got {mib} MiB");
+        assert_eq!(p.total_size(), (2 + 16 * 512) * BLOCK);
     }
 
     #[test]
     fn small_files_and_dirs_inline() {
         let mut p = F2fsSizePlan::new();
         for i in 0..50 {
-            p.add_file(&format!("/f{i}"), 100); // < 3672 → inline
+            p.add_file(&format!("/f{i}"), 100);
         }
         assert_eq!(p.data_blocks, 0);
         assert_eq!(F2fsSizePlan::dir_data_blocks(p.dirs.get("/").unwrap()), 0);
@@ -180,5 +189,34 @@ mod tests {
             p.add_file(&format!("/file_{i:04}"), 10);
         }
         assert!(F2fsSizePlan::dir_data_blocks(p.dirs.get("/").unwrap()) > 0);
+    }
+
+    #[test]
+    fn two_slot_names_and_inline_boundary_match_the_writer() {
+        let mut p = F2fsSizePlan::new();
+        for i in 0..90 {
+            p.add_file(&format!("/name-{i:04}"), MAX_INLINE_DATA as u64);
+        }
+        assert_eq!(F2fsSizePlan::dir_data_blocks(&p.dirs["/"]), 0);
+        p.add_file("/name-0090", MAX_INLINE_DATA as u64 + 1);
+        assert_eq!(F2fsSizePlan::dir_data_blocks(&p.dirs["/"]), 1);
+        assert_eq!(p.data_blocks, 1);
+    }
+
+    #[test]
+    fn tables_and_sections_scale_with_geometry() {
+        for log in [2, 3, 6, 9] {
+            let opts = FormatOpts {
+                log_blocks_per_seg: log,
+                segs_per_sec: 3,
+                ..Default::default()
+            };
+            let mut plan = F2fsSizePlan::with_options(&opts);
+            plan.add_file("/big", 2 << 30);
+            let g = super::super::format::plan_geometry(plan.total_size() / BLOCK, &opts).unwrap();
+            assert_eq!(g.segment_count_main % 3, 0);
+            assert!(g.segment_count_ssa * g.blocks_per_seg >= g.segment_count_main);
+            assert!(g.segment_count_sit / 2 * g.blocks_per_seg * 55 >= g.segment_count_main);
+        }
     }
 }

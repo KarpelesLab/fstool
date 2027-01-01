@@ -10,11 +10,10 @@
 //!
 //! - No wear-levelling: blocks are allocated sequentially from
 //!   `main_blkaddr` upward.
-//! - No checkpoint replay / roll-forward: a single CP pack (CP0) is
-//!   stamped at end of life with the live state; CP1 is left zero and
-//!   only validates after the writer asks for a second flush.
-//! - No GC / cleaning: a "section" is never reused, so the SIT bitmap
-//!   only ever gains valid bits.
+//! - Checkpoint packs describe the same fresh image. There is no
+//!   roll-forward recovery or replay of older generations.
+//! - The SIT is rebuilt from live mappings at flush. The writer does
+//!   not garbage collect or compact older segments.
 //!
 //! ## On-disk regions (all in 4 KiB block units)
 //!
@@ -37,9 +36,7 @@
 use crate::Result;
 use crate::block::BlockDevice;
 
-use super::constants::{
-    F2FS_BLK_CSUM_OFFSET, F2FS_BLKSIZE, NAT_ENTRY_PER_BLOCK, NAT_ENTRY_SIZE, S_IFDIR,
-};
+use super::constants::{F2FS_BLKSIZE, NAT_ENTRY_PER_BLOCK, NAT_ENTRY_SIZE};
 use super::superblock::{F2FS_MAGIC, F2FS_ROOT_INO_DEFAULT, SB_OFFSET_BACKUP, SB_OFFSET_PRIMARY};
 
 /// User-facing format knobs. Anything not in here is derived from the
@@ -66,7 +63,7 @@ pub struct FormatOpts {
     /// Owner of the root directory.
     pub root_uid: u32,
     pub root_gid: u32,
-    /// Stamp this Unix-epoch timestamp on root and on the CP version.
+    /// Stamp this Unix-epoch timestamp on the root inode.
     pub mtime: u32,
 }
 
@@ -171,11 +168,29 @@ impl Geometry {
     }
 }
 
+/// Segment counts for the checkpoint, SIT, NAT and SSA. Both tables
+/// have two copies. Each main-area segment has one 4 KiB summary page.
+/// Use the total segment count as a conservative bound for table sizes.
+pub(super) fn metadata_segments(segments: u32, bps: u32) -> [u32; 4] {
+    let ckpt = 2.max(8u32.div_ceil(bps));
+    let sit = 2 * segments.div_ceil(bps * (F2FS_BLKSIZE as u32 / 74)).max(1);
+    // The checkpoint head has limited bitmap space. Leave space for SIT
+    // even on large volumes. A NAT page holds 455 inode / node locations.
+    let nat = 2 * segments
+        .div_ceil(NAT_ENTRY_PER_BLOCK as u32)
+        .clamp(1, (16384 / bps).max(1));
+    let remaining = segments.saturating_sub(ckpt + sit + nat);
+    let ssa = remaining.div_ceil(bps + 1).max(1);
+    [ckpt, sit, nat, ssa]
+}
+
+/// The canonical layout also has to pass the sixteen-segment minimum
+/// checked by f2fs-tools. Smaller test geometries use the writer's floor.
+pub(super) fn main_floor(bps: u32) -> u32 {
+    if bps == 512 { 9 } else { MIN_MAIN_SEGMENTS }
+}
+
 /// Plan a geometry for a device of `total_blocks` 4 KiB blocks.
-///
-/// The plan is biased toward "smallest legal layout that still works":
-/// 2 CP segs (two packs), 1 SIT seg, 2 NAT segs (two packs), 1 SSA seg,
-/// the rest to the main area.
 pub fn plan_geometry(total_blocks: u64, opts: &FormatOpts) -> Result<Geometry> {
     if total_blocks < 64 {
         return Err(crate::Error::InvalidArgument(format!(
@@ -190,45 +205,32 @@ pub fn plan_geometry(total_blocks: u64, opts: &FormatOpts) -> Result<Geometry> {
     }
     let blocks_per_seg: u32 = 1u32 << opts.log_blocks_per_seg;
 
-    // Two superblock blocks at the start.
     let sb_blocks = 2u32;
-
-    // Meta region: CP / SIT / NAT / SSA in *segments*. The SIT and NAT
-    // regions are shadow-paired (two halves for ping-pong updates), so
-    // their segment counts must be EVEN. fsck.f2fs's
-    // `sanity_check_ckpt` derives the bitmap sizes via
-    // `((segment_count_X / 2) << log_blocks_per_seg) / 8` — anything
-    // less than 2 yields a zero-byte bitmap, mismatches the CP's
-    // recorded size, and fsck rejects with `Wrong bitmap size`.
-    let segment_count_ckpt = 2u32;
-    let segment_count_sit = 2u32;
-    let segment_count_nat = 2u32;
-    let segment_count_ssa = 1u32;
-
-    let meta_blocks = sb_blocks
-        + (segment_count_ckpt + segment_count_sit + segment_count_nat + segment_count_ssa)
-            * blocks_per_seg;
-    if (meta_blocks as u64) >= total_blocks {
-        return Err(crate::Error::InvalidArgument(format!(
-            "f2fs: device has {total_blocks} blocks, need > {meta_blocks} for metadata"
-        )));
-    }
-    // Main area: rounded down to a whole-segment count. Every region is
-    // block-addressed by a u32, so a device past 16 TiB is rejected
-    // rather than truncated.
-    let main_blocks = u32::try_from(total_blocks - u64::from(meta_blocks)).map_err(|_| {
+    let blocks = u32::try_from(total_blocks).map_err(|_| {
         crate::Error::InvalidArgument(format!(
             "f2fs: device of {total_blocks} blocks exceeds the 32-bit block address space"
         ))
     })?;
-    let segment_count_main = main_blocks / blocks_per_seg;
-    // The writer reserves main segments 0..=5 as the six current-segment
-    // homes (hot/warm/cold × node/data — see `write::Writer::new`), and
-    // needs at least one more for the first spill-over allocation.
-    if segment_count_main < MIN_MAIN_SEGMENTS {
+    let segments = (blocks - sb_blocks) / blocks_per_seg;
+    let [
+        segment_count_ckpt,
+        segment_count_sit,
+        segment_count_nat,
+        segment_count_ssa,
+    ] = metadata_segments(segments, blocks_per_seg);
+    let bitmap_bytes = (segment_count_sit + segment_count_nat) / 2 * blocks_per_seg / 8;
+    if bitmap_bytes > 4092 - 192 {
+        return Err(crate::Error::Unsupported(
+            "f2fs: metadata bitmaps need additional checkpoint payload pages".into(),
+        ));
+    }
+    let meta = segment_count_ckpt + segment_count_sit + segment_count_nat + segment_count_ssa;
+    let section = opts.segs_per_sec.max(1);
+    let segment_count_main = segments.saturating_sub(meta) / section * section;
+    let floor = main_floor(blocks_per_seg);
+    if segment_count_main < floor {
         return Err(crate::Error::InvalidArgument(format!(
-            "f2fs: main area has {segment_count_main} segment(s); need at least \
-             {MIN_MAIN_SEGMENTS} (six current-segment homes plus one free)"
+            "f2fs: main area has {segment_count_main} segment(s); need at least {floor}"
         )));
     }
 
@@ -330,17 +332,6 @@ pub(crate) fn write_superblocks(
     Ok(())
 }
 
-/// Zero every metadata block once at format time. The main area is left
-/// untouched (it's already zero on a freshly-`zero_range`d device) so
-/// large images don't pay an O(N) zeroing pass twice.
-pub(crate) fn wipe_metadata_region(dev: &mut dyn BlockDevice, geom: &Geometry) -> Result<()> {
-    let bs = F2FS_BLKSIZE as u64;
-    let start = (geom.cp_blkaddr as u64) * bs;
-    let end = (geom.main_blkaddr as u64) * bs;
-    dev.zero_range(start, end - start)?;
-    Ok(())
-}
-
 /// Encode a single 4 KiB NAT page that holds `entries` starting at the
 /// page's slot 0.
 ///
@@ -362,49 +353,6 @@ pub(crate) fn encode_nat_page(entries: &[(u8, u32, u32)]) -> Vec<u8> {
         page[o + 5..o + 9].copy_from_slice(&block_addr.to_le_bytes());
     }
     page
-}
-
-/// Encode a single 4 KiB SIT page that tracks `n_valid_blocks_per_seg`
-/// segments worth of bitmaps. v1 marks every block of every used segment
-/// as valid (we never reclaim); unused segments stay zero.
-///
-/// Encode a 4 KiB SSA page. Each entry is a `f2fs_summary` (7 bytes) that
-/// records `(nid, version, ofs_in_node)` for the block at that offset in
-/// the parent segment. SSA blocks are `struct f2fs_summary_block` —
-/// `entries[ENTRIES_IN_SUM] + journal + summary_footer`. A fresh image
-/// emits an all-zero block; fsck does not verify the summary footer's
-/// CRC for read-only walks.
-pub(crate) fn encode_ssa_page() -> Vec<u8> {
-    vec![0u8; F2FS_BLKSIZE]
-}
-
-/// Build a minimally-valid root inode block for the freshly formatted FS.
-/// The block carries the directory mode/uid/gid/links + an inline-dentry
-/// payload that's empty until the writer pushes children.
-#[allow(dead_code)]
-pub(crate) fn encode_root_inode_block(opts: &FormatOpts) -> Vec<u8> {
-    use super::constants::{ADDRS_PER_INODE, F2FS_INLINE_DENTRY, NIDS_PER_INODE};
-    use super::inode::I_ADDR_OFFSET;
-
-    let mut buf = vec![0u8; F2FS_BLKSIZE];
-    let mode = S_IFDIR | (opts.root_mode & 0x0FFF);
-    buf[0x00..0x02].copy_from_slice(&mode.to_le_bytes());
-    buf[0x03] = F2FS_INLINE_DENTRY;
-    buf[0x04..0x08].copy_from_slice(&opts.root_uid.to_le_bytes());
-    buf[0x08..0x0C].copy_from_slice(&opts.root_gid.to_le_bytes());
-    buf[0x0C..0x10].copy_from_slice(&2u32.to_le_bytes()); // links: "." + parent ref
-    buf[0x10..0x18].copy_from_slice(&(F2FS_BLKSIZE as u64).to_le_bytes());
-    buf[0x18..0x20].copy_from_slice(&0u64.to_le_bytes()); // blocks (inline)
-    buf[0x20..0x28].copy_from_slice(&(opts.mtime as u64).to_le_bytes());
-    buf[0x28..0x30].copy_from_slice(&(opts.mtime as u64).to_le_bytes());
-    buf[0x30..0x38].copy_from_slice(&(opts.mtime as u64).to_le_bytes());
-
-    // i_addr + i_nid arrays are zero (no children, no node tree).
-    let _ = (ADDRS_PER_INODE, NIDS_PER_INODE, I_ADDR_OFFSET);
-
-    let crc = super::constants::f2fs_crc32(&buf[..F2FS_BLK_CSUM_OFFSET]);
-    buf[F2FS_BLK_CSUM_OFFSET..F2FS_BLK_CSUM_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
-    buf
 }
 
 #[cfg(test)]

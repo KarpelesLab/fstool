@@ -120,43 +120,22 @@ impl F2fs {
         let geom = format::plan_geometry(total_blocks, opts)?;
         dev.zero_range(0, geom.main_blkaddr as u64 * bs)?;
         format::write_superblocks(dev, &geom, opts)?;
-        format::wipe_metadata_region(dev, &geom)?;
 
         let sb = superblock::load(dev)?;
-        let writer = Writer::new(geom, sb.clone());
-        let mut me = Self {
+        let mut writer = Writer::new(geom, sb.clone());
+        let root = writer.inodes.get_mut(&3).expect("writer has a root");
+        root.mode = constants::S_IFDIR | (opts.root_mode & 0o7777);
+        root.uid = opts.root_uid;
+        root.gid = opts.root_gid;
+        root.atime = opts.mtime;
+        root.mtime = opts.mtime;
+        root.ctime = opts.mtime;
+        let cp = writer.write_checkpoint(dev)?;
+        Ok(Self {
             sb,
-            cp: Checkpoint {
-                version: 0,
-                user_block_count: total_blocks,
-                valid_block_count: 0,
-                rsvd_segment_count: 0,
-                overprov_segment_count: 0,
-                flags: 0,
-                cp_pack_start_sum: 1,
-                cp_pack_total_block_count: 2,
-                cp_payload: 0,
-                head_blkaddr: geom.cp_blkaddr,
-                nat_ver_bitmap_bytesize: 64,
-                sit_ver_bitmap_bytesize: 64,
-                cur_nat_pack: 0,
-                cur_sit_pack: 0,
-                nat_bitmap: Vec::new(),
-                nat_journal: Vec::new(),
-                cur_node_segno: [0, 1, 2],
-                cur_node_blkoff: [0, 0, 0],
-                cur_data_segno: [3, 4, 5],
-                cur_data_blkoff: [0, 0, 0],
-                free_segment_count: 0,
-                valid_node_count: 0,
-                valid_inode_count: 0,
-                next_free_nid: 0,
-            },
+            cp,
             writer: Some(writer),
-        };
-        me.flush(dev)?;
-        me.cp = Checkpoint::load(dev, &me.sb)?;
-        Ok(me)
+        })
     }
 
     /// Create a regular file at `path` populated from `src`. The parent
@@ -232,10 +211,7 @@ impl F2fs {
         let Some(w) = self.writer.as_mut() else {
             return Ok(());
         };
-        w.flush(dev)?;
-        if let Ok(cp) = Checkpoint::load(dev, &self.sb) {
-            self.cp = cp;
-        }
+        self.cp = w.write_checkpoint(dev)?;
         Ok(())
     }
 
@@ -464,8 +440,8 @@ impl crate::fs::FilesystemFactory for F2fs {
         Self::format(dev, opts)
     }
 
-    fn size_plan(_opts: &Self::FormatOpts) -> Option<Box<dyn crate::fs::FsSizePlan>> {
-        Some(Box::new(size_plan::F2fsSizePlan::new()))
+    fn size_plan(opts: &Self::FormatOpts) -> Option<Box<dyn crate::fs::FsSizePlan>> {
+        Some(Box::new(size_plan::F2fsSizePlan::with_options(opts)))
     }
 
     fn open(dev: &mut dyn BlockDevice) -> Result<Self> {
@@ -1445,6 +1421,39 @@ mod tests {
         let list = fs.list_path(&mut dev, "/").unwrap();
         assert!(list.is_empty());
         assert_eq!(fs.volume_name(), "fstool");
+    }
+
+    #[test]
+    fn fresh_checkpoint_honors_root_options_and_skips_blank_table_pages() {
+        use crate::block::test_util::Counting;
+        let mut dev = Counting::new(MemoryBackend::new(64 << 20));
+        let opts = FormatOpts {
+            root_mode: 0o750,
+            root_uid: 123,
+            root_gid: 234,
+            mtime: 5678,
+            ..Default::default()
+        };
+        let mut fs = F2fs::format(&mut dev, &opts).unwrap();
+        dev.reset();
+        fs.flush(&mut dev).unwrap();
+        assert!(
+            dev.written_bytes < 128 * 1024,
+            "empty flush wrote {} bytes",
+            dev.written_bytes
+        );
+        let fs = F2fs::open(&mut dev).unwrap();
+        let (_, root) = fs.read_inode(&mut dev, 3).unwrap();
+        assert_eq!(
+            (root.mode & 0o7777, root.uid, root.gid, root.mtime),
+            (0o750, 123, 234, 5678)
+        );
+        assert_eq!(fs.checkpoint().valid_block_count, 1);
+        // Either copy is enough to reopen the latest flushed contents.
+        let addr = u64::from(fs.checkpoint().head_blkaddr) * F2FS_BLKSIZE as u64;
+        dev.zero_range(addr, F2FS_BLKSIZE as u64).unwrap();
+        let backup = F2fs::open(&mut dev).unwrap();
+        assert_eq!(backup.read_inode(&mut dev, 3).unwrap().1.uid, 123);
     }
 
     /// Create a tiny file (inline path) and read it back through the
