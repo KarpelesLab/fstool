@@ -704,3 +704,91 @@ fn detect_fs_recognises_every_archive_magic() {
         assert_eq!(got, *want, "magic {bytes:?} → {got:?}, expected {want:?}");
     }
 }
+
+#[test]
+fn split_zip_toml_replaces_only_declared_parts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let run = |args: &[&str]| {
+        Command::new(FSTOOL)
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let success = |args: &[&str]| {
+        let r = run(args);
+        assert!(
+            r.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+        r.stdout
+    };
+    std::fs::create_dir(dir.join("src")).unwrap();
+    let big = vec![42u8; 180 << 10];
+    std::fs::write(dir.join("src/body"), &big).unwrap();
+    std::fs::write(
+        dir.join("split.toml"),
+        r#"
+[filesystem]
+type = "zip"
+source = "src"
+[filesystem.options]
+compression = "stored"
+split = "64KiB"
+"#,
+    )
+    .unwrap();
+    let build = ["build", "split.toml", "-o", "ARCHIVE.ZIP"];
+    success(&build);
+    for name in ["ARCHIVE.z01", "ARCHIVE.z02"] {
+        assert_eq!(dir.join(name).metadata().unwrap().len(), 65536);
+    }
+    std::fs::write(dir.join("ARCHIVE.z03"), b"unrelated").unwrap();
+    for name in ["ARCHIVE.ZIP", "ARCHIVE.z02"] {
+        assert_eq!(success(&["cat", name, "/body"]), big);
+    }
+    // Growth into an unrelated sibling must preserve the complete old set.
+    std::fs::write(dir.join("src/body"), vec![0u8; 200 << 10]).unwrap();
+    let result = run(&build);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("unrelated volume"));
+    assert_eq!(success(&["cat", "ARCHIVE.ZIP", "/body"]), big);
+
+    // Replace three volumes by two, then one. Keep an unrelated suffix.
+    let smaller = &big[..96 << 10];
+    std::fs::write(dir.join("src/body"), smaller).unwrap();
+    success(&build);
+    assert_eq!(success(&["cat", "ARCHIVE.ZIP", "/body"]), smaller);
+    assert!(!dir.join("ARCHIVE.z02").exists());
+    std::fs::write(dir.join("src/body"), b"small").unwrap();
+    success(&[
+        "create",
+        "-t",
+        "zip",
+        "src",
+        "-o",
+        "ARCHIVE.ZIP",
+        "-O",
+        "compression=stored,split=64KiB",
+    ]);
+    assert!(!dir.join("ARCHIVE.z01").exists());
+    assert_eq!(
+        std::fs::read(dir.join("ARCHIVE.z03")).unwrap(),
+        b"unrelated"
+    );
+    std::fs::write(dir.join("ARCHIVE.z01"), b"different set").unwrap();
+    assert_eq!(success(&["cat", "ARCHIVE.ZIP", "/body"]), b"small");
+    assert!(std::fs::read_dir(dir).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".fstool-")
+    }));
+
+    let result = run(&["build", "split.toml", "-o", "split.qcow2"]);
+    assert!(!result.status.success());
+    assert!(!dir.join("split.qcow2").exists());
+}

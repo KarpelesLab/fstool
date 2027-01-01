@@ -45,7 +45,7 @@ pub use convert::{
 };
 pub(crate) use output::write_new;
 pub(crate) use output::write_regular;
-pub use output::{CompressionReport, write_image};
+pub use output::{CompressionReport, VolumeLayout, write_image, write_image_with_volumes};
 pub use resize::{ContainerResizeOptions, ContainerResizeReport, ShrinkData, resize_container};
 
 use std::path::{Path, PathBuf};

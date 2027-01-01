@@ -1312,32 +1312,27 @@ fn run(cli: Cli) -> fstool::Result<()> {
             if let Some(src) = &src_dir {
                 fstool::repack::Source::HostDir(src.clone()).check_destination(&output)?;
             }
-            let make = |path: &std::path::Path| {
-                create_cmd(CreateArgs {
-                    fs_type: &fs_type,
-                    src_dir: src_dir.as_deref(),
-                    output: path,
-                    size: size.as_deref(),
-                    label: label.as_deref(),
-                    force,
-                    create_opts: &create_opts,
-                    options: &options,
-                    password: password.as_deref(),
-                })
-            };
-            // Split ZIP publishes multiple named volumes directly.
-            if fs_type.eq_ignore_ascii_case("zip") {
-                let mut bag = fstool::format_opts::OptionMap::new();
-                for option in &options {
-                    bag.merge_cli(option)?;
-                }
-                if bag.take_str("split").is_some() {
-                    make(&output)?;
-                    report_output(&output, None);
-                    return Ok(());
-                }
-            }
-            let report = fstool::block::imageops::write_image(&output, &create_opts, comp, make)?;
+            let report = fstool::block::imageops::write_image_with_volumes(
+                &output,
+                &create_opts,
+                comp,
+                |path, volumes| {
+                    create_cmd(
+                        CreateArgs {
+                            fs_type: &fs_type,
+                            src_dir: src_dir.as_deref(),
+                            output: path,
+                            size: size.as_deref(),
+                            label: label.as_deref(),
+                            force,
+                            create_opts: &create_opts,
+                            options: &options,
+                            password: password.as_deref(),
+                        },
+                        volumes,
+                    )
+                },
+            )?;
             report_output(&output, report);
             Ok(())
         }
@@ -4869,9 +4864,13 @@ struct CreateArgs<'a> {
     feature = "squashfs",
     feature = "xfs"
 ))]
-fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
+fn create_cmd(
+    args: CreateArgs<'_>,
+    volumes: &mut fstool::block::imageops::VolumeLayout,
+) -> fstool::Result<()> {
     use fstool::block::file::is_block_device;
 
+    let _ = &volumes; // Some configurations only include non-archive formatters.
     let fs_type = args.fs_type.to_ascii_lowercase();
     let is_device = is_block_device(args.output);
     require_force_for_device(args.output, is_device, args.force)?;
@@ -4934,11 +4933,10 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
         "hfs+" | "hfsplus" => create_via_factory::<fstool::fs::hfs_plus::HfsPlus>(
             "hfs+",
             source.as_ref(),
-            args.output,
-            args.size,
+            &args,
             opts,
             is_device,
-            create_opts,
+            volumes,
             fstool::fs::hfs_plus::FormatOpts::default(),
             |o, m| o.apply_options(m),
             DEFAULT_MIN_SIZE,
@@ -4947,11 +4945,10 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
         "hfs" => create_via_factory::<fstool::fs::hfs::Hfs>(
             "hfs",
             source.as_ref(),
-            args.output,
-            args.size,
+            &args,
             opts,
             is_device,
-            create_opts,
+            volumes,
             fstool::fs::hfs::HfsFormatOpts::default(),
             |o: &mut fstool::fs::hfs::HfsFormatOpts, m| {
                 if let Some(s) = m.take_str("volume_label") {
@@ -4968,11 +4965,10 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
         "affs" | "ffs" | "ofs" => create_via_factory::<fstool::fs::affs::Affs>(
             "affs",
             source.as_ref(),
-            args.output,
-            args.size,
+            &args,
             opts,
             is_device,
-            create_opts,
+            volumes,
             {
                 let mut o = fstool::fs::affs::AffsFormatOpts::default();
                 match fs_type.to_ascii_lowercase().as_str() {
@@ -5008,11 +5004,10 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
         "littlefs" | "lfs" => create_via_factory::<fstool::fs::littlefs::LittleFs>(
             "littlefs",
             source.as_ref(),
-            args.output,
-            args.size,
+            &args,
             opts,
             is_device,
-            create_opts,
+            volumes,
             fstool::fs::littlefs::LittleFsFormatOpts::default(),
             |o: &mut fstool::fs::littlefs::LittleFsFormatOpts, m| {
                 if let Some(b) = m.take_u32("block_size")? {
@@ -5049,11 +5044,10 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
         "ntfs" => create_via_factory::<fstool::fs::ntfs::Ntfs>(
             "ntfs",
             source.as_ref(),
-            args.output,
-            args.size,
+            &args,
             opts,
             is_device,
-            create_opts,
+            volumes,
             fstool::fs::ntfs::format::FormatOpts::default(),
             |o, m| o.apply_options(m),
             4 * 1024 * 1024,
@@ -5062,11 +5056,10 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
         "f2fs" => create_via_factory::<fstool::fs::f2fs::F2fs>(
             "f2fs",
             source.as_ref(),
-            args.output,
-            args.size,
+            &args,
             opts,
             is_device,
-            create_opts,
+            volumes,
             fstool::fs::f2fs::FormatOpts::default(),
             |o, m| o.apply_options(m),
             // The analytic size plan enforces F2FS's real 6-main-segment floor
@@ -5077,11 +5070,10 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
         "squashfs" => create_via_factory::<fstool::fs::squashfs::Squashfs>(
             "squashfs",
             source.as_ref(),
-            args.output,
-            args.size,
+            &args,
             opts,
             is_device,
-            create_opts,
+            volumes,
             fstool::fs::squashfs::FormatOpts::default(),
             |o, m| o.apply_options(m),
             DEFAULT_MIN_SIZE,
@@ -5090,11 +5082,10 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
         "cramfs" => create_via_factory::<fstool::fs::cramfs::Cramfs>(
             "cramfs",
             source.as_ref(),
-            args.output,
-            args.size,
+            &args,
             opts,
             is_device,
-            create_opts,
+            volumes,
             fstool::fs::cramfs::FormatOpts::default(),
             |o, m| o.apply_options(m),
             DEFAULT_MIN_SIZE,
@@ -5103,11 +5094,10 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
         "xfs" => create_via_factory::<fstool::fs::xfs::Xfs>(
             "xfs",
             source.as_ref(),
-            args.output,
-            args.size,
+            &args,
             opts,
             is_device,
-            create_opts,
+            volumes,
             fstool::fs::xfs::format::FormatOpts::default(),
             |o, m| o.apply_options(m),
             16 * 1024 * 1024,
@@ -5116,11 +5106,10 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
         "iso" | "iso9660" => create_via_factory::<fstool::fs::iso9660::Iso9660>(
             "iso9660",
             source.as_ref(),
-            args.output,
-            args.size,
+            &args,
             opts,
             is_device,
-            create_opts,
+            volumes,
             fstool::fs::iso9660::FormatOpts::default(),
             |o, m| o.apply_options(m),
             DEFAULT_MIN_SIZE,
@@ -5129,11 +5118,10 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
         "udf" => create_via_factory::<fstool::fs::udf::Udf>(
             "udf",
             source.as_ref(),
-            args.output,
-            args.size,
+            &args,
             opts,
             is_device,
-            create_opts,
+            volumes,
             fstool::fs::udf::FormatOpts::default(),
             |o, m| {
                 // A block device is formatted across its whole capacity.
@@ -5146,11 +5134,10 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
         "grf" => create_via_factory::<fstool::fs::grf::Grf>(
             "grf",
             source.as_ref(),
-            args.output,
-            args.size,
+            &args,
             opts,
             is_device,
-            create_opts,
+            volumes,
             fstool::fs::grf::FormatOpts::default(),
             |o, m| o.apply_options(m),
             DEFAULT_MIN_SIZE,
@@ -5159,11 +5146,10 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
         "apfs" => create_via_factory::<fstool::fs::apfs::Apfs>(
             "apfs",
             source.as_ref(),
-            args.output,
-            args.size,
+            &args,
             opts,
             is_device,
-            create_opts,
+            volumes,
             fstool::fs::apfs::ApfsFormatOpts::default(),
             |o, m| o.apply_options(m),
             DEFAULT_MIN_SIZE,
@@ -5172,11 +5158,10 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
         "zip" => create_via_factory::<fstool::fs::archive::zip::ZipFs>(
             "zip",
             source.as_ref(),
-            args.output,
-            args.size,
+            &args,
             opts,
             is_device,
-            create_opts,
+            volumes,
             fstool::fs::archive::zip::ZipFormatOpts::default(),
             |o, m| {
                 o.password = args.password.map(str::to_owned);
@@ -5184,11 +5169,14 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
                 if o.split.is_some()
                     && (is_device
                         || create_opts.encrypt.is_some()
-                        || fstool::block::is_qcow2_path(args.output)
-                        || fstool::block::is_sparse_image_path(args.output))
+                        || create_opts.backing.is_some()
+                        || !args
+                            .output
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip")))
                 {
                     return Err(fstool::Error::InvalidArgument(
-                        "zip: split volumes require a plain file destination".into(),
+                        "zip: split volumes require a plain .zip file destination".into(),
                     ));
                 }
                 Ok(())
@@ -5199,11 +5187,10 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
         "7z" | "sevenz" => create_via_factory::<fstool::fs::archive::sevenz_write::SevenZWriterFs>(
             "7z",
             source.as_ref(),
-            args.output,
-            args.size,
+            &args,
             opts,
             is_device,
-            create_opts,
+            volumes,
             fstool::fs::archive::sevenz_write::SevenZWriteOpts::default(),
             |o, m| {
                 // `-O password=` in the option bag wins over `--password`.
@@ -5216,11 +5203,10 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
         "cpio" => create_via_factory::<fstool::fs::archive::cpio::CpioFs>(
             "cpio",
             source.as_ref(),
-            args.output,
-            args.size,
+            &args,
             opts,
             is_device,
-            create_opts,
+            volumes,
             fstool::fs::archive::cpio::CpioFormatOpts::default(),
             |o, m| o.apply_options(m),
             DEFAULT_MIN_SIZE,
@@ -5229,11 +5215,10 @@ fn create_cmd(args: CreateArgs<'_>) -> fstool::Result<()> {
         "ar" => create_via_factory::<fstool::fs::archive::ar::ArFs>(
             "ar",
             source.as_ref(),
-            args.output,
-            args.size,
+            &args,
             opts,
             is_device,
-            create_opts,
+            volumes,
             fstool::fs::archive::ar::ArFormatOpts::default(),
             |o, m| o.apply_options(m),
             DEFAULT_MIN_SIZE,
@@ -5619,11 +5604,10 @@ fn create_exfat(
 fn create_via_factory<F>(
     label: &str,
     source: Option<&fstool::repack::Source>,
-    output: &std::path::Path,
-    size_arg: Option<&str>,
+    args: &CreateArgs<'_>,
     mut bag: fstool::format_opts::OptionMap,
     is_device: bool,
-    create_opts: &fstool::block::CreateOpts,
+    volumes: &mut fstool::block::imageops::VolumeLayout,
     mut format_opts: F::FormatOpts,
     apply: impl FnOnce(&mut F::FormatOpts, &mut fstool::format_opts::OptionMap) -> fstool::Result<()>,
     default_min_size: u64,
@@ -5631,6 +5615,9 @@ fn create_via_factory<F>(
 where
     F: fstool::fs::FilesystemFactory,
 {
+    let output = args.output;
+    let size_arg = args.size;
+    let create_opts = args.create_opts;
     apply(&mut format_opts, &mut bag)?;
     bag.check_empty(label)?;
 
@@ -5686,7 +5673,7 @@ where
     // Archive writers fill a generously-sized sparse file; truncate it
     // to the true archive length (filesystem images return `None`).
     let archive_len = fstool::fs::Filesystem::image_len(&fs);
-    let volumes = F::volume_layout(&fs);
+    *volumes = F::volume_layout(&fs);
     drop(fs);
     drop(dev);
     let final_len = match archive_len {
@@ -5696,16 +5683,9 @@ where
         }
         _ => bytes,
     };
-    // A split archive was laid out back to back; cut it into volumes.
     if let Some(vols) = volumes
         && vols.len() > 1
     {
-        if is_device {
-            return Err(fstool::Error::InvalidArgument(
-                "a split archive needs a file destination, not a block device".into(),
-            ));
-        }
-        cut_volumes(output, &vols)?;
         eprintln!(
             "formatted {} bytes ({label}, {} volumes)",
             final_len,
@@ -5718,67 +5698,6 @@ where
         final_len,
         if is_device { ", block device" } else { "" }
     );
-    Ok(())
-}
-
-/// Cut the linear archive at `output` into the volumes `ranges`
-/// describes: `name.z01`, `name.z02`, … for all but the last, which
-/// stays at `output` (Info-ZIP / PKZIP naming, read by every zip tool).
-/// Stale volumes from an earlier, longer set are removed.
-#[cfg(any(
-    feature = "affs",
-    feature = "apfs",
-    feature = "archive",
-    feature = "f2fs",
-    feature = "grf",
-    feature = "hfs",
-    feature = "hfs-plus",
-    feature = "iso9660",
-    feature = "udf",
-    feature = "littlefs",
-    feature = "ntfs",
-    feature = "cramfs",
-    feature = "squashfs",
-    feature = "xfs"
-))]
-fn cut_volumes(output: &std::path::Path, ranges: &[(u64, u64)]) -> fstool::Result<()> {
-    use std::io::{Read, Seek, SeekFrom, Write};
-    let volume_path = |n: usize| output.with_extension(format!("z{n:02}"));
-    let mut src = fstool::block::LockedFile::open(output, false)?;
-    let mut buf = vec![0u8; 1 << 20];
-    let mut copy_range =
-        |dst: &mut std::fs::File, (start, end): (u64, u64)| -> fstool::Result<()> {
-            src.seek(SeekFrom::Start(start))?;
-            let mut left = end - start;
-            while left > 0 {
-                let n = (left.min(buf.len() as u64)) as usize;
-                src.read_exact(&mut buf[..n])?;
-                dst.write_all(&buf[..n])?;
-                left -= n as u64;
-            }
-            Ok(())
-        };
-    for (i, &range) in ranges[..ranges.len() - 1].iter().enumerate() {
-        let mut f = fstool::block::LockedFile::create(volume_path(i + 1))?;
-        copy_range(&mut f, range)?;
-        f.sync_all()?;
-    }
-    // The last volume replaces the linear file: write it beside, then
-    // rename over.
-    let tmp = output.with_extension("zip.part");
-    {
-        let mut f = fstool::block::LockedFile::create_new(&tmp)?;
-        copy_range(&mut f, ranges[ranges.len() - 1])?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, output)?;
-    drop(src);
-    let mut n = ranges.len();
-    while volume_path(n).exists() {
-        let _old = fstool::block::LockedFile::open(volume_path(n), false)?;
-        std::fs::remove_file(volume_path(n))?;
-        n += 1;
-    }
     Ok(())
 }
 

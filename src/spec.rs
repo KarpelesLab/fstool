@@ -228,22 +228,33 @@ pub fn build_with_compression(
     for src in bare.chain(nested).filter_map(|fs| fs.source.as_deref()) {
         source_from_spec(src)?.check_destination(output)?;
     }
-    crate::block::imageops::write_image(output, options, compression, |path| {
-        crate::repack::require_complete(|| {
-            let target = BuildTarget { path, options };
-            match (&spec.filesystem, &spec.image) {
-                (Some(fs), None) => build_bare_fs(fs, target),
-                (None, Some(image)) => build_partitioned(image, &spec.partitions, target),
-                _ => unreachable!("Spec::validate ensures filesystem xor image"),
-            }
-        })
-    })
+    crate::block::imageops::write_image_with_volumes(
+        output,
+        options,
+        compression,
+        |path, volumes| {
+            crate::repack::require_complete(|| {
+                let target = BuildTarget {
+                    path,
+                    options,
+                    volumes,
+                };
+                match (&spec.filesystem, &spec.image) {
+                    (Some(fs), None) => build_bare_fs(fs, target),
+                    (None, Some(image)) => build_partitioned(image, &spec.partitions, target),
+                    _ => unreachable!("Spec::validate ensures filesystem xor image"),
+                }
+            })
+        },
+    )
 }
 
 #[cfg(feature = "spec")]
 struct BuildTarget<'a> {
     path: &'a Path,
     options: &'a crate::block::CreateOpts,
+    #[allow(dead_code)] // only used when at least one factory is enabled
+    volumes: &'a mut crate::block::imageops::VolumeLayout,
 }
 
 #[cfg(feature = "spec")]
@@ -326,7 +337,21 @@ fn build_bare_fs(fs: &FilesystemSpec, output: BuildTarget<'_>) -> Result<()> {
         "grf" => build_bare_via_trait::<crate::fs::grf::Grf>(fs, output, grf_format_opts(fs)?),
         #[cfg(feature = "archive")]
         "zip" => {
-            build_bare_via_trait::<crate::fs::archive::zip::ZipFs>(fs, output, zip_format_opts(fs)?)
+            let opts = zip_format_opts(fs)?;
+            if opts.split.is_some()
+                && (output.options.encrypt.is_some()
+                    || output.options.backing.is_some()
+                    || crate::block::file::is_block_device(output.path)
+                    || !output
+                        .path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip")))
+            {
+                return Err(crate::Error::InvalidArgument(
+                    "zip: split volumes require a plain .zip file destination".into(),
+                ));
+            }
+            build_bare_via_trait::<crate::fs::archive::zip::ZipFs>(fs, output, opts)
         }
         #[cfg(feature = "sevenz-write")]
         "7z" | "sevenz" => {
@@ -562,6 +587,7 @@ fn build_bare_via_trait<F: crate::fs::FilesystemFactory>(
     // Archive writers (zip/cpio/ar) report their exact length; truncate
     // the over-provisioned sparse file down to it. Filesystem images
     // return `None` and keep their provisioned size.
+    *output.volumes = F::volume_layout(&fs_obj);
     let archive_len = crate::fs::Filesystem::image_len(&fs_obj);
     drop(fs_obj);
     drop(dev);

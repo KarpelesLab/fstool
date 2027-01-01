@@ -397,8 +397,10 @@ Use `block::imageops::write_image` for this behavior in a custom builder.
 Check all source paths against the final destination before entering the
 closure. `ImageBuilder::create` and snapshot operations always require
 a fresh name. Low-level `block::create_image` can truncate an existing
-file. Block devices, sparsebundle directories and split ZIP sets use
-different publication rules and can be partially written on error.
+file. Block devices and sparsebundle directories are written directly.
+Split ZIPs are staged in full, with the final `.zip` published last.
+Replacing multiple files cannot be atomic. Keep backups and avoid
+concurrent access during replacement.
 In-place writes and filesystem resizing also require a backup.
 
 On Unix and Windows, fstool opens regular images with shared reader
@@ -1539,6 +1541,21 @@ fstool ls   app.zip /                             # walk any zip/cpio/ar
 fstool cat  app.zip /etc/config
 fstool repack app.zip out.cpio --fs-type cpio     # convert between archives
 ```
+
+For a split ZIP, use a regular file ending in `.zip` (case insensitive).
+The same options work with `fstool build split.toml -o out.zip`.
+
+```toml
+[filesystem]
+type = "zip"
+source = "./rootfs"
+[filesystem.options]
+compression = "stored"
+split = "100MiB"
+```
+
+Replacing a split set removes obsolete parts listed in the previous ZIP.
+If the new archive would overwrite an unrelated part, choose a fresh name.
 
 | Format | Read | Write | Notes |
 |--------|------|-------|-------|

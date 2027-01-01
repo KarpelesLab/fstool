@@ -1,4 +1,6 @@
 //! Build a complete image before publishing it at the requested path.
+mod volumes;
+pub use volumes::{VolumeLayout, write_image_with_volumes};
 
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
@@ -208,7 +210,7 @@ impl Sibling {
 
 impl Drop for Sibling {
     fn drop(&mut self) {
-        if check_entry(&self.path, &self.file).is_ok() {
+        if !self.path.as_os_str().is_empty() && check_entry(&self.path, &self.file).is_ok() {
             let _ = fs::remove_file(&self.path);
         }
     }

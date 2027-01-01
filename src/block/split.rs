@@ -13,6 +13,65 @@ use std::path::{Path, PathBuf};
 use super::{BlockDevice, FileBackend};
 use crate::Result;
 
+/// Number of disks declared by the end record on a ZIP's final disk.
+/// Siblings alone cannot tell a split set from a standalone archive next
+/// to someone else's .z01. ZIP64 supplies a wider count in its locator.
+pub(crate) fn zip_disks(last: &Path) -> io::Result<Option<u32>> {
+    let mut file = std::fs::File::open(last)?;
+    let len = file.metadata()?.len().min(22 + 65535 + 20);
+    file.seek(SeekFrom::End(-(len as i64)))?;
+    let mut tail = vec![0; len as usize];
+    file.read_exact(&mut tail)?;
+    for (i, record) in tail.windows(22).enumerate().rev() {
+        if record.starts_with(b"PK\x05\x06")
+            && i + 22 + u16::from_le_bytes([record[20], record[21]]) as usize == tail.len()
+        {
+            if i >= 20 && tail[i - 20..].starts_with(b"PK\x06\x07") {
+                return Ok(Some(u32::from_le_bytes(tail[i - 4..i].try_into().unwrap())));
+            }
+            return Ok(Some(
+                u32::from(u16::from_le_bytes([record[4], record[5]])) + 1,
+            ));
+        }
+    }
+    Ok(None)
+}
+
+/// Preserve the spelling of an existing set on case-sensitive hosts.
+pub(crate) fn zip_prefix(last: &Path) -> &'static str {
+    if !last.with_extension("z01").exists() && last.with_extension("Z01").exists() {
+        "Z"
+    } else {
+        "z"
+    }
+}
+
+fn zip_final(dir: &Path, stem: &str) -> io::Result<PathBuf> {
+    let lower = dir.join(format!("{stem}.zip"));
+    if lower.exists() {
+        return Ok(lower);
+    }
+    let upper = dir.join(format!("{stem}.ZIP"));
+    if upper.exists() {
+        return Ok(upper);
+    }
+    // A mixed-case extension is uncommon, so avoid scanning the directory
+    // in the normal path.
+    for entry in std::fs::read_dir(if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    })? {
+        let name = entry?.file_name();
+        if let Some(ext) = name.to_str().and_then(|s| s.strip_prefix(stem))
+            && ext.eq_ignore_ascii_case(".zip")
+        {
+            return Ok(dir.join(name));
+        }
+    }
+    Ok(lower)
+}
+
 /// Several devices glued end to end.
 pub struct SplitBackend {
     parts: Vec<Box<dyn BlockDevice>>,
@@ -80,20 +139,42 @@ impl SplitBackend {
             }
         };
         if let Some(stem) = stem {
-            let last = dir.join(format!("{stem}.zip"));
-            let z = |n: usize| dir.join(format!("{stem}.z{n:02}"));
+            let named_last = lower.ends_with(".zip");
+            let last = if named_last {
+                path.to_path_buf()
+            } else {
+                zip_final(&dir, stem)?
+            };
+            let prefix = zip_prefix(&last);
+            let z = |n: usize| dir.join(format!("{stem}.{prefix}{n:02}"));
             if z(1).exists() {
-                let mut vols = Vec::new();
-                let mut n = 1;
-                while z(n).exists() {
-                    vols.push(z(n));
-                    n += 1;
-                }
                 if !last.exists() {
                     return Err(crate::Error::InvalidArgument(format!(
                         "{}: split archive is missing its final volume {}",
                         path.display(),
                         last.display()
+                    )));
+                }
+                let count = zip_disks(&last)?.map(|disks| disks as usize);
+                if matches!(count, Some(0 | 1)) {
+                    return Ok(None);
+                }
+                let mut vols = Vec::new();
+                let mut n = 1;
+                while count.is_none_or(|disks| n < disks) && z(n).exists() {
+                    vols.push(z(n));
+                    n += 1;
+                }
+                if count.is_some_and(|disks| n < disks)
+                    || (!named_last
+                        && name[stem.len() + 2..]
+                            .parse::<usize>()
+                            .is_ok_and(|part| part >= n))
+                {
+                    return Err(crate::Error::InvalidArgument(format!(
+                        "{}: split archive is missing a volume or does not include this part (expected {})",
+                        path.display(),
+                        z(n).display()
                     )));
                 }
                 vols.push(last);
