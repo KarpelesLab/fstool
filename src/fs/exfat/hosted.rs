@@ -307,8 +307,11 @@ impl Exfat {
         let ss = geom.bytes_per_sector as usize;
 
         // --- 1. Boot region (main + backup). ----------------------------
-        format::write_boot_region(dev, &geom, 0)?;
-        format::write_boot_region(dev, &geom, 12 * ss as u64)?;
+        let (region, _) = format::make_boot_region(&geom, opts.partition_start);
+        let boot = BootSector::decode(region[..boot::BOOT_SECTOR_PARSE_SIZE].try_into().unwrap())?;
+        dev.write_at(0, &region)?;
+        dev.write_at(region.len() as u64, &region)?;
+        drop(region);
 
         // --- 2. FAT. Initialise reserved entries; chain the bitmap's
         //        clusters (2..), then the up-case table's (as many as
@@ -376,12 +379,6 @@ impl Exfat {
         dev.write_at(bm_off, &bitmap)?;
         dev.write_at(up_off, upcase_bytes)?;
         dev.write_at(root_off, &root)?;
-
-        // --- 7. Build the in-memory BootSector mirror. -----------------
-        let mut bs_buf = [0u8; boot::BOOT_SECTOR_PARSE_SIZE];
-        let mb = format::make_main_boot_sector(&geom, boot::BOOT_SECTOR_PARSE_SIZE);
-        bs_buf.copy_from_slice(&mb[..boot::BOOT_SECTOR_PARSE_SIZE]);
-        let boot = BootSector::decode(&bs_buf)?;
 
         // Both were just written whole.
         fat.mark_clean();
@@ -3030,6 +3027,7 @@ mod tests {
         let opts = FormatOpts {
             bytes_per_sector_shift: 9,
             sectors_per_cluster_shift: 3,
+            partition_start: 0,
             volume_serial_number: 0xCAFE_BABE,
             volume_label: label.to_string(),
         };
@@ -3069,6 +3067,33 @@ mod tests {
         let (mut dev, _fs) = fresh_volume("");
         let fs2 = Exfat::open(&mut dev).unwrap();
         assert_eq!(fs2.volume_label(), "");
+    }
+
+    #[test]
+    fn boot_regions_roundtrip_for_every_logical_sector_size() {
+        for shift in 9..=12 {
+            let mut dev = MemoryBackend::new(4 << 20);
+            let opts = FormatOpts {
+                bytes_per_sector_shift: shift,
+                partition_start: 1 << 20,
+                ..Default::default()
+            };
+            let formatted = Exfat::format(&mut dev, &opts).unwrap();
+            let fs = Exfat::open(&mut dev).unwrap();
+            assert_eq!(fs.boot.partition_offset, 1 << (20 - shift));
+            assert_eq!(formatted.boot.partition_offset, fs.boot.partition_offset);
+            let ss = 1usize << shift;
+            let bytes = dev.as_slice();
+            let first = &bytes[..12 * ss];
+            assert!(first == &bytes[12 * ss..24 * ss]);
+            assert_eq!(&first[510..512], &[0x55, 0xAA]);
+            assert!(first[512..ss].iter().all(|&b| b == 0));
+            for sector in first[ss..9 * ss].chunks_exact(ss) {
+                assert_eq!(&sector[ss - 2..], &[0x55, 0xAA]);
+            }
+            let checksum = format::boot_checksum(&first[..11 * ss], ss);
+            assert_eq!(first[11 * ss..], format::make_checksum_sector(checksum, ss));
+        }
     }
 
     /// The formatter writes the specification's recommended up-case table
@@ -3152,6 +3177,7 @@ mod tests {
         let opts = FormatOpts {
             bytes_per_sector_shift: 9,
             sectors_per_cluster_shift: spc_shift,
+            partition_start: 0,
             volume_serial_number: 1,
             volume_label: "BIGBM".to_string(),
         };

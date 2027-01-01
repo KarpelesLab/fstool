@@ -49,6 +49,9 @@ pub struct FormatOpts {
     /// log2 of the cluster size in sectors. The product
     /// `bytes_per_sector_shift + sectors_per_cluster_shift` must be <= 25.
     pub sectors_per_cluster_shift: u8,
+    /// Byte offset of this volume on its parent disk. Must be sector
+    /// aligned. Leave at zero for a standalone image.
+    pub partition_start: u64,
     /// Volume serial number. Defaults to a deterministic constant so test
     /// images are reproducible; production callers should override.
     pub volume_serial_number: u32,
@@ -62,6 +65,7 @@ impl Default for FormatOpts {
             // 512 B sectors, 4 KiB clusters: minimal viable defaults.
             bytes_per_sector_shift: 9,
             sectors_per_cluster_shift: 3,
+            partition_start: 0,
             volume_serial_number: 0xCAFE_F00D,
             volume_label: String::new(),
         }
@@ -179,6 +183,12 @@ pub fn compute_geometry(total_bytes: u64, opts: &FormatOpts) -> Result<Geometry>
             "exfat: total_bytes {total_bytes} is not a multiple of sector size {bytes_per_sector}"
         )));
     }
+    if !opts.partition_start.is_multiple_of(bytes_per_sector as u64) {
+        return Err(crate::Error::InvalidArgument(format!(
+            "exfat: partition offset {} is not aligned to {bytes_per_sector} bytes",
+            opts.partition_start
+        )));
+    }
     let volume_length_sectors = total_bytes / bytes_per_sector as u64;
     let plan = super::super::volume::format::plan(
         volume_length_sectors,
@@ -239,8 +249,9 @@ pub fn make_main_boot_sector(geom: &Geometry, sector_size: usize) -> Vec<u8> {
     b[112] = 0; // PercentInUse (0xFF = unknown; 0 == 0% in use)
     // 113..119 Reserved (already zero)
     // 120..510 BootCode (already zero — bootable code is optional)
-    b[sector_size - 2] = 0x55;
-    b[sector_size - 1] = 0xAA;
+    // In the main sector BootSignature is at a fixed offset. Only
+    // extended boot signatures move with the logical sector size.
+    b[510..512].copy_from_slice(&[0x55, 0xAA]);
     b
 }
 
@@ -293,29 +304,28 @@ pub fn write_boot_region(
     geom: &Geometry,
     start_offset: u64,
 ) -> Result<u32> {
-    let ss = geom.bytes_per_sector as usize;
-    let main = make_main_boot_sector(geom, ss);
-    let ext = make_extended_boot_sector(ss);
-    // OEM Parameters (sector 9): all zero is valid (no parameters).
-    let oem = vec![0u8; ss];
-    // Reserved (sector 10): all zero.
-    let reserved = vec![0u8; ss];
-
-    // Concatenate sectors 0..=10 to compute the checksum.
-    let mut first_eleven = Vec::with_capacity(11 * ss);
-    first_eleven.extend_from_slice(&main);
-    for _ in 0..8 {
-        first_eleven.extend_from_slice(&ext);
-    }
-    first_eleven.extend_from_slice(&oem);
-    first_eleven.extend_from_slice(&reserved);
-    let checksum = boot_checksum(&first_eleven, ss);
-    let csum_sector = make_checksum_sector(checksum, ss);
-
-    // Write 12 sectors starting at `start_offset`.
-    dev.write_at(start_offset, &first_eleven)?;
-    dev.write_at(start_offset + 11 * ss as u64, &csum_sector)?;
+    let (region, checksum) = make_boot_region(geom, 0);
+    dev.write_at(start_offset, &region)?;
     Ok(checksum)
+}
+
+/// Construct both copies from the same bytes. PartitionOffset is in
+/// volume sectors, including when the parent table uses 512-byte LBAs.
+pub(super) fn make_boot_region(geom: &Geometry, partition_start: u64) -> (Vec<u8>, u32) {
+    let ss = geom.bytes_per_sector as usize;
+    let mut region = make_main_boot_sector(geom, ss);
+    let offset = partition_start / u64::from(geom.bytes_per_sector);
+    region[64..72].copy_from_slice(&offset.to_le_bytes());
+    region.resize(12 * ss, 0);
+    // Eight extended sectors followed by zero OEM and reserved sectors.
+    for sector in region[ss..9 * ss].chunks_exact_mut(ss) {
+        sector[ss - 4..].copy_from_slice(&0xAA55_0000u32.to_le_bytes());
+    }
+    let checksum = boot_checksum(&region[..11 * ss], ss);
+    for word in region[11 * ss..].as_chunks_mut::<4>().0 {
+        *word = checksum.to_le_bytes();
+    }
+    (region, checksum)
 }
 
 /// The Up-case Table the formatter writes: the exFAT specification's

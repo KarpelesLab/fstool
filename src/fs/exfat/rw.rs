@@ -665,6 +665,7 @@ mod tests {
         let opts = super::super::FormatOpts {
             bytes_per_sector_shift: 9,
             sectors_per_cluster_shift: 3,
+            partition_start: 0,
             volume_serial_number: 1,
             volume_label: "CAP".to_string(),
         };
