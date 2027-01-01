@@ -1,9 +1,14 @@
-//! WebAssembly bindings for fstool's in-memory inspect/convert surface.
+//! WebAssembly bindings for inspecting, creating and repacking images.
 //!
-//! Everything runs client-side in the browser: an uploaded file's bytes are
-//! handed in as a `Uint8Array`, probed / browsed / converted entirely in
-//! WebAssembly memory, and the result handed back as a `Uint8Array` for
-//! download. No file ever leaves the page.
+//! The browser's Create and Repack tools call `packFiles(io, jobJson)`
+//! in a dedicated worker. The worker supplies synchronous `readAt`,
+//! `writeAt` and `resize` callbacks and keeps the original File objects.
+//! `filePartitions(io, size)` reads the partition table and filesystem
+//! signatures for source selection. See `web/src/pack.worker.js` for the
+//! storage adapter and `web/src/components/Pack.vue` for the job manifest.
+//!
+//! Inspect and Disk builder pass whole images in memory as `Uint8Array`s.
+//! All four tools process files locally on the user's device.
 //!
 //! Built as the `fstool` crate's `cdylib` for `wasm32-unknown-unknown` with
 //! `--features wasm`, then post-processed by `wasm-bindgen`. The generated ES
@@ -19,8 +24,7 @@
 //! const out = img.convert('tar.gz');                  // Uint8Array
 //! ```
 //!
-//! [`Workspace`] is the authoring half — build an image instead of reading
-//! one, and download it at any point:
+//! [`Workspace`] builds an editable filesystem or partitioned disk in memory.
 //!
 //! ```js
 //! import { creatable_filesystems, Workspace } from './wasm/fstool.js';

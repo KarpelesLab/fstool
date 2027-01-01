@@ -649,6 +649,12 @@ pub trait Filesystem {
         meta: FileMeta,
     ) -> crate::Result<()>;
 
+    /// Whether the writer consumes a file source at creation time.
+    /// Other writers may retain an owned [`FileSource`] until flush.
+    fn streams_immediately(&self) -> bool {
+        false
+    }
+
     /// Create a regular file at `path` streaming exactly `len` bytes from
     /// `body`. Unlike [`create_file`](Self::create_file)'s
     /// [`FileSource::Reader`] (which needs an owned `ReadSeek + Send`),
@@ -657,22 +663,11 @@ pub trait Filesystem {
     /// intermediate tempfile or a `Seek`/`Send` bound. Implementations
     /// MUST NOT retain `body` past the call.
     ///
-    /// Default: buffer `body` into memory and delegate to
-    /// `create_file(FileSource::Reader(..))` — correct everywhere, so no
-    /// backend regresses. Backends whose writer already consumes a `&mut dyn
-    /// Read` (ext, FAT32, the archive core, …) override this for true
-    /// zero-copy streaming and never buffer.
-    ///
-    /// Deferred backends (SquashFS / ISO 9660 / GRF) keep the `FileSource`
-    /// and read it at `flush`, so the buffered bytes stay resident until
-    /// then — bounded by RAM, not a temp file. This keeps the library free of
-    /// any host-filesystem dependency (so it works in wasm/`MemoryBackend`
-    /// too); a backend that must bound huge inputs to disk should override
-    /// this method with its own streaming write.
-    fn streams_immediately(&self) -> bool {
-        false
-    }
-
+    /// The default buffers up to `len` bytes and delegates to
+    /// [`Self::create_file`] with the number of bytes actually read.
+    /// Writers that support large files should override this method and
+    /// consume the borrowed reader directly. Wrappers must forward the
+    /// override as well to avoid buffering an entire entry.
     fn create_file_streaming(
         &mut self,
         dev: &mut dyn crate::block::BlockDevice,
