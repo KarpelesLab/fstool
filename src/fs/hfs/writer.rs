@@ -55,7 +55,7 @@ pub struct HfsFormatOpts {
     /// bytes.
     pub volume_name: String,
     /// Allocation-block size in bytes (multiple of 512). `None` = auto-pick the
-    /// smallest 512-multiple that keeps the block count ≤ 65535.
+    /// smallest 512-multiple giving at most 60,000 whole blocks.
     pub block_size: Option<u32>,
 }
 
@@ -155,7 +155,8 @@ impl HfsWriter {
                 }
                 b
             }
-            None => auto_block_size(total_sectors),
+            None => u32::try_from(auto_block_size(total_sectors))
+                .map_err(|_| Error::InvalidArgument("hfs: volume too large".into()))?,
         };
         let name_bytes = macroman::encode(&opts.volume_name)?;
         if name_bytes.is_empty() || name_bytes.len() > 27 {
@@ -1113,44 +1114,32 @@ impl Geometry {
     fn compute(total_sectors: u64, block_size: u32) -> Result<Self> {
         let spab = u64::from(block_size) / 512; // sectors per allocation block
         let vbm_start = 3u64; // after boot blocks (0,1) + MDB (2)
-        // Reserve 2 trailing sectors (alternate MDB + spare). Iterate to settle
-        // the bitmap size, which depends on the block count.
-        let usable_end = total_sectors - 2;
-        let mut vbm_sectors = 1u64;
-        let mut total_blocks;
-        loop {
-            let al_bl_st = vbm_start + vbm_sectors;
-            if al_bl_st >= usable_end {
-                return Err(Error::InvalidArgument("hfs: volume too small".into()));
-            }
-            total_blocks = (usable_end - al_bl_st) / spab;
-            if total_blocks == 0 {
-                return Err(Error::InvalidArgument("hfs: volume too small".into()));
-            }
-            let need = total_blocks.div_ceil(4096); // 4096 bits per 512-B sector
-            if need <= vbm_sectors {
-                let total_blocks = u16::try_from(total_blocks).map_err(|_| {
-                    Error::InvalidArgument("hfs: too many allocation blocks".into())
-                })?;
-                return Ok(Geometry {
-                    vbm_start,
-                    al_bl_st,
-                    total_blocks,
-                });
-            }
-            vbm_sectors = need;
+        // One bitmap sector covers 4096 allocation blocks. Solve for the
+        // smallest bitmap that can describe all whole blocks left over.
+        // Iterating from a one-sector guess can waste the last block at
+        // exact multiples of 4096.
+        let available = total_sectors - 2 - vbm_start;
+        let vbm_sectors = available
+            .saturating_sub(spab - 1)
+            .div_ceil(4096 * spab + 1)
+            .max(1);
+        let blocks = (available - vbm_sectors) / spab;
+        if blocks == 0 {
+            return Err(Error::InvalidArgument("hfs: volume too small".into()));
         }
+        let total_blocks = u16::try_from(blocks)
+            .map_err(|_| Error::InvalidArgument("hfs: too many allocation blocks".into()))?;
+        Ok(Geometry {
+            vbm_start,
+            al_bl_st: vbm_start + vbm_sectors,
+            total_blocks,
+        })
     }
 }
 
-/// Smallest 512-multiple allocation-block size that keeps the block count below
-/// the 16-bit HFS limit.
-fn auto_block_size(total_sectors: u64) -> u32 {
-    let mut bs = 512u32;
-    while total_sectors / u64::from(bs / 512) > 60_000 {
-        bs += 512;
-    }
-    bs
+/// Smallest sector multiple with floor(sectors / multiple) <= 60,000.
+pub(super) fn auto_block_size(total_sectors: u64) -> u64 {
+    (total_sectors / 60_001 + 1) * 512
 }
 
 #[cfg(test)]

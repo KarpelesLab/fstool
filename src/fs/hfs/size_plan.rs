@@ -23,7 +23,7 @@
 //!
 //! [`total_size`]: HfsClassicSizePlan::total_size
 
-use super::writer::HfsFormatOpts;
+use super::writer::{HfsFormatOpts, auto_block_size};
 use crate::fs::FsSizePlan;
 
 /// B-tree node size (`writer::NODE`).
@@ -55,20 +55,11 @@ fn record_cost(name_len: u64, body: u64) -> u64 {
     round_up_even(key + body) + 2
 }
 
-/// Smallest 512-multiple block size keeping the volume's block count bounded —
-/// mirrors `writer::auto_block_size`.
-fn auto_block_size(total_sectors: u64) -> u64 {
-    let mut bs = 512u64;
-    while total_sectors / (bs / 512) > 60_000 {
-        bs += 512;
-    }
-    bs
-}
-
 /// Exact-ish (safe upper bound) classic-HFS size accumulator.
 pub struct HfsClassicSizePlan {
     /// Σ over catalog records of `record_len + 2` (the leaf payload).
     catalog_bytes: u64,
+    block_size: Option<u64>,
     /// File / symlink-target fork lengths (each rounds up to whole blocks at the
     /// resolved block size).
     file_lens: Vec<u64>,
@@ -76,14 +67,20 @@ pub struct HfsClassicSizePlan {
 
 impl HfsClassicSizePlan {
     #[must_use]
-    pub fn new(_opts: &HfsFormatOpts) -> Self {
+    pub fn new(opts: &HfsFormatOpts) -> Self {
         let mut p = Self {
             catalog_bytes: 0,
+            // Invalid sizes are diagnosed by the formatter. Never feed
+            // a zero or fractional sector into the sizing arithmetic.
+            block_size: opts
+                .block_size
+                .filter(|b| *b != 0 && b.is_multiple_of(512))
+                .map(u64::from),
             file_lens: Vec::new(),
         };
         // The root directory: its dir record + thread record (the writer seeds
         // these at format time).
-        p.add_dir_records(0);
+        p.add_dir_records(Self::key_name_len(&opts.volume_name));
         p
     }
 
@@ -131,7 +128,10 @@ impl HfsClassicSizePlan {
 
     /// Data (allocation) blocks the file/symlink forks need at block size `bs`.
     fn data_blocks(&self, bs: u64) -> u64 {
-        self.file_lens.iter().map(|&l| l.div_ceil(bs)).sum()
+        self.file_lens
+            .iter()
+            .map(|&l| l.div_ceil(bs))
+            .fold(0, u64::saturating_add)
     }
 
     /// Total content allocation blocks at block size `bs` (catalog + the empty
@@ -140,7 +140,7 @@ impl HfsClassicSizePlan {
         let (nodes, _) = super::writer::tree_layout(self.catalog_nodes(), bs);
         let cat_blocks = (nodes * NODE) / bs;
         let ext_blocks = NODE.div_ceil(bs); // empty extents tree = 1 header node
-        cat_blocks + ext_blocks + self.data_blocks(bs)
+        (cat_blocks + ext_blocks).saturating_add(self.data_blocks(bs))
     }
 
     /// Total sectors for a tight volume at block size `bs`.
@@ -149,7 +149,9 @@ impl HfsClassicSizePlan {
         let blocks = self.content_blocks(bs);
         let vbm = blocks.div_ceil(BITS_PER_VBM_SECTOR);
         // boot(2) + MDB(1) + VBM + blocks·spab + alt-MDB + spare(2).
-        5 + vbm + blocks * spab
+        (5 + vbm)
+            .saturating_add(blocks.saturating_mul(spab))
+            .max(16)
     }
 }
 
@@ -181,6 +183,9 @@ impl FsSizePlan for HfsClassicSizePlan {
     fn total_size(&self) -> u64 {
         // Resolve the block size: it scales with the volume's sector count, so a
         // short fixed point settles it (and the bitmap size with it).
+        if let Some(bs) = self.block_size {
+            return self.sectors_at(bs).saturating_mul(512);
+        }
         let mut bs = 512u64;
         for _ in 0..8 {
             let sectors = self.sectors_at(bs);
@@ -190,7 +195,7 @@ impl FsSizePlan for HfsClassicSizePlan {
             }
             bs = next;
         }
-        self.sectors_at(bs) * 512
+        self.sectors_at(bs).saturating_mul(512)
     }
 }
 
@@ -212,6 +217,47 @@ mod tests {
         // header — a few KiB.
         let kib = p.total_size() / 1024;
         assert!(kib < 64, "empty HFS should be a few KiB, got {kib} KiB");
+    }
+
+    #[test]
+    fn planned_volumes_can_be_formatted_with_the_requested_blocks() {
+        use super::super::writer::HfsWriter;
+        use crate::block::MemoryBackend;
+
+        for (size, files) in [(None, 0), (Some(1536), 17), (Some(32768), 129)] {
+            let mut options = opts();
+            options.block_size = size;
+            options.volume_name = "abcdefghijklmnopqrstuvwxyzz".into();
+            let mut plan = HfsClassicSizePlan::new(&options);
+            for i in 0..files {
+                plan.add_file(&format!("/f{i}"), 1);
+            }
+            let mut dev = MemoryBackend::new(plan.total_size());
+            let mut writer = HfsWriter::format(&mut dev, &options).unwrap();
+            for i in 0..files {
+                writer
+                    .insert_file(&mut dev, &format!("/f{i}"), &mut &[1][..], 1, 0)
+                    .unwrap();
+            }
+            writer.flush(&mut dev).unwrap();
+        }
+    }
+
+    #[test]
+    fn exact_bitmap_capacity_and_block_size_thresholds() {
+        use super::super::writer::HfsWriter;
+        use crate::block::MemoryBackend;
+        for blocks in [4095, 4096, 4097, 8192, 16384, 60000] {
+            let sectors = 5 + (blocks as u64).div_ceil(4096) + blocks as u64;
+            let mut dev = MemoryBackend::new(sectors * 512);
+            let mut options = opts();
+            options.block_size = Some(512);
+            let writer = HfsWriter::format(&mut dev, &options).unwrap();
+            assert_eq!(writer.total_blocks, blocks);
+        }
+        for (sectors, bs) in [(60000, 512), (60001, 1024), (120001, 1024), (120002, 1536)] {
+            assert_eq!(auto_block_size(sectors), bs);
+        }
     }
 
     #[test]
