@@ -1698,6 +1698,12 @@ fn run(cli: Cli, status: &mut ExitCode) -> fstool::Result<()> {
         } => {
             use fstool::block::imageops::ImageKind;
             let target = to.unwrap_or_else(|| ImageKind::from_extension(&dst));
+            #[cfg(not(feature = "dmg-write"))]
+            if target == ImageKind::Udif {
+                return Err(fstool::Error::Unsupported(
+                    "convert: writing UDIF needs the `dmg-write` feature, use --to raw for bare sectors".into()
+                ));
+            }
             #[cfg(feature = "qcow2")]
             let direct_compression = compress
                 .as_deref()
@@ -1771,7 +1777,7 @@ fn run(cli: Cli, status: &mut ExitCode) -> fstool::Result<()> {
                     || dmg_level.is_some()
                     || dmg_checksum.is_some()
                     || dmg_layout.is_some()
-                    || to.map_or_else(|| is_dmg_path(&dst), |kind| kind == ImageKind::Udif);
+                    || target == ImageKind::Udif;
                 #[cfg(not(feature = "dmg-write"))]
                 let to_dmg = false;
                 #[cfg(feature = "qcow2")]
@@ -2602,12 +2608,6 @@ fn convert_cmd(
         dst_size
     );
     Ok(())
-}
-
-/// `.dmg` (any case) — the extension `convert` maps to a UDIF destination.
-#[cfg(feature = "dmg-write")]
-fn is_dmg_path(p: &std::path::Path) -> bool {
-    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dmg"))
 }
 
 /// Stream an ext destination without a sizing pass. All source types

@@ -398,8 +398,9 @@ signature, resources a target can't hold) are explicit options.
 
 Use `convert --to` for standalone conversions when the filename does
 not indicate the destination format. The available
-formats depend on the compiled features. The library equivalent is
-`ConvertOptions::target`. Both interfaces check the logical capacity
+formats depend on the compiled features. A build without `dmg-write`
+refuses a `.dmg` destination unless you explicitly select another format.
+The library equivalent is `ConvertOptions::target`. Both interfaces check the logical capacity
 against `--max-size` or `ConvertOptions::max_size` before writing.
 Set `--size` or `ConvertOptions::size` to grow the destination with zeros
 in the same pass. The requested size must satisfy the output format's

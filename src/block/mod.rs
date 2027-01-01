@@ -162,7 +162,11 @@ mod host {
     /// A regular file may have an arbitrary suffix after an explicit
     /// conversion. Refuse unsupported containers by content, and reserve
     /// the bundle suffix for directories only.
-    #[cfg(any(not(feature = "sparse-image"), not(feature = "qcow2")))]
+    #[cfg(any(
+        not(feature = "sparse-image"),
+        not(feature = "qcow2"),
+        not(feature = "dmg")
+    ))]
     fn reject_unavailable_container(path: &Path) -> crate::Result<()> {
         use std::io::Read;
         let metadata = path.metadata()?;
@@ -173,22 +177,32 @@ mod host {
             ));
         }
         if metadata.is_file() && metadata.len() >= 4 {
-            let mut magic = [0; 4];
-            std::fs::File::open(path)?.read_exact(&mut magic)?;
-            match &magic {
-                #[cfg(not(feature = "sparse-image"))]
-                b"sprs" => {
+            let mut head = [0; 8];
+            let mut file = std::fs::File::open(path)?;
+            file.read_exact(&mut head[..metadata.len().min(8) as usize])?;
+            #[cfg(not(feature = "sparse-image"))]
+            if head.starts_with(b"sprs") {
+                return Err(crate::Error::Unsupported(
+                    "Apple sparse images need the `sparse-image` feature".into(),
+                ));
+            }
+            #[cfg(not(feature = "qcow2"))]
+            if head.starts_with(b"QFI\xfb") {
+                return Err(crate::Error::Unsupported(
+                    "qcow2 images need the `qcow2` feature".into(),
+                ));
+            }
+            #[cfg(not(feature = "dmg"))]
+            {
+                let mut trailer = [0; 4];
+                if metadata.len() >= 512 {
+                    super::file::pread_exact(&file, &mut trailer, metadata.len() - 512)?;
+                }
+                if &trailer == b"koly" || &head == b"encrcdsa" {
                     return Err(crate::Error::Unsupported(
-                        "Apple sparse images need the `sparse-image` feature".into(),
+                        "Apple disk images need the `dmg` feature".into(),
                     ));
                 }
-                #[cfg(not(feature = "qcow2"))]
-                b"QFI\xfb" => {
-                    return Err(crate::Error::Unsupported(
-                        "qcow2 images need the `qcow2` feature".into(),
-                    ));
-                }
-                _ => {}
             }
         }
         Ok(())
@@ -226,7 +240,11 @@ mod host {
         if let Some(image) = super::sparse::open_auto(path, read_only)? {
             return Ok(image);
         }
-        #[cfg(any(not(feature = "sparse-image"), not(feature = "qcow2")))]
+        #[cfg(any(
+            not(feature = "sparse-image"),
+            not(feature = "qcow2"),
+            not(feature = "dmg")
+        ))]
         reject_unavailable_container(path)?;
         if let Some(set) = SplitBackend::open_volume_set(path, read_only)? {
             return Ok(OpenedImage::plain("split", set));

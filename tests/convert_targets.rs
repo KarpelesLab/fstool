@@ -104,7 +104,11 @@ fn streaming_tar_rejects_image_capacity_limit() {
     assert!(!dir.join("out.tar").exists());
 }
 
-#[cfg(any(not(feature = "sparse-image"), not(feature = "qcow2")))]
+#[cfg(any(
+    not(feature = "sparse-image"),
+    not(feature = "qcow2"),
+    not(feature = "dmg")
+))]
 #[test]
 fn unavailable_containers_are_never_copied_as_raw_sectors() {
     let dir = tempfile::tempdir().unwrap();
@@ -118,6 +122,31 @@ fn unavailable_containers_are_never_copied_as_raw_sectors() {
     check(b"sprs");
     #[cfg(not(feature = "qcow2"))]
     check(b"QFI\xfb");
+    #[cfg(not(feature = "dmg"))]
+    {
+        check(b"encrcdsa");
+        let mut bytes = [0; 1024];
+        bytes[512..516].copy_from_slice(b"koly");
+        check(&bytes);
+    }
+}
+
+#[cfg(not(feature = "dmg-write"))]
+#[test]
+fn unavailable_udif_writer_never_falls_back_to_raw() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path();
+    std::fs::write(dir.join("source.raw"), [37; 512]).unwrap();
+    std::fs::write(dir.join("image.DMG"), b"original").unwrap();
+    let message = run(dir, &["convert", "source.raw", "image.DMG"], false);
+    assert!(message.contains("dmg-write"), "{message}");
+    assert_eq!(std::fs::read(dir.join("image.DMG")).unwrap(), b"original");
+    run(
+        dir,
+        &["convert", "source.raw", "image.DMG", "--to", "raw"],
+        true,
+    );
+    assert_eq!(std::fs::read(dir.join("image.DMG")).unwrap(), [37; 512]);
 }
 
 #[test]
