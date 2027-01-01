@@ -336,6 +336,11 @@ fn format_blank(fs_type: &str, dev: &mut MemoryBackend, options: &str) -> Result
             // `block_size` has to be settled before the rest of the layout,
             // so it comes off the bag first (as the CLI's `create` does).
             let block_size = bag.take_u32("block_size")?.unwrap_or(4096);
+            if !block_size.is_power_of_two() || !(1024..=65536).contains(&block_size) {
+                return Err(Error::InvalidArgument(format!(
+                    "ext: invalid block size {block_size}"
+                )));
+            }
             let mut opts = FormatOpts {
                 kind,
                 block_size,
@@ -833,18 +838,24 @@ impl Workspace {
     fn free_span(&self) -> (u64, u64) {
         let total_lba = self.disk.len() as u64 / SECTOR;
         let label = self.table.as_ref().map(|(l, _)| l.as_str()).unwrap_or("");
-        let last_usable = if label == "gpt" {
-            total_lba.saturating_sub(GPT_TAIL_LBA)
-        } else {
-            total_lba.saturating_sub(1)
+        let (first, last_usable) = match label {
+            "gpt" => crate::part::gpt::usable_range(&self.disk)
+                .map(|(first, last)| (first, last.min(total_lba.saturating_sub(1))))
+                .unwrap_or((ALIGN_LBA, 0)),
+            "mbr" => (1, total_lba.saturating_sub(1)),
+            _ => return (ALIGN_LBA, 0),
         };
         let cursor = self
             .partitions()
             .iter()
-            .map(|p| p.start_lba + p.size_lba)
+            .map(|p| p.start_lba.saturating_add(p.size_lba))
             .max()
-            .unwrap_or(ALIGN_LBA);
-        (cursor.div_ceil(ALIGN_LBA) * ALIGN_LBA, last_usable)
+            .unwrap_or(ALIGN_LBA)
+            .max(first);
+        (
+            cursor.div_ceil(ALIGN_LBA).saturating_mul(ALIGN_LBA),
+            last_usable,
+        )
     }
 
     /// Append a partition and, when `fs_type` is non-empty, format it.
@@ -862,11 +873,16 @@ impl Workspace {
         fs_options: &str,
     ) -> Result<usize> {
         self.sync_open()?;
-        let Some((label, _)) = self.table.clone() else {
+        let Some((label, _)) = self.table.as_ref() else {
             return Err(Error::InvalidArgument(
                 "this workspace is a bare filesystem, not a partitioned disk".into(),
             ));
         };
+        if !matches!(label.as_str(), "gpt" | "mbr") {
+            return Err(Error::Unsupported(format!(
+                "cannot append to {label} partition tables"
+            )));
+        }
         if label == "mbr" && self.partitions().len() >= 4 {
             return Err(Error::InvalidArgument(
                 "MBR holds at most 4 partitions — use a GPT disk".into(),
@@ -896,36 +912,79 @@ impl Workspace {
             )));
         }
         let pkind = crate::spec::parse_partition_kind(kind)?;
+        if matches!(pkind, PartitionKind::Empty) {
+            return Err(Error::InvalidArgument(
+                "a partition must have a nonempty type".into(),
+            ));
+        }
         let mut part = Partition::new(start, size_lba, pkind);
         part.name = name.filter(|n| !n.is_empty()).map(|n| n.to_string());
 
-        // Stage the partition, write the table, then format into it. If
-        // formatting fails the partition is rolled back so the workspace
-        // never holds a half-made entry.
+        // Finish the format on a scratch device first. A failed writer
+        // must leave both table copies and the current selection intact.
+        let index = self.partitions().len() + 1;
+        let formatted = if fs_type.trim().is_empty() {
+            None
+        } else {
+            Some(Self::blank_partition(
+                index,
+                start * SECTOR,
+                size_lba * SECTOR,
+                fs_type,
+                fs_options,
+            )?)
+        };
+        if label == "gpt" {
+            crate::part::gpt::append_partition(&mut self.disk, &mut part)?;
+        } else {
+            // Write only the new slot. Re-encoding the sector would
+            // discard boot code, the disk signature and original CHS.
+            use crate::part::mbr::{MBR_SECTOR, PART_ENTRY_OFFSET, PART_ENTRY_SIZE};
+            let mut slot = MemoryBackend::new(MBR_SECTOR as u64);
+            Mbr::new(vec![part.clone()])?.write(&mut slot)?;
+            let off = PART_ENTRY_OFFSET + (index - 1) * PART_ENTRY_SIZE;
+            self.disk[off..off + PART_ENTRY_SIZE].copy_from_slice(
+                &slot.as_slice()[PART_ENTRY_OFFSET..PART_ENTRY_OFFSET + PART_ENTRY_SIZE],
+            );
+        }
         self.table.as_mut().expect("checked above").1.push(part);
         self.part_fs.push(None);
-        let index = self.partitions().len();
-        if let Err(e) = self.write_table() {
-            self.rollback_partition();
-            return Err(e);
-        }
-        if !fs_type.trim().is_empty()
-            && let Err(e) = self.format_partition(index, fs_type, fs_options)
-        {
-            self.rollback_partition();
-            // Rewriting the table can only fail for reasons that would
-            // already have failed above; surface the format error.
-            let _ = self.write_table();
-            return Err(e);
+        if let Some(open) = formatted {
+            self.install_partition(index, open);
         }
         Ok(index)
     }
 
-    fn rollback_partition(&mut self) {
-        if let Some((_, parts)) = self.table.as_mut() {
-            parts.pop();
+    fn blank_partition(
+        index: usize,
+        start: u64,
+        len: u64,
+        fs_type: &str,
+        fs_options: &str,
+    ) -> Result<OpenFs> {
+        let mut dev = MemoryBackend::new(len);
+        let mut fs = format_blank(fs_type, &mut dev, fs_options)?;
+        fs.flush(&mut dev)?;
+        if dev.total_size() != len {
+            return Err(Error::InvalidArgument(
+                "formatted filesystem does not fit in partition".into(),
+            ));
         }
-        self.part_fs.pop();
+        Ok(OpenFs {
+            partition: Some(index),
+            start,
+            len,
+            dev,
+            fs,
+            state: SyncState::Clean,
+        })
+    }
+
+    fn install_partition(&mut self, index: usize, open: OpenFs) {
+        let start = open.start as usize;
+        self.disk[start..start + open.len as usize].copy_from_slice(open.dev.as_slice());
+        self.part_fs[index - 1] = Some(open.fs.kind_string().to_string());
+        self.open = Some(open);
     }
 
     /// Format partition `index` (1-based) with a blank `fs_type` and leave
@@ -938,19 +997,9 @@ impl Workspace {
     ) -> Result<()> {
         self.sync_open()?;
         let (start, len) = self.partition_range(index)?;
-        let mut dev = MemoryBackend::new(len);
-        let fs = format_blank(fs_type, &mut dev, fs_options)?;
-        let kind = fs.kind_string().to_string();
-        self.open = Some(OpenFs {
-            state: SyncState::Edited,
-            partition: Some(index),
-            start,
-            len,
-            dev,
-            fs,
-        });
-        self.part_fs[index - 1] = Some(kind);
-        self.sync_open()
+        let open = Self::blank_partition(index, start, len, fs_type, fs_options)?;
+        self.install_partition(index, open);
+        Ok(())
     }
 
     /// Byte range of partition `index` (1-based) within the disk.
@@ -959,8 +1008,8 @@ impl Workspace {
         let p = parts
             .get(index.wrapping_sub(1))
             .ok_or_else(|| Error::InvalidArgument(format!("no partition {index}")))?;
-        let start = p.start_lba * SECTOR;
-        let len = p.size_lba * SECTOR;
+        let start = p.start_lba.saturating_mul(SECTOR);
+        let len = p.size_lba.saturating_mul(SECTOR);
         let end = start.saturating_add(len);
         if end > self.disk.len() as u64 {
             return Err(Error::InvalidImage(format!(
@@ -970,7 +1019,7 @@ impl Workspace {
         Ok((start, len))
     }
 
-    /// Write (or rewrite) the partition table into `disk`.
+    /// Initialize a blank table. Later appends preserve the existing sectors.
     fn write_table(&mut self) -> Result<()> {
         let Some((label, parts)) = self.table.clone() else {
             return Ok(());
@@ -1544,5 +1593,67 @@ mod tests {
         let bytes = ws.export().unwrap();
         assert!(ws.open.as_ref().unwrap().state == SyncState::Clean);
         assert!(bytes == ws.export().unwrap());
+    }
+
+    #[test]
+    fn append_preserves_boot_records_guids_and_existing_entries() {
+        for label in ["mbr", "gpt"] {
+            let mut ws = Workspace::new_disk(16 << 20, label).unwrap();
+            ws.add_partition(Some(2 << 20), "linux", Some("first"), "", "")
+                .unwrap();
+            let mut bytes = ws.export().unwrap();
+            bytes[..446].fill(0x75);
+            if label == "mbr" {
+                bytes[447..450].copy_from_slice(&[1, 2, 3]);
+            }
+            let mut ws = Workspace::from_bytes(bytes.clone()).unwrap();
+            assert!(
+                ws.add_partition(Some(2 << 20), "linux", None, "invalid", "")
+                    .is_err()
+            );
+            assert!(ws.export().unwrap() == bytes);
+            ws.add_partition(Some(2 << 20), "linux", Some("second"), "", "")
+                .unwrap();
+            let after = ws.export().unwrap();
+            if label == "mbr" {
+                assert_eq!(&bytes[..462], &after[..462]);
+                assert_eq!(&bytes[478..512], &after[478..512]);
+            } else {
+                assert_eq!(&bytes[..512], &after[..512]);
+                assert_eq!(&bytes[568..584], &after[568..584]);
+                assert_eq!(&bytes[1024..1152], &after[1024..1152]);
+                let backup = after.len() - 33 * 512;
+                assert_eq!(&after[1024..1024 + 16384], &after[backup..backup + 16384]);
+                assert_eq!(
+                    &after[568..584],
+                    &after[after.len() - 456..after.len() - 440]
+                );
+                let gpt = Gpt::read(&mut MemoryBackend::from_bytes(after.clone())).unwrap();
+                assert_eq!(gpt.partitions.len(), 2);
+                assert_eq!(gpt.partitions[1].uuid, ws.partitions()[1].uuid);
+                assert!(gpt.partitions[1].uuid.is_some());
+            }
+            assert_eq!(Workspace::from_bytes(after).unwrap().partitions().len(), 2);
+        }
+    }
+
+    #[test]
+    fn failed_append_keeps_an_existing_selection_and_both_headers() {
+        let mut ws = Workspace::new_disk(24 << 20, "gpt").unwrap();
+        ws.add_partition(Some(8 << 20), "linux", Some("first"), "", "")
+            .unwrap();
+        let before = ws.export().unwrap();
+        assert!(
+            ws.add_partition(None, "linux", None, "invalid", "")
+                .is_err()
+        );
+        assert!(before == ws.export().unwrap());
+        let mut damaged = before;
+        let pos = damaged.len() - 512 + 16;
+        damaged[pos] ^= 1;
+        let mut ws = Workspace::from_bytes(damaged.clone()).unwrap();
+        assert!(ws.add_partition(None, "linux", None, "", "").is_err());
+        assert!(damaged == ws.export().unwrap());
+        assert_eq!(ws.partitions().len(), 1);
     }
 }

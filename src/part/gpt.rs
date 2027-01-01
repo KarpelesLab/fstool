@@ -421,6 +421,112 @@ fn parse_header(buf: &[u8; 512]) -> Result<Header> {
     })
 }
 
+/// The range the existing primary header makes available to a workspace.
+#[cfg(feature = "std")]
+pub(crate) fn usable_range(image: &[u8]) -> Option<(u64, u64)> {
+    let hdr = parse_header(image.get(512..1024)?.try_into().ok()?).ok()?;
+    Some((hdr.first_usable_lba, hdr.last_usable_lba))
+}
+
+/// Append one partition to a workspace's existing GPT in place. Preserve
+/// the protective MBR, GUIDs, slot numbers, extended entry fields, padding
+/// and header extensions. Check both copies before changing either.
+#[cfg(feature = "std")]
+pub(crate) fn append_partition(image: &mut [u8], part: &mut Partition) -> Result<()> {
+    let invalid = || {
+        crate::Error::InvalidImage(
+            "GPT primary and backup must be consistent before appending a partition".into(),
+        )
+    };
+    let sectors = image.len() / 512;
+    if sectors < 4 {
+        return Err(invalid());
+    }
+    let last = sectors - 1;
+    let header = |i: usize| parse_header(image[i * 512..(i + 1) * 512].try_into().unwrap());
+    let h = header(1)?;
+    let b = header(last)?;
+    if h.my_lba != 1
+        || b.my_lba != last as u64
+        || h.alternate_lba != b.my_lba
+        || b.alternate_lba != 1
+        || h.disk_guid != b.disk_guid
+        || h.entries_crc != b.entries_crc
+        || h.entry_size != b.entry_size
+        || h.num_entries != b.num_entries
+        || h.first_usable_lba != b.first_usable_lba
+        || h.last_usable_lba != b.last_usable_lba
+        || h.entry_size < ENTRY_SIZE
+        || !h.entry_size.is_power_of_two()
+        || h.num_entries == 0
+    {
+        return Err(invalid());
+    }
+    let stride = h.entry_size as usize;
+    let len = stride
+        .checked_mul(h.num_entries as usize)
+        .ok_or_else(invalid)?;
+    let n = len.div_ceil(512) as u64;
+    if h.entries_start_lba < 2
+        || h.entries_start_lba.saturating_add(n) > h.first_usable_lba
+        || h.first_usable_lba > h.last_usable_lba
+        || b.entries_start_lba <= h.last_usable_lba
+        || b.entries_start_lba.saturating_add(n) > last as u64
+    {
+        return Err(invalid());
+    }
+    if part.start_lba < h.first_usable_lba || part.end_lba() > h.last_usable_lba {
+        return Err(crate::Error::InvalidArgument(
+            "partition outside GPT usable range".into(),
+        ));
+    }
+    let primary = h.entries_start_lba as usize * 512;
+    let backup = b.entries_start_lba as usize * 512;
+    let entries = &image[primary..primary + len];
+    if entries != &image[backup..backup + len] || crate::crc::crc32(entries) != h.entries_crc {
+        return Err(invalid());
+    }
+    // Keep holes intact. Consumers may refer to existing slots by
+    // number as well as by GUID.
+    let slot = entries
+        .chunks_exact(stride)
+        .rposition(|e| e[..16] != [0; 16])
+        .map_or(0, |i| i + 1);
+    if slot >= h.num_entries as usize {
+        return Err(crate::Error::InvalidArgument(
+            "no trailing GPT entry available".into(),
+        ));
+    }
+    let mut parts = Vec::new();
+    for entry in entries.chunks_exact(stride).take(slot) {
+        if entry[..16] != [0; 16] {
+            parts.push(decode_entry(&entry[..128]).ok_or_else(invalid)?);
+        }
+    }
+    parts.push(part.clone());
+    let mut table = Gpt::build_with_guids(parts, h.disk_guid, crate::guid::new_v4)?;
+    *part = table.partitions.pop().unwrap();
+
+    // From here on the updates are infallible.
+    let mut encoded = [0; 128];
+    encode_entry(part, &mut encoded);
+    for base in [primary, backup] {
+        let off = base + slot * stride;
+        image[off..off + stride].fill(0);
+        image[off..off + 128].copy_from_slice(&encoded);
+    }
+    let crc = crate::crc::crc32(&image[primary..primary + len]);
+    for pos in [512, last * 512] {
+        let sector = &mut image[pos..pos + 512];
+        let size = u32::from_le_bytes(sector[12..16].try_into().unwrap()) as usize;
+        sector[88..92].copy_from_slice(&crc.to_le_bytes());
+        sector[16..20].fill(0);
+        let checksum = crate::crc::crc32(&sector[..size]);
+        sector[16..20].copy_from_slice(&checksum.to_le_bytes());
+    }
+    Ok(())
+}
+
 fn encode_entry(p: &Partition, out: &mut [u8]) {
     debug_assert_eq!(out.len(), 128);
     if p.kind == PartitionKind::Empty {
