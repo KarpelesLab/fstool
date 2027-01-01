@@ -3,11 +3,12 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Browser UI for fstool — inspect & convert disk images entirely client-side.",
+  "description": "Create, inspect and repack archives and disk images in the browser.",
   "scripts": {
     "dev": "vite",
     "test": "node --test",
     "test:wasm": "node --experimental-wasm-modules scripts/check-wasm.mjs",
+    "test:browser": "node scripts/check-browser.mjs",
     "build": "vite build",
     "preview": "vite preview"
   },
@@ -16,6 +17,7 @@
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^5.2.1",
+    "playwright-core": "^1.65.2",
     "vite": "^6.0.7",
     "vite-plugin-top-level-await": "^1.4.4",
     "vite-plugin-wasm": "^3.4.0"

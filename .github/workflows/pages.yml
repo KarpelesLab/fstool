@@ -78,6 +78,7 @@ jobs:
           npm test
           npm run test:wasm
           npm run build
+          CHROME_PATH="$(command -v google-chrome)" npm run test:browser
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
