@@ -28,7 +28,8 @@ ownership, timestamps, hard-link identity, resource forks and xattrs are
 outside this byte-copy operation.
 
 `diff` compares names, kinds, regular file contents and symbolic link
-targets. It reads file data in chunks, including when sizes and timestamps
+targets. It compares the target spelling, including repeated separators and
+raw Unix bytes where supported. It reads file data in chunks, even when sizes and timestamps
 match. Differences are successful results. An empty JSON array means the
 trees matched. All paths use volume-relative names.
 
@@ -49,7 +50,10 @@ into a backing image used by other disks.
 
 The destination must be an existing, writable, regular image file.
 Allow space for a second copy of the whole image, even for a single
-partition. Settle external journals first. fstool locks the destination,
+partition. On sparse host filesystems the staged copy can take much less
+space. It skips holes reported by the host and leaves zero-filled regions
+unallocated. Staging progress counts logical bytes, including skipped regions.
+Settle external journals first. fstool locks the destination,
 copies it to a sibling, applies changes to the copy and reopens it. Before
 renaming the copy over the destination, fstool checks that source files
 match, destination-only paths and types survive, and no external journal

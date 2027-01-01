@@ -40,6 +40,7 @@ pub use checksum::{
     ChecksumAlgorithm, ChecksumHasher, ChecksumOptions, ChecksumScope, ImageChecksum,
     image_checksum, image_checksum_with_progress,
 };
+pub(crate) use convert::write_nonzero;
 pub use convert::{
     ConvertOptions, ConvertReport, ImageKind, ResourcePolicy, check_conversion_paths,
     convert_image, convert_image_with_progress, copy_device,

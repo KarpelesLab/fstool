@@ -303,3 +303,68 @@ fn json_cli() -> Result<()> {
     assert_eq!(changes, cmd(&["sync", "a.img", "b.img", "--json"]));
     Ok(())
 }
+
+#[cfg(all(unix, feature = "ext"))]
+#[test]
+fn compare_exact_symlink_targets() -> Result<()> {
+    use fstool::fs::{Filesystem, ext::Ext};
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir()?;
+    let make = |name: &str, raw: &[u8], text: &str| -> Result<Target> {
+        let dst = Target::parse(dir.path().join(name).to_str().unwrap());
+        Image::builder().ext4().create(&dst.path)?.close()?;
+        fstool::inspect::with_target_device(&dst, |dev| {
+            let mut ext = Ext::open(dev)?;
+            for (name, bytes) in [("/raw", raw), ("/text", text.as_bytes())] {
+                let target = Path::new(std::ffi::OsStr::from_bytes(bytes));
+                ext.create_symlink(dev, Path::new(name), target, Default::default())?;
+            }
+            ext.flush(dev)
+        })?;
+        Ok(dst)
+    };
+    let a = make("a.img", b"\x80", "a/./b")?;
+    let b = make("b.img", b"\x81", "a/b")?;
+    let changes = tree::diff(&a, &b, &mut |_| true)?;
+    assert_eq!(changes.len(), 2);
+    assert!(changes.iter().all(|c| c.difference == Difference::Content));
+    assert!(tree::sync(&a, &b, &mut |_| true).is_err());
+    Ok(())
+}
+
+#[test]
+fn staging_keeps_sparse_space_and_unaligned_trailers() -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let dir = tempfile::tempdir()?;
+    let src = floppy(&dir.path().join("a.img"), &[("/file", b"new")])?;
+    let dst = floppy(&dir.path().join("b.img"), &[("/file", b"old")])?;
+    let mut disk = std::fs::OpenOptions::new().write(true).open(&dst.path)?;
+    disk.seek(SeekFrom::Start((40 << 20) + 3))?;
+    disk.write_all(b"trailer")?;
+    let before = disk.metadata()?;
+    drop(disk);
+    let mut positions = Vec::new();
+    tree::sync(&src, &dst, &mut |p| {
+        if p.operation == "stage" {
+            positions.push(p.bytes);
+        }
+        true
+    })?;
+    assert_eq!(positions.first(), Some(&0));
+    assert_eq!(positions.last(), Some(&before.len()));
+    assert!(positions.windows(2).all(|w| w[0] < w[1]));
+    let mut disk = std::fs::File::open(&dst.path)?;
+    assert_eq!(disk.metadata()?.len(), before.len());
+    disk.seek(SeekFrom::End(-7))?;
+    let mut trailer = [0; 7];
+    disk.read_exact(&mut trailer)?;
+    assert_eq!(&trailer, b"trailer");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.blocks() * 512 < before.len() / 2 {
+            assert!(disk.metadata()?.blocks() * 512 < before.len() / 2);
+        }
+    }
+    Ok(())
+}

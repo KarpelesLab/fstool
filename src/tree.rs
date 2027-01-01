@@ -165,25 +165,29 @@ impl View<'_> {
         other: &mut View<'_>,
         entry: &Entry,
         destination: &Entry,
+        scratch: &mut [u8],
         cb: &mut Observer<'_>,
     ) -> Result<bool> {
         let path = &entry.path;
         match entry.kind {
             EntryKind::Dir => Ok(true),
             EntryKind::Symlink => {
-                Ok(self.fs.read_symlink(self.dev, path)?
-                    == other.fs.read_symlink(other.dev, path)?)
+                // A Path comparison normalizes separators and ".". Converting
+                // to UTF-8 would also conflate distinct raw Unix targets.
+                let path = Path::new(path);
+                let left = self.fs.as_filesystem_mut().read_symlink(self.dev, path)?;
+                let right = other.fs.as_filesystem_mut().read_symlink(other.dev, path)?;
+                Ok(left.as_os_str() == right.as_os_str())
             }
             EntryKind::Regular => {
                 let mut left = self.fs.open_body_reader(self.dev, path)?;
                 let mut right = other.fs.open_body_reader(other.dev, path)?;
-                let mut a = vec![0; CHUNK];
-                let mut b = vec![0; CHUNK];
+                let (a, b) = scratch.split_at_mut(CHUNK);
                 let mut n = 0;
                 loop {
                     tick(cb, "compare", path, n)?;
-                    let count = read_chunk(&mut left, &mut a)?;
-                    let other_count = read_chunk(&mut right, &mut b)?;
+                    let count = read_chunk(&mut left, a)?;
+                    let other_count = read_chunk(&mut right, b)?;
                     if count < CHUNK {
                         entry.check_len(n + count as u64)?;
                     }
@@ -229,12 +233,15 @@ impl View<'_> {
             }
         }
         let mut result = Vec::new();
+        let mut scratch = vec![0; 2 * CHUNK];
         for (path, entry) in left {
             let destination = right.remove(&path);
             let difference = match &destination {
                 None => Difference::SourceOnly,
                 Some(other) if other.kind != entry.kind => Difference::Type,
-                Some(other) if self.contents_equal(dst, &entry, other, cb)? => continue,
+                Some(other) if self.contents_equal(dst, &entry, other, &mut scratch, cb)? => {
+                    continue;
+                }
                 _ => Difference::Content,
             };
             if for_sync
@@ -270,6 +277,7 @@ impl View<'_> {
         changes: &[Change],
         cb: &mut Observer<'_>,
     ) -> Result<()> {
+        let mut buf = vec![0; CHUNK];
         for change in changes {
             let Some(kind) = change.source else { continue };
             let path = &change.path;
@@ -324,7 +332,7 @@ impl View<'_> {
                 },
                 None,
             )?;
-            transfer(&mut *reader, &mut *file, "sync", path, cb)?;
+            transfer(&mut *reader, &mut *file, &mut buf, "sync", path, cb)?;
             file.sync()?;
             drop(file);
             dst.fs.flush(dst.dev)?;
@@ -336,15 +344,15 @@ impl View<'_> {
 fn transfer(
     input: &mut dyn Read,
     output: &mut dyn Write,
+    buf: &mut [u8],
     operation: &'static str,
     path: &str,
     cb: &mut Observer<'_>,
 ) -> Result<u64> {
-    let mut buf = vec![0; CHUNK];
     let mut total = 0;
     loop {
         tick(cb, operation, path, total)?;
-        let n = input.read(&mut buf)?;
+        let n = input.read(buf)?;
         if n == 0 {
             return Ok(total);
         }
@@ -370,6 +378,46 @@ pub fn diff(source: &Target, destination: &Target, cb: &mut Observer<'_>) -> Res
     })
 }
 
+// Copy the *container* bytes including unselected partitions and trailers.
+// write_regular holds the destination lock and supplies an empty sibling.
+// Positional I/O keeps SEEK_DATA / SEEK_HOLE independent of the read cursor.
+fn stage(path: &Path, tmp: &Path, cb: &mut Observer<'_>) -> Result<()> {
+    use crate::block::{file, imageops};
+    let original = fs::File::open(path)?;
+    let output = fs::File::options().write(true).open(tmp)?;
+    let size = original.metadata()?.len();
+    tick(cb, "stage", "/", 0)?;
+    output.set_len(size)?;
+    let mut buf = vec![0; imageops::COPY_CHUNK];
+    let mut off = 0;
+    while off < size {
+        let Some(range) = file::file_data_range(&original, off, size)? else {
+            tick(cb, "stage", "/", size)?;
+            break;
+        };
+        if off < range.start {
+            off = range.start;
+            tick(cb, "stage", "/", off)?;
+        }
+        while off < range.end {
+            let n = (range.end - off).min(buf.len() as u64) as usize;
+            let chunk = &mut buf[..n];
+            file::pread_exact(&original, chunk, off)?;
+            imageops::write_nonzero(chunk, |pos, bytes| {
+                Ok(file::pwrite_all(&output, bytes, off + pos as u64)?)
+            })?;
+            off += n as u64;
+            tick(cb, "stage", "/", off)?;
+        }
+    }
+    if original.metadata()?.len() != size {
+        return Err(Error::InvalidImage(
+            "destination changed while staging".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Copy missing and changed files to an existing, offline regular image.
 /// Stage the whole destination in the same directory and publish only after
 /// successful comparison, copying and sync. Destination-only paths remain.
@@ -388,20 +436,7 @@ pub fn sync(source: &Target, destination: &Target, cb: &mut Observer<'_>) -> Res
     }
     read_view(source, |src| {
         crate::block::imageops::write_regular(&destination.path, |tmp| {
-            let mut original = fs::File::open(&destination.path)?;
-            let size = original.metadata()?.len();
-            let copied = transfer(
-                &mut original,
-                &mut fs::File::options().write(true).open(tmp)?,
-                "stage",
-                "/",
-                cb,
-            )?;
-            if copied != size {
-                return Err(Error::InvalidImage(
-                    "destination changed while staging".into(),
-                ));
-            }
+            stage(&destination.path, tmp, cb)?;
             let staged = Target {
                 path: tmp.to_owned(),
                 ..destination.clone()
@@ -500,6 +535,7 @@ pub fn extract(
             }
         }
         fs::create_dir(destination)?;
+        let mut buf = vec![0; CHUNK];
         for (path, entry) in entries {
             tick(cb, "extract", &path, 0)?;
             let dst = destination.join(relative(&path));
@@ -508,7 +544,14 @@ pub fn extract(
             } else {
                 let mut reader = src.fs.open_body_reader(src.dev, &path)?;
                 let mut out = fs::File::create_new(dst)?;
-                entry.check_len(transfer(&mut *reader, &mut out, "extract", &path, cb)?)?;
+                entry.check_len(transfer(
+                    &mut *reader,
+                    &mut out,
+                    &mut buf,
+                    "extract",
+                    &path,
+                    cb,
+                )?)?;
                 out.sync_all()?;
             }
         }
