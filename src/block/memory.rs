@@ -26,6 +26,77 @@ use alloc::vec::Vec;
 use super::BlockDevice;
 use crate::Result;
 
+/// A read-only device that borrows its bytes without allocating a copy.
+/// Use [`MemoryBackend::from_bytes`] when you own the buffer and need
+/// to modify it.
+///
+/// ```
+/// use fstool::block::{BlockDevice, BorrowedBackend};
+/// let mut disk = BorrowedBackend::new(b"volume");
+/// let mut bytes = [0; 3];
+/// disk.read_at(1, &mut bytes)?;
+/// assert_eq!(&bytes, b"olu");
+/// # Ok::<(), fstool::Error>(())
+/// ```
+#[derive(Clone, Debug)]
+pub struct BorrowedBackend<'a>(io::Cursor<&'a [u8]>);
+
+impl<'a> BorrowedBackend<'a> {
+    /// Use a 512-byte logical sector size, as for [`MemoryBackend::from_bytes`].
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self(io::Cursor::new(bytes))
+    }
+}
+
+impl Read for BorrowedBackend<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.0.read(out)
+    }
+}
+
+impl Seek for BorrowedBackend<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.0.seek(pos)
+    }
+}
+
+impl Write for BorrowedBackend<'_> {
+    fn write(&mut self, _data: &[u8]) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "read-only buffer",
+        ))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl BlockDevice for BorrowedBackend<'_> {
+    fn block_size(&self) -> u32 {
+        512
+    }
+    fn total_size(&self) -> u64 {
+        self.0.get_ref().len() as u64
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let size = self.total_size();
+        let len = buf.len() as u64;
+        if offset > size || len > size - offset {
+            return Err(crate::Error::OutOfBounds { offset, len, size });
+        }
+        let start = offset as usize;
+        buf.copy_from_slice(&self.0.get_ref()[start..start + buf.len()]);
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// A [`BlockDevice`] backed by a `Vec<u8>`. Bytes default to zero.
 ///
 /// See the [module docs](self) for the fixed-capacity vs. growable
@@ -350,6 +421,22 @@ mod tests {
         dev.write_all(&[4, 5]).unwrap();
         assert_eq!(dev.total_size(), 5);
         assert_eq!(dev.as_slice(), &[1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn borrowed_reads_are_positional_and_writes_fail() {
+        let mut dev = BorrowedBackend::new(b"abcdef");
+        let mut bytes = [0; 3];
+        dev.seek(SeekFrom::Start(2)).unwrap();
+        dev.read_at(3, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"def");
+        dev.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"cde");
+        assert!(dev.read_at(u64::MAX, &mut bytes).is_err());
+        assert!(dev.read_at(5, &mut bytes).is_err());
+        assert!(dev.read_at(6, &mut []).is_ok());
+        assert!(dev.write_at(0, b"x").is_err());
+        assert!(dev.zero_range(2, 1).is_err());
     }
 
     #[test]

@@ -47,8 +47,11 @@ CLI over an in-memory block device.
 - Library surface: [`fstool::memconv`](src/memconv.rs) — a byte-in / byte-out
   API (`probe(&[u8])`, `MemImage::open(Vec<u8>)`, `.list()`, `.read_file()`,
   `.convert(target) -> Vec<u8>`) built on the first-class in-memory
-  [`MemoryBackend`](src/block/memory.rs). Use it from any host program to
-  inspect or transcode an image without ever touching the filesystem:
+  [`MemoryBackend`](src/block/memory.rs). For uncompressed input, `probe`
+  reads directly from the supplied slice through `BorrowedBackend`, and
+  `MemImage::open` takes ownership of the input buffer. Partition selection
+  inspects bounded views and keeps only the selected partition. An outer
+  compression layer still needs a buffer for the expanded data.
 
   ```rust
   let mut img = fstool::memconv::MemImage::open(std::fs::read("in.tar.gz")?)?;

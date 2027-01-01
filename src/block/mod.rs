@@ -89,7 +89,7 @@ pub use file::FileBackend;
 pub use locked_file::LockedFile;
 #[cfg(feature = "luks")]
 pub use luks::LuksBackend;
-pub use memory::MemoryBackend;
+pub use memory::{BorrowedBackend, MemoryBackend};
 #[cfg(feature = "qcow2")]
 pub use qcow2::Qcow2Backend;
 pub use sector::{SectorDevice, SectorIo};

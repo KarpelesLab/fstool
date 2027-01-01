@@ -18,13 +18,32 @@
 //!   the backing store is a [`MemoryBackend`].
 //! - [`supported_targets`] — the list of conversion targets the UI offers.
 
+use std::borrow::Cow;
 use std::io::Read;
 
-use crate::block::MemoryBackend;
+use crate::block::{BlockDevice, BorrowedBackend, MemoryBackend};
 use crate::compression;
 #[cfg(feature = "tar")]
 use crate::compression::Algo;
 use crate::fs::EntryKind;
+#[cfg(any(
+    feature = "exfat",
+    feature = "hfs-plus",
+    feature = "hfs",
+    feature = "ntfs",
+    feature = "f2fs",
+    feature = "xfs",
+    feature = "affs",
+    feature = "littlefs",
+    feature = "apfs",
+    feature = "cramfs",
+    feature = "squashfs",
+    feature = "iso9660",
+    feature = "udf",
+    feature = "grf",
+    feature = "archive"
+))]
+use crate::fs::{Filesystem, FilesystemFactory};
 use crate::inspect::{self, AnyFs};
 #[cfg(feature = "tar")]
 use crate::repack::TarStreamSink;
@@ -49,27 +68,6 @@ use crate::repack::TarStreamSink;
 ))]
 use crate::repack::{FsSink, walk_anyfs};
 use crate::{Error, Result};
-#[cfg(any(
-    feature = "exfat",
-    feature = "hfs-plus",
-    feature = "hfs",
-    feature = "ntfs",
-    feature = "f2fs",
-    feature = "xfs",
-    feature = "affs",
-    feature = "littlefs",
-    feature = "apfs",
-    feature = "cramfs",
-    feature = "squashfs",
-    feature = "iso9660",
-    feature = "udf",
-    feature = "grf",
-    feature = "archive"
-))]
-use crate::{
-    block::BlockDevice,
-    fs::{Filesystem, FilesystemFactory},
-};
 
 /// Block size used to seed the ext build plan when sizing a destination.
 #[cfg(any(
@@ -141,9 +139,9 @@ pub struct PartitionReport {
 /// compression, then either a partition table (listing each partition's
 /// filesystem) or the top-level filesystem/archive kind.
 pub fn probe(bytes: &[u8]) -> Result<ProbeReport> {
-    let (raw, compression) = maybe_decompress(bytes)?;
+    let (raw, compression) = maybe_decompress(Cow::Borrowed(bytes))?;
     let content_size = raw.len() as u64;
-    let mut dev = MemoryBackend::from_bytes(raw);
+    let mut dev = BorrowedBackend::new(&raw);
 
     if let Some(table) = inspect::detect_partition_table(&mut dev)? {
         let label = table.label().to_string();
@@ -198,10 +196,9 @@ pub fn probe(bytes: &[u8]) -> Result<ProbeReport> {
 /// Best-effort filesystem kind for the partition at `[start, start+size)`
 /// of `dev`. Returns `None` if the slice is out of range or carries no
 /// recognised filesystem.
-fn partition_fs_kind(dev: &mut MemoryBackend, start: u64, size: u64) -> Option<String> {
+fn partition_fs_kind(dev: &mut dyn BlockDevice, start: u64, size: u64) -> Option<String> {
     let end = start.checked_add(size)?;
-    let buf = dev.as_slice();
-    if end > buf.len() as u64 || size == 0 {
+    if end > dev.total_size() || size == 0 {
         return None;
     }
     // A slice view: copying a multi-GB partition just to sniff its
@@ -242,61 +239,57 @@ impl MemImage {
     /// given 1-indexed partition. `part` is ignored for a bare filesystem
     /// or archive.
     pub fn open_partition(bytes: Vec<u8>, part: Option<usize>) -> Result<Self> {
-        let (raw, _compression) = maybe_decompress(&bytes)?;
-        drop(bytes);
-        let mut probe_dev = MemoryBackend::from_bytes(raw);
-
-        if let Some(table) = inspect::detect_partition_table(&mut probe_dev)? {
-            // Collect candidate byte ranges, then pick one that opens.
-            let ranges: Vec<(usize, u64, u64)> = table
-                .partitions()
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    (
-                        i + 1,
-                        p.start_lba.saturating_mul(512),
-                        p.size_lba.saturating_mul(512),
-                    )
-                })
-                .collect();
-            let buf = probe_dev.into_bytes();
-
-            let candidates: Vec<(usize, u64, u64)> = match part {
-                Some(want) => ranges.into_iter().filter(|(i, ..)| *i == want).collect(),
-                None => ranges,
-            };
-            if candidates.is_empty() {
-                return Err(Error::InvalidArgument(format!(
-                    "partition {} not found",
-                    part.unwrap_or(0)
-                )));
+        let (raw, _) = maybe_decompress(Cow::Owned(bytes))?;
+        let mut dev = MemoryBackend::from_bytes(raw.into_owned());
+        if let Some(table) = inspect::detect_partition_table(&mut dev)? {
+            if let Some(n) = part
+                && (n == 0 || n > table.partitions().len())
+            {
+                return Err(Error::InvalidArgument(format!("partition {n} not found")));
             }
             let mut last_err = None;
-            for (_idx, start, size) in candidates {
-                let end = match start.checked_add(size) {
-                    Some(e) if e <= buf.len() as u64 && size > 0 => e,
-                    _ => continue,
-                };
-                let slice = buf[start as usize..end as usize].to_vec();
-                let mut dev = MemoryBackend::from_bytes(slice);
-                match AnyFs::open(&mut dev) {
-                    Ok(mut fs) => {
-                        // Not a candidate to skip past: the filesystem is
-                        // the right one, it just cannot be read here.
-                        inspect::require_settled_ext(&mut fs, &mut dev, false)?;
-                        let kind = fs.kind_string();
-                        return Ok(Self { dev, fs, kind });
-                    }
-                    Err(e) => last_err = Some(e),
+            for index in 0..table.partitions().len() {
+                if part.is_some_and(|n| n != index + 1) {
+                    continue;
                 }
+                // Inspect candidates through a bounded view. No partition
+                // bytes need to move until we know which one to keep.
+                let mut slice =
+                    match crate::part::slice_partition(table.as_table(), &mut dev, index) {
+                        Ok(slice) => slice,
+                        Err(e) => {
+                            last_err = Some(e);
+                            continue;
+                        }
+                    };
+                let mut fs = match AnyFs::open(&mut slice) {
+                    Ok(fs) => fs,
+                    Err(e) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                };
+                inspect::require_settled_ext(&mut fs, &mut slice, false)?;
+                let kind = fs.kind_string();
+                let start = slice.parent_offset() as usize;
+                let len = slice.total_size() as usize;
+                // The slice already checked these bounds against the Vec.
+                // Reuse its allocation and release unrelated partitions.
+                let mut raw = dev.into_bytes();
+                raw.copy_within(start..start + len, 0);
+                raw.truncate(len);
+                raw.shrink_to_fit();
+                return Ok(Self {
+                    dev: MemoryBackend::from_bytes(raw),
+                    fs,
+                    kind,
+                });
             }
             return Err(last_err.unwrap_or_else(|| {
                 Error::Unsupported("no partition carried a recognised filesystem".into())
             }));
         }
 
-        let mut dev = probe_dev;
         let mut fs = AnyFs::open(&mut dev)?;
         inspect::require_settled_ext(&mut fs, &mut dev, false)?;
         let kind = fs.kind_string();
@@ -947,18 +940,18 @@ pub fn supported_targets() -> Vec<TargetInfo> {
 
 /// Decompress a single outer compression layer if `bytes` is one. Returns
 /// the (possibly unchanged) content and the codec name that was stripped.
-fn maybe_decompress(bytes: &[u8]) -> Result<(Vec<u8>, Option<String>)> {
+fn maybe_decompress(bytes: Cow<'_, [u8]>) -> Result<(Cow<'_, [u8]>, Option<String>)> {
     let prefix_len = bytes.len().min(512);
     match compression::detect_magic(&bytes[..prefix_len]) {
         Some(algo) if algo.enabled() => {
             let mut out = Vec::new();
-            let mut r = compression::make_reader(algo, bytes)?;
+            let mut r = compression::make_reader(algo, bytes.as_ref())?;
             r.read_to_end(&mut out)?;
-            Ok((out, Some(algo.name().to_string())))
+            Ok((Cow::Owned(out), Some(algo.name().to_string())))
         }
         // Detected a codec that isn't compiled in, or nothing recognised —
         // treat the bytes as the content itself.
-        _ => Ok((bytes.to_vec(), None)),
+        _ => Ok((bytes, None)),
     }
 }
 
@@ -1131,11 +1124,17 @@ mod tests {
     #[cfg(feature = "ramfs")]
     fn probe_and_browse_tar() {
         let tar = tar_fixture();
+        assert!(matches!(
+            maybe_decompress(Cow::Borrowed(&tar)).unwrap().0,
+            Cow::Borrowed(_)
+        ));
+        let ptr = tar.as_ptr();
         let report = probe(&tar).unwrap();
         assert_eq!(report.filesystem.as_deref(), Some("tar"));
         assert!(report.partition_table.is_none());
 
         let mut img = MemImage::open(tar).unwrap();
+        assert_eq!(img.dev.as_slice().as_ptr(), ptr);
         assert_eq!(img.kind(), "tar");
         let root = img.list("/").unwrap();
         assert!(
