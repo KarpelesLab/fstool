@@ -121,8 +121,13 @@ pub fn write_image(
             let mut image = crate::block::Qcow2Backend::open_read_only(&source.path)?;
             let before = source.file.metadata()?.len();
             let cs = image.header().cluster_size() as u32;
-            let written = crate::block::qcow2::compress::write_compressed_image(
-                &mut image, tmp, cs, codec, level,
+            let written = crate::block::qcow2::compress::write_reserved(
+                &mut image,
+                tmp,
+                cs,
+                codec,
+                level,
+                |_| Ok(()),
             )?;
             return Ok(Some(CompressionReport { before, written }));
         }

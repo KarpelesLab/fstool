@@ -217,213 +217,236 @@ pub fn write_compressed_image(
     ctype: u8,
     level: u8,
 ) -> Result<u64> {
-    use super::header::{self, Header};
-    use super::l1l2::{COMPRESSED, COPIED};
-    use std::io::{Seek, SeekFrom, Write};
+    crate::block::imageops::write_regular(path, |tmp| {
+        write_reserved(src, tmp, cluster_size, ctype, level, |_| Ok(()))
+    })
+}
 
-    let cluster_bits = header::cluster_bits_for_size(cluster_size)?;
-    let cs = cluster_size as u64;
-    let virtual_size = src.total_size();
-    let l2_entries = cs / 8;
-    let epb = cs / 2; // refcount entries per block (16-bit)
-    let x = 62 - (cluster_bits - 8); // host-offset bit width in a compressed L2 entry
+/// One L2 page and its payloads. Compressed bytes go straight to the
+/// output. When a plain cluster would interrupt a packed run, defer up
+/// to 1 MiB of plain data to avoid wasting a cluster per transition.
+struct Packer<W> {
+    output: W,
+    cs: u64,
+    pos: u64,
+    refs: Vec<u16>,
+    l2: Vec<u8>,
+    deferred: Vec<(usize, Vec<u8>)>,
+}
 
-    // L1 sizing (whole clusters), matching Qcow2Backend::create.
-    let l2_coverage = l2_entries * cs;
-    let mut l1_size = virtual_size.div_ceil(l2_coverage);
-    let l1_per_cluster = cs / 8;
-    let l1_clusters = l1_size.div_ceil(l1_per_cluster).max(1);
-    l1_size = l1_clusters * l1_per_cluster;
-
-    // Pass 1: compress every non-zero cluster.
-    struct Comp {
-        vcluster: u64,
-        bytes: Vec<u8>,
-        /// Stored as an ordinary cluster-aligned data cluster rather than
-        /// a packed compressed payload.
-        plain: bool,
-    }
-    let mut comps: Vec<Comp> = Vec::new();
-    let mut cluster_buf = vec![0u8; cs as usize];
-    let total_vclusters = virtual_size.div_ceil(cs);
-    for vc in 0..total_vclusters {
-        let off = vc * cs;
-        let n = (cs.min(virtual_size - off)) as usize;
-        cluster_buf[..n].fill(0);
-        src.read_at(off, &mut cluster_buf[..n])?;
-        if n < cs as usize {
-            cluster_buf[n..].fill(0);
+impl<W: std::io::Write> Packer<W> {
+    fn align(&mut self) -> Result<()> {
+        let end = self.pos.next_multiple_of(self.cs);
+        if end != self.pos {
+            let zeros = [0; 4096];
+            while self.pos < end {
+                let n = (end - self.pos).min(zeros.len() as u64) as usize;
+                self.output.write_all(&zeros[..n])?;
+                self.pos += n as u64;
+            }
         }
-        if cluster_buf.iter().all(|&b| b == 0) {
-            continue; // sparse: leave unallocated
+        Ok(())
+    }
+
+    fn plain(&mut self, slot: usize, buf: &[u8]) -> Result<()> {
+        debug_assert!(self.pos.is_multiple_of(self.cs));
+        self.l2[slot..slot + 8].copy_from_slice(&(self.pos | super::l1l2::COPIED).to_be_bytes());
+        self.output.write_all(buf)?;
+        self.refs.push(1);
+        self.pos += self.cs;
+        Ok(())
+    }
+
+    fn flush_plain(&mut self) -> Result<()> {
+        self.align()?;
+        while let Some((slot, buf)) = self.deferred.pop() {
+            self.plain(slot, &buf)?;
         }
-        let bytes = compress_cluster(ctype, &cluster_buf, level)?;
-        // A cluster that does not get smaller is stored plain, as qemu
-        // does. Beyond saving space this keeps the compressed L2 entry
-        // encodable: its sector-count field holds `cluster_size / 256`
-        // sectors at most, and a byte-packed payload of up to
-        // `cluster_size` bytes spans at most `cluster_size / 512 + 1` — a
-        // longer one could not be described (with 512-byte clusters the
-        // field is a single bit).
-        if bytes.len() >= cs as usize {
-            comps.push(Comp {
-                vcluster: vc,
-                bytes: cluster_buf.clone(),
-                plain: true,
-            });
-        } else {
-            comps.push(Comp {
-                vcluster: vc,
-                bytes,
-                plain: false,
-            });
-        }
+        Ok(())
     }
 
-    // Which L1 entries are used → that many L2 tables.
-    let mut used_l1: Vec<u64> = comps.iter().map(|c| c.vcluster / l2_entries).collect();
-    used_l1.sort_unstable();
-    used_l1.dedup();
-    let n_l2 = used_l1.len() as u64;
-
-    // Layout (clusters): 0 header, 1 refcount table, then refcount blocks,
-    // L1, L2 tables, and finally the packed compressed data. The refcount
-    // block count depends on the total cluster count, so converge it.
-    let data_bytes: u64 = comps
-        .iter()
-        .filter(|c| !c.plain)
-        .map(|c| c.bytes.len() as u64)
-        .sum();
-    let plain_clusters = comps.iter().filter(|c| c.plain).count() as u64;
-    let data_clusters = data_bytes.div_ceil(cs) + plain_clusters;
-    let fixed = 2 + l1_clusters + n_l2; // header + rct + L1 + L2s
-    let mut rcb_count = 1u64;
-    loop {
-        let total = fixed + rcb_count + data_clusters;
-        let need = total.div_ceil(epb).max(1);
-        if need == rcb_count {
-            break;
-        }
-        rcb_count = need;
-    }
-    if rcb_count > l1_per_cluster {
-        return Err(Error::Unsupported(
-            "qcow2: compressed image needs a multi-cluster refcount table (not implemented)".into(),
-        ));
-    }
-
-    let rct_cluster = 1u64;
-    let rcb_start = 2u64;
-    let l1_start = rcb_start + rcb_count;
-    let l2_start = l1_start + l1_clusters;
-    let data_start_cluster = l2_start + n_l2;
-    let data_start_byte = data_start_cluster * cs;
-
-    // Pack compressed payloads byte-granularly and build the L2 tables.
-    // l1_index → its L2 cluster offset.
-    let mut l2_cluster_of: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
-    for (i, &l1i) in used_l1.iter().enumerate() {
-        l2_cluster_of.insert(l1i, l2_start + i as u64);
-    }
-    let mut l2_tables: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
-    let mut refcount: std::collections::HashMap<u64, u16> = std::collections::HashMap::new();
-    let bump = |m: &mut std::collections::HashMap<u64, u16>, c: u64| {
-        *m.entry(c).or_insert(0) += 1;
-    };
-    // Metadata clusters: refcount 1.
-    bump(&mut refcount, 0); // header
-    bump(&mut refcount, rct_cluster);
-    for c in rcb_start..rcb_start + rcb_count {
-        bump(&mut refcount, c);
-    }
-    for c in l1_start..l1_start + l1_clusters {
-        bump(&mut refcount, c);
-    }
-    for c in l2_start..l2_start + n_l2 {
-        bump(&mut refcount, c);
-    }
-
-    let sec_mask = (1u64 << (cluster_bits - 8)) - 1; // (nb_sectors - 1) field
-    let mut packed: Vec<(u64, &[u8])> = Vec::with_capacity(comps.len()); // (host_offset, bytes)
-    let mut running = data_start_byte;
-    for c in comps.iter().filter(|c| !c.plain) {
-        let host_offset = running;
-        let len = c.bytes.len() as u64;
+    fn push(&mut self, slot: usize, raw: &[u8], compressed: &[u8]) -> Result<()> {
+        let len = compressed.len() as u64;
         if len == 0 {
-            // A codec must never return an empty stream for a non-empty
-            // cluster; bail loudly rather than underflow the sector math.
             return Err(Error::Io(std::io::Error::other(
                 "qcow2: compressor produced an empty cluster",
             )));
         }
-        running += len;
-        // L2 compressed entry: COMPRESSED | host_offset | ((nb_sectors-1) << x).
-        let first_sec = host_offset / 512;
-        let last_sec = (host_offset + len - 1) / 512;
-        let nb_sectors = last_sec - first_sec + 1;
-        if nb_sectors - 1 > sec_mask {
-            // Unreachable while payloads are capped below `cluster_size`
-            // (see pass 1); guard the field rather than corrupt the entry.
-            return Err(Error::Unsupported(format!(
-                "qcow2: compressed cluster spans {nb_sectors} sectors, more than the \
-                 L2 entry can describe at cluster_bits {cluster_bits}"
-            )));
+        let shift = 62 - (self.cs.trailing_zeros() - 8);
+        if len >= self.cs || self.pos >= (1 << shift) {
+            if self.pos.is_multiple_of(self.cs) || self.cs >= 1 << 20 {
+                self.align()?;
+                return self.plain(slot, raw);
+            }
+            self.deferred.push((slot, raw.to_vec()));
+            if self.deferred.len() * raw.len() >= 1 << 20 {
+                self.flush_plain()?;
+            }
+            return Ok(());
         }
-        let entry = COMPRESSED | host_offset | ((nb_sectors - 1) << x);
-        let l1i = c.vcluster / l2_entries;
-        let l2 = l2_tables
-            .entry(l1i)
-            .or_insert_with(|| vec![0u64; l2_entries as usize]);
-        l2[(c.vcluster % l2_entries) as usize] = entry;
-        // Each host cluster the payload touches gains one reference (adjacent
-        // compressed clusters can share a boundary cluster → refcount > 1).
-        for hcluster in (host_offset / cs)..=((host_offset + len - 1) / cs) {
-            bump(&mut refcount, hcluster);
+        let last = self.pos + len - 1;
+        // A payload shorter than a cluster spans at most cs/512 + 1
+        // sectors, which fits in the compressed L2 length field.
+        let sectors_minus_one = last / 512 - self.pos / 512;
+        let entry = super::l1l2::COMPRESSED | self.pos | (sectors_minus_one << shift);
+        self.l2[slot..slot + 8].copy_from_slice(&entry.to_be_bytes());
+        self.output.write_all(compressed)?;
+        // The first cluster can already hold the preceding payload.
+        // A payload crosses at most one cluster boundary.
+        for host in self.pos / self.cs..=last / self.cs {
+            if host == self.refs.len() as u64 {
+                self.refs.push(1);
+            } else {
+                let count = self.refs.last_mut().unwrap();
+                *count = count.checked_add(1).ok_or_else(|| {
+                    Error::Unsupported(
+                        "qcow2: too many compressed payloads in one host cluster".into(),
+                    )
+                })?;
+            }
         }
-        packed.push((host_offset, &c.bytes));
-    }
-    // Plain clusters follow the packed payloads, each on its own cluster.
-    let mut next_plain = running.div_ceil(cs) * cs;
-    for c in comps.iter().filter(|c| c.plain) {
-        let host_offset = next_plain;
-        next_plain += cs;
-        let l1i = c.vcluster / l2_entries;
-        let l2 = l2_tables
-            .entry(l1i)
-            .or_insert_with(|| vec![0u64; l2_entries as usize]);
-        l2[(c.vcluster % l2_entries) as usize] = host_offset | COPIED;
-        bump(&mut refcount, host_offset / cs);
-        packed.push((host_offset, &c.bytes));
-    }
-    let file_len = next_plain.max(data_start_cluster * cs);
-
-    // Build the L1 table.
-    let mut l1 = vec![0u64; l1_size as usize];
-    for (&l1i, &l2c) in &l2_cluster_of {
-        l1[l1i as usize] = (l2c * cs) | COPIED;
+        self.pos = last + 1;
+        Ok(())
     }
 
-    // Build refcount blocks + table.
-    let max_cluster = (file_len / cs).saturating_sub(1);
-    let needed_blocks = (max_cluster / epb + 1).max(rcb_count);
-    if needed_blocks > l1_per_cluster {
-        // The refcount table would need more than one cluster — not supported
-        // (matches Qcow2Backend::create's single-table-cluster assumption).
-        return Err(Error::Unsupported(
-            "qcow2: compressed image too large for a single-cluster refcount table".into(),
+    fn finish_table(&mut self, l1: &mut [u8], index: usize) -> Result<()> {
+        self.flush_plain()?;
+        let entry = self.pos | super::l1l2::COPIED;
+        l1[index * 8..][..8].copy_from_slice(&entry.to_be_bytes());
+        self.output.write_all(&self.l2)?;
+        self.refs.push(1);
+        self.pos += self.cs;
+        self.l2.fill(0);
+        Ok(())
+    }
+}
+
+/// Write into an already reserved sibling. The caller publishes only
+/// after the final header and all metadata have reached the file.
+pub(crate) fn write_reserved(
+    src: &mut dyn crate::block::BlockDevice,
+    path: &std::path::Path,
+    cluster_size: u32,
+    ctype: u8,
+    level: u8,
+    mut progress: impl FnMut(u64) -> Result<()>,
+) -> Result<u64> {
+    use super::header::{self, Header};
+    use std::io::{BufWriter, Seek, SeekFrom, Write};
+    let cluster_bits = header::cluster_bits_for_size(cluster_size)?;
+    if !matches!(ctype, CTYPE_ZLIB if cfg!(feature = "gzip"))
+        && !matches!(ctype, CTYPE_ZSTD if cfg!(feature = "zstd"))
+    {
+        return Err(Error::Unsupported(format!(
+            "qcow2: compression codec {ctype} unavailable in this build"
+        )));
+    }
+    let cs = u64::from(cluster_size);
+    let virtual_size = src.total_size();
+    let l2_entries = cs / 8;
+    let l1_size = virtual_size
+        .div_ceil(cs * l2_entries)
+        .max(1)
+        .next_multiple_of(l2_entries);
+    if l1_size > header::MAX_L1_BYTES / 8 {
+        return Err(Error::InvalidArgument(
+            "qcow2: L1 table too large, use a larger cluster size".into(),
         ));
     }
-    let mut rcb: Vec<Vec<u16>> = (0..needed_blocks)
-        .map(|_| vec![0u16; epb as usize])
-        .collect();
-    for (&cluster, &cnt) in &refcount {
-        let b = (cluster / epb) as usize;
-        rcb[b][(cluster % epb) as usize] = cnt;
+    let mut l1 = vec![0; (l1_size * 8) as usize];
+    let mut file = crate::block::LockedFile::create(path)?;
+    file.seek(SeekFrom::Start(cs))?;
+    let mut pack = Packer {
+        output: BufWriter::with_capacity(1 << 20, &mut file),
+        cs,
+        pos: cs,
+        refs: vec![1],
+        l2: vec![0; cs as usize],
+        deferred: Vec::new(),
+    };
+    let mut page = None;
+    let mut raw = vec![0; cs as usize];
+    let mut off = 0;
+    let mut data_end = 0;
+    while off < virtual_size {
+        if off >= data_end {
+            let Some(range) = src.next_data_range(off)? else {
+                progress(virtual_size)?;
+                break;
+            };
+            if range.start < off || range.is_empty() || range.end > virtual_size {
+                return Err(Error::InvalidImage(
+                    "qcow2: invalid source data range".into(),
+                ));
+            }
+            data_end = range.end;
+            // Always read a whole guest cluster, even for unaligned extents.
+            let start = range.start & !(cs - 1);
+            if start > off {
+                progress(start)?;
+                off = start;
+            }
+        }
+        let len = (virtual_size - off).min(cs) as usize;
+        src.read_at(off, &mut raw[..len])?;
+        raw[len..].fill(0);
+        if raw.iter().any(|&b| b != 0) {
+            let vc = off / cs;
+            let index = (vc / l2_entries) as usize;
+            if let Some(previous) = page
+                && previous != index
+            {
+                pack.finish_table(&mut l1, previous)?;
+            }
+            page = Some(index);
+            let bytes = compress_cluster(ctype, &raw, level)?;
+            pack.push((vc % l2_entries) as usize * 8, &raw, &bytes)?;
+        }
+        off += len as u64;
+        progress(off)?;
     }
-    let mut rct = vec![0u64; l1_per_cluster as usize];
-    for (b, _) in rcb.iter().enumerate() {
-        rct[b] = (rcb_start + b as u64) * cs;
+    if let Some(last) = page {
+        pack.finish_table(&mut l1, last)?;
     }
+    // Metadata follows the payloads, so no payload needs to be moved
+    // or held in RAM while determining the number of refcount blocks.
+    let l1_offset = pack.pos;
+    pack.output.write_all(&l1)?;
+    let rcb_start = l1_offset + l1.len() as u64;
+    let fixed = rcb_start / cs;
+    let epb = cs / 2;
+    let mut blocks = fixed.div_ceil(epb);
+    let tables = loop {
+        let tables = blocks.div_ceil(l2_entries);
+        let need = (fixed + blocks + tables).div_ceil(epb);
+        if blocks == need {
+            break tables;
+        }
+        blocks = need;
+    };
+    if tables * cs > super::refcount::MAX_REFTABLE_BYTES {
+        return Err(Error::Unsupported("qcow2: refcount table too large".into()));
+    }
+    let rct_offset = rcb_start + blocks * cs;
+    let file_len = rct_offset + tables * cs;
+    let mut rct = vec![0; (tables * cs) as usize];
+    // Every host cluster after the last L2 table holds metadata, with
+    // one reference. Unused refcount entries remain zero.
+    for i in 0..blocks {
+        let offset = rcb_start + i * cs;
+        rct[i as usize * 8..][..8].copy_from_slice(&offset.to_be_bytes());
+        let start = i * epb;
+        let count = (file_len / cs - start).min(epb) as usize;
+        raw.fill(0);
+        for (j, entry) in raw.as_chunks_mut::<2>().0[..count].iter_mut().enumerate() {
+            let rc = pack.refs.get(start as usize + j).copied().unwrap_or(1);
+            *entry = rc.to_be_bytes();
+        }
+        pack.output.write_all(&raw)?;
+    }
+    pack.output.write_all(&rct)?;
+    pack.output.flush()?;
+    drop(pack);
 
     // Header.
     let header = Header {
@@ -434,9 +457,9 @@ pub fn write_compressed_image(
         size: virtual_size,
         crypt_method: 0,
         l1_size: l1_size as u32,
-        l1_table_offset: l1_start * cs,
-        refcount_table_offset: rct_cluster * cs,
-        refcount_table_clusters: 1,
+        l1_table_offset: l1_offset,
+        refcount_table_offset: rct_offset,
+        refcount_table_clusters: tables as u32,
         nb_snapshots: 0,
         snapshots_offset: 0,
         incompatible_features: if ctype != CTYPE_ZLIB {
@@ -452,57 +475,15 @@ pub fn write_compressed_image(
         extensions: Vec::new(),
     };
 
-    // Write it all.
-    let mut f = crate::block::LockedFile::create(path)?;
-    f.set_len(file_len)?;
-
     let mut header_cluster = vec![0u8; cs as usize];
     header_cluster[..header::V3_HEADER_LEN].copy_from_slice(&header.encode_v3());
     if ctype != CTYPE_ZLIB {
         header_cluster[100..104].copy_from_slice(&112u32.to_be_bytes());
         header_cluster[104] = ctype;
     }
-    f.seek(SeekFrom::Start(0))?;
-    f.write_all(&header_cluster)?;
-
-    let mut rct_bytes = vec![0u8; cs as usize];
-    for (i, &e) in rct.iter().enumerate() {
-        rct_bytes[i * 8..i * 8 + 8].copy_from_slice(&e.to_be_bytes());
-    }
-    f.seek(SeekFrom::Start(rct_cluster * cs))?;
-    f.write_all(&rct_bytes)?;
-
-    for (b, block) in rcb.iter().enumerate() {
-        let mut raw = vec![0u8; cs as usize];
-        for (i, &e) in block.iter().enumerate() {
-            raw[i * 2..i * 2 + 2].copy_from_slice(&e.to_be_bytes());
-        }
-        f.seek(SeekFrom::Start((rcb_start + b as u64) * cs))?;
-        f.write_all(&raw)?;
-    }
-
-    let mut l1_bytes = vec![0u8; (l1_size * 8) as usize];
-    for (i, &e) in l1.iter().enumerate() {
-        l1_bytes[i * 8..i * 8 + 8].copy_from_slice(&e.to_be_bytes());
-    }
-    f.seek(SeekFrom::Start(l1_start * cs))?;
-    f.write_all(&l1_bytes)?;
-
-    for (&l1i, table) in &l2_tables {
-        let l2c = l2_cluster_of[&l1i];
-        let mut raw = vec![0u8; cs as usize];
-        for (i, &e) in table.iter().enumerate() {
-            raw[i * 8..i * 8 + 8].copy_from_slice(&e.to_be_bytes());
-        }
-        f.seek(SeekFrom::Start(l2c * cs))?;
-        f.write_all(&raw)?;
-    }
-
-    for (host_offset, bytes) in &packed {
-        f.seek(SeekFrom::Start(*host_offset))?;
-        f.write_all(bytes)?;
-    }
-    f.sync_data()?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&header_cluster)?;
+    file.sync_data()?;
     Ok(file_len)
 }
 

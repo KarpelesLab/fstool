@@ -1421,3 +1421,42 @@ fn zero_range_over_unallocated_clusters_allocates_nothing() {
         "zeroing an all-unallocated 1 GiB image grew the file from {before} to {after}"
     );
 }
+
+/// 512-byte clusters fit 64 refcount block pointers per table cluster,
+/// each covering 256 clusters. More than 8 MiB needs a second table page.
+#[cfg(feature = "gzip")]
+#[test]
+fn compressed_output_grows_refcount_table_and_preserves_mixed_clusters() {
+    use fstool::block::{MemoryBackend, qcow2::compress};
+    let mut data = vec![0; 9 << 20];
+    let mut x = 1u32;
+    for byte in &mut data {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        *byte = (x >> 24) as u8;
+    }
+    for (i, block) in data.as_chunks_mut::<512>().0.iter_mut().enumerate() {
+        match i % 31 {
+            0 => block.fill(42),
+            5 => block.fill(0),
+            _ => (),
+        }
+    }
+    let mut src = MemoryBackend::from_bytes(data.clone());
+    let out = NamedTempFile::new().unwrap();
+    let size = compress::write_compressed_image(&mut src, out.path(), 512, 0, 1).unwrap();
+    assert_eq!(out.path().metadata().unwrap().len(), size);
+    let mut ours = Qcow2Backend::open_read_only(out.path()).unwrap();
+    assert!(ours.header().refcount_table_clusters > 1);
+    let mut read = vec![0; data.len()];
+    ours.read_at(0, &mut read).unwrap();
+    assert!(data == read);
+    drop(ours);
+    if which("qemu-img") {
+        let check = Command::new("qemu-img")
+            .arg("check")
+            .arg(out.path())
+            .output()
+            .unwrap();
+        assert!(check.status.success(), "{check:?}");
+    }
+}
