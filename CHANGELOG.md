@@ -7,6 +7,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.3](https://github.com/KarpelesLab/fstool/compare/v0.6.2...v0.6.3) - 2027-01-01
+
+### Added
+
+- *(repack)* merge filesystem images, accept directories and infer output formats consistently
+- *(convert)* honor explicit formats, add --to and enforce logical size limits
+
+### Fixed
+
+- *(exfat)* solve FAT and heap geometry exactly and keep new FAT tails sparse
+- *(cli)* return output errors cleanly when report consumers close early
+- *(web)* latch worker failures, release cleared images and verify generated Wasm in CI
+- *(dd)* report partial copies, preserve unreadable regions on request and improve sparse writes
+- *(ext)* validate one-shot edits before attaching journals and short-circuit nonempty directories
+- *(zip)* stage split volumes for CLI and TOML, preserve unrelated siblings and recognize mixed case sets
+- *(apfs)* use the full device by default and validate block geometry
+- *(grf)* retain compressed zero-length files and document writer limits
+- *(merge)* isolate whiteouts per layer and preserve surviving hard link bodies
+- *(memedit)* append partitions without rebuilding GPT identifiers or MBR boot records
+- *(memedit)* keep failed replacements reversible and avoid copying volumes on UI refresh
+- *(ext)* unwind partial inode, data and block map allocations on create failures
+- *(repack)* withhold incomplete conversions and offer explicit salvage with path reports
+- *(ext)* enforce unique directory entries and validate parents before allocating
+
+### Other
+
+- Reject unavailable DMG sources and inferred UDIF outputs instead of copying bare bytes in reduced builds
+- Summarize unreleased changes, recovery behavior and outstanding filesystem work
+- Add a repeatable cross-format repack matrix with independent tar content checks
+- Skip logical holes in checksums and shrink checks, share range validation and accelerate CRC-32 zero runs
+- Extend all standalone convert targets with zeros in one pass, including compressed qcow2 and mapped UDIF
+- Run each archive salvage fixture independently in codec-reduced tests
+- Add opt-in sync --delete with child-first removal, cancellation, preview and verified publication
+- Skip empty logical ranges in both Android sparse encoders with logarithmic CRC updates
+- Size classic HFS for requested block sizes, minimum volumes and exact bitmap boundaries
+- Roll back failed classic HFS fork and catalog allocations and count root files separately
+- Keep staged image copies sparse, compare literal link targets and reuse file buffers
+- Reuse partial qcow2 clusters across plain runs and L2 pages with one bounded buffer
+- Compress qcow2 directly from the source in convert and respect UDIF resource policies
+- Stream qcow2 compression by L2 table and support refcount tables spanning multiple clusters
+- Expose conversion progress and cancellation through every image writer and the CLI
+- Share sparse sector copying between CLI and API, zero inherited holes and allow cancellation
+- Use one ordered classic HFS catalog for lookups and edits, reject short forks and avoid rereading trees
+- Build classic HFS continuation map nodes, count allocation slack and pack records directly into pages
+- Identify disabled sparse and qcow2 formats by content and gate the LHA salvage fixture
+- Expose logical data ranges for sparse files, Android images, partitions and standalone qcow2
+- Pack seekable Android sparse outputs in one pass and coalesce skip and fill runs across windows
+- Share F2FS segment entry geometry between sizing and fixed-width serialization
+- Write live F2FS summaries and mirrored checkpoints, scale tables and plan hashed directory capacity
+- Keep littlefs replacements and moves recoverable on allocation failure and traverse only rewritten file suffixes
+- Seek through ordered littlefs directories once and share lookup and insertion positions
+- Mirror littlefs metadata splits and user attributes in content-fit sizing
+- Validate XFS child creation before allocation, retain failed directory batches and stream padded runs
+- Align XFS root inodes after the log, account for AGFL reserves and require clean xfs_repair exits
+- Budget real XFS directory and data blocks, support multiple free-space blocks and bound short AGs
+- Preserve every F2FS name across inline spill and full directory blocks, reuse mapped blocks on flush
+- Reuse a bounded decoded window across unencrypted solid 7z members and keep per-file CRC checks
+- Borrow uncompressed input during probes and reuse the owned image buffer when opening partitions
+- Use the shared read-only opener for JSON stats and add fast qcow2 inspection in reduced builds
+- Plan APFS content and metadata from the source and budget a checkpoint unless shrinking
+- Build and edit multi-level APFS trees and object maps without copying leaf records twice
+- Stream fresh APFS file extents and retain pending metadata across failed flushes
+- Size materialized hard links and replay their original bodies for deferred writers
+- Preserve Unix hard links and size their payload once when building ext host trees
+- Share destination options and sizing across repack inputs and create, including split ZIP and empty F2FS
+- Respect the NTFS formatter minimum when planning small content-fit volumes
+- Size FAT roots and materialized links from metadata and record partition offsets
+- Create editable APFS workspaces and suggest compatible partition types in the browser
+- Report live APFS container capacity and document checkpoint and compression support
+- Batch APFS checkpoint reads and reuse the resolved container on writable opens
+- Build APFS and exFAT from TOML, including partitioned disks and exFAT boot offsets
+- Fix exFAT boot signatures above 512 bytes and encode both boot copies from one buffer
+- Refuse unrepresentable partition types and reuse the validated table for builds
+- Size exFAT from source contents and add in-memory exFAT conversion
+- exercise reduced CLI builds and check 7-Zip metadata against the local extractor
+
 ### Added
 
 - `convert --to FORMAT` overrides the output suffix. All standalone
