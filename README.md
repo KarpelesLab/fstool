@@ -1703,8 +1703,10 @@ limits). Encrypted (7zAES) folders and headers decrypt with `--password` /
 `--password-file` (the `sevenz-aes` feature); without the password,
 encrypted files list but don't read and encrypted headers don't open, and a
 wrong password is caught by the CRC or decoder after decryption. Header and
-per-file CRCs are verified as members stream. Every
-archive format now has a reader — there are no detection-only scaffolds left.
+per-file CRCs are verified as members stream. The first file in a solid
+folder streams on demand. For repeated reads in the same unencrypted
+folder, fstool caches up to 16 MiB of decoded data per open archive.
+Larger members still stream. Every archive format now has a reader — there are no detection-only scaffolds left.
 (`rar` and `sit` are read-only-at-best — their creation is proprietary; RAR4,
 encrypted, stored-in-solid, and filtered-but-unsupported RAR5 streams stay
 `Unsupported`.)

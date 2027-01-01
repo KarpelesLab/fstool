@@ -18,7 +18,8 @@
 //! **BZip2**, **Deflate**, **Delta**, the **BCJ** x86 / **PPC** / **IA64** /
 //! **ARM** / **ARMT** / **SPARC** / **ARM64** / **RISC-V** branch filters and
 //! **BCJ2** (all via `compcol`, streaming). Solid folders are
-//! sliced per substream, decoded from the folder start on demand.
+//! sliced per substream. The first read streams from the folder start.
+//! Repeated reads of unencrypted solid data can reuse a decoded window.
 //!
 //! **Encryption** (7zAES, with the `sevenz-aes` feature): open with
 //! [`SevenZFs::open_with_password`] (the CLI's `--password` /
@@ -569,7 +570,66 @@ mod imp {
         NotRegular,
     }
 
+    /// Keep at most one decoded window per open archive. The first
+    /// member always streams, so a single extraction pays no extra cost.
+    /// A second read in the same solid folder signals a likely traversal.
+    const WINDOW_BYTES: u64 = 16 << 20;
+
+    #[derive(Default)]
+    struct SolidWindow {
+        folder: Option<usize>,
+        start: u64,
+        bytes: Vec<u8>,
+    }
+
+    impl SolidWindow {
+        fn range(&self, loc: &FileLoc) -> Option<std::ops::Range<usize>> {
+            let offset = usize::try_from(loc.off.checked_sub(self.start)?).ok()?;
+            let end = offset.checked_add(usize::try_from(loc.len).ok()?)?;
+            (end <= self.bytes.len()).then_some(offset..end)
+        }
+
+        fn member<'a>(
+            &'a mut self,
+            dev: &mut dyn BlockDevice,
+            run: &FolderRun,
+            loc: &FileLoc,
+            ctx: &DecodeCtx<'_>,
+        ) -> Option<&'a [u8]> {
+            if self.folder != Some(loc.folder) {
+                self.bytes.clear();
+                self.folder = Some(loc.folder);
+                return None;
+            }
+            if run.encrypted() || run.sub_offsets.len() <= 2 || loc.len > WINDOW_BYTES {
+                return None;
+            }
+            if let Some(range) = self.range(loc) {
+                return Some(&self.bytes[range]);
+            }
+            let total = *run.sub_offsets.last()?;
+            // Fit the whole folder when possible. Otherwise read ahead
+            // from this member, moving back only for the final window.
+            let start = loc.off.min(total.saturating_sub(WINDOW_BYTES));
+            let len = (total - start).min(WINDOW_BYTES) as usize;
+            let mut reader = folder_output_reader(dev, run, ctx).ok()?;
+            skip_exact(&mut reader, start).ok()?;
+            self.bytes.clear();
+            self.bytes.try_reserve_exact(len).ok()?;
+            self.bytes.resize(len, 0);
+            if reader.read_exact(&mut self.bytes).is_err() {
+                // A later damaged member must not prevent extraction of
+                // a readable prefix. Retry just this file by streaming.
+                self.bytes.clear();
+                return None;
+            }
+            self.start = start;
+            Some(&self.bytes[self.range(loc)?])
+        }
+    }
+
     pub struct Inner {
+        window: SolidWindow,
         folders: Vec<FolderRun>,
         files: HashMap<String, Entry>,
         #[cfg(feature = "sevenz-aes")]
@@ -1314,7 +1374,7 @@ mod imp {
         /// The target of the symlink at `path`, decoded from its data
         /// stream; `None` when `path` is not a symlink with a stream.
         pub fn read_symlink(
-            &self,
+            &mut self,
             dev: &mut dyn BlockDevice,
             path: &Path,
         ) -> Result<Option<std::path::PathBuf>> {
@@ -1345,7 +1405,7 @@ mod imp {
         }
 
         pub fn open_file<'a>(
-            &self,
+            &'a mut self,
             dev: &'a mut dyn BlockDevice,
             loc: &FileLoc,
         ) -> Result<Box<dyn Read + 'a>> {
@@ -1364,14 +1424,21 @@ mod imp {
             let password = None;
             let ctx = DecodeCtx::new(password, &self.keys);
             let encrypted = run.encrypted();
-            let mut r = folder_output_reader(dev, run, &ctx)?;
-            if let Err(e) = skip_exact(&mut *r, loc.off) {
-                return Err(Error::Io(if encrypted && is_decode_failure(&e) {
-                    data_wrong_password(&e)
-                } else {
-                    e
-                }));
-            }
+            let r: Box<dyn Read + 'a> = if let Some(bytes) = self.window.member(dev, run, loc, &ctx)
+            {
+                Box::new(bytes)
+            } else {
+                let mut r = folder_output_reader(dev, run, &ctx)?;
+                if let Err(e) = skip_exact(&mut *r, loc.off) {
+                    return Err(Error::Io(if encrypted && is_decode_failure(&e) {
+                        data_wrong_password(&e)
+                    } else {
+                        e
+                    }));
+                }
+                r
+            };
+            // Cached and streamed members share length and CRC checks.
             let body = CrcReader {
                 inner: LimitReader {
                     inner: r,
@@ -1404,6 +1471,7 @@ mod imp {
         let finish = |index: ArchiveIndex, folders, files, keys| Parsed {
             index,
             inner: Inner {
+                window: SolidWindow::default(),
                 folders,
                 files,
                 #[cfg(feature = "sevenz-aes")]
@@ -2191,6 +2259,44 @@ mod tests {
             assert_eq!(read_file(arc, "/lorem.txt").unwrap(), lorem());
             assert_eq!(read_file(arc, "/code.bin").unwrap(), code());
         }
+    }
+
+    #[test]
+    fn repeated_solid_reads_avoid_redecoding_and_still_check_crc() {
+        let arc = include_bytes!("testdata/solid_multi.7z");
+        let mut dev = crate::block::test_util::Counting::new(dev_from(arc));
+        let mut fs = SevenZFs::open(&mut dev).unwrap();
+        for (i, (name, expected)) in [
+            ("/hello.txt", hello()),
+            ("/code.bin", code()),
+            ("/lorem.txt", lorem()),
+            ("/hello.txt", hello()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            dev.reset();
+            let mut bytes = Vec::new();
+            fs.read_file(&mut dev, Path::new(name))
+                .unwrap()
+                .read_to_end(&mut bytes)
+                .unwrap();
+            assert_eq!(bytes, expected);
+            assert_eq!(dev.reads == 0, i >= 2, "{name}");
+        }
+
+        let imp::Lookup::File(mut loc) = fs.inner.lookup(Path::new("/hello.txt")).unwrap() else {
+            panic!("missing file")
+        };
+        loc.crc = Some(crate::crc::crc32(&hello()) ^ 1);
+        let err = fs
+            .inner
+            .open_file(&mut dev, &loc)
+            .unwrap()
+            .read_to_end(&mut Vec::new())
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(dev.reads, 0);
     }
 
     /// Two-coder pipelines: a branch filter (or Delta) bound to LZMA2. Also
