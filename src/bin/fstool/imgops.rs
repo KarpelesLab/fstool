@@ -268,7 +268,7 @@ pub fn udif_derez_cmd(a: &UdifDerezArgs) -> fstool::Result<()> {
     let xml = res.to_xml();
     match &a.output {
         Some(p) => std::fs::write(p, xml)?,
-        None => print!("{xml}"),
+        None => std::io::Write::write_all(&mut std::io::stdout().lock(), xml.as_bytes())?,
     }
     Ok(())
 }

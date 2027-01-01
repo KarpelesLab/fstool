@@ -15,6 +15,13 @@
 //! - `fstool add` / `fstool rm` / `fstool shell` — in-place mutation
 //!   on supported filesystems.
 
+// Applies to the CLI's human-readable reports, including submodules.
+// Explicit writers such as cat and JSON serialization propagate errors directly.
+macro_rules! println {
+    () => { $crate::output::line(format_args!("")) };
+    ($($args:tt)*) => { $crate::output::line(format_args!($($args)*)) };
+}
+
 mod dd;
 #[cfg(any(feature = "hfs-plus", feature = "fat", feature = "ext"))]
 mod fscheck;
@@ -22,6 +29,7 @@ mod fscheck;
 mod hybrid;
 mod imgops;
 mod interrupt;
+mod output;
 #[cfg(feature = "fat")]
 mod placement;
 mod safety;
@@ -1237,8 +1245,13 @@ fn main() -> ExitCode {
         .spawn(|| {
             let cli = Cli::parse();
             let mut status = ExitCode::SUCCESS;
-            match run(cli, &mut status) {
+            match run(cli, &mut status).and_then(|()| Ok(output::finish()?)) {
                 Ok(()) => status,
+                // A reader such as head has enough output. Use the shell's
+                // conventional SIGPIPE status without a panic or diagnostic.
+                Err(fstool::Error::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                    ExitCode::from(if cfg!(unix) { 141 } else { 1 })
+                }
                 Err(e) => {
                     eprintln!("fstool: {e}");
                     ExitCode::from(1)
@@ -4143,13 +4156,13 @@ fn ls_tar_stream(
             tar_require_dir(&index, &want)?;
         }
         for e in &children {
-            let _ = writeln!(
+            writeln!(
                 out,
                 "{}\t{:?}\t{}",
                 e.inode,
                 e.kind,
                 safety::sanitize_name(&e.name)
-            );
+            )?;
         }
     }
     Ok(())
@@ -5853,7 +5866,7 @@ fn require_force_for_device(
 
 fn print_json(value: &impl serde::Serialize) -> fstool::Result<()> {
     let mut out = std::io::stdout().lock();
-    serde_json::to_writer_pretty(&mut out, value).map_err(std::io::Error::other)?;
+    serde_json::to_writer_pretty(&mut out, value).map_err(std::io::Error::from)?;
     writeln!(out)?;
     Ok(())
 }
@@ -5945,13 +5958,13 @@ fn ls(
         } else {
             let entries = fs.list(dev, &cpath)?;
             for e in &entries {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "{}\t{:?}\t{}",
                     e.inode,
                     e.kind,
                     safety::sanitize_name(&path_style::display_name(&e.name, kind, style))
-                );
+                )?;
             }
         }
         Ok(())
