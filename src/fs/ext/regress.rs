@@ -4131,3 +4131,29 @@ fn empty_index_hints_and_symlinks_on_small_blocks() {
     fs.flush(&mut dev).unwrap();
     assert_volume_clean(&mut dev, "small-block symlinks");
 }
+
+#[cfg(unix)]
+#[test]
+fn build_host_tree_charges_data_once_and_links_across_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    let bytes = vec![0x73; 1 << 20];
+    std::fs::write(root.join("a"), &bytes).unwrap();
+    std::fs::hard_link(root.join("a"), root.join("sub/b")).unwrap();
+    std::fs::hard_link(root.join("a"), root.join("c")).unwrap();
+
+    let mut plan = super::BuildPlan::new(1024, FsKind::Ext2);
+    plan.scan_host_path(root).unwrap();
+    let size = u64::from(plan.blocks_count()) * 1024;
+    assert!(size < 2 << 20, "copied link data into size plan: {size}");
+    let mut dev = MemoryBackend::new(size);
+    Ext::build_from_host_dir(&mut dev, root, FsKind::Ext2, 1024).unwrap();
+    let ext = Ext::open(&mut dev).unwrap();
+    let ino = ext.path_to_inode(&mut dev, "/a").unwrap();
+    assert_eq!(ext.read_inode(&mut dev, ino).unwrap().links_count, 3);
+    for path in ["/sub/b", "/c"] {
+        assert_eq!(ext.path_to_inode(&mut dev, path).unwrap(), ino);
+        assert_eq!(read_path(&ext, &mut dev, path), bytes);
+    }
+}

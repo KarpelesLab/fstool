@@ -5293,6 +5293,7 @@ impl Ext {
     /// contents are streamed via `FileSource::HostPath` (never fully loaded
     /// in memory). Mode bits are taken from host metadata; uid, gid, and
     /// timestamps are squashed to 0 to keep the output reproducible.
+    /// Unix hard links between regular files in the tree share an inode.
     /// Override per-entry by populating the tree yourself.
     pub fn populate_from_host_dir(
         &mut self,
@@ -5301,6 +5302,16 @@ impl Ext {
         src: &std::path::Path,
     ) -> Result<()> {
         self.check_not_stale_after_replay()?;
+        self.populate_host_tree(dev, parent_ino, src, &mut std::collections::HashMap::new())
+    }
+
+    fn populate_host_tree(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        parent_ino: u32,
+        src: &std::path::Path,
+        links: &mut std::collections::HashMap<(u64, u64), u32>,
+    ) -> Result<()> {
         for entry in std::fs::read_dir(src)? {
             let entry = entry?;
             let meta = entry.metadata()?;
@@ -5333,16 +5344,24 @@ impl Ext {
                 } else {
                     self.add_dir_to(dev, parent_ino, name_bytes, fmeta)?
                 };
-                self.populate_from_host_dir(dev, child, &entry.path())?;
+                self.populate_host_tree(dev, child, &entry.path(), links)?;
             } else if ft.is_file() {
+                let key = build_plan::host_link_key(&meta);
+                if let Some(ino) = key.and_then(|key| links.get(&key)) {
+                    self.add_link_to(dev, parent_ino, name_bytes, *ino)?;
+                    continue;
+                }
                 let src_path = entry.path();
-                self.add_file_to(
+                let ino = self.add_file_to(
                     dev,
                     parent_ino,
                     name_bytes,
                     FileSource::HostPath(src_path),
                     fmeta,
                 )?;
+                if let Some(key) = key {
+                    links.insert(key, ino);
+                }
             } else if ft.is_symlink() {
                 let target = std::fs::read_link(entry.path())?;
                 let target_str = target.to_string_lossy();

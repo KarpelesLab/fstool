@@ -13,6 +13,21 @@ use super::FsKind;
 use super::constants::{GROUP_DESC_SIZE, INODE_SIZE_DYNAMIC, N_DIRECT};
 use crate::Result;
 
+/// Identity shared by planning and populating a host tree. Track only
+/// regular files that may have another name, including on mounted filesystems.
+pub(super) fn host_link_key(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.nlink() > 1).then(|| (meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
 /// Accumulates the resource needs of an ext filesystem build. After
 /// scanning, [`inodes_count`](Self::inodes_count) and
 /// [`blocks_count`](Self::blocks_count) return numbers suitable for
@@ -95,19 +110,25 @@ impl BuildPlan {
     /// method for each entry. Follows file metadata but never opens the
     /// file's bytes.
     pub fn scan_host_path<P: AsRef<Path>>(&mut self, src: P) -> Result<()> {
-        self.scan_inner(src.as_ref())
+        self.scan_inner(src.as_ref(), &mut std::collections::HashSet::new())
     }
 
-    fn scan_inner(&mut self, src: &Path) -> Result<()> {
+    fn scan_inner(
+        &mut self,
+        src: &Path,
+        links: &mut std::collections::HashSet<(u64, u64)>,
+    ) -> Result<()> {
         for entry in fs::read_dir(src)? {
             let entry = entry?;
             let meta = entry.metadata()?;
             let ft = meta.file_type();
             if ft.is_dir() {
                 self.add_dir();
-                self.scan_inner(&entry.path())?;
+                self.scan_inner(&entry.path(), links)?;
             } else if ft.is_file() {
-                self.add_file(meta.len());
+                // Reserve space for each name, but store data only once.
+                let repeated = host_link_key(&meta).is_some_and(|key| !links.insert(key));
+                self.add_file(if repeated { 0 } else { meta.len() });
             } else if ft.is_symlink() {
                 let target = fs::read_link(entry.path())?;
                 let tl = target.to_string_lossy().len();
