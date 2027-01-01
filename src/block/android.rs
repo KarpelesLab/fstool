@@ -450,8 +450,62 @@ fn write_chunks(
         }
         Ok(())
     };
+    let mut emit = |word: Option<[u8; 4]>, count: u32, bytes: &[u8]| -> Result<()> {
+        if let Some(word) = word {
+            let repeats = u64::from(count) * (bs / 4) as u64;
+            crc = if bytes.is_empty() || repeats >= 256 {
+                crc_repeat(crc, word, repeats)
+            } else {
+                crc32_append(crc, bytes)
+            };
+            if let Some((prior, blocks)) = &mut pending
+                && word == *prior
+            {
+                // The entire image fits in u32::MAX blocks.
+                *blocks += count;
+                return Ok(());
+            }
+        } else {
+            crc = crc32_append(crc, bytes);
+        }
+        flush(&mut pending, dst)?;
+        chunks += 1;
+        if chunks >= MAX_CHUNKS {
+            return Err(Error::Unsupported("Android sparse: too many chunks".into()));
+        }
+        if let Some(word) = word {
+            pending = Some((word, count));
+        } else {
+            write_chunk(dst, RAW, count, bytes)?;
+        }
+        Ok(())
+    };
+
+    let mut data_end = 0;
+    let window = buf.len() as u64;
     while pos < size {
-        let n = (size - pos).min(buf.len() as u64) as usize;
+        if pos >= data_end {
+            // Skip whole empty windows in one step. Preserve the same RAW
+            // boundaries as a dense source, even for non-power-of-two blocks.
+            let next_window = match src.next_data_range(pos)? {
+                Some(r) if r.start >= pos && r.end <= size && !r.is_empty() => {
+                    data_end = r.end;
+                    r.start / window * window
+                }
+                Some(_) => return Err(invalid("invalid source data range")),
+                None => size,
+            };
+            if next_window > pos {
+                let count = ((next_window - pos) / bs as u64) as u32;
+                emit(Some([0; 4]), count, &[])?;
+                pos = next_window;
+                progress(pos)?;
+                if pos == size {
+                    break;
+                }
+            }
+        }
+        let n = (size - pos).min(window) as usize;
         src.read_at(pos, &mut buf[..n])?;
         let mut blocks = buf[..n]
             .chunks_exact(bs)
@@ -468,34 +522,7 @@ fn write_chunks(
                 end += bs;
             }
             let count = ((end - start) / bs) as u32;
-            if let Some(word) = word {
-                let repeats = ((end - start) / 4) as u64;
-                crc = if repeats >= 256 {
-                    crc_repeat(crc, word, repeats)
-                } else {
-                    crc32_append(crc, &buf[start..end])
-                };
-                if let Some((prior, blocks)) = &mut pending
-                    && word == *prior
-                {
-                    // The entire image fits in u32::MAX blocks.
-                    *blocks += count;
-                    start = end;
-                    continue;
-                }
-            } else {
-                crc = crc32_append(crc, &buf[start..end]);
-            }
-            flush(&mut pending, dst)?;
-            chunks += 1;
-            if chunks >= MAX_CHUNKS {
-                return Err(Error::Unsupported("Android sparse: too many chunks".into()));
-            }
-            if let Some(word) = word {
-                pending = Some((word, count));
-            } else {
-                write_chunk(dst, RAW, count, &buf[start..end])?;
-            }
+            emit(word, count, &buf[start..end])?;
             start = end;
         }
         pos += n as u64;
@@ -579,6 +606,32 @@ mod tests {
         let mut pipe = Vec::new();
         encode(&mut device, &mut pipe, 12)?;
         assert_eq!(bytes, pipe);
+        Ok(())
+    }
+
+    #[test]
+    fn skip_whole_holes_without_splitting_runs_or_changing_raw_windows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let disk = dir.path().join("source");
+        let mut data = vec![0; 12 * imageops::COPY_CHUNK];
+        // Sparse source ranges are aligned to 4 bytes. Repack using 12,
+        // including a non-zero stretch across an output window boundary.
+        data[3 * imageops::COPY_CHUNK - 260..3 * imageops::COPY_CHUNK + 260].fill(42);
+        data[8 * imageops::COPY_CHUNK + 3] = 123;
+        let mut dense = MemoryBackend::from_bytes(data);
+        encode_seekable(&mut dense, &mut File::create(&disk)?, 4)?;
+        let mut sparse = AndroidSparse::open(&disk)?;
+        let mut expected = Vec::new();
+        encode(&mut dense, &mut expected, 12)?;
+        let mut positions = vec![];
+        let mut out = Cursor::new(Vec::new());
+        encode_once(&mut sparse, &mut out, 12, |done| {
+            positions.push(done);
+            Ok(())
+        })?;
+        assert_eq!(expected, out.into_inner());
+        assert_eq!(positions.last(), Some(&dense.total_size()));
+        assert!(positions.windows(2).any(|pair| pair[1] - pair[0] > 2 << 20));
         Ok(())
     }
 
