@@ -425,7 +425,9 @@ Use `BlockDevice::next_data_range` to scan potentially nonzero regions
 and `imageops::copy_device` for an already open destination. Raw files
 on Linux and macOS with `unix-host` can skip holes reported by the host.
 Standalone qcow2 and Android sparse sources also report logical holes.
-An overlay includes inherited data.
+An overlay includes inherited data. The logical CRC-32 checksum incorporates
+reported zero runs in logarithmic time. Raw image shrink checks skip holes
+while checking allocated extents for data before truncation.
 
 The other target names are `vmdk`, `vhdx`, `dmg`, `sparseimage` and
 `sparsebundle`. Android sparse output uses 4096-byte blocks. Use

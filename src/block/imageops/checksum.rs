@@ -131,6 +131,12 @@ impl ChecksumHasher {
 
     /// Feed `n` zero bytes.
     pub fn update_zeros(&mut self, mut n: u64) {
+        if let Inner::Crc32(c) = &mut self.0
+            && n >= 1024
+        {
+            *c = crate::crc::crc32_repeat(*c, [0; 4], n / 4);
+            n %= 4;
+        }
         let zero = [0u8; 4096];
         while n > 0 {
             let k = n.min(zero.len() as u64) as usize;
@@ -210,7 +216,7 @@ pub fn image_checksum(
 }
 
 /// Like [`image_checksum`], calling `progress(bytes_hashed, total_bytes)`
-/// before hashing and after each chunk. The total is the size at open
+/// before hashing and after each chunk or CRC-32 zero run. The total is the size at open
 /// time and can be zero for a special file. Return `false` to stop with
 /// [`crate::Error::Cancelled`]. No partial checksum is returned.
 pub fn image_checksum_with_progress(
@@ -237,11 +243,27 @@ pub fn image_checksum_with_progress(
             let total = dev.total_size();
             check(0, total)?;
             while bytes < total {
-                let n = (total - bytes).min(buf.len() as u64) as usize;
-                dev.read_at(bytes, &mut buf[..n])?;
-                h.update(&buf[..n]);
-                bytes += n as u64;
-                check(bytes, total)?;
+                let range = super::data_range(dev.as_mut(), bytes, total)?;
+                let start = range.as_ref().map_or(total, |r| r.start);
+                while bytes < start {
+                    // CRC can process the whole gap in logarithmic time.
+                    // Bound linear work for MD5 to retain cancellation points.
+                    let n = match algorithm {
+                        ChecksumAlgorithm::Crc32 => start - bytes,
+                        ChecksumAlgorithm::Md5 => (start - bytes).min(COPY_CHUNK as u64),
+                    };
+                    h.update_zeros(n);
+                    bytes += n;
+                    check(bytes, total)?;
+                }
+                let Some(range) = range else { break };
+                while bytes < range.end {
+                    let n = (range.end - bytes).min(buf.len() as u64) as usize;
+                    dev.read_at(bytes, &mut buf[..n])?;
+                    h.update(&buf[..n]);
+                    bytes += n as u64;
+                    check(bytes, total)?;
+                }
             }
         }
         ChecksumScope::StoredBytes => {

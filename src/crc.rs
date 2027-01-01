@@ -39,9 +39,8 @@
 //! shortens the dependency chain versus a byte-at-a-time loop. That is
 //! roughly a gigabyte a second, against maybe twenty for the SSE4.2
 //! `crc32` instruction a hardware-accelerated implementation would reach
-//! on Castagnoli. Every caller here checksums metadata — a 4 KiB ext4
-//! block, a 512-byte XFS sector, a littlefs commit — so the constant
-//! factor never lands anywhere hot.
+//! on Castagnoli. Hosted image checksums and Android sparse images also
+//! use repeated-word updates for long zero or fill regions.
 
 /// Build a slice-by-8 table set for a reflected polynomial.
 ///
@@ -129,6 +128,45 @@ pub fn crc32(data: &[u8]) -> u32 {
 /// bodies through this.
 pub fn crc32_append(crc: u32, data: &[u8]) -> u32 {
     !fold(&IEEE, !crc, data)
+}
+
+// Appending a word to a finalized CRC is an affine transform
+// T(crc) = shift(crc) XOR crc32(word). Square it for each bit of the
+// repetition count so a tiny skip/fill chunk never needs a linear expansion.
+#[cfg(feature = "std")]
+pub(crate) fn crc32_repeat(mut crc: u32, word: [u8; 4], mut count: u64) -> u32 {
+    use std::sync::LazyLock;
+    type Matrix = [u32; 32];
+    fn apply(matrix: &Matrix, mut bits: u32) -> u32 {
+        let mut out = 0;
+        while bits != 0 {
+            out ^= matrix[bits.trailing_zeros() as usize];
+            bits &= bits - 1;
+        }
+        out
+    }
+    static POWERS: LazyLock<[Matrix; 64]> = LazyLock::new(|| {
+        let mut shifts = [[0; 32]; 64];
+        let base = crc32(&[0; 4]);
+        shifts[0] = std::array::from_fn(|bit| crc32_append(1 << bit, &[0; 4]) ^ base);
+        for i in 1..64 {
+            let prev = &shifts[i - 1];
+            shifts[i] = prev.map(|bits| apply(prev, bits));
+        }
+        shifts
+    });
+    let mut constant = crc32(&word);
+    for shift in POWERS.iter() {
+        if count & 1 != 0 {
+            crc = apply(shift, crc) ^ constant;
+        }
+        count >>= 1;
+        if count == 0 {
+            break;
+        }
+        constant ^= apply(shift, constant);
+    }
+    crc
 }
 
 /// [`crc32`], computed without the tables — bit by bit, from nothing but the

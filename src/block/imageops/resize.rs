@@ -146,13 +146,16 @@ pub fn resize_container(
 fn tail_has_data(dev: &mut dyn crate::block::BlockDevice, from: u64, to: u64) -> Result<bool> {
     let mut buf = vec![0u8; super::COPY_CHUNK];
     let mut off = from;
-    while off < to {
-        let n = (to - off).min(buf.len() as u64) as usize;
-        dev.read_at(off, &mut buf[..n])?;
-        if buf[..n].iter().any(|&b| b != 0) {
-            return Ok(true);
+    while let Some(range) = super::data_range(dev, off, to)? {
+        off = range.start;
+        while off < range.end {
+            let n = (range.end - off).min(buf.len() as u64) as usize;
+            dev.read_at(off, &mut buf[..n])?;
+            if buf[..n].iter().any(|&b| b != 0) {
+                return Ok(true);
+            }
+            off += n as u64;
         }
-        off += n as u64;
     }
     Ok(false)
 }
@@ -323,7 +326,7 @@ fn resize_udif(
         while off < new_size {
             let n = (new_size - off).min(buf.len() as u64) as usize;
             if off < keep {
-                let m = ((keep - off) as usize).min(n);
+                let m = (keep - off).min(n as u64) as usize;
                 dev.read_at(off, &mut buf[..m])?;
                 buf[m..n].fill(0);
             } else {

@@ -55,6 +55,26 @@ use std::path::{Path, PathBuf};
 use crate::Result;
 use crate::block::BlockDevice;
 
+/// Check a backend's reported range before skipping any logical bytes.
+pub(crate) fn data_range(
+    dev: &mut dyn BlockDevice,
+    offset: u64,
+    size: u64,
+) -> Result<Option<std::ops::Range<u64>>> {
+    if offset >= size {
+        return Ok(None);
+    }
+    let range = dev.next_data_range(offset)?;
+    if let Some(r) = &range
+        && (r.start < offset || r.is_empty() || r.end > size)
+    {
+        return Err(crate::Error::InvalidImage(
+            "invalid source data range".into(),
+        ));
+    }
+    Ok(range)
+}
+
 /// Lower-case hex of `bytes`.
 pub(crate) fn to_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);

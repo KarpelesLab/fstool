@@ -67,3 +67,45 @@ fn cli_reports_progress_separately() {
     assert_eq!(plain.stdout, verbose.stdout);
     assert!(String::from_utf8_lossy(&verbose.stderr).contains("512/512 bytes"));
 }
+
+#[test]
+fn crc_zero_runs_include_prefix_and_unaligned_tail() {
+    use fstool::block::imageops::ChecksumHasher;
+    for zeros in [0, 3, 4, 1023, 1024, 1025, 1026, 1027, 1_234_567] {
+        let mut dense = ChecksumHasher::new(ChecksumAlgorithm::Crc32);
+        dense.update(b"prefix");
+        let mut sparse = dense.clone();
+        dense.update(&vec![0; zeros]);
+        sparse.update_zeros(zeros as u64);
+        dense.update(b"suffix");
+        sparse.update(b"suffix");
+        assert_eq!(sparse.finish(), dense.finish(), "{zeros} zeros");
+    }
+    let mut huge = ChecksumHasher::new(ChecksumAlgorithm::Crc32);
+    huge.update_zeros(1 << 43);
+    assert_eq!(huge.finish(), 0xf1e8_ba9eu32.to_be_bytes());
+}
+
+#[test]
+fn checksum_and_shrink_respect_data_beyond_sparse_gaps() -> fstool::Result<()> {
+    use fstool::block::{BlockDevice, FileBackend, imageops::resize_container};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("disk.raw");
+    let mut disk = FileBackend::create(&path, (5 << 20) + 7)?;
+    disk.write_at(0, b"begin")?;
+    disk.write_at(4 << 20, b"end")?;
+    disk.sync()?;
+    drop(disk);
+    for algorithm in [ChecksumAlgorithm::Crc32, ChecksumAlgorithm::Md5] {
+        let logical = image_checksum(&path, algorithm, &Default::default())?;
+        let mut opts = ChecksumOptions::default();
+        opts.scope = ChecksumScope::StoredBytes;
+        let stored = image_checksum(&path, algorithm, &opts)?;
+        assert_eq!(logical.value, stored.value);
+        assert_eq!(logical.bytes, stored.bytes);
+    }
+    assert!(resize_container(&path, 512, &Default::default()).is_err());
+    resize_container(&path, (4 << 20) + 512, &Default::default())?;
+    assert_eq!(path.metadata()?.len(), (4 << 20) + 512);
+    Ok(())
+}

@@ -382,15 +382,10 @@ pub(crate) fn write_reserved(
     let mut data_end = 0;
     while off < virtual_size {
         if off >= data_end {
-            let Some(range) = src.next_data_range(off)? else {
+            let Some(range) = crate::block::imageops::data_range(src, off, virtual_size)? else {
                 progress(virtual_size)?;
                 break;
             };
-            if range.start < off || range.is_empty() || range.end > virtual_size {
-                return Err(Error::InvalidImage(
-                    "qcow2: invalid source data range".into(),
-                ));
-            }
             data_end = range.end;
             // Always read a whole guest cluster, even for unaligned extents.
             let start = range.start & !(cs - 1);

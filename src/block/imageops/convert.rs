@@ -661,18 +661,7 @@ pub fn copy_device(
     let mut buf = vec![0u8; COPY_CHUNK];
     let mut off = 0;
     while off < size {
-        let range = if off < total {
-            src.next_data_range(off)?
-        } else {
-            None
-        };
-        if let Some(r) = &range
-            && (r.start < off || r.is_empty() || r.end > total)
-        {
-            return Err(crate::Error::InvalidImage(
-                "convert: invalid source data range".into(),
-            ));
-        }
+        let range = super::data_range(src, off, total)?;
         // Gaps read as zeros. On existing media and overlays overwrite
         // those bytes explicitly. Bound each call for cancellation.
         let start = range.as_ref().map_or(size, |r| r.start);

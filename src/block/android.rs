@@ -5,10 +5,9 @@
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::LazyLock;
 
 use super::{BlockDevice, LockedFile, imageops};
-use crate::crc::{crc32, crc32_append};
+use crate::crc::{crc32_append, crc32_repeat};
 use crate::{Error, Result};
 
 const MAGIC: u32 = 0xed26ff3a;
@@ -193,7 +192,7 @@ impl Verifier {
         for run in &runs[self.checked..] {
             let mut left = run.end - run.start;
             match run.data {
-                Data::Fill(word) => self.crc = crc_repeat(self.crc, word, left / 4),
+                Data::Fill(word) => self.crc = crc32_repeat(self.crc, word, left / 4),
                 Data::Raw(pos) => {
                     file.seek(SeekFrom::Start(pos))?;
                     self.buf.resize(imageops::COPY_CHUNK, 0);
@@ -212,43 +211,6 @@ impl Verifier {
         }
         Ok(())
     }
-}
-
-// Appending a word to a finalized CRC is an affine transform
-// T(crc) = shift(crc) XOR crc32(word). Square it for each bit of the
-// repetition count so a tiny skip/fill chunk never needs a linear expansion.
-fn crc_repeat(mut crc: u32, word: [u8; 4], mut count: u64) -> u32 {
-    type Matrix = [u32; 32];
-    fn apply(matrix: &Matrix, mut bits: u32) -> u32 {
-        let mut out = 0;
-        while bits != 0 {
-            out ^= matrix[bits.trailing_zeros() as usize];
-            bits &= bits - 1;
-        }
-        out
-    }
-    static POWERS: LazyLock<[Matrix; 64]> = LazyLock::new(|| {
-        let mut shifts = [[0; 32]; 64];
-        let base = crc32(&[0; 4]);
-        shifts[0] = std::array::from_fn(|bit| crc32_append(1 << bit, &[0; 4]) ^ base);
-        for i in 1..64 {
-            let prev = &shifts[i - 1];
-            shifts[i] = prev.map(|bits| apply(prev, bits));
-        }
-        shifts
-    });
-    let mut constant = crc32(&word);
-    for shift in POWERS.iter() {
-        if count & 1 != 0 {
-            crc = apply(shift, crc) ^ constant;
-        }
-        count >>= 1;
-        if count == 0 {
-            break;
-        }
-        constant ^= apply(shift, constant);
-    }
-    crc
 }
 
 impl Read for AndroidSparse {
@@ -454,7 +416,7 @@ fn write_chunks(
         if let Some(word) = word {
             let repeats = u64::from(count) * (bs / 4) as u64;
             crc = if bytes.is_empty() || repeats >= 256 {
-                crc_repeat(crc, word, repeats)
+                crc32_repeat(crc, word, repeats)
             } else {
                 crc32_append(crc, bytes)
             };
@@ -487,12 +449,11 @@ fn write_chunks(
         if pos >= data_end {
             // Skip whole empty windows in one step. Preserve the same RAW
             // boundaries as a dense source, even for non-power-of-two blocks.
-            let next_window = match src.next_data_range(pos)? {
-                Some(r) if r.start >= pos && r.end <= size && !r.is_empty() => {
+            let next_window = match imageops::data_range(src, pos, size)? {
+                Some(r) => {
                     data_end = r.end;
                     r.start / window * window
                 }
-                Some(_) => return Err(invalid("invalid source data range")),
                 None => size,
             };
             if next_window > pos {
@@ -582,6 +543,7 @@ pub fn unpack(src: &Path, dst: &Path) -> Result<u64> {
 mod tests {
     use super::*;
     use crate::block::{MemoryBackend, test_util::Counting};
+    use crate::crc::crc32;
     use std::io::Cursor;
 
     #[test]
