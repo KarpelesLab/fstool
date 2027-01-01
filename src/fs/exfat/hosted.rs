@@ -348,18 +348,16 @@ impl Exfat {
         ));
 
         // --- 6. Write everything. --------------------------------------
-        // Zero the boot-region tail clusters that fall within the FAT or
-        // first three data clusters so reads see clean data.
-        let fat_bytes = fat.encode();
-        // Ensure the FAT region in the file matches what we built.
-        // (The FAT length covers the whole table including unused tail
-        // entries, which are all-zero FREE.)
+        // Only reserved entries and the metadata chains are nonzero.
+        // Encode their whole sectors and clear the remainder through the
+        // device, which can skip untouched holes in a new sparse image.
         let fat_byte_off = geom.fat_byte_offset();
-        let fat_byte_len = geom.fat_byte_length() as usize;
-        let mut fat_image = vec![0u8; fat_byte_len];
-        let n_copy = fat_bytes.len().min(fat_byte_len);
-        fat_image[..n_copy].copy_from_slice(&fat_bytes[..n_copy]);
-        dev.write_at(fat_byte_off, &fat_image)?;
+        let prefix = ((cl_root as usize + 1) * 4).next_multiple_of(ss);
+        dev.write_at(fat_byte_off, &fat.encode_range(0, prefix))?;
+        dev.zero_range(
+            fat_byte_off + prefix as u64,
+            geom.fat_byte_length() - prefix as u64,
+        )?;
 
         // Zero the whole metadata run (bitmap clusters, up-case, root)
         // first, then overwrite the populated prefix of each. The bitmap's
@@ -3018,6 +3016,22 @@ mod tests {
         };
         let fs = Exfat::format(&mut dev, &opts).unwrap();
         (dev, fs)
+    }
+
+    #[test]
+    fn fat_capacity_at_cluster_alignment_boundary() {
+        // Previously the estimate alternated between 1022 and 1023
+        // clusters and the eighth iteration left an undersized FAT.
+        for sectors in [8223, 8224, 8225, 8231, 8232] {
+            let mut dev = MemoryBackend::from_bytes(vec![0x55; sectors * 512]);
+            let mut fs = Exfat::format(&mut dev, &FormatOpts::default()).unwrap();
+            fs.flush(&mut dev).unwrap();
+            let reopened = Exfat::open(&mut dev).unwrap();
+            let boot = &reopened.boot;
+            assert!(boot.fat_byte_length() >= (u64::from(boot.cluster_count) + 2) * 4);
+            assert_eq!(reopened.fat.raw(boot.cluster_count + 1), Some(0));
+            assert_eq!(reopened.total_bytes(), (sectors * 512) as u64);
+        }
     }
 
     #[test]

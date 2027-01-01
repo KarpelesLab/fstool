@@ -116,34 +116,39 @@ pub(crate) fn plan(sectors: u64, ss: u32, cluster_size: Option<u32>) -> Result<P
     // A little past the two boot regions, as mkfs tools leave.
     let fat_offset = 2 * BOOT_REGION + 8;
 
-    let mut clusters = (sectors / spc as u64).min(layout::MAX_CLUSTER_COUNT as u64);
-    for _ in 0..16 {
-        let fat_length = ((clusters + 2) * 4).div_ceil(ss as u64);
-        let heap = (fat_offset as u64 + fat_length).div_ceil(spc as u64) * spc as u64;
-        if heap >= sectors {
-            return Err("volume too small for exFAT's metadata");
-        }
-        let fit = ((sectors - heap) / spc as u64).min(layout::MAX_CLUSTER_COUNT as u64);
-        if fit == clusters {
-            let p = Plan {
-                ss,
-                spc,
-                volume_sectors: sectors,
-                fat_offset,
-                fat_length: u32::try_from(fat_length).map_err(|_| "FAT too large")?,
-                heap_offset: u32::try_from(heap).map_err(|_| "cluster heap offset too large")?,
-                clusters: clusters as u32,
-                bitmap_clusters: (clusters.div_ceil(8)).div_ceil(cb as u64).max(1) as u32,
-                upcase_clusters: (UPCASE.len() as u64).div_ceil(cb as u64) as u32,
-            };
-            if p.clusters < p.used() + 1 {
-                return Err("volume too small for exFAT's metadata");
-            }
-            return Ok(p);
-        }
-        clusters = fit;
+    // Both the heap start and each data cluster are cluster-aligned.
+    // With N whole clusters of space and C data clusters, the FAT must
+    // fit before the heap:
+    //   fat_offset * ss + 4 * (C + 2) <= (N - C) * cb
+    // Solve for the largest C directly. Iterating between FAT size and
+    // remaining space can oscillate by a cluster (e.g. 8224 x 512 B).
+    let whole = sectors / u64::from(spc);
+    let fixed = u64::from(fat_offset) * u64::from(ss) + 8;
+    let available = whole.saturating_mul(u64::from(cb)).saturating_sub(fixed);
+    let capacity = available / (u64::from(cb) + 4);
+    let clusters = capacity.min(u64::from(layout::MAX_CLUSTER_COUNT));
+    let fat_length = ((clusters + 2) * 4).div_ceil(u64::from(ss));
+    let heap = if capacity == clusters {
+        (whole - clusters) * u64::from(spc)
+    } else {
+        // The spec caps ClusterCount even on a larger device.
+        (u64::from(fat_offset) + fat_length).div_ceil(u64::from(spc)) * u64::from(spc)
+    };
+    let p = Plan {
+        ss,
+        spc,
+        volume_sectors: sectors,
+        fat_offset,
+        fat_length: u32::try_from(fat_length).map_err(|_| "FAT too large")?,
+        heap_offset: u32::try_from(heap).map_err(|_| "cluster heap offset too large")?,
+        clusters: clusters as u32,
+        bitmap_clusters: clusters.div_ceil(8).div_ceil(u64::from(cb)).max(1) as u32,
+        upcase_clusters: UPCASE.len().div_ceil(cb as usize) as u32,
+    };
+    if p.clusters < p.used() + 1 {
+        return Err("volume too small for exFAT's metadata");
     }
-    Err("exFAT layout did not settle")
+    Ok(p)
 }
 
 impl<'a> VolumeFormatOpts<'a> {

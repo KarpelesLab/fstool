@@ -109,7 +109,7 @@
 mod dir;
 mod entry;
 mod file;
-mod format;
+pub(super) mod format;
 mod straighten;
 #[cfg(test)]
 pub(crate) mod tests;

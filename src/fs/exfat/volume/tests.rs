@@ -1559,6 +1559,28 @@ mod formatting {
     }
 
     #[test]
+    fn layout_fits_the_maximum_whole_clusters_at_every_fat_boundary() {
+        for ss in [512, 1024, 2048, 4096] {
+            for cb in [ss, 4096, 32768] {
+                for sectors in 2048..=16384 {
+                    let p = plan(sectors, ss, Some(cb)).unwrap();
+                    let prefix = u64::from(p.fat_offset) * u64::from(ss);
+                    let whole_bytes = sectors / u64::from(p.spc) * u64::from(cb);
+                    let clusters = u64::from(p.clusters);
+                    let need = |n| prefix + (n + 2) * 4 + n * u64::from(cb);
+                    assert!(need(clusters) <= whole_bytes && need(clusters + 1) > whole_bytes);
+                    assert!(p.fat_offset + p.fat_length <= p.heap_offset);
+                    assert!(u64::from(p.fat_length) * u64::from(ss) >= (clusters + 2) * 4);
+                    assert_eq!(
+                        u64::from(p.heap_offset) + clusters * u64::from(p.spc),
+                        sectors - sectors % u64::from(p.spc)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_size_plans_a_consistent_layout_or_is_refused() {
         for ss in [512u32, 4096] {
             for shift in 0..45u32 {

@@ -180,86 +180,38 @@ pub fn compute_geometry(total_bytes: u64, opts: &FormatOpts) -> Result<Geometry>
         )));
     }
     let volume_length_sectors = total_bytes / bytes_per_sector as u64;
-    if volume_length_sectors > u64::MAX / 2 {
+    let plan = super::super::volume::format::plan(
+        volume_length_sectors,
+        bytes_per_sector,
+        Some(bytes_per_cluster),
+    )
+    .map_err(|e| crate::Error::InvalidArgument(format!("exfat: {e}")))?;
+    if (volume_length_sectors - u64::from(plan.heap_offset)) / u64::from(sectors_per_cluster)
+        > u64::from(super::layout::MAX_CLUSTER_COUNT)
+    {
         return Err(crate::Error::InvalidArgument(
-            "exfat: VolumeLength sectors out of range".into(),
+            "exfat: too many clusters, choose a larger cluster size".into(),
         ));
     }
-
-    // Reserve 24 sectors for the boot region (main + backup), put the FAT
-    // immediately after. The spec requires fat_offset >= 24.
-    let fat_offset_sectors: u32 = 32; // a small margin past sector 23
-    // First estimate the cluster count assuming a FAT that covers every
-    // cluster in 4-byte entries. Solve:
-    //   total = fat_offset + fat_len + align_to_cluster(cluster_count * spc)
-    //   fat_len_bytes = (cluster_count + 2) * 4
-    // We iterate twice — the FAT length depends on cluster_count, which
-    // depends on cluster heap size, which depends on FAT length.
-    let mut cluster_count_est: u64 = (volume_length_sectors / sectors_per_cluster as u64).max(1);
-    let mut fat_length_sectors: u32 = 0;
-    let mut cluster_heap_offset_sectors: u32 = 0;
-    for _ in 0..8 {
-        let fat_bytes = (cluster_count_est + 2).checked_mul(4).ok_or_else(|| {
-            crate::Error::InvalidArgument("exfat: cluster count overflows FAT size".into())
-        })?;
-        let fat_secs = fat_bytes.div_ceil(bytes_per_sector as u64).max(1) as u32;
-        // Cluster heap must be cluster-aligned within the volume.
-        let after_fat = fat_offset_sectors as u64 + fat_secs as u64;
-        let cluster_heap =
-            after_fat.div_ceil(sectors_per_cluster as u64) * sectors_per_cluster as u64;
-        if cluster_heap >= volume_length_sectors {
-            return Err(crate::Error::InvalidArgument(
-                "exfat: no space left for cluster heap".into(),
-            ));
-        }
-        let data_sectors = volume_length_sectors - cluster_heap;
-        let new_cluster_count = data_sectors / sectors_per_cluster as u64;
-        if new_cluster_count < 1 {
-            return Err(crate::Error::InvalidArgument(
-                "exfat: device too small for one data cluster".into(),
-            ));
-        }
-        fat_length_sectors = fat_secs;
-        cluster_heap_offset_sectors = u32::try_from(cluster_heap).map_err(|_| {
-            crate::Error::InvalidArgument("exfat: cluster heap offset overflows u32".into())
-        })?;
-        if new_cluster_count == cluster_count_est {
-            break;
-        }
-        cluster_count_est = new_cluster_count;
-    }
-    let cluster_count = u32::try_from(cluster_count_est)
-        .map_err(|_| crate::Error::InvalidArgument("exfat: cluster_count exceeds u32".into()))?;
-    // One bit per data cluster, rounded up to whole clusters. With 4 KiB
-    // clusters a single cluster covers 32768 clusters (128 MiB); larger
-    // volumes need a multi-cluster bitmap.
-    let bitmap_bytes = u64::from(cluster_count).div_ceil(8);
-    let bitmap_clusters = u32::try_from(bitmap_bytes.div_ceil(u64::from(bytes_per_cluster)))
-        .map_err(|_| crate::Error::InvalidArgument("exfat: bitmap size overflows u32".into()))?
-        .max(1);
-    let upcase_clusters = UPCASE_TABLE_LEN.div_ceil(bytes_per_cluster as usize) as u32;
-    // Bitmap + Up-case + Root, plus a couple of clusters of slack so a
-    // user file fits. Fail loud rather than producing an unusable volume.
-    let min_clusters = bitmap_clusters + upcase_clusters + 3;
-    if cluster_count < min_clusters {
+    // Retain two free clusters on hosted volumes, as before.
+    let min_clusters = plan.bitmap_clusters + plan.upcase_clusters + 3;
+    if plan.clusters < min_clusters {
         return Err(crate::Error::InvalidArgument(format!(
-            "exfat: only {cluster_count} clusters available; need >= {min_clusters}"
+            "exfat: only {} clusters available, need >= {min_clusters}",
+            plan.clusters
         )));
     }
-
-    // Layout of the metadata clusters: 2.. = bitmap, then up-case, then
-    // root.
     Ok(Geometry {
         bytes_per_sector,
         sectors_per_cluster,
         bytes_per_cluster,
         volume_length_sectors,
-        fat_offset_sectors,
-        fat_length_sectors,
-        cluster_heap_offset_sectors,
-        cluster_count,
-        bitmap_clusters,
-        first_cluster_of_root_directory: 2 + bitmap_clusters + upcase_clusters,
+        fat_offset_sectors: plan.fat_offset,
+        fat_length_sectors: plan.fat_length,
+        cluster_heap_offset_sectors: plan.heap_offset,
+        cluster_count: plan.clusters,
+        bitmap_clusters: plan.bitmap_clusters,
+        first_cluster_of_root_directory: plan.root_cluster(),
         volume_serial_number: opts.volume_serial_number,
     })
 }
