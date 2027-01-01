@@ -436,9 +436,7 @@ pub trait ArchiveBuilder: Send {
     /// Stream one file's `len`-byte body straight to the device, reading
     /// `body` **forward once** (never seeking it). This is the primitive;
     /// the archive length is known up front so no writer needs to buffer the
-    /// whole file or seek the source. (`ar` is the one deferred exception —
-    /// its GNU long-name table precedes the members, so it retains bodies
-    /// until `finish`.)
+    /// whole file or seek the source.
     fn add_file_streaming(
         &mut self,
         dev: &mut dyn BlockDevice,
@@ -710,7 +708,7 @@ impl crate::fs::Filesystem for ArchiveFs {
 
     /// The builder writes each entry's header + body straight to the device
     /// cursor as files arrive, so the streaming repack path hands us a body
-    /// with no buffering (the `ar` builder is the deferred exception).
+    /// with no buffering.
     fn streams_immediately(&self) -> bool {
         true
     }
@@ -995,6 +993,16 @@ macro_rules! impl_archive_fs_filesystem {
                 meta: $crate::fs::FileMeta,
             ) -> $crate::Result<()> {
                 self.0.create_file(dev, path, src, meta)
+            }
+            fn create_file_streaming(
+                &mut self,
+                dev: &mut dyn $crate::block::BlockDevice,
+                path: &std::path::Path,
+                body: &mut dyn std::io::Read,
+                len: u64,
+                meta: $crate::fs::FileMeta,
+            ) -> $crate::Result<()> {
+                self.0.create_file_streaming(dev, path, body, len, meta)
             }
             fn create_dir(
                 &mut self,

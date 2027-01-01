@@ -210,4 +210,28 @@ mod tests {
         assert!(err.to_string().contains("UDF"));
         assert_eq!(dst.total_size(), 0);
     }
+
+    #[cfg(feature = "archive")]
+    #[test]
+    fn archive_wrappers_preserve_declared_lengths_on_short_input() {
+        // The Filesystem default buffers the entire body and substitutes
+        // its actual size. Each archive wrapper must reach the streaming
+        // builder, which detects EOF even for a borrowed, non-seekable body.
+        for target in [
+            "zip",
+            "cpio",
+            "ar",
+            #[cfg(feature = "sevenz-write")]
+            "7z",
+        ] {
+            let mut dst = MemoryBackend::growable();
+            let result = write_streaming(target, &mut dst, &StreamOptions::default(), |sink| {
+                sink.put_file("/file", &mut &b"x"[..], 2, RepackMeta::default(), &[])
+            });
+            assert!(
+                matches!(result, Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof),
+                "{target}: {result:?}"
+            );
+        }
+    }
 }

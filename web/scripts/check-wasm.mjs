@@ -121,4 +121,18 @@ await call('unload')
 await assert.rejects(pack([input(disk)], { target: 'zip', sourceSize: disk.length }), /partition/)
 await assert.rejects(pack([input(bytes)], { target: 'zip', entries: [{ path, size: 99 }] }), /Short read/)
 await assert.rejects(pack([null], { target: 'iso', entries: [{ path, size: 2 ** 32 }] }), /UDF/)
+
+// A ZIP64 writer must emit its local header before it starts consuming
+// the file. Stop at the first slice so CI need not copy several GiB.
+const large = 2 ** 32 + 17
+const streaming = new FileIO([{
+  slice() { throw new Error('first ZIP64 read') },
+}], new MemoryOutput(), null, reader)
+assert.throws(() => packFiles(streaming, JSON.stringify({
+  target: 'zip', entries: [{ path, size: large }],
+})), /first ZIP64 read/)
+assert.ok(streaming.written > 0, 'ZIP must start writing before reading the whole file')
+const header = new Uint8Array(streaming.written)
+streaming.readAt(-1, 0, header)
+assert.equal(new DataView(header.buffer).getUint32(22, true), 0xffffffff)
 console.log('File-backed creation and repack round trips passed')

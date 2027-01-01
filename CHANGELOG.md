@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Forward borrowed readers to ZIP, 7z, cpio and ar writers so repacking a large entry no longer buffers its entire body or accepts a short read.
 - Preserve large read lengths on wasm32 and reject entries too large for the ISO or ar writer.
 - Handle the first worker request during startup and pad small browser ISO exports for isoinfo.
 
