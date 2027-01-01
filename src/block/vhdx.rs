@@ -268,7 +268,11 @@ fn checksum(page: &mut [u8]) {
     page[4..8].copy_from_slice(&sum.to_le_bytes());
 }
 
-pub(super) fn write(src: &mut dyn BlockDevice, path: &Path) -> Result<()> {
+pub(super) fn write(
+    src: &mut dyn BlockDevice,
+    path: &Path,
+    mut progress: impl FnMut(u64) -> Result<()>,
+) -> Result<()> {
     let size = src.total_size();
     if !(1..=MAX_SIZE).contains(&size) || !size.is_multiple_of(512) {
         return Err(Error::InvalidArgument(
@@ -354,6 +358,7 @@ pub(super) fn write(src: &mut dyn BlockDevice, path: &Path) -> Result<()> {
             off | 6 // fully present
         };
         pwrite_all(&file, &entry.to_le_bytes(), 2 * MIB + (i + i / ratio) * 8)?;
+        progress(i * block + n as u64)?;
     }
     file.sync_all()?;
     Ok(())

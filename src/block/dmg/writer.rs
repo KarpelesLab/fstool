@@ -1333,6 +1333,15 @@ pub fn write_udif<W: Write + Seek>(
     out: W,
     opts: &UdifWriteOptions,
 ) -> Result<(W, UdifSummary)> {
+    write_udif_observed(src, out, opts, |_| Ok(()))
+}
+
+pub(crate) fn write_udif_observed<W: Write + Seek>(
+    src: &mut dyn BlockDevice,
+    out: W,
+    opts: &UdifWriteOptions,
+    mut progress: impl FnMut(u64) -> Result<()>,
+) -> Result<(W, UdifSummary)> {
     let total = src.total_size();
     check_length(total)?;
     let resolved;
@@ -1364,10 +1373,11 @@ pub fn write_udif<W: Write + Seek>(
     let mut buf = vec![0u8; opts.chunk_sectors as usize * SECTOR];
     let mut off = 0u64;
     while off < total {
-        let n = buf.len().min((total - off) as usize);
+        let n = (total - off).min(buf.len() as u64) as usize;
         src.read_at(off, &mut buf[..n])?;
         w.write_sectors(&buf[..n])?;
         off += n as u64;
+        progress(off)?;
     }
     w.finish()
 }

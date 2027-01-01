@@ -98,6 +98,8 @@ pub use policy::{LegacyForkPolicy, SignaturePolicy, UdifRewritePolicy};
 pub use resources::{BLKX_RESOURCE, UdifResource, UdifResources};
 pub use verify::{ChecksumCheck, ChecksumStatus, UdifVerifyReport, verify_udif};
 #[cfg(feature = "dmg-write")]
+pub(crate) use writer::write_udif_observed;
+#[cfg(feature = "dmg-write")]
 pub use writer::{
     MAX_MAP_ENTRIES, MAX_WRITE_CHUNK_SECTORS, UdifChecksum, UdifFormat, UdifLayout, UdifMapEntry,
     UdifSummary, UdifWriteOptions, UdifWriter, ZeroRunEncoding, udif_partition_map, write_udif,

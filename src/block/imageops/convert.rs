@@ -278,6 +278,30 @@ pub fn check_conversion_paths(src: &Path, dst: &Path) -> Result<()> {
 /// The output is built in a hidden sibling of `dst` and renamed over it
 /// only once complete: on failure `dst`, if it existed, is untouched.
 pub fn convert_image(src: &Path, dst: &Path, opts: &ConvertOptions) -> Result<ConvertReport> {
+    convert_image_with_progress(src, dst, opts, |_, _| true)
+}
+
+/// Like [`convert_image`], calling `progress(done, total)` at the start
+/// and as logical sectors are consumed, including skipped holes. Return
+/// false to stop with [`crate::Error::Cancelled`] and discard the staged
+/// output. The final call is before publication, so wait for a successful
+/// result before using the output.
+///
+/// ```no_run
+/// use fstool::block::imageops::convert_image_with_progress;
+/// let report = convert_image_with_progress("disk.raw".as_ref(),
+///     "disk.qcow2".as_ref(), &Default::default(), |done, total| {
+///         eprintln!("{done}/{total}");
+///         true
+///     })?;
+/// # Ok::<(), fstool::Error>(())
+/// ```
+pub fn convert_image_with_progress(
+    src: &Path,
+    dst: &Path,
+    opts: &ConvertOptions,
+    mut progress: impl FnMut(u64, u64) -> bool,
+) -> Result<ConvertReport> {
     check_conversion_paths(src, dst)?;
     if crate::block::file::is_block_device(dst) {
         return Err(crate::Error::InvalidArgument(
@@ -367,11 +391,21 @@ pub fn convert_image(src: &Path, dst: &Path, opts: &ConvertOptions) -> Result<Co
         udif: None,
     };
 
+    let mut tick = |done| {
+        if progress(done, total) {
+            Ok(())
+        } else {
+            Err(crate::Error::Cancelled {
+                operation: "convert",
+            })
+        }
+    };
+    tick(0)?;
     match target {
         ImageKind::Udif => {
             #[cfg(feature = "dmg-write")]
             {
-                use crate::block::dmg::{UdifFormat, write_udif};
+                use crate::block::dmg::{UdifFormat, write_udif_observed};
                 let mut wo = opts.udif.clone();
                 #[cfg(feature = "dmg")]
                 if let Some(info) = &src_info {
@@ -397,7 +431,7 @@ pub fn convert_image(src: &Path, dst: &Path, opts: &ConvertOptions) -> Result<Co
                 wo.validate()?;
                 let summary = write_beside(dst, target, |tmp| {
                     let f = std::fs::File::create(tmp)?;
-                    let (f, summary) = write_udif(dev.as_mut(), f, &wo)?;
+                    let (f, summary) = write_udif_observed(dev.as_mut(), f, &wo, &mut tick)?;
                     f.sync_all()?;
                     Ok(summary)
                 })?;
@@ -417,14 +451,18 @@ pub fn convert_image(src: &Path, dst: &Path, opts: &ConvertOptions) -> Result<Co
             };
             write_beside(dst, target, |tmp| {
                 let mut out = crate::block::host::create_image_as(tmp, total, &co, target)?;
-                copy_device(dev.as_mut(), out.as_mut(), total, true, |_, _| true)?;
+                copy_device(dev.as_mut(), out.as_mut(), total, true, |done, _| {
+                    done == 0 || tick(done).is_ok()
+                })?;
                 out.sync()?;
                 Ok(())
             })?;
         }
         ImageKind::Vmdk => {
             #[cfg(feature = "vmdk")]
-            super::write_regular(dst, |tmp| crate::block::vmdk::write(dev.as_mut(), tmp, dst))?;
+            super::write_regular(dst, |tmp| {
+                crate::block::vmdk::write(dev.as_mut(), tmp, dst, &mut tick)
+            })?;
             #[cfg(not(feature = "vmdk"))]
             return Err(crate::Error::Unsupported(
                 "convert: writing VMDK needs the `vmdk` feature".into(),
@@ -432,7 +470,9 @@ pub fn convert_image(src: &Path, dst: &Path, opts: &ConvertOptions) -> Result<Co
         }
         ImageKind::Vhdx => {
             #[cfg(feature = "vhdx")]
-            super::write_regular(dst, |tmp| crate::block::vhdx::write(dev.as_mut(), tmp))?;
+            super::write_regular(dst, |tmp| {
+                crate::block::vhdx::write(dev.as_mut(), tmp, &mut tick)
+            })?;
             #[cfg(not(feature = "vhdx"))]
             return Err(crate::Error::Unsupported(
                 "convert: writing VHDX needs the `vhdx` feature".into(),
@@ -440,7 +480,7 @@ pub fn convert_image(src: &Path, dst: &Path, opts: &ConvertOptions) -> Result<Co
         }
         ImageKind::AndroidSparse => {
             super::write_regular(dst, |tmp| {
-                crate::block::android::write(dev.as_mut(), tmp, 4096)
+                crate::block::android::write(dev.as_mut(), tmp, 4096, &mut tick)
             })?;
         }
         ImageKind::Other => {

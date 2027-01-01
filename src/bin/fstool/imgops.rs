@@ -397,6 +397,7 @@ pub fn resize_cmd(
 /// What `fstool convert` hands the library converter.
 #[cfg(feature = "dmg")]
 pub struct LibConvert<'a> {
+    pub progress: bool,
     pub target: Option<fstool::block::imageops::ImageKind>,
     pub max_size: Option<u64>,
     pub cluster_size: u32,
@@ -416,7 +417,7 @@ pub struct LibConvert<'a> {
 /// source or destination.
 #[cfg(feature = "dmg")]
 pub fn lib_convert(a: LibConvert<'_>) -> fstool::Result<()> {
-    use fstool::block::imageops::{ConvertOptions, ResourcePolicy, convert_image};
+    use fstool::block::imageops::{ConvertOptions, ResourcePolicy, convert_image_with_progress};
     let mut o = ConvertOptions::default();
     o.target = a.target;
     o.max_size = a.max_size;
@@ -479,7 +480,7 @@ pub fn lib_convert(a: LibConvert<'_>) -> fstool::Result<()> {
     }
     #[cfg(not(feature = "dmg-write"))]
     let _ = (a.format, a.level, a.checksum, a.layout);
-    let r = convert_image(a.src, a.dst, &o)?;
+    let r = convert_image_with_progress(a.src, a.dst, &o, super::convert_progress(a.progress))?;
     #[cfg(feature = "dmg-write")]
     if let Some(s) = &r.udif {
         eprintln!(

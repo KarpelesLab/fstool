@@ -42,7 +42,7 @@ pub use checksum::{
 };
 pub use convert::{
     ConvertOptions, ConvertReport, ImageKind, ResourcePolicy, check_conversion_paths,
-    convert_image, copy_device,
+    convert_image, convert_image_with_progress, copy_device,
 };
 pub(crate) use output::write_new;
 pub(crate) use output::write_regular;

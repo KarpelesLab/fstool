@@ -209,7 +209,12 @@ impl Mapping for Grains {
     }
 }
 
-pub(super) fn write(src: &mut dyn BlockDevice, path: &Path, output: &Path) -> Result<()> {
+pub(super) fn write(
+    src: &mut dyn BlockDevice,
+    path: &Path,
+    output: &Path,
+    mut progress: impl FnMut(u64) -> Result<()>,
+) -> Result<()> {
     let size = src.total_size();
     if size == 0 || !size.is_multiple_of(SECTOR) || size > 1 << 41 {
         return Err(Error::InvalidArgument(
@@ -289,6 +294,7 @@ pub(super) fn write(src: &mut dyn BlockDevice, path: &Path, output: &Path) -> Re
                 next += GRAIN_SECTORS;
             }
             guest += n as u64;
+            progress(guest)?;
         }
         for dir in [redundant, directory] {
             pwrite_all(&file, &table, (dir + dir_size + i * table_size) * SECTOR)?;

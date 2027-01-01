@@ -397,10 +397,25 @@ formats depend on the compiled features. The library equivalent is
 against `--max-size` or `ConvertOptions::max_size` before writing.
 
 ```sh
-fstool convert disk.raw machine.bin --to qcow2 --cluster-size 128KiB
+fstool convert disk.raw machine.bin --to qcow2 --cluster-size 128KiB --progress
 fstool convert machine.bin android.img --to android-sparse
 fstool convert android.img backup.bin --to raw --max-size 4GiB
 ```
+
+`convert --progress` reports logical bytes on stderr, including skipped
+holes and a requested zero tail. On hosts with interrupt support, Ctrl-C
+cancels the copy between chunks. The Rust API
+`imageops::convert_image_with_progress` takes a callback returning
+`false` to cancel. A cancelled staged conversion leaves the destination
+unchanged. Writes directly to a device can leave a partial copy. Wait for
+success before using the output, since finalization can follow the last
+progress event.
+
+Use `BlockDevice::next_data_range` to scan potentially nonzero regions
+and `imageops::copy_device` for an already open destination. Raw files
+on Linux and macOS with `unix-host` can skip holes reported by the host.
+Standalone qcow2 and Android sparse sources also report logical holes.
+An overlay includes inherited data.
 
 The other target names are `vmdk`, `vhdx`, `dmg`, `sparseimage` and
 `sparsebundle`. Android sparse output uses 4096-byte blocks. Use

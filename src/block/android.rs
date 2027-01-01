@@ -509,12 +509,19 @@ fn write_chunks(
 /// A pre-existing destination is refused. Returns the expanded byte count.
 pub fn pack(src: &Path, dst: &Path, block_size: u32) -> Result<u64> {
     let mut source = imageops::open_source(src, None)?;
-    imageops::write_new(dst, |tmp| write(source.as_mut(), tmp, block_size))
+    imageops::write_new(dst, |tmp| {
+        write(source.as_mut(), tmp, block_size, |_| Ok(()))
+    })
 }
 
-pub(super) fn write(src: &mut dyn BlockDevice, tmp: &Path, block_size: u32) -> Result<u64> {
+pub(super) fn write(
+    src: &mut dyn BlockDevice,
+    tmp: &Path,
+    block_size: u32,
+    progress: impl FnMut(u64) -> Result<()>,
+) -> Result<u64> {
     let mut out = BufWriter::new(File::options().write(true).open(tmp)?);
-    let size = encode_seekable(src, &mut out, block_size)?;
+    let size = encode_once(src, &mut out, block_size, progress)?;
     out.flush()?;
     Ok(size)
 }

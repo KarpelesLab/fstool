@@ -120,3 +120,31 @@ fn unavailable_containers_are_never_copied_as_raw_sectors() {
         assert!(!dir.path().join("disk.raw").exists());
     }
 }
+
+#[test]
+fn progress_includes_zero_extension_and_explicit_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("source.raw"), vec![0u8; 4096]).unwrap();
+    for (opts, n) in [
+        (["--size", "16KiB"], 16384),
+        (["--to", "android-sparse"], 4096),
+    ] {
+        let stderr = run(
+            dir.path(),
+            &[
+                "convert",
+                "source.raw",
+                "dest.bin",
+                "--progress",
+                opts[0],
+                opts[1],
+            ],
+            true,
+        );
+        assert!(stderr.contains(&format!("convert 0/{n} bytes")), "{stderr}");
+        assert!(
+            stderr.contains(&format!("convert {n}/{n} bytes")),
+            "{stderr}"
+        );
+    }
+}

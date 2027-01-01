@@ -69,7 +69,8 @@ filesystem with e2fsprogs.
   and cancellation during [tree operations](docs/tree.md) and checksums.
 - [x] [Resize qcow2 virtual capacity](docs/qcow2-resize.md) independently
   of the partition table and filesystems.
-- [ ] Extend callbacks to conversion, reclamation and backup streaming.
+- [x] Report logical bytes and support cancellation during container conversion.
+- [ ] Extend callbacks to reclamation and backup streaming.
 - [ ] Add native publication on filesystems without hard-link support.
 - [ ] Support additional writable filesystems through `Image`.
 

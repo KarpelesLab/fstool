@@ -122,3 +122,72 @@ fn copy_skips_only_known_holes_and_zeroes_a_nonempty_destination() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn cancelling_conversion_even_on_the_final_chunk_does_not_publish() -> Result<()> {
+    use fstool::block::imageops::{ConvertOptions, ImageKind, convert_image_with_progress};
+    use std::fs;
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("disk.raw");
+    let size = 5 << 20;
+    fs::write(&source, vec![17; size])?;
+    for target in [
+        ImageKind::Raw,
+        ImageKind::AndroidSparse,
+        #[cfg(feature = "qcow2")]
+        ImageKind::Qcow2,
+        #[cfg(feature = "sparse-image")]
+        ImageKind::SparseImage,
+        #[cfg(feature = "sparse-image")]
+        ImageKind::SparseBundle,
+        #[cfg(feature = "dmg-write")]
+        ImageKind::Udif,
+        #[cfg(feature = "vmdk")]
+        ImageKind::Vmdk,
+        #[cfg(feature = "vhdx")]
+        ImageKind::Vhdx,
+    ] {
+        let mut opts = ConvertOptions::default();
+        opts.target = Some(target);
+        let dst = dir.path().join(target.name());
+        if target != ImageKind::SparseBundle {
+            fs::write(&dst, b"keep")?;
+        }
+        for limit in [0, 1, size] {
+            let mut points = Vec::new();
+            let result = convert_image_with_progress(&source, &dst, &opts, |done, total| {
+                assert_eq!(total, size as u64);
+                points.push(done);
+                done < limit as u64
+            });
+            assert!(
+                matches!(
+                    result,
+                    Err(fstool::Error::Cancelled {
+                        operation: "convert"
+                    })
+                ),
+                "{target:?}: {result:?}"
+            );
+            assert_eq!(points.first(), Some(&0));
+            assert!(points.windows(2).all(|p| p[0] < p[1]));
+            if limit == size {
+                assert_eq!(points.last(), Some(&(size as u64)));
+                assert!(points.len() >= 3, "{target:?}");
+            }
+            if target == ImageKind::SparseBundle {
+                assert!(!dst.exists());
+            } else {
+                assert_eq!(fs::read(&dst)?, b"keep");
+            }
+        }
+    }
+    assert!(
+        !fs::read_dir(dir.path())?.any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with('.'))
+    );
+    Ok(())
+}

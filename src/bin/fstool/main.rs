@@ -675,6 +675,9 @@ enum Command {
         /// `.sparsebundle`). Other extensions including `.img` select raw.
         #[arg(value_name = "DST")]
         dst: PathBuf,
+        /// Report logical bytes converted on stderr.
+        #[arg(long)]
+        progress: bool,
         /// Override the extension for a standalone, same-size conversion.
         /// Accepts raw, qcow2, dmg, vmdk, vhdx, sparseimage, sparsebundle
         /// and android-sparse (4096-byte blocks).
@@ -1647,6 +1650,7 @@ fn run(cli: Cli, status: &mut ExitCode) -> fstool::Result<()> {
             Ok(())
         }
         Command::Convert {
+            progress,
             src,
             dst,
             to,
@@ -1712,13 +1716,18 @@ fn run(cli: Cli, status: &mut ExitCode) -> fstool::Result<()> {
                 }
                 #[cfg(not(feature = "dmg"))]
                 {
-                    use fstool::block::imageops::{ConvertOptions, convert_image};
+                    use fstool::block::imageops::{ConvertOptions, convert_image_with_progress};
                     let mut options = ConvertOptions::default();
                     options.password = password;
                     options.target = to;
                     options.max_size = opts.max_size;
                     options.cluster_size = opts.cluster_size;
-                    let report = convert_image(&src, &dst, &options)?;
+                    let report = convert_image_with_progress(
+                        &src,
+                        &dst,
+                        &options,
+                        convert_progress(progress),
+                    )?;
                     eprintln!(
                         "converted {} to {} ({} bytes)",
                         report.source.name(),
@@ -1788,6 +1797,7 @@ fn run(cli: Cli, status: &mut ExitCode) -> fstool::Result<()> {
                         }
                     }
                     return imgops::lib_convert(imgops::LibConvert {
+                        progress,
                         target: if to_dmg { Some(ImageKind::Udif) } else { to },
                         max_size: create_opts.max_size,
                         cluster_size: create_opts.cluster_size,
@@ -1827,6 +1837,7 @@ fn run(cli: Cli, status: &mut ExitCode) -> fstool::Result<()> {
             fstool::block::imageops::check_conversion_paths(&src, &dst)?;
             let report = fstool::block::imageops::write_image(&dst, &create_opts, comp, |path| {
                 convert_cmd(
+                    progress,
                     &src,
                     path,
                     size.as_deref(),
@@ -2518,7 +2529,20 @@ fn reclaim_cmd(image: &str, zero_free: bool, dry_run: bool) -> fstool::Result<()
     }
 }
 
+fn convert_progress(show: bool) -> impl FnMut(u64, u64) -> bool {
+    interrupt::install();
+    let mut last = 0;
+    move |done, total| {
+        if show && (done == 0 || done == total || done.saturating_sub(last) >= 8 << 20) {
+            eprintln!("convert {done}/{total} bytes");
+            last = done;
+        }
+        !interrupt::interrupted()
+    }
+}
+
 fn convert_cmd(
+    progress: bool,
     src: &std::path::Path,
     dst: &std::path::Path,
     size_arg: Option<&str>,
@@ -2550,7 +2574,7 @@ fn convert_cmd(
         dst_dev.as_mut(),
         dst_size,
         prezeroed,
-        |_, _| true,
+        convert_progress(progress),
     )?;
     dst_dev.sync()?;
     eprintln!(
