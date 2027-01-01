@@ -775,8 +775,11 @@ and keeps growing it when the device can grow. Caveats:
 `--max-size` limits virtual capacity for one command. It includes filesystem
 metadata. Host allocation can also include container metadata, the temporary
 journal and any staged output files. Existing images larger than the cap are
-refused. A session that exhausts its space may leave a partial file. After
-a failed in-place edit, settle the image before using it outside fstool.
+refused. Before starting a new external journal, `add` and `rm` check
+the destination path. If an edit fails after writing starts, keep the
+journal beside the image and run `fstool settle IMAGE[:N]` before using it
+outside fstool. Recovery replays committed metadata. A session that runs
+out of space may leave a partial file.
 
 ```sh
 fstool repack old.img growing.qcow2 -t ext4 -O autogrow=true --max-size 2GiB

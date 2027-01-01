@@ -1478,12 +1478,13 @@ fn run(cli: Cli) -> fstool::Result<()> {
             password.as_deref(),
             session,
         ),
-        Command::Rm { image, fs_path } => rm(
+        Command::Rm { image, fs_path } => edit_path(
             &image,
             &fs_path,
             cli.path_style,
             password.as_deref(),
             session,
+            Edit::Remove,
         ),
         Command::FreeSpace { image, json } => {
             let target = fstool::inspect::Target::parse(&image).with_password(password);
@@ -4442,7 +4443,7 @@ fn shell_cmd(
     // refuse non-mutable filesystems.
     fstool::inspect::reject_compressed_for_mutation(&target)?;
     fstool::inspect::with_target_device(&target, |dev| {
-        let fs = open_for_write(dev, &target, session)?;
+        let fs = open_for_write(dev, &target, session, None)?;
         // Shell exists for in-place mutation (`put` / `rm`). A
         // filesystem that can't support those — tar, ISO 9660,
         // SquashFS, etc. — has nothing useful to offer here; point
@@ -4468,8 +4469,8 @@ fn shell_cmd(
         if with_cache {
             sh.enable_cache();
         }
-        run_shell(&mut sh, dev)?;
-        finish_write(sh.fs_mut(), dev, &target)
+        let result = run_shell(&mut sh, dev).and_then(|()| finish_write(sh.fs_mut(), dev, &target));
+        write_result(result, &target, sh.fs_mut())
     })
 }
 
@@ -4558,6 +4559,7 @@ fn open_for_write(
     dev: &mut dyn BlockDevice,
     target: &fstool::inspect::Target,
     session: WriteSession,
+    edit: Option<(Edit<'_>, &str)>,
 ) -> fstool::Result<fstool::inspect::AnyFs> {
     session.check_size(dev.total_size())?;
     #[allow(unused_mut)]
@@ -4569,13 +4571,23 @@ fn open_for_write(
             ext.limit_autogrow(max);
         }
         if wants_ext_journal(ext, &target.path, session.journal) {
+            // Validate under the same exclusive lock, after recovering any
+            // previous session but before writing a new journal UUID.
+            // Both CLI path styles use slash-separated paths on ext.
+            match edit {
+                Some((Edit::Remove, path)) => ext.check_remove_path(dev, path)?,
+                Some((Edit::AddFile(_) | Edit::AddTree(_), path)) => {
+                    ext.check_create_path(dev, path)?
+                }
+                None => {} // interactive shell
+            }
             let jpath = fstool::inspect::ext_journal_path(target);
             fstool::fs::ext::extjournal::begin_session(ext, dev, &jpath)
                 .map_err(|e| journal_start_error(&jpath, e))?;
         }
     }
     #[cfg(not(feature = "ext"))]
-    let _ = session.journal;
+    let _ = (session.journal, edit);
     Ok(fs)
 }
 
@@ -4750,24 +4762,63 @@ fn render_uuid(u: &[u8; 16]) -> String {
     )
 }
 
-fn rm(
+#[derive(Clone, Copy)]
+enum Edit<'a> {
+    AddTree(&'a std::path::Path),
+    AddFile(&'a std::path::Path),
+    Remove,
+}
+
+/// Keep the original error and retain the journal whenever an operation
+/// may already have staged changes. Settling replays committed work only.
+fn write_result(
+    result: fstool::Result<()>,
+    target: &fstool::inspect::Target,
+    fs: &fstool::inspect::AnyFs,
+) -> fstool::Result<()> {
+    #[cfg(feature = "ext")]
+    if result.is_err()
+        && matches!(fs, fstool::inspect::AnyFs::Ext(ext) if ext.has_external_journal())
+    {
+        let journal = fstool::inspect::ext_journal_path(target);
+        eprintln!(
+            "write failed. Keep {} with the image and run `fstool settle {}` before using it outside fstool.",
+            journal.display(),
+            target_spec(target)
+        );
+    }
+    #[cfg(not(feature = "ext"))]
+    let _ = (target, fs);
+    result
+}
+
+fn edit_path(
     image: &str,
-    fs_path: &str,
+    path: &str,
     style: PathStyle,
     password: Option<&str>,
     session: WriteSession,
+    edit: Edit<'_>,
 ) -> fstool::Result<()> {
     let target = fstool::inspect::Target::parse(image).with_password(password.map(str::to_owned));
     fstool::inspect::reject_compressed_for_mutation(&target)?;
     fstool::inspect::with_target_device(&target, |dev| {
-        let mut fs = open_for_write(dev, &target, session)?;
-        let cpath = path_style::to_canonical(fs_path, fs.kind(), style);
-        fs.remove(dev, &cpath)?;
-        fs.flush(dev)?;
-        finish_write(&mut fs, dev, &target)?;
-        eprintln!("removed {fs_path}");
-        Ok(())
-    })
+        let mut fs = open_for_write(dev, &target, session, Some((edit, path)))?;
+        let dest = path_style::to_canonical(path, fs.kind(), style);
+        let result = match edit {
+            Edit::Remove => fs.remove(dev, &dest),
+            Edit::AddTree(host) => fs.add_dir_tree(dev, &dest, host),
+            Edit::AddFile(host) => fs.add_file(dev, &dest, host),
+        }
+        .and_then(|()| fs.flush(dev))
+        .and_then(|()| finish_write(&mut fs, dev, &target));
+        write_result(result, &target, &fs)
+    })?;
+    match edit {
+        Edit::Remove => eprintln!("removed {path}"),
+        Edit::AddTree(host) | Edit::AddFile(host) => eprintln!("added {} → {path}", host.display()),
+    }
+    Ok(())
 }
 
 fn add(
@@ -4779,28 +4830,17 @@ fn add(
     session: WriteSession,
 ) -> fstool::Result<()> {
     let meta = std::fs::symlink_metadata(host_src)?;
-    let target = fstool::inspect::Target::parse(image).with_password(password.map(str::to_owned));
-    fstool::inspect::reject_compressed_for_mutation(&target)?;
-    fstool::inspect::with_target_device(&target, |dev| {
-        let mut fs = open_for_write(dev, &target, session)?;
-        // Only the in-image destination is style-translated; `host_src` is a
-        // real host path and must be left untouched.
-        let dest = path_style::to_canonical(fs_dest, fs.kind(), style);
-        if meta.is_dir() {
-            fs.add_dir_tree(dev, &dest, host_src)?;
-        } else if meta.is_file() {
-            fs.add_file(dev, &dest, host_src)?;
-        } else {
-            return Err(fstool::Error::InvalidArgument(format!(
-                "add: {} is neither a regular file nor a directory",
-                host_src.display()
-            )));
-        }
-        fs.flush(dev)?;
-        finish_write(&mut fs, dev, &target)?;
-        eprintln!("added {} → {fs_dest}", host_src.display());
-        Ok(())
-    })
+    let edit = if meta.is_dir() {
+        Edit::AddTree(host_src)
+    } else if meta.is_file() {
+        Edit::AddFile(host_src)
+    } else {
+        return Err(fstool::Error::InvalidArgument(format!(
+            "add: {} is neither a regular file nor a directory",
+            host_src.display()
+        )));
+    };
+    edit_path(image, fs_dest, style, password, session, edit)
 }
 
 /// Group of flag values plumbed into [`create_cmd`]. Keeps the

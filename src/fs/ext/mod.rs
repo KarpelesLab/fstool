@@ -4375,10 +4375,29 @@ impl Ext {
         Ok(())
     }
 
-    /// Remove the file / empty directory / symlink / device node at the
-    /// absolute path `path`. Frees its inode and data blocks and unlinks it
-    /// from its parent directory. A non-empty directory is rejected.
-    pub fn remove_path(&mut self, dev: &mut dyn BlockDevice, path: &str) -> Result<()> {
+    /// Check whether a new file or directory could be inserted here,
+    /// without allocating an inode, writing data or attaching a journal.
+    /// Does not reserve space or guarantee success of the actual write.
+    pub fn check_create_path(&mut self, dev: &mut dyn BlockDevice, path: &str) -> Result<()> {
+        self.check_writable()?;
+        let (parent, name) = split_path(path.as_ref())?;
+        let parent_ino = self.path_to_inode_cached(dev, parent.to_str().unwrap())?;
+        self.check_parent_dir(dev, parent_ino)?;
+        self.check_dir_entry_fits(dev, parent_ino, name.as_bytes())
+    }
+
+    /// Validate the target of a removal without changing the device.
+    /// Useful before starting a new external-journal session.
+    pub fn check_remove_path(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<()> {
+        self.check_writable()?;
+        self.removal_target(dev, path).map(|_| ())
+    }
+
+    fn removal_target(
+        &self,
+        dev: &mut dyn BlockDevice,
+        path: &str,
+    ) -> Result<(u32, String, u32, Inode)> {
         self.check_not_stale_after_replay()?;
         let (parent, name) = split_path(std::path::Path::new(path))?;
         let parent_str = parent
@@ -4398,17 +4417,39 @@ impl Ext {
         let is_dir = target.mode & constants::S_IFMT == constants::S_IFDIR;
         if is_dir {
             reject_inline_dir(&target, target_ino)?;
-            let children = self.list_inode(dev, target_ino)?;
-            let non_self = children
-                .iter()
-                .filter(|e| e.name != "." && e.name != "..")
-                .count();
-            if non_self != 0 {
-                return Err(crate::Error::InvalidArgument(format!(
-                    "ext: directory {name:?} is not empty ({non_self} entries)"
-                )));
-            }
+            // Stop at the first live child. Checking for an empty
+            // directory needs neither a name list nor any child inodes.
+            let blocks = target
+                .size
+                .div_ceil(self.layout.block_size)
+                .min(self.sb.blocks_count);
+            let typed = self.has_filetype();
+            self.for_each_dir_block(dev, &target, blocks, |_, _, mut data| {
+                while !data.is_empty() {
+                    let entry = dir::decode_entry(data, typed).ok_or_else(|| {
+                        crate::Error::InvalidImage(format!(
+                            "ext: invalid entry in directory inode {target_ino}"
+                        ))
+                    })?;
+                    if entry.inode != 0 && !matches!(entry.name, b"." | b"..") {
+                        return Err(crate::Error::InvalidArgument(format!(
+                            "ext: directory {name:?} is not empty"
+                        )));
+                    }
+                    data = &data[entry.rec_len..];
+                }
+                Ok(true)
+            })?;
         }
+        Ok((parent_ino, name, target_ino, target))
+    }
+
+    /// Remove the file / empty directory / symlink / device node at the
+    /// absolute path `path`. Frees its inode and data blocks and unlinks it
+    /// from its parent directory. A non-empty directory is rejected.
+    pub fn remove_path(&mut self, dev: &mut dyn BlockDevice, path: &str) -> Result<()> {
+        let (parent_ino, name, target_ino, target) = self.removal_target(dev, path)?;
+        let is_dir = target.mode & constants::S_IFMT == constants::S_IFDIR;
 
         // Unlink the dirent from the parent first; this is the
         // operation that's visible to other observers. Inode-side

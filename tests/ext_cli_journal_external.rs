@@ -225,6 +225,41 @@ fn add_on_journalless_ext4_leaves_no_journal_and_a_clean_image() {
     e2fsck_clean(&img, None);
 }
 
+#[test]
+fn invalid_paths_do_not_start_a_new_journal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (src, host, orig) = fixture(tmp.path());
+    let img = tmp.path().join("plain.ext4");
+    let h = write_host(&host, "new", b"new");
+    std::fs::create_dir(src.join("dir")).unwrap();
+    std::fs::write(src.join("dir/item"), b"inside").unwrap();
+    create("ext4", Some("autogrow=true"), &src, &img);
+    let journal = extjournal::journal_path_for(&img);
+    let before = std::fs::read(&img).unwrap();
+    let disk = img.as_os_str();
+    for args in [
+        vec!["rm".as_ref(), disk, "/missing".as_ref()],
+        vec!["rm".as_ref(), disk, "/dir".as_ref()],
+        vec!["rm".as_ref(), disk, "/".as_ref()],
+        vec!["add".as_ref(), disk, h.as_os_str(), "/orig".as_ref()],
+        vec!["add".as_ref(), disk, h.as_os_str(), "/absent/new".as_ref()],
+        vec!["add".as_ref(), disk, h.as_os_str(), "/orig/new".as_ref()],
+    ] {
+        let out = fstool_raw(&args);
+        assert!(!out.status.success(), "{args:?}: {}", show(&out));
+        assert!(!journal.exists(), "{args:?} left a journal");
+        assert!(
+            std::fs::read(&img).unwrap() == before,
+            "{args:?} modified the image"
+        );
+    }
+    assert_eq!(cat(&img, "/orig"), orig);
+    e2fsck_clean(&img, None);
+    fstool(&["rm".as_ref(), disk, "/dir/item".as_ref()]);
+    fstool(&["rm".as_ref(), disk, "/dir".as_ref()]);
+    e2fsck_clean(&img, None);
+}
+
 /// While a write session is open its journal file exists and the image
 /// names it; closing the session settles both.
 #[test]
@@ -773,6 +808,12 @@ fn cli_growth_limits_are_session_local() {
     let args = ["add".as_ref(), disk, large.as_os_str(), "/big".as_ref()];
     let o = fstool_raw(&[&args[..], &["--max-size".as_ref(), "2MiB".as_ref()]].concat());
     assert!(!o.status.success(), "{}", show(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("fstool settle"),
+        "{}",
+        show(&o)
+    );
+    assert!(extjournal::journal_path_for(&path).exists());
     assert!(path.metadata().unwrap().len() <= 2 << 20);
     fstool(&["settle".as_ref(), disk]);
     e2fsck_clean(&path, None);
